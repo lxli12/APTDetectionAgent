@@ -11,7 +11,7 @@ export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8
 # 复用已有虚拟环境，缺失时创建独立运行环境。
 PY="$DATA_ROOT/envs/runtime/bin/python"
 if [[ ! -x "$PY" ]]; then
-  /root/miniconda3/envs/pids/bin/python -m venv "$DATA_ROOT/envs/runtime"
+  "${APT_BOOTSTRAP_PYTHON:-/root/miniconda3/bin/python}" -m venv "$DATA_ROOT/envs/runtime"
 fi
 # 安装运行依赖，记录实际版本并检查依赖一致性。
 "$PY" -m pip install --upgrade pip setuptools wheel
