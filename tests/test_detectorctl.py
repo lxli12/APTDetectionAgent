@@ -274,3 +274,19 @@ def test_adapter_parameter_precedence_and_input_preservation():
     assert source.parameters["seed"] == 12
     assert spec.parameters["db"]["port"] == 5432
     assert _parameters(spec, "THEIA_E3", source)["db"] == {"host": "source"}
+
+
+def test_registered_detector_adapters_resolve():
+    """配置中的真实入口必须随源码重构同步，包含默认关闭的方法。"""
+    import importlib
+    import yaml
+
+    registry = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[1] / "configs/detectors/registry.yaml"
+        ).read_text()
+    )
+    for spec in registry["detectors"]:
+        module, name = spec["adapter"].split(":")
+        adapter = getattr(importlib.import_module(module), name)
+        assert callable(adapter().prepare), spec["template_id"]

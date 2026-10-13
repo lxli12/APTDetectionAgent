@@ -66,7 +66,7 @@ detectors:
       <<: *detector_defaults
       adapter_version: candidate-pinned-v1
       enabled: false  # 通过训练侧配对资格测试后才启用。
-      adapter: detectors.training:ExternalDetectorAdapter
+      adapter: detectors.training:ReconstructionPreparation
       feature_view: source_feature_view_v1
       anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
