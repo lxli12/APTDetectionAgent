@@ -11,6 +11,33 @@ import unittest
     "Torch and PyG required",
 )
 class BundledCoreMath(unittest.TestCase):
+    def test_feature_preparation_calls_graph_construction(self):
+        """真实入口必须先调用图构建模块，再执行特征阶段。"""
+        from contextlib import ExitStack
+        from unittest.mock import Mock, patch
+        from detectors.training import DetectorTrainer
+
+        trainer = object.__new__(DetectorTrainer)
+        trainer.cfg = {"database": {}}
+        trainer.template_id = "velox_edge_semantic"
+        trainer.source_identity = {}
+        calls = Mock()
+        targets = [
+            ("preprocessing.graphs.main", "construction"),
+            ("preprocessing.features.transform_graphs", "transform"),
+            ("preprocessing.features.fit_features", "fit"),
+            ("preprocessing.features.infer_features", "infer"),
+            ("preprocessing.features.batch_graphs", "batch"),
+            ("preprocessing.features.get_preprocessed_graphs", "load"),
+        ]
+        with ExitStack() as stack:
+            for target, name in targets:
+                calls.attach_mock(stack.enter_context(patch(target)), name)
+            trainer.build_features()
+        self.assertEqual([c[0] for c in calls.mock_calls], [x[1] for x in targets])
+        for call in calls.mock_calls:
+            self.assertEqual(call.args, (trainer.cfg,))
+
     # 验证来源解析器构造失败时关闭连接。
     def test_lineage_constructor_closes_connection_on_failure(self):
         import tempfile

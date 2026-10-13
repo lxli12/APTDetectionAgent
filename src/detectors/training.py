@@ -945,9 +945,10 @@ class DetectorTrainer:
     # 调用内置图构建和特征准备流程。
     def build_features(self):
         import preprocessing.features as features
+        import preprocessing.graphs as graphs
 
         for stage in (
-            features.main,
+            graphs.main,
             features.transform_graphs,
             features.fit_features,
             features.infer_features,
