@@ -286,8 +286,8 @@ def run_jobs(jobs, state_path=None):
             status.exists()
             and json.loads(status.read_text()).get("status") == "prepared"
         ):
+            # verify 已完整检查评分、权重和特征；不再重复读取同一产物。
             execute(task_config, "verify", "agent_train")
-            load_deployment(run / "run.json")
             evaluate(run)
             continue
         run.mkdir(parents=True, exist_ok=True)

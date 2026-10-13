@@ -114,3 +114,44 @@ def test_capacity_stops_when_recovery_insufficient(m, monkeypatch):
     m.run_jobs = lambda *a: pytest.fail("launched without capacity")
     assert m.run_parallel(jobs(), 2) == 2
     assert calls == ["maintenance"]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_resume_verifies_once_without_retraining(m, monkeypatch, valid):
+    from types import SimpleNamespace
+
+    run = m.BASE / "completed"
+    run.mkdir()
+    (run / "run.json").write_text('{"status": "prepared"}')
+    cfg = SimpleNamespace(experiment="test", output_root=m.BASE)
+    monkeypatch.setattr(m, "load_config", lambda path: cfg)
+    monkeypatch.setattr(m, "detector_result_root", lambda *a, **k: run)
+    calls = []
+
+    def verify(config, command, split):
+        calls.append(command)
+        assert config is cfg and split == "agent_train"
+        if not valid:
+            raise ValueError("corrupt artifact")
+
+    monkeypatch.setattr(m, "execute", verify)
+    monkeypatch.setattr(
+        m, "load_deployment", lambda *a: pytest.fail("duplicate verification")
+    )
+    monkeypatch.setattr(m, "evaluate", lambda path: calls.append("evaluate"))
+    monkeypatch.setattr(
+        m.subprocess, "Popen", lambda *a, **k: pytest.fail("retraining")
+    )
+    job = {
+        "config": "test.yaml",
+        "partition": "CADETS_E3",
+        "template": "velox",
+        "seed": 2026,
+    }
+    if valid:
+        assert m.run_jobs([job]) == 0
+        assert calls == ["verify", "evaluate"]
+    else:
+        with pytest.raises(ValueError, match="corrupt artifact"):
+            m.run_jobs([job])
+        assert calls == ["verify"]
