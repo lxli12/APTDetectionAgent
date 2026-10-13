@@ -197,3 +197,26 @@ def test_real_candidate_validation_fit(tmp_path, method):
             assert torch.equal(model.r, best["extras"]["r"])
     finally:
         torch.use_deterministic_algorithms(prior)
+
+
+@pytest.mark.parametrize("profile", ["velox", "orthrus_non_snooped"])
+def test_experiment_seed_overrides_training_and_text_defaults(tmp_path, profile):
+    from config import build_config
+
+    cfg = build_config(profile, "CADETS_E3", tmp_path, {}, seed=2026, use_cpu=True)
+    assert cfg.training.seed == 2026
+    assert cfg.featurization.seed == 2026
+
+
+def test_reconstruction_seed_controls_all_three_random_generators(tmp_path):
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    from detectors.training import ReconstructionTrainer
+
+    def draw(seed):
+        ReconstructionTrainer(tmp_path, "fixture", "CADETS_E3", {}, seed)
+        return random.random(), float(np.random.rand()), float(torch.rand(()))
+
+    first = draw(2026)
+    assert draw(2026) == first
+    assert draw(2027) != first

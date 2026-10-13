@@ -1496,6 +1496,14 @@ class ReconstructionTrainer:
             profile,
             seed,
         )
+        # 同一实验seed控制Python、NumPy及PyTorch，不留下第三方默认随机状态。
+        import numpy as np
+        import torch
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
         self.implementation_hash = file_hash(Path(__file__).with_name("models.py"))
 
     # 用验证集评分计算固定异常阈值。

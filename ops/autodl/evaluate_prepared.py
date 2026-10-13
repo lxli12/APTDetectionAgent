@@ -33,21 +33,17 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--runs", type=Path, nargs="+", required=True)
     args = parser.parse_args()
-    source = args.base / "apt/private/source-metadata"
+    source = args.base / "data/evaluation/source-metadata"
     manifest_path = source / "source_manifest.json"
-    manifest = json.loads(manifest_path.read_text())
+    source_manifest = json.loads(manifest_path.read_text())
     for run in args.runs:
         artifact, manifest = load_deployment(run / "run.json")
         partition = artifact["partition"]
-        ref_path = (
-            args.base
-            / "apt/private/phase1-universe-20260926-v2"
-            / (partition + ".json")
-        )
+        ref_path = args.base / "data/evaluation/universes" / (partition + ".json")
         ref = json.loads(ref_path.read_text())
         assert file_hash(ref["path"]) == ref["hash"]
         universe = json.loads(Path(ref["path"]).read_text())
-        attacks, _ = load_ground_truth(source, partition, manifest)
+        attacks, _ = load_ground_truth(source, partition, source_manifest)
         out = run / "evaluation"
         target = out / "metrics.json"
         if target.exists():

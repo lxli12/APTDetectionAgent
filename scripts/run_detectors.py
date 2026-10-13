@@ -298,11 +298,12 @@ def run_jobs(jobs, state_path=None):
         if job["template"] == "ocrapt_local_subgraph":
             # OCR原作者源码开启确定性计算，CuBLAS要求此启动前配置。
             env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
-        env["PGPASSFILE"] = str(BASE / "apt/private/prepare.pgpass")
+        env["PGPASSFILE"] = str(SCHEDULER["pgpass_file"])
         env["APT_DSN_" + job["partition"]] = (
             "host=127.0.0.1 port=5432 dbname="
             + job["database"]
-            + " user=apt_prepare_readonly"
+            + " user="
+            + SCHEDULER["database_user"]
         )
         env["PYTHONHASHSEED"] = str(job["seed"])
         started = time.time()

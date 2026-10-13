@@ -3,9 +3,9 @@
 # Run in tmux on the authorized AutoDL host. All large writes use the data disk.
 set -euo pipefail
 # 确定源码与数据盘位置，并将大型缓存和临时文件放到数据盘。
-DATA_ROOT=${APT_DATA_ROOT:-/root/autodl-tmp/apt}
+DATA_ROOT=${APT_DATA_ROOT:-/root/autodl-tmp}
 CODE_ROOT=${APT_CODE_ROOT:-/root/APTDetectionAgent}
-mkdir -p "$DATA_ROOT"/{envs,cache/pip,cache/huggingface,tmp,logs,envs/metadata}
+mkdir -p "$DATA_ROOT"/{envs,cache/pip,tmp,envs/metadata}
 export TMPDIR="$DATA_ROOT/tmp" PIP_CACHE_DIR="$DATA_ROOT/cache/pip" HF_HOME="$DATA_ROOT/cache/huggingface"
 export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8
 # 复用已有虚拟环境，缺失时创建独立运行环境。
@@ -17,7 +17,7 @@ fi
 "$PY" -m pip install --upgrade pip setuptools wheel
 "$PY" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 "$PY" -m pip install torch-scatter torch-sparse --only-binary=:all: --no-deps -f https://data.pyg.org/whl/torch-2.8.0+cu128.html
-"$PY" -m pip install "$CODE_ROOT[core,knowledge,runtime,test]" psycopg2-binary psutil
+"$PY" -m pip install "$CODE_ROOT[core,test]" psycopg2-binary psutil pandas scikit-learn
 "$PY" -m pip freeze > "$DATA_ROOT/envs/metadata/runtime-requirements.txt"
 "$PY" -m pip check
 # 通过小型 CUDA 前向和反向运算验证已安装组件。
