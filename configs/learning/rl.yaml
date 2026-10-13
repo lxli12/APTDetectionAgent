@@ -1,0 +1,32 @@
+# Server only. episodes.json must contain coordinator-approved full EpisodeTasks.
+base_model_path: /root/autodl-tmp/llm-models/Qwen3-8B
+sft_checkpoint: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0/checkpoints/step-REPLACE
+episode_manifest: /root/autodl-tmp/data/rl/v1/train.json
+output: /root/autodl-tmp/result/learning/rl/EXPERIMENT/seed-0
+device: cuda
+seed: 0
+knowledge_manifest_hash: sha256:REPLACE_WITH_COMPLETE_KNOWLEDGE_MANIFEST_HASH
+epochs: 2
+learning_rate: 0.000005
+num_generations: 4
+H: 4
+kappa: 0.8
+alpha: 0.4
+gamma: 0.3
+lambda_dec: 0.3
+credit_clip: 3.0
+clip_epsilon: 0.2
+beta: 0.01
+temperature: 0.7
+context_tokens: 16384
+evaluator_command:
+  - /CONFIRMED_DATA_DISK/apt/envs/agent/bin/python
+  - -I
+  - -m
+  - evaluation.system_metrics
+  - client
+  - --socket
+  - /CONFIRMED_DATA_DISK/apt/reward-ipc/reward.sock
+  - --evaluator-uid
+  - REPLACE_WITH_EVALUATOR_NUMERIC_UID
+# resume_from: /root/autodl-tmp/result/learning/rl/EXPERIMENT/seed-0/recovery.json

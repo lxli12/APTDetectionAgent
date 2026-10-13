@@ -1,0 +1,45 @@
+# Derived from https://github.com/ubc-provenance/PIDSMaker
+# Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
+# Original path: config/default.yml
+# License: Apache-2.0; see LICENSE in this component directory.
+# Project modifications: Exclude evaluation/triage and unreachable branches; preserve selected profile hyperparameters.
+
+transformation:
+  used_methods: none
+featurization:
+  word2vec:
+    alpha: 0.025
+    window_size: 5
+    min_count: 1
+    use_skip_gram: true
+    num_workers: 1
+    compute_loss: true
+    negative: 5
+    decline_rate: 30
+feat_inference:
+  to_remove: true
+training:
+  encoder:
+    x_is_tuple: false
+    graph_attention:
+      activation: relu
+      num_heads: 8
+      concat: true
+      flow: source_to_target
+      num_layers: 2
+    tgn:
+      tgn_memory_dim: 100
+      tgn_time_dim: 100
+      use_node_feats_in_gnn: true
+      use_memory: false
+      use_time_order_encoding: false
+      project_src_dst: true
+  decoder:
+    predict_edge_type:
+      decoder: edge_mlp
+      use_triplet_types: false
+      edge_mlp:
+        architecture_str: linear(0.5) | relu
+        src_dst_projection_coef: 2
+    few_shot:
+      freeze_encoder: true

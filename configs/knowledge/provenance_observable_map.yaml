@@ -1,0 +1,40 @@
+schema_version: 1
+source: project-authored retrieval rules; not MITRE facts or malicious labels
+schema_source: pinned upstream relation vocabulary
+primitives:
+  process_start:
+    data_components: [DC0032]
+    relations: [EVENT_CLONE, CREATE, START]
+    node_types: [subject, process]
+  process_exec:
+    data_components: [DC0032]
+    relations: [EVENT_EXECUTE]
+    node_types: [subject, file]
+  process_parent_child:
+    data_components: [DC0032]
+    relations: [EVENT_CLONE, CREATE, START]
+    node_types: [subject, process]
+  file_read:
+    data_components: [DC0055]
+    relations: [EVENT_READ, READ]
+    node_types: [subject, file]
+  file_write:
+    data_components: [DC0061, DC0039]
+    relations: [EVENT_WRITE, WRITE, CREATE, MODIFY]
+    node_types: [subject, file]
+  network_connect:
+    data_components: [DC0082]
+    relations: [EVENT_CONNECT, OPEN]
+    node_types: [subject, netflow, flow]
+  network_send:
+    data_components: [DC0078]
+    relations: [EVENT_SENDTO, MESSAGE]
+    node_types: [subject, netflow, flow]
+  network_receive:
+    data_components: [DC0078]
+    relations: [EVENT_RECVFROM, MESSAGE]
+    node_types: [subject, netflow, flow]
+limitations:
+  - Rules are applied only when their relation exists in the task's public schema.
+  - An observable suggests a question; it does not establish any ATT&CK technique.
+  - FreeBSD has no native ATT&CK platform filter; no implicit Linux substitution is made.

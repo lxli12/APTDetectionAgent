@@ -1,0 +1,9 @@
+# 已使用的调度门槛；实验前根据实际资源审阅，不在代码中写死。
+data_root: /root/autodl-tmp
+workers: 1
+stop_disk_gib: 30
+single_disk_gib: 60
+parallel_disk_gib: 90
+parallel_ram_gib: 50
+parallel_gpu_mib: 44000
+sample_seconds: 10

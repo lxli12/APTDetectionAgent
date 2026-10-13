@@ -1,0 +1,13 @@
+{
+  "evaluator_command": [
+    "/usr/bin/python3.11",
+    "-I",
+    "-m",
+    "evaluation.system_metrics",
+    "client",
+    "--socket",
+    "/CONFIRM_DATA_MOUNT/apt/reward-ipc/reward.sock",
+    "--evaluator-uid",
+    "CONFIRM_EVALUATOR_UID"
+  ]
+}

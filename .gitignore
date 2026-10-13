@@ -35,7 +35,7 @@ htmlcov/
 .cache/
 .venv/
 venv/
-env/
+/env/
 *.egg-info/
 build/
 dist/
@@ -78,3 +78,25 @@ dist/
 *.pid
 *.tmp
 *.temp
+
+# Isolated development environments
+.venv-*/
+
+# Private design, implementation audits and temporary development checks
+/development/
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+/.codex/
+/APTDetectionAgent.code-workspace
+# Runtime products (experiment recipes remain versioned)
+/training_runs/
+/apt-agent/artifacts/
+/apt-agent/hidden/
+/apt-agent/episodes/
+/apt-agent/manifests/
+
+# Local project design and experiment progress (not public release documentation)
+
+/docs/流式_APT_Detection_Agent_完整实现方案_v3*.md
+/docs/phase1-acceptance.md

@@ -1,0 +1,22 @@
+# Server only. LoRA/warmup/seed choices must be preregistered before fitting.
+base_model: Qwen/Qwen3-8B
+model_path: /root/autodl-tmp/llm-models/Qwen3-8B
+dataset: /root/autodl-tmp/data/sft/v1/decisions.jsonl
+corpus_manifest: /root/autodl-tmp/data/sft/v1/corpus_manifest.json
+output: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0
+device: cuda
+seed: 0
+knowledge_manifest_hash: sha256:REPLACE_WITH_COMPLETE_KNOWLEDGE_MANIFEST_HASH
+epochs: 2
+learning_rate: 0.000005
+effective_global_batch_size: 16
+eval_dataset: null
+lora_rank: 32
+lora_alpha: 64
+target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+warmup_steps: 0
+checkpoint_interval: 100
+# resume_from: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0/recovery.json
+
+length_quantile: 0.99
+max_sequence_length: 32768

@@ -1,0 +1,32 @@
+# Reviewable configuration, deliberately not runnable until confirmed server resources exist.
+experiment_id: qwen3_8b_v3
+python: /CONFIRM_DATA_DISK/apt/envs/agent/bin/python3
+launcher: /opt/apt/ops/autodl/launch.py
+data_root: /root/autodl-tmp
+output_root: /root/autodl-tmp/result/test_env
+seeds: [12, 42, 3407, 2026, 2027]
+partitions: [CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
+tasks:
+  CADETS_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CADETS_E5.json
+  THEIA_E5: /CONFIRM_DATA_DISK/apt/public/tasks/THEIA_E5.json
+  CLEARSCOPE_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CLEARSCOPE_E5.json
+  optc_h051: /CONFIRM_DATA_DISK/apt/public/tasks/optc_h051.json
+variants:
+  - policy: base
+    ablation: full
+    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/base/frozen.json
+    freeze_hash: sha256:CONFIRM_BASE_FREEZE
+    agent_template: /CONFIRM_DATA_DISK/apt/public/base-agent.yaml
+    launch_template: /opt/apt/config/base-launch.json
+  - policy: sft
+    ablation: full
+    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/sft/frozen.json
+    freeze_hash: sha256:CONFIRM_SFT_FREEZE
+    agent_template: /CONFIRM_DATA_DISK/apt/public/sft-agent.yaml
+    launch_template: /opt/apt/config/sft-launch.json
+  - policy: dec_grpo
+    ablation: full
+    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/dec_grpo/frozen.json
+    freeze_hash: sha256:CONFIRM_RL_FREEZE
+    agent_template: /CONFIRM_DATA_DISK/apt/public/rl-agent.yaml
+    launch_template: /opt/apt/config/rl-launch.json

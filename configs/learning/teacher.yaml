@@ -1,0 +1,52 @@
+# Teacher choice and rolling API limitation accepted by user on 2026-09-23.
+schema_version: 1
+protocol_id: official-qwen35-deepseek4pro-v1
+status: rolling_api_authorized_environment_preflight_pending
+mixture_unit: complete_attempt
+family_assignment: paired
+teacher_weights: {qwen35: 0.5, deepseek4pro: 0.5}
+# Same tasks, prompts, tools, budgets and quality gates for both teachers.
+providers:
+  qwen35:
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    version_evidence:
+      official_model_version: Qwen3.5-397B-A17B
+      dated_serving_revision: null
+      verified_on: "2026-09-23"
+      source_url: https://help.aliyun.com/zh/model-studio/deep-thinking
+      limitation: API serving weight revision is not disclosed.
+    model: Qwen3.5-397B-A17B
+    wire_model: qwen3.5-397b-a17b
+    reported_model: qwen3.5-397b-a17b
+    snapshot: null
+    version_kind: rolling_api
+    api_key_env: DASHSCOPE_API_KEY
+    temperature: 0.7
+    max_tokens: 8192
+    response_mode: json_object
+    supports_seed: false
+    generation_options:
+      enable_thinking: false
+      top_p: 0.8
+  deepseek4pro:
+    base_url: https://api.deepseek.com
+    version_evidence:
+      official_model_version: DeepSeek-V4-Pro-0813
+      release_date: "2026-08-13"
+      verified_on: "2026-09-23"
+      source_url: https://api-docs.deepseek.com/quick_start/pricing/
+      release_url: https://api-docs.deepseek.com/zh-cn/news/news260813/
+      limitation: Official documented mapping; API alias is not an immutable weight pin.
+    model: DeepSeek-V4-Pro
+    wire_model: deepseek-v4-pro
+    reported_model: deepseek-v4-pro
+    snapshot: null
+    version_kind: rolling_api
+    api_key_env: DEEPSEEK_API_KEY
+    max_tokens: 16384
+    response_mode: json_object
+    supports_seed: false
+    generation_options:
+      thinking: {type: enabled}
+      reasoning_effort: high
+      top_p: 0.95

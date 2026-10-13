@@ -1,0 +1,16 @@
+{
+  "data_mount": "/CONFIRM_DATA_MOUNT",
+  "data_root": "/CONFIRM_DATA_MOUNT/apt",
+  "code_root": "/CONFIRM_SMALL_CODE_DIR",
+  "min_free_gib": 100,
+  "require_gpu": true,
+  "postgres_major": "17",
+  "paths": {},
+  "ssh_alias": "",
+  "ssh_port": 22,
+  "python": "python3",
+  "pg_host": "127.0.0.1",
+  "pg_port": 5432,
+  "pg_database": "postgres",
+  "pg_user": "apt_tool_ro"
+}

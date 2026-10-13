@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apt-detection-agent"
+version = "0.1.0"
+description = "Autonomous provenance investigation and node-level APT detection"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0", "pydantic>=2,<3", "jsonschema>=4", "psycopg[binary]>=3.2", "scipy>=1.11", "matplotlib>=3.8,<4"]
+
+[project.optional-dependencies]
+core = ["torch==2.8.0", "torch-geometric>=2.6,<3", "torch-scatter>=2.1,<3", "gensim>=4.3,<4.4", "numpy>=1.26,<2", "scipy>=1.11,<1.14", "networkx>=3.2", "nltk>=3.9,<4", "pytz>=2024.1", "tqdm>=4.66"]
+knowledge = ["sentence-transformers>=5.1,<6", "huggingface-hub>=0.34,<2", "numpy>=1.26,<3"]
+test = ["pytest>=8,<10"]
+dev = ["pytest>=8,<10", "black==26.5.1", "pyflakes==3.4.0"]
+runtime = [
+  "accelerate>=1.12,<1.13",
+  "peft>=0.18,<0.19",
+  "torch==2.8.0",
+  "transformers>=5.2,<5.3",
+]
+sft = ["apt-detection-agent[runtime]"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["apt_agent*", "env*", "preprocessing*", "detectors*", "learning*", "evaluation*"]
+exclude = ["development*", "ops*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+pythonpath = ["src", "."]
+
+[tool.black]
+target-version = ["py310"]
+line-length = 88
+
+[project.scripts]
+apt-agent = "main:main"
+apt-control = "main:control_main"
+apt-detector = "main:detectorctl_main"
+apt-trajectories = "learning.trajectory_generation.generate:main"
+
+[tool.setuptools.package-data]
+preprocessing = ["metadata/*.json"]
+
+[tool.setuptools]
+py-modules = ["main", "config", "storage", "runtime_metrics"]
+package-dir = {"" = "src"}
+
+[tool.setuptools.data-files]
+"share/apt_agent/configs/detectors/profiles" = ["configs/detectors/profiles/*.yml"]
+"share/apt_agent/docs" = ["docs/detector-source-manifest.json"]
+
+"share/apt_agent/prompts" = ["prompts/*.txt"]
+
+"share/apt_agent/configs/detectors" = ["configs/detectors/queue.yaml"]

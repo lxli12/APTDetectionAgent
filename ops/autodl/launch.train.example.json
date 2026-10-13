@@ -1,0 +1,109 @@
+{
+  "split_role": "agent_train",
+  "private_roots": {
+    "ground_truth": "/CONFIRM_DATA_MOUNT/apt/gt-private",
+    "upstream": "/CONFIRM_DATA_MOUNT/apt/upstream-private",
+    "evaluator": "/CONFIRM_DATA_MOUNT/apt/evaluator-private"
+  },
+  "roles": {
+    "agent": {
+      "user": "apt-agent",
+      "code_root": "/opt/apt/release",
+      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent",
+      "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent/worker.log",
+      "argv": [
+        "/usr/bin/python3.11",
+        "-I",
+        "-m",
+        "main",
+        "agent",
+        "--config",
+        "/opt/apt/config/agent-public.yaml",
+        "--output",
+        "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent/run-001"
+      ],
+      "env": {
+        "APT_TOOL_SOCKET": "/CONFIRM_DATA_MOUNT/apt/ipc/tool.sock"
+      }
+    },
+    "tool": {
+      "user": "apt-tool",
+      "code_root": "/opt/apt/release",
+      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/tool",
+      "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/tool/worker.log",
+      "argv": [
+        "/usr/bin/python3.11",
+        "-I",
+        "-m",
+        "env.tool_server",
+        "--config",
+        "/opt/apt/config/tool-public.json",
+        "--socket",
+        "/CONFIRM_DATA_MOUNT/apt/ipc/tool.sock",
+        "--state-root",
+        "/CONFIRM_DATA_MOUNT/apt/tmp/roles/tool/state",
+        "--allowed-uid",
+        "CONFIRM_AGENT_UID"
+      ],
+      "env": {
+        "APT_TOOL_SOCKET": "/CONFIRM_DATA_MOUNT/apt/ipc/tool.sock",
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "5432",
+        "PGUSER": "apt_tool_ro",
+        "PGDATABASE": "CONFIRM_DATABASE"
+      }
+    },
+    "teacher": {
+      "user": "apt-teacher",
+      "code_root": "/opt/apt/release",
+      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/teacher",
+      "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/teacher/worker.log",
+      "argv": [
+        "/usr/bin/python3.11",
+        "-I",
+        "-m",
+        "main",
+        "agent",
+        "--help"
+      ],
+      "env": {}
+    },
+    "trainer": {
+      "user": "apt-trainer",
+      "code_root": "/opt/apt/release",
+      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/trainer",
+      "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/trainer/worker.log",
+      "argv": [
+        "/usr/bin/python3.11",
+        "-I",
+        "-m",
+        "learning.rl",
+        "--config",
+        "/opt/apt/config/rl-train.yaml"
+      ],
+      "env": {}
+    },
+    "evaluator": {
+      "user": "apt-evaluator",
+      "code_root": "/opt/apt/release",
+      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/evaluator",
+      "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/evaluator/worker.log",
+      "argv": [
+        "/usr/bin/python3.11",
+        "-I",
+        "-m",
+        "evaluation.system_metrics",
+        "serve",
+        "--config",
+        "/CONFIRM_DATA_MOUNT/apt/evaluator-private/reward-service.json",
+        "--socket",
+        "/CONFIRM_DATA_MOUNT/apt/reward-ipc/reward.sock",
+        "--allowed-uid",
+        "CONFIRM_TRAINER_UID",
+        "--allowed-uid",
+        "CONFIRM_TEACHER_UID"
+      ],
+      "env": {}
+    }
+  }
+}

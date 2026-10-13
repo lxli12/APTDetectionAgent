@@ -1,0 +1,23 @@
+APTDetectionAgent
+
+This project includes selected source code and configuration derived from
+PIDSMaker (https://github.com/ubc-provenance/PIDSMaker), distributed under
+the Apache License, Version 2.0.
+
+Upstream revision: 32602734bc9f896be5fc0f03f0a185c967cd6624
+The original authors and contributors retain their rights. Original notices
+are retained in copied source files. Modified files identify their source
+and project modifications. See docs/upstream-reuse.md and the component
+SOURCE_MANIFEST.json for the exact scope.
+
+PIDSMaker publications requested by its authors:
+Bilot, Jiang and Pasquier. PIDSMaker: Building and Evaluating
+Provenance-based Intrusion Detection Systems. arXiv:2601.22983, 2026.
+Bilot et al. Sometimes Simpler is Better: A Comprehensive Analysis of
+State-of-the-Art Provenance-Based Intrusion Detection Systems.
+USENIX Security Symposium, 2025.
+
+This project makes use of ATT&CK®.
+© 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation.
+The unmodified ATT&CK data and license are in resources/attack/v19.2/.
+Project-authored observable mappings are not official MITRE findings.

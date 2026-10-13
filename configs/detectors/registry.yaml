@@ -1,0 +1,265 @@
+# 离线 detector 准备模板：detectors 定义方法；partitions 绑定真实数据快照。
+# YAML &name 定义共享配置，*name 引用，<< 合并；同级显式字段可覆盖共享值。
+# 替换所有路径、snapshot 和全零 hash 后才能准备真实产物。
+# --split 选择 8 个 Agent-Train / 4 个 Agent-Test；后者还需要测试输入文件校验。
+# supported_partitions 是待验证范围，不代表已经通过真实平台资格测试。
+schema_version: 1
+data_root: /root/autodl-tmp
+experiment: val-early-stop-p5
+artifact_store: /root/autodl-tmp/data/processed
+output_root: /root/autodl-tmp/result/detectors
+workers: 1
+executor: process
+
+detectors:
+  - <<: &detector_defaults
+      adapter_version: bundled-v1
+      supported_partitions:
+        [CADETS_E3, THEIA_E3, CLEARSCOPE_E3, FIVEDIRECTIONS_E3, TRACE_E3,
+         FIVEDIRECTIONS_E5, optc_h201, optc_h501,
+         CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
+      seeds: [12, 42, 3407, 2026, 2027]
+      fit: {early_stopping: {patience: 5}}
+      calibration: {method: max_val_loss, quantile: 1.0}
+      scoring: {shard_by: event_day, state_policy: frozen, max_rows: 10000}
+    template_id: velox_edge_semantic
+    adapter: &core_adapter detectors.training:CoreAdapter
+    feature_view: semantic
+    anomaly_view: semantic
+    output_granularity: edge
+    parameters: &core_parameters
+      db: {host: 127.0.0.1, port: 5432, user: apt_prepare_readonly}
+      use_cpu: false
+
+  - <<: *detector_defaults
+    template_id: orthrus_ano_temporal_node
+    adapter: *core_adapter
+    feature_view: temporal_neighborhood
+    anomaly_view: temporal_neighborhood
+    output_granularity: node
+    parameters: *core_parameters
+
+  - <<: *detector_defaults
+    template_id: statistical_profile
+    enabled: false  # 设计符合性审查未通过：评分公式/原生窗口待确认，逐事件输出不符合 entity-window。
+    adapter: detectors.training:StatisticalAdapter
+    feature_view: partition_local_normal
+    anomaly_view: statistical
+    output_granularity: entity_window
+    parameters: {dsn_env: APT_DATASET_DSN, interval_ns: 300000000000}
+    # 每个 DSN 环境变量必须指向对应分区的不可变快照；候选导出复用这些连接声明。
+    partition_parameters:
+      CADETS_E3: &cadets_e3_db {dsn_env: APT_DSN_CADETS_E3}
+      THEIA_E3: &theia_e3_db {dsn_env: APT_DSN_THEIA_E3}
+      CLEARSCOPE_E3: &clearscope_e3_db {dsn_env: APT_DSN_CLEARSCOPE_E3}
+      FIVEDIRECTIONS_E3: &fivedirections_e3_db {dsn_env: APT_DSN_FIVEDIRECTIONS_E3}
+      TRACE_E3: &trace_e3_db {dsn_env: APT_DSN_TRACE_E3}
+      FIVEDIRECTIONS_E5: &fivedirections_e5_db {dsn_env: APT_DSN_FIVEDIRECTIONS_E5}
+      optc_h201: &optc_h201_db {dsn_env: APT_DSN_OPTC_H201}
+      optc_h501: &optc_h501_db {dsn_env: APT_DSN_OPTC_H501}
+      CADETS_E5: &cadets_e5_db {dsn_env: APT_DSN_CADETS_E5}
+      THEIA_E5: &theia_e5_db {dsn_env: APT_DSN_THEIA_E5}
+      CLEARSCOPE_E5: &clearscope_e5_db {dsn_env: APT_DSN_CLEARSCOPE_E5}
+      optc_h051: &optc_h051_db {dsn_env: APT_DSN_OPTC_H051}
+
+  - <<: &candidate_defaults
+      <<: *detector_defaults
+      adapter_version: candidate-pinned-v1
+      enabled: false  # 通过训练侧配对资格测试后才启用。
+      adapter: detectors.training:ExternalDetectorAdapter
+      feature_view: source_feature_view_v1
+      anomaly_view: reconstruction
+    template_id: ocrapt_local_subgraph
+    output_granularity: local_subgraph
+    parameters:
+      implementation_root: /root/APTDetectionAgent/src
+    # 两个候选共享相同源视图；算法特征和 fit 仍各自独立。
+    # 也可将某分区的 source_export 替换为 source_index + source_index_hash。
+    partition_parameters: &feature_sources
+      CADETS_E3:
+        source_export:
+          <<: &export_defaults
+            public_source_manifest: /CONFIRMED_DATA_DISK/apt/public/source-manifest.json
+            public_source_manifest_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+            window_ns: 300000000000
+          database:
+            <<: *cadets_e3_db
+            relations: &darpa_relations
+              [EVENT_CLONE, EVENT_CONNECT, EVENT_EXECUTE, EVENT_OPEN, EVENT_READ,
+               EVENT_RECVFROM, EVENT_RECVMSG, EVENT_SENDMSG, EVENT_SENDTO, EVENT_WRITE]
+      THEIA_E3:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *theia_e3_db, relations: *darpa_relations}
+      CLEARSCOPE_E3:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *clearscope_e3_db, relations: *darpa_relations}
+      FIVEDIRECTIONS_E3:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *fivedirections_e3_db, relations: *darpa_relations}
+      TRACE_E3:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *trace_e3_db, relations: *darpa_relations}
+      FIVEDIRECTIONS_E5:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *fivedirections_e5_db, relations: *darpa_relations}
+      optc_h201:
+        source_export:
+          <<: *export_defaults
+          database:
+            <<: *optc_h201_db
+            relations: &optc_relations
+              [CREATE, DELETE, MESSAGE, MODIFY, OPEN, READ, RENAME, START, TERMINATE, WRITE]
+      optc_h501:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *optc_h501_db, relations: *optc_relations}
+      CADETS_E5:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *cadets_e5_db, relations: *darpa_relations}
+      THEIA_E5:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *theia_e5_db, relations: *darpa_relations}
+      CLEARSCOPE_E5:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *clearscope_e5_db, relations: *darpa_relations}
+      optc_h051:
+        source_export:
+          <<: *export_defaults
+          database: {<<: *optc_h051_db, relations: *optc_relations}
+
+  - <<: *candidate_defaults
+    template_id: nodlink_process_reconstruction
+    # PIDSMaker NODLINK 图级训练；正常验证早停采用已批准 patience=5。
+    fit: {epochs: 12, learning_rate: 0.001, weight_decay: 0.00001, early_stopping: {patience: 5}}
+    output_granularity: node
+    parameters:
+      implementation_root: /root/APTDetectionAgent/src
+      # PIDSMaker 固定配置：正常训练节点标签训练 FastText 100轮。
+      embedding_epochs: 100
+      graph_mode: pidsmaker
+    partition_parameters:
+      CADETS_E3:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *cadets_e3_db, relations: *darpa_relations}
+      THEIA_E3:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *theia_e3_db, relations: *darpa_relations}
+      CLEARSCOPE_E3:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *clearscope_e3_db, relations: *darpa_relations}
+      FIVEDIRECTIONS_E3:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *fivedirections_e3_db, relations: *darpa_relations}
+      TRACE_E3:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *trace_e3_db, relations: *darpa_relations}
+      FIVEDIRECTIONS_E5:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *fivedirections_e5_db, relations: *darpa_relations}
+      optc_h201:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *optc_h201_db, relations: *optc_relations}
+      optc_h501:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *optc_h501_db, relations: *optc_relations}
+      CADETS_E5:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *cadets_e5_db, relations: *darpa_relations}
+      THEIA_E5:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *theia_e5_db, relations: *darpa_relations}
+      CLEARSCOPE_E5:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *clearscope_e5_db, relations: *darpa_relations}
+      optc_h051:
+        source_export:
+          <<: *export_defaults
+          window_ns: 900000000000
+          database: {<<: *optc_h051_db, relations: *optc_relations}
+
+
+# 官方 source_config_hash 相同；实际 snapshot_id/dump_hash 各分区独立，不能混用。
+partitions:
+  CADETS_E3:
+    <<: &source_defaults
+      source_config_hash: sha256:ac110ed9157ea094d6fd1e17a1375a0bee503b80198555953f69158d89033df8
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CADETS_E3
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  THEIA_E3:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_THEIA_E3
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  CLEARSCOPE_E3:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CLEARSCOPE_E3
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  FIVEDIRECTIONS_E3:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_FIVEDIRECTIONS_E3
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  TRACE_E3:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_TRACE_E3
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  FIVEDIRECTIONS_E5:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_FIVEDIRECTIONS_E5
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  optc_h201:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h201
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  optc_h501:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h501
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  CADETS_E5:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CADETS_E5
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  THEIA_E5:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_THEIA_E5
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  CLEARSCOPE_E5:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CLEARSCOPE_E5
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  optc_h051:
+    <<: *source_defaults
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h051
+    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+frozen_inventory: null
+frozen_config_hash: null
+qualification: null  # evaluator 私有资格协议，不进入 Agent 公开配置。

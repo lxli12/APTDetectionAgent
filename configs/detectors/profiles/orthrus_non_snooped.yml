@@ -1,0 +1,14 @@
+# Derived from https://github.com/ubc-provenance/PIDSMaker
+# Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
+# Original path: config/orthrus_non_snooped.yml
+# License: Apache-2.0; see LICENSE in this component directory.
+# Project modifications: Exclude evaluation/triage and unreachable branches; preserve selected profile hyperparameters.
+
+_include_yml: orthrus
+featurization:
+  training_split: train
+training:
+  lr: 0.0001
+  node_out_dim: 128
+  encoder:
+    dropout: 0.3
