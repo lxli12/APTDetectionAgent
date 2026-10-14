@@ -1,0 +1,57 @@
+# OCR-APT 官方完整系统；两种验证协议共用模型与调查流程。
+ocr_apt:
+  source_revision: d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3
+  protocols:
+    normal_validation:
+      validation_source: independent_normal_split
+      use_evaluation_labels_for_training: false
+    official:
+      validation_source: stratified_evaluation_nodes
+      validation_fraction: 0.15
+      use_evaluation_labels_for_training: true
+  features:
+    relations: [clone, connect, execute, open, read, recvfrom, recvmsg, sendmsg, sendto, write]
+  min_contamination: 0.001
+  max_contamination: 0.05
+  model:
+    hid_dim: 32
+    num_layers: 3
+    lr: 0.005
+    epoch: 100
+    dropout: 0.0
+    weight_decay: 0.0
+    beta: 0.5
+    warmup: 2
+    batch_size: 0
+    num_neigh: -1
+    gpu: -1
+    visualize: false
+  subgraphs:
+    number_of_hops: 1
+    min_nodes: 3
+    max_edges: 5000
+    top_k: 15
+    expand_2_hop: false
+    correlate_anomalous_once: true
+    remove_duplicated_subgraph: true
+    abnormality_level: Moderate
+    top_k_anomalous_subgraphs: 10
+  investigation:
+    llm:
+      provider: openai
+      base_url: https://api.openai-proxy.org/v1
+      model: gpt-4o-mini
+      api_key_env: CLOSEAI_API_KEY
+      credentials_file: /root/.config/apt-detection-agent/closeai.json
+      temperature: 0.0
+      timeout: 600
+    embedding:
+      provider: openai
+      model: text-embedding-3-large
+      api_key_env: CLOSEAI_API_KEY
+      credentials_file: /root/.config/apt-detection-agent/closeai.json
+      base_url: https://api.openai-proxy.org/v1
+    chunk_size: 1024
+    similarity_top_k: 1
+    memory_token_limit: 50000
+    max_ioc_context_attempts: 3

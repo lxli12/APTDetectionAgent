@@ -1,0 +1,5 @@
+Based on the provided reports and the extracted IoCs list: [ {IOC_LIST} ]. 
+
+    Summarize all provided reports into a comprehensive attack report. 
+
+    Consider all external IP addresses, suspicious or executable files, malicious processes, and exploitable processes referenced in the provided reports.

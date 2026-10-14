@@ -225,7 +225,7 @@ def main():
     args = parser.parse_args()
     SCHEDULER = yaml.safe_load(args.config.read_text())
     BASE = Path(SCHEDULER["data_root"])
-    ROOT = BASE / "jobs/detectors"
+    ROOT = Path(SCHEDULER.get("job_root", BASE / "jobs/detectors"))
     if args.workers is None:
         args.workers = SCHEDULER["workers"]
     if args.workers not in (1, 2):

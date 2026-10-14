@@ -1,0 +1,3 @@
+Review the attack report to identify the highest-priority {IOC_TYPE} IoC for further investigation, that could aid in uncovering additional APT attack stages. 
+
+    Return the IoC only, formatted as ["IoC"].

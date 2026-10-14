@@ -1,0 +1,3 @@
+Retrieve all external IP addresses, suspicious executable files, and exploitable processes listed in any provided reports. 
+
+    Return the output only as a Python list, formatted as: ["IoC1", "IoC2", "IoC3", etc].

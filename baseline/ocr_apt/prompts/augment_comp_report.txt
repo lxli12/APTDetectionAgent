@@ -1,0 +1,3 @@
+Enrich the comprehensive attack report {COMP} by incorporating the summary of the attack report {REPORT}. 
+
+    Consider all external IP addresses, suspicious or executable files, malicious processes, and exploitable processes referenced in the provided reports.

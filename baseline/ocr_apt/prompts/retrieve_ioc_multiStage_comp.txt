@@ -1,0 +1,7 @@
+The provided reports names are: {REPORTS}. 
+
+    Extract the three highest-priority IoCs related to the stage: {STAGE} from each provided reports. 
+.
+    Focus on external IP addresses, suspicious or executable files, malicious processes, and exploitable processes. 
+
+    Return the output only as a Python list, formatted as: ["IoC1", "IoC2", "IoC3", etc].
