@@ -2024,6 +2024,23 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
 
 
 # 按依赖身份复用或构建候选检测器产物。
+def validate_source_view_order(views, graph_mode):
+    """原生闭图可在同一时间戳处分割事件；固定时间窗仍须互斥。"""
+    for left, right in zip(views, views[1:]):
+        overlap = left["end_ns"] - right["start_ns"]
+        if overlap <= 0:
+            continue
+        # end=max(event_ns)+1；恰好1ns仅代表两图边界时间戳相同。
+        if (
+            graph_mode != "pidsmaker"
+            or overlap != 1
+            or not left.get("input_edge_ids")
+            or not right.get("input_edge_ids")
+            or set(left["input_edge_ids"]) & set(right["input_edge_ids"])
+        ):
+            raise ValueError("source FeatureView windows overlap")
+
+
 def prepare_reconstruction_detector(config):
     import torch
 
@@ -2068,11 +2085,7 @@ def prepare_reconstruction_detector(config):
         if not views[role]:
             raise ValueError("candidate requires all three nonempty source splits")
         views[role].sort(key=lambda view: (view["start_ns"], view["end_ns"]))
-        if any(
-            left["end_ns"] > right["start_ns"]
-            for left, right in zip(views[role], views[role][1:])
-        ):
-            raise ValueError("source FeatureView windows overlap")
+        validate_source_view_order(views[role], index.get("graph_mode", "fixed"))
     vocabularies = {
         tuple(view["relation_vocabulary"])
         for values in views.values()

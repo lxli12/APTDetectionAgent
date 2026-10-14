@@ -227,3 +227,24 @@ def test_export_validates_identity_before_opening_database(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="source configuration differs"):
         feature_views.export_views(config)
     connect.assert_not_called()
+
+
+def test_native_view_boundary_allows_only_distinct_same_timestamp_events():
+    from detectors.training import validate_source_view_order
+
+    views = [
+        {"start_ns": 1, "end_ns": 11, "input_edge_ids": ["a", "b"]},
+        {"start_ns": 10, "end_ns": 21, "input_edge_ids": ["c", "d"]},
+    ]
+    validate_source_view_order(views, "pidsmaker")
+    with pytest.raises(ValueError, match="overlap"):
+        validate_source_view_order(views, "fixed")
+    views[1]["input_edge_ids"] = ["b", "d"]
+    with pytest.raises(ValueError, match="overlap"):
+        validate_source_view_order(views, "pidsmaker")
+    views[1]["input_edge_ids"] = ["c", "d"]
+    views[1]["start_ns"] = 9
+    with pytest.raises(ValueError, match="overlap"):
+        validate_source_view_order(views, "pidsmaker")
+    views[1]["start_ns"] = 11
+    validate_source_view_order(views, "fixed")
