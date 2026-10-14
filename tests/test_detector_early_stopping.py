@@ -220,3 +220,40 @@ def test_reconstruction_seed_controls_all_three_random_generators(tmp_path):
     first = draw(2026)
     assert draw(2026) == first
     assert draw(2027) != first
+
+
+def test_ocr_entry_profile_reaches_model_without_class_default_fallback(tmp_path):
+    """生产 YAML 必须传到实际构造器，防止再次悄悄使用不同的类默认值。"""
+    from pathlib import Path
+    import yaml
+
+    pytest.importorskip("torch_geometric")
+    from detectors.training import OCRAPTTrainer
+
+    config = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[1] / "configs/detectors/registry.yaml"
+        ).read_text()
+    )
+    spec = next(
+        x for x in config["detectors"] if x["template_id"] == "ocrapt_local_subgraph"
+    )
+    profile = dict(spec["fit"])
+    assert profile.pop("early_stopping") == {"patience": 5}
+    assert profile["gpu"] == 0
+    profile["gpu"] = -1  # 单元检查不要求本地 GPU，也不执行正式训练。
+    import torch
+
+    previous = torch.are_deterministic_algorithms_enabled()
+    try:
+        model = OCRAPTTrainer(tmp_path, "CADETS_E3", profile, 2026).model
+        assert (model.hid_dim, model.num_layers, model.lr, model.epoch) == (
+            32,
+            3,
+            0.005,
+            100,
+        )
+        assert model.contamination == 0.001
+        assert model.beta == 0.5 and model.warmup == 2
+    finally:
+        torch.use_deterministic_algorithms(previous)

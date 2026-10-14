@@ -71,6 +71,23 @@ detectors:
       anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
     output_granularity: local_subgraph
+    # OCR-APT train_gnn_models.py 的训练入口默认值，而不是 OCRGCN 类默认值。
+    # 正常验证集无攻击标签：使用论文规定的最小 contamination=0.001。
+    # 保留已批准的正常验证 loss 早停；gpu=0 显式启用服务器 GPU。
+    fit:
+      hid_dim: 32
+      num_layers: 3
+      lr: 0.005
+      epoch: 100
+      contamination: 0.001
+      dropout: 0.0
+      weight_decay: 0.0
+      beta: 0.5
+      warmup: 2
+      batch_size: 0
+      num_neigh: -1
+      gpu: 0
+      early_stopping: {patience: 5}
     parameters:
       implementation_root: /root/APTDetectionAgent/src
     # 两个候选共享相同源视图；算法特征和 fit 仍各自独立。
