@@ -81,3 +81,47 @@ def test_empty_anomalies_produce_no_subgraph(tmp_path):
     detector = SubgraphDetector(path, predictions, {"max_edges": 5000}, 42)
     graphs, stats, selected = detector.detect()
     assert not graphs and stats.empty and not selected
+
+
+def test_actual_model_training_and_independent_test_graph(tmp_path):
+    import torch
+    from torch_geometric.data import Data
+    from baseline.ocr_apt.training import train_models
+
+    n = 24
+    generator = torch.Generator().manual_seed(2026)
+    graph = Data(
+        x=torch.rand(n, 4, generator=generator),
+        edge_index=torch.stack([torch.arange(n), torch.roll(torch.arange(n), 1)]),
+        edge_attr=torch.zeros(n, dtype=torch.long),
+    )
+    graph.y = torch.zeros(n, 1, dtype=torch.bool)
+    graph.train_mask = torch.arange(n) < 16
+    graph.val_mask = torch.arange(n) >= 16
+    graph.test_mask = torch.zeros(n, dtype=torch.bool)
+    testing = graph.clone()
+    testing.test_mask = torch.ones(n, dtype=torch.bool)
+    nodes = pd.DataFrame(
+        {"uuid": [f"train:{i}" for i in range(n)], "type": ["SUBJECT_PROCESS"] * n}
+    )
+    testing_nodes = nodes.copy()
+    testing_nodes["uuid"] = [f"test:{i}" for i in range(n)]
+    config = {
+        "min_contamination": 0.001,
+        "max_contamination": 0.05,
+        "model": {
+            "hid_dim": 4,
+            "num_layers": 2,
+            "epoch": 2,
+            "gpu": -1,
+            "batch_size": 0,
+            "warmup": 2,
+        },
+    }
+    result = train_models(
+        graph, nodes, 1, config, 2026, tmp_path, testing, testing_nodes
+    )
+    assert set(result.node_uuid) == set(testing_nodes.uuid)
+    assert graph.active_mask is None if "active_mask" in graph else True
+    assert (tmp_path / "model/SUBJECT_PROCESS.pt").exists()
+    assert (tmp_path / "training/SUBJECT_PROCESS-loss.png").exists()

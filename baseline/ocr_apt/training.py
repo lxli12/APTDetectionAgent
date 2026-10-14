@@ -29,7 +29,7 @@ class RecordedOCRGCN(OCRAPTModel):
     def forward_model(self, data, train=True, **kwargs):
         loss, score = super().forward_model(data, train=train, **kwargs)
         if train:
-            self._loss_sum += float(loss.detach().cpu())
+            self._loss_sum += float(loss.detach().cpu()) * data.batch_size
             self._batches += 1
         return loss, score
 
@@ -39,7 +39,7 @@ class RecordedOCRGCN(OCRAPTModel):
         self.history.append(
             {
                 "epoch": len(self.history) + 1,
-                "loss": self._loss_sum / max(self._batches, 1),
+                "loss": self._loss_sum / max(int(data.active_mask.sum()), 1),
                 "validation_seconds": time.perf_counter() - start,
                 "stop_code": int(stop),
             }
