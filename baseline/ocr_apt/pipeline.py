@@ -68,6 +68,24 @@ def evaluate(out, universe, truth, attacks, predictions, protocol, validation):
     )
 
 
+def completion_status(out, protocol, seed):
+    """调查为空不能由成功退出码提升成完整系统完成。"""
+    report = json.loads((Path(out) / "reports/status.json").read_text())
+    investigated = report.get("status") == "complete"
+    if (
+        investigated
+        and not (Path(out) / "reports/final_comprehensive_report.md").is_file()
+    ):
+        raise ValueError("Investigation marked complete but final report is missing")
+    return {
+        "status": "complete" if investigated else "detection_complete",
+        "investigation": report.get("status", "unknown"),
+        "protocol": protocol,
+        "seed": seed,
+        "realtime": "not_measured",
+    }
+
+
 def run(args, config):
     seed_all(args.seed)
     torch.set_num_threads(config.get("cpu_threads", 8))
@@ -238,12 +256,7 @@ def _run(args, config, root, out):
         investigator.run(graphs)
         atomic_json(
             out / "status.json",
-            {
-                "status": "complete",
-                "protocol": args.protocol,
-                "seed": args.seed,
-                "realtime": "not_measured",
-            },
+            completion_status(out, args.protocol, args.seed),
             indent=2,
         )
     else:

@@ -125,3 +125,20 @@ def test_actual_model_training_and_independent_test_graph(tmp_path):
     assert graph.active_mask is None if "active_mask" in graph else True
     assert (tmp_path / "model/SUBJECT_PROCESS.pt").exists()
     assert (tmp_path / "training/SUBJECT_PROCESS-loss.png").exists()
+
+
+def test_missing_investigation_cannot_be_reported_complete(tmp_path):
+    import json
+    from baseline.ocr_apt.pipeline import completion_status
+
+    (tmp_path / "reports").mkdir()
+    status = tmp_path / "reports/status.json"
+    status.write_text(json.dumps({"status": "no_investigable_subgraphs"}))
+    assert (
+        completion_status(tmp_path, "official", 2026)["status"] == "detection_complete"
+    )
+    status.write_text(json.dumps({"status": "complete"}))
+    with pytest.raises(ValueError, match="final report"):
+        completion_status(tmp_path, "official", 2026)
+    (tmp_path / "reports/final_comprehensive_report.md").write_text("fixture")
+    assert completion_status(tmp_path, "official", 2026)["status"] == "complete"
