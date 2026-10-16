@@ -114,3 +114,11 @@ CADETS_E3/OCR/seed3407已exit0，未启动下一项。result/index.json列8组�
 ### 2026-10-16 CADETS Agent-Train 接入准备
 
 用户批准现有 seed42 四检测器真实流式推理与 DeepSeek v4 pro 调查。沿用统一节点/campaign/告警/TTD评价，补充分阶段耗时。完整链及日志导入建图缺测不填零。本地276 passed、35 skipped；服务器 GPU/110GiB 内存已恢复，PG17/main 已启动；知识索引尚在准备，不声称 Agent 已完成。
+
+### 2026-10-16 CADETS DeepSeek 流式诊断启动
+
+服务器恢复 RTX PRO 6000 96GB、110GiB 容器内存，PG17/main 已启动。固定 ATT&CK 检索模型与索引准备完成。使用四个 seed42 权重真实逐窗推理，不重训；DeepSeek 使用官方 deepseek-v4-pro，实际版本元数据随响应保存。工具与策略分用户，均无 GT 目录读取权限。
+
+启动联调修正 API 模型版本字段与 snapshot 方法命名冲突、query_detector 分区参数说明缺失、批量异常卡未应用上下文数量限制。完整本地回归279 passed、35 skipped（27.04秒）；服务器最终针对34 passed（11.79秒），先前接入回归59 passed、1 skipped。跳过项不冒充真实依赖验证。
+
+后台会话 apt-agent-cadets，状态 jobs/agent-cadets/status.txt；结果 result/test_env/CADETS_E3/deepseek-v4-pro/seed-42。先前启动联调记录保留在任务目录 policy 下，不计正式效果。需以本轮 manifest 的停止原因判断完成程度；context_budget、API/工具故障或其他预算停止均不能称完整流完成。当前仅确认启动，尚无最终效果结论。
