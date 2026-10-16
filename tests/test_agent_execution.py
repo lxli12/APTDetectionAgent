@@ -440,6 +440,15 @@ def test_fetched_cards_survive_payload_compaction(kind):
     }
     if kind == "anomalies":
         assert env.anomalies[ids[0]].produced_by_call_id == "original"
+    else:
+        for key in ids:
+            assert context["body"]["L1"]["cards"][key]["observation"] == (
+                memory.evidence[key]["observation"]
+            )
+            assert (
+                "retrievable_by_id"
+                not in context["body"]["L1"]["cards"][key]["observation"]
+            )
 
 
 def test_background_boundary_is_visible_before_invocation_and_recoverable():

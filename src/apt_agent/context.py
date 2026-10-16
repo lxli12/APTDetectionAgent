@@ -113,6 +113,12 @@ class ContextBuilder:
             for key in ("anomaly_id", "evidence_id", "knowledge_id")
             if key in card
         ]
+        required_retrieval_refs = {
+            card[key]
+            for card in fresh.get("payload", {}).get("cards", [])
+            for key in ("evidence_id", "knowledge_id")
+            if key in card
+        }
         refs = set(
             fetched_refs
             + fresh.get("evidence_card_ids", [])
@@ -240,7 +246,10 @@ class ContextBuilder:
 
         if self.count(canonical(messages())) > self.token_budget:
             working["recent_actions"] = []
-            for card in cards.values():
+            for key, card in cards.items():
+                # 本轮主动取回/查询的正文必须可见；否则会陷入“取回后再取回”。
+                if key in fresh_refs:
+                    continue
                 if card and "knowledge_id" in card:
                     card["description"] = "retrievable_by_id"
                 if card and isinstance(card.get("observation"), dict):
@@ -255,7 +264,11 @@ class ContextBuilder:
                     for edge in case["storyline"]
                 ]
         # 新查询卡可按需重新取回，不能让批量返回挤掉案件关系、缺口和触发条件。
-        optional_cards = [key for key in cards if key not in case_refs]
+        optional_cards = [
+            key
+            for key in cards
+            if key not in case_refs and key not in required_retrieval_refs
+        ]
         while self.count(canonical(messages())) > self.token_budget and optional_cards:
             cards.pop(optional_cards.pop())
         # Remove index entries before any evidence relationship/gap/trigger.
