@@ -54,7 +54,7 @@ class APIClient:
         self.request_timeout_seconds = request_timeout_seconds
         if response_mode not in ("json_object", "json_schema"):
             raise ValueError("unsupported response serialization")
-        self.base_url, self.model, self.snapshot, self.key_env = (
+        self.base_url, self.model, self.model_snapshot, self.key_env = (
             base_url.rstrip("/"),
             model,
             snapshot,
@@ -171,7 +171,7 @@ class APIClient:
             "raw_response_hash": digest(body),
             "provider_response_id": body.get("id"),
             "reported_model": body.get("model"),
-            "snapshot": self.snapshot,
+            "snapshot": self.model_snapshot,
             "wire_model": self.wire_model,
             "seed_requested": self.seed if self.supports_seed else None,
             "finish_reason": body["choices"][0].get("finish_reason"),

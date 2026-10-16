@@ -338,3 +338,26 @@ def test_phase_summary_does_not_sum_parallel_detector_times_as_wall():
     assert phases["a.total"]["total_seconds"] == 0.8
     assert phases["b.total"]["total_seconds"] == 0.9
     assert phases["policy"]["total_seconds"] is None
+
+
+@pytest.mark.parametrize("snapshot", [None, "provider-version"])
+def test_api_model_version_does_not_shadow_checkpoint_method(
+    tmp_path, monkeypatch, snapshot
+):
+    policy = APIClient(
+        base_url="https://example.invalid",
+        model="fixture",
+        snapshot=snapshot,
+        api_key_env="UNUSED",
+        wire_model="fixture",
+        reported_model="fixture",
+        version_kind="rolling_api" if snapshot is None else "provider_snapshot",
+    )
+    monkeypatch.setattr(policy, "act", WaitPolicy().act)
+    env, task = environment()
+    result = run(env, task, policy, tmp_path)
+    assert result["environment"]["counters"]["reason"] == "stream_exhausted"
+    assert (
+        json.loads((tmp_path / "checkpoint.json").read_text())["policy_state"] is None
+    )
+    assert policy.model_snapshot == snapshot
