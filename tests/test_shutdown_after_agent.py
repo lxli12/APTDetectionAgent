@@ -31,3 +31,27 @@ def test_shutdown_requires_full_stream_and_successful_evaluation(tmp_path):
     assert completion_reason(job, output) is None
     (job / "logs/evaluation.exit").write_text("1")
     assert completion_reason(job, output) == "execution_or_evaluation_failed"
+
+
+def test_shutdown_executes_platform_shell_script_only_when_ready(monkeypatch, tmp_path):
+    import sys
+    from ops.autodl import shutdown_after_agent as module
+
+    calls = []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["shutdown", "--job", str(tmp_path), "--output", str(tmp_path), "--execute"],
+    )
+    monkeypatch.setattr(
+        module, "completion_reason", lambda *args: "stream_not_completed"
+    )
+    monkeypatch.setattr(module.os, "sync", lambda: calls.append("sync"))
+    monkeypatch.setattr(
+        module.subprocess, "run", lambda argv, check: calls.append(argv)
+    )
+    assert module.main() == 2
+    assert calls == []
+    monkeypatch.setattr(module, "completion_reason", lambda *args: None)
+    assert module.main() == 0
+    assert calls == ["sync", ["/bin/bash", "/usr/bin/shutdown"]]

@@ -46,7 +46,7 @@ def main():
     if args.execute:
         os.sync()
         # AutoDL 官方容器关机入口：关闭实例，不释放或删除实例。
-        subprocess.run(["/usr/bin/shutdown"], check=True)
+        subprocess.run(["/bin/bash", "/usr/bin/shutdown"], check=True)
     return 0
 
 
