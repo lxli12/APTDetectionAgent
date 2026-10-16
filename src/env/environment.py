@@ -79,6 +79,7 @@ def build_environment(config, task=None):
             hardware_profile=execution["hardware_profile"],
             concurrency_profile=execution["concurrency_profile"],
             timing_evidence=execution["timing_evidence"],
+            training_diagnostic=execution.get("training_diagnostic", False),
             backends=(
                 load_backends(descriptors, adapter)
                 if execution["profile"] == "cold_integrated"
@@ -121,7 +122,22 @@ def execution_resources(config, task):
     from runtime_metrics import verify_timing_evidence
 
     execution = dict(config["execution"])
-    if set(execution) != {
+    diagnostic = execution.get("training_diagnostic", False)
+    if type(diagnostic) is not bool:
+        raise ValueError("training_diagnostic must be boolean")
+    if diagnostic:
+        from preprocessing.datasets import source_TRAIN
+
+        if task.split_role != "agent_train" or task.partition not in source_TRAIN:
+            raise ValueError("training diagnostic is restricted to Agent-Train")
+        if (
+            execution.get("profile") != "cold_integrated"
+            or execution.get("timing_evidence") is not None
+        ):
+            raise ValueError(
+                "training diagnostic requires real inference and no prior timing evidence"
+            )
+    if set(execution) - {"training_diagnostic"} != {
         "profile",
         "hardware_profile",
         "concurrency_profile",
@@ -162,25 +178,27 @@ def execution_resources(config, task):
     descriptors = {
         key: artifact["runtime_backend"] for key, artifact in artifacts.items()
     }
-    timing = read_json(execution["timing_evidence"])
-    verify_timing_evidence(
-        timing,
-        task.partition,
-        {k: digest(v) for k, v in artifacts.items()},
-        execution["hardware_profile"],
-        execution["concurrency_profile"],
-    )
-    expected = {
-        (start, start + AGENT_WINDOW_NS)
-        for start in range(task.start_ns, task.end_ns, AGENT_WINDOW_NS)
-    }
-    if not expected <= {tuple(w) for w in timing["expected_windows"]}:
-        raise ValueError(
-            "cold qualification evidence does not cover every episode window"
+    timing = None
+    if not diagnostic:
+        timing = read_json(execution["timing_evidence"])
+        verify_timing_evidence(
+            timing,
+            task.partition,
+            {k: digest(v) for k, v in artifacts.items()},
+            execution["hardware_profile"],
+            execution["concurrency_profile"],
         )
+        expected = {
+            (start, start + AGENT_WINDOW_NS)
+            for start in range(task.start_ns, task.end_ns, AGENT_WINDOW_NS)
+        }
+        if not expected <= {tuple(w) for w in timing["expected_windows"]}:
+            raise ValueError(
+                "cold qualification evidence does not cover every episode window"
+            )
     identity = {
         **execution,
-        "timing_evidence": digest(timing),
+        "timing_evidence": digest(timing) if timing is not None else None,
         "backend_descriptors": descriptors,
     }
     if task.resource_hashes.get("execution_profile") != digest(identity):
@@ -487,10 +505,12 @@ class APTStreamEnv:
         started = time.perf_counter()
         self.previous_window_finished_monotonic = started
         self.manifest = self.replay.advance()
+        source_read_seconds = time.perf_counter() - started
         if self.manifest is not None:
             telemetry = self.detectors.advance_window(
                 self.replay.window_start, self.replay.window_end, self.replay.batch
             )
+            telemetry["source_read_ms"] = source_read_seconds * 1000
             ready = time.perf_counter()
             self.window_started_monotonic = (
                 ready if telemetry["warm_cached"] else started
@@ -1324,7 +1344,10 @@ def create_environment(config, task):
         from env.tool_server import RemoteEnvironment
 
         return RemoteEnvironment(
-            config["worker_socket"], task, expected_uid=config["worker_uid"]
+            config["worker_socket"],
+            task,
+            expected_uid=config["worker_uid"],
+            timeout_seconds=config.get("worker_timeout_seconds", 300),
         )
 
     env, _ = build_environment(config, task)

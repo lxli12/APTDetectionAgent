@@ -575,6 +575,11 @@ def evaluate_run(
     result["streaming"].update(efficiency)
     result["streaming"]["ttd_clock"] = "event_time_window_end_exclusive"
     result["streaming"]["ttd_release_interval_seconds"] = 900
+    result["metric_availability"] = {
+        "status": "not_defined_by_node_ground_truth",
+        "complete_chain_delay_seconds": None,
+        "edge_attack_classification": "not_scored_without_edge_labels",
+    }
     return result
 
 
@@ -995,9 +1000,13 @@ def summarize_usage(usage):
         "concurrency_profile": usage.get("concurrency_profile"),
         "agent_window_seconds": 900,
         "efficiency_table": (
-            "main"
-            if profile == "cold_integrated"
-            else "extension" if profile == "warm_cached" else None
+            "agent_train_diagnostic"
+            if usage.get("training_diagnostic")
+            else (
+                "main"
+                if profile == "cold_integrated"
+                else "extension" if profile == "warm_cached" else None
+            )
         ),
         "detector_window_timings": usage.get("detector_window_timings"),
     }
@@ -1033,6 +1042,59 @@ def summarize_usage(usage):
         "peak_gpu_reserved_bytes",
     ):
         efficiency[key] = usage.get(key)
+    # 锁步事件时钟 TTD 与实际计算耗时分开；已有数据库读取不是日志导入建图。
+    efficiency["measurement_scope"] = usage.get("measurement_scope")
+    efficiency["raw_log_to_graph_seconds"] = None
+    efficiency["raw_log_to_graph_status"] = "preexisting_database_not_measured"
+    efficiency["replay_mode"] = "lockstep_event_time"
+    efficiency["asynchronous_end_to_end_delay_seconds"] = None
+    phases = {}
+
+    def add_samples(name, samples):
+        if any(
+            not isinstance(v, (int, float)) or not isfinite(v) or v < 0 for v in samples
+        ):
+            raise ValueError("phase durations must be finite and nonnegative")
+        phases[name] = {
+            "count": len(samples),
+            "total_seconds": sum(samples) if samples else None,
+            **distribution(samples),
+        }
+
+    for name in ("context_seconds", "policy_seconds"):
+        add_samples(name.removesuffix("_seconds"), usage.get(name, []))
+    windows = usage.get("detector_window_timings") or []
+    for field in ("source_read_ms", "all_detectors_ms"):
+        add_samples(
+            field.removesuffix("_ms"), [w[field] / 1000 for w in windows if field in w]
+        )
+    detector_ids = sorted({d["detector_id"] for w in windows for d in w["detectors"]})
+    for detector in detector_ids:
+        for field in (
+            "feature_update_ms",
+            "inference_ms",
+            "state_update_ms",
+            "materialization_ms",
+            "total_ms",
+        ):
+            add_samples(
+                detector + "." + field.removesuffix("_ms"),
+                [
+                    d[field] / 1000
+                    for w in windows
+                    for d in w["detectors"]
+                    if d["detector_id"] == detector and field in d
+                ],
+            )
+    for tool in sorted({t["tool"] for t in usage.get("tool_timings", [])}):
+        add_samples(
+            "tool." + tool,
+            [t["seconds"] for t in usage["tool_timings"] if t["tool"] == tool],
+        )
+    efficiency["phase_seconds"] = phases
+    efficiency["phase_accounting"] = (
+        "nested timings; do not sum phases as end-to-end wall time"
+    )
     return cost, efficiency
 
 

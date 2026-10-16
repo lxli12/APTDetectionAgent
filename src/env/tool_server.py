@@ -295,9 +295,12 @@ class _RemoteAdapter:
 
 # 以远程调用实现调查循环所需的环境接口。
 class RemoteEnvironment:
-    def __init__(self, socket_path, task, expected_uid=None):
+    def __init__(self, socket_path, task, expected_uid=None, timeout_seconds=300):
         from env.tools import default_registry
 
+        if not 0 < timeout_seconds <= 7200:
+            raise ValueError("tool timeout must be in (0, 7200] seconds")
+        self.timeout_seconds = timeout_seconds
         self.socket_path = str(socket_path)
         self.task = task
         self.registry = default_registry(task.tool_limits)
@@ -315,7 +318,7 @@ class RemoteEnvironment:
     def rpc(self, method, **arguments):
         # 核验服务端身份后发送请求并读取公开返回值。
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(300)
+            conn.settimeout(self.timeout_seconds)
             conn.connect(self.socket_path)
             if self.expected_uid is not None:
                 if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):

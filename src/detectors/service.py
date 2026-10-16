@@ -411,6 +411,7 @@ class FrozenDetectorRegistry:
         timing_evidence=None,
         backends=None,
         qualification_mode=False,
+        training_diagnostic=False,
     ):
         from runtime_metrics import verify_timing_evidence, profile_identity
 
@@ -437,6 +438,18 @@ class FrozenDetectorRegistry:
             raise ValueError("fixed concurrency must include every deployed detector")
         self.backends = dict(backends or {})
         self.qualification_mode = qualification_mode
+        self.training_diagnostic = training_diagnostic
+        if training_diagnostic:
+            from preprocessing.datasets import source_TRAIN
+
+            if (
+                partition not in source_TRAIN
+                or profile != "cold_integrated"
+                or qualification_mode
+            ):
+                raise ValueError(
+                    "training diagnostic requires an Agent-Train native backend"
+                )
         self.artifact_hashes = {key: digest(value) for key, value in artifacts.items()}
         for key, artifact in self.artifacts.items():
             if key not in self.templates or artifact["partition"] != partition:
@@ -452,12 +465,32 @@ class FrozenDetectorRegistry:
                     raise FileNotFoundError(
                         "production artifact lacks verified deployment"
                     )
-                prepared, _ = load_deployment(artifact["deployment_manifest"])
+                if training_diagnostic:
+                    # 此次执行真实推理，不读取历史评分；权重、标定和特征由原生后端逐项校验。
+                    run = json.loads(Path(artifact["deployment_manifest"]).read_text())
+                    deployment = run["deployment"]
+                    if (
+                        digest(
+                            {
+                                k: v
+                                for k, v in deployment.items()
+                                if k != "deployment_hash"
+                            }
+                        )
+                        != deployment["deployment_hash"]
+                    ):
+                        raise ValueError("deployment identity changed")
+                    if digest(deployment["identity"]) != deployment["job_key"]:
+                        raise ValueError("deployment job identity changed")
+                    prepared = deployment["artifact"]
+                else:
+                    prepared, _ = load_deployment(artifact["deployment_manifest"])
                 if prepared != artifact:
                     raise ValueError("deployed artifact differs from runtime input")
         if (
             any(a.get("production_data") is True for a in artifacts.values())
             and not qualification_mode
+            and not training_diagnostic
         ):
             verify_timing_evidence(
                 timing_evidence,
@@ -496,6 +529,7 @@ class FrozenDetectorRegistry:
                 "registry_hash": self.hash,
                 "profile_hash": self.profile_hash,
                 "profile": self.profile,
+                "training_diagnostic": self.training_diagnostic,
                 "artifact_hashes": self.artifact_hashes,
                 "end": self.end,
                 "windows": self.windows,

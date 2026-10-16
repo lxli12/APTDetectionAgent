@@ -241,3 +241,100 @@ def test_worker_retry_uses_authoritative_state_without_resetting_budget(
     worker.dispatch("restore", {"state": state, "retry_policy_error": True})
     assert env.done is expected_done
     assert env.decisions == 1 and env.input_tokens == 17
+
+
+def test_runtime_records_separate_measured_phases(tmp_path):
+    from evaluation.system_metrics import summarize_usage
+
+    env, task = environment()
+    run(env, task, WaitPolicy(), tmp_path)
+    usage = json.loads((tmp_path / "resource_usage.json").read_text())
+    _, timing = summarize_usage(usage)
+    assert timing["phase_seconds"]["policy"]["count"] == env.decisions
+    assert timing["phase_seconds"]["source_read"]["count"] > 0
+    assert timing["raw_log_to_graph_seconds"] is None
+    assert timing["asynchronous_end_to_end_delay_seconds"] is None
+    assert timing["measurement_scope"] == "full_run"
+
+
+def test_training_diagnostic_is_explicit_and_cannot_enter_test(tmp_path):
+    from unittest.mock import patch
+    from env.environment import execution_resources
+    from env.schemas import EpisodeTask
+    from storage import digest
+
+    artifact = {
+        "production_data": True,
+        "partition": "CADETS_E3",
+        "runtime_backend": {"kind": "fixture"},
+    }
+    path = tmp_path / "artifact.json"
+    path.write_text(json.dumps(artifact))
+    execution = {
+        "profile": "cold_integrated",
+        "training_diagnostic": True,
+        "timing_evidence": None,
+        "hardware_profile": {"fixture": True},
+        "concurrency_profile": {"workers": 1, "order": ["fixture"]},
+    }
+    cfg = {
+        "execution": execution,
+        "detector_registry": "unused",
+        "detector_artifacts": {"fixture": str(path)},
+    }
+    task = EpisodeTask(
+        run_id="r",
+        partition="CADETS_E3",
+        host="h",
+        split_role="agent_train",
+        start_ns=0,
+        end_ns=900_000_000_000,
+        resource_hashes={
+            "execution_profile": digest(
+                {
+                    **execution,
+                    "backend_descriptors": {"fixture": artifact["runtime_backend"]},
+                }
+            )
+        },
+    )
+    with (
+        patch("detectors.service.load_public_registry", return_value={"fixture": {}}),
+        patch("runtime_metrics.verify_timing_evidence") as verify,
+    ):
+        assert execution_resources(cfg, task)[0]["timing_evidence"] is None
+        verify.assert_not_called()
+        with pytest.raises(ValueError, match="Agent-Train"):
+            execution_resources(
+                cfg, task.model_copy(update={"split_role": "agent_test"})
+            )
+        with pytest.raises(ValueError, match="Agent-Train"):
+            execution_resources(cfg, task.model_copy(update={"partition": "CADETS_E5"}))
+        with pytest.raises(ValueError, match="real inference"):
+            execution_resources(
+                {**cfg, "execution": {**execution, "profile": "warm_cached"}}, task
+            )
+
+
+def test_phase_summary_does_not_sum_parallel_detector_times_as_wall():
+    from evaluation.system_metrics import summarize_usage
+
+    _, timing = summarize_usage(
+        {
+            "detector_window_timings": [
+                {
+                    "all_detectors_ms": 1000,
+                    "source_read_ms": 50,
+                    "detectors": [
+                        {"detector_id": "a", "total_ms": 800},
+                        {"detector_id": "b", "total_ms": 900},
+                    ],
+                }
+            ]
+        }
+    )
+    phases = timing["phase_seconds"]
+    assert phases["all_detectors"]["total_seconds"] == 1
+    assert phases["a.total"]["total_seconds"] == 0.8
+    assert phases["b.total"]["total_seconds"] == 0.9
+    assert phases["policy"]["total_seconds"] is None

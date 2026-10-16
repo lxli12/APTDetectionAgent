@@ -438,6 +438,7 @@ class AgentRunner:
             except ContextBudgetExceeded:
                 env.stop("context_budget", "token")
                 break
+            context_seconds = time.perf_counter() - started
             recorder.append_file("context_packages.jsonl", context)
             if not env.invocation():
                 break
@@ -453,12 +454,15 @@ class AgentRunner:
             policy_meta = {}
             result = None
             stage = "policy"
+            policy_started = time.perf_counter()
+            policy_seconds = None
             try:
                 if hasattr(self.policy, "first_corrected_decision"):
                     output = self.policy.first_corrected_decision
                     del self.policy.first_corrected_decision
                 else:
                     output = self.policy.act(context, env.registry.descriptors())
+                policy_seconds = time.perf_counter() - policy_started
                 response = (
                     output["decision"]
                     if isinstance(output, dict) and "decision" in output
@@ -556,6 +560,8 @@ class AgentRunner:
                         },
                         parent,
                     )
+            if policy_seconds is None:
+                policy_seconds = time.perf_counter() - policy_started
             if result:
                 recorder.append("tool", result.model_dump(), parent)
                 memory.ingest(env)
@@ -606,6 +612,8 @@ class AgentRunner:
                 "memory_hash": digest(memory.snapshot()),
                 "usage": policy_meta,
                 "elapsed_seconds": time.perf_counter() - started,
+                "context_seconds": context_seconds,
+                "policy_seconds": policy_seconds,
             }
             meter.decision(record["elapsed_seconds"], policy_meta)
             if result and result.tool_name == "advance_time" and result.status == "ok":
@@ -750,6 +758,28 @@ class AgentRunner:
                 "concurrency_profile", {}
             ),
             detector_window_timings=state["detector_window_timings"],
+            training_diagnostic=state["detector_window_timings"][-1].get(
+                "training_diagnostic", False
+            ),
+            context_seconds=[
+                s["payload"]["context_seconds"]
+                for s in recorder.read()
+                if s["kind"] == "decision_end" and "context_seconds" in s["payload"]
+            ],
+            policy_seconds=[
+                s["payload"]["policy_seconds"]
+                for s in recorder.read()
+                if s["kind"] == "decision_end" and "policy_seconds" in s["payload"]
+            ],
+            tool_timings=[
+                {
+                    "tool": s["payload"]["tool_name"],
+                    "seconds": s["payload"]["usage"]["latency_ms"] / 1000,
+                }
+                for s in recorder.read()
+                if s["kind"] == "tool" and "latency_ms" in s["payload"]["usage"]
+            ],
+            measurement_scope="current_process_segment" if resume else "full_run",
         )
         token_usage = json.loads((recorder.root / "token_usage.json").read_text())
         telemetry.update(token_usage)
