@@ -361,3 +361,29 @@ def test_api_model_version_does_not_shadow_checkpoint_method(
         json.loads((tmp_path / "checkpoint.json").read_text())["policy_state"] is None
     )
     assert policy.model_snapshot == snapshot
+
+
+def test_bulk_anomaly_cards_remain_retrievable_without_exhausting_context():
+    from apt_agent.memory import MemoryController
+
+    env, task = environment()
+    memory = MemoryController(task.run_id, task.partition)
+    ids = [f"A-{i:03}" for i in range(100)]
+    for key in ids:
+        memory.anomalies[key] = {
+            "anomaly_id": key,
+            "node_uuids": ["node-a"],
+            "edge_ids": ["edge-" + str(i) for i in range(300)],
+        }
+    observation = env.observe()
+    observation["last_result"] = {
+        "anomaly_card_ids": ids,
+        "payload": {"cards": list(memory.anomalies.values())},
+    }
+    context = ContextBuilder(65536, limits={"cards": 3}).build(
+        observation, memory, env.registry
+    )
+    assert 97 <= context["omitted_record_counts"]["cards"] < 100
+    assert context["serialized_token_count"] <= 65536
+    assert len(memory.anomalies) == 100
+    assert observation["last_result"]["payload"]["cards"]

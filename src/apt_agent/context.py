@@ -111,21 +111,37 @@ class ContextBuilder:
             + fresh.get("anomaly_card_ids", [])
             + fresh.get("knowledge_card_ids", [])
         )
+        case_refs = set()
         if case:
-            refs.update(
+            case_refs.update(
                 case["supporting_evidence"]
                 + case["refuting_evidence"]
                 + case["conflicting_evidence"]
                 + case["anomaly_refs"]
                 + case["knowledge_refs"]
             )
+        refs.update(case_refs)
+        # 案件关联证据保留；新查询按返回顺序展开有限张卡，其余仍通过稳定 ID 检索。
+        fresh_refs = list(
+            dict.fromkeys(
+                fresh.get("anomaly_card_ids", [])
+                + fresh.get("evidence_card_ids", [])
+                + fresh.get("knowledge_card_ids", [])
+            )
+        )
+        selected_refs = (
+            sorted(case_refs)
+            + [key for key in fresh_refs if key not in case_refs][
+                : self.limits["cards"]
+            ]
+        )
         cards = {
             key: copy.deepcopy(
                 memory.evidence.get(
                     key, memory.anomalies.get(key, memory.knowledge.get(key))
                 )
             )
-            for key in sorted(refs)
+            for key in selected_refs
         }
         hypotheses = [
             copy.deepcopy(h)
@@ -229,6 +245,10 @@ class ContextBuilder:
                     {k: v for k, v in edge.items() if k not in ("summary", "claim")}
                     for edge in case["storyline"]
                 ]
+        # 新查询卡可按需重新取回，不能让批量返回挤掉案件关系、缺口和触发条件。
+        optional_cards = [key for key in cards if key not in case_refs]
+        while self.count(canonical(messages())) > self.token_budget and optional_cards:
+            cards.pop(optional_cards.pop())
         # Remove index entries before any evidence relationship/gap/trigger.
         while self.count(canonical(messages())) > self.token_budget and any(
             index.values()
@@ -265,6 +285,7 @@ class ContextBuilder:
             "focus_case_id": focus,
             "included_record_ids": sorted(included),
             "omitted_record_counts": {
+                "cards": len(refs) - len(cards),
                 "knowledge": len(memory.knowledge) - len(index["knowledge_ids"]),
                 "hypotheses": max(0, len(hypotheses) - self.limits["hypotheses"]),
                 "evidence": len(memory.evidence) - len(index["evidence_ids"]),
