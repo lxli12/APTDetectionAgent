@@ -1,0 +1,54 @@
+"""仅在完整 Agent 调查及评价成功后关闭当前 AutoDL 实例。"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+
+def completion_reason(job, output):
+    """退出码0也可能是预算停止，必须检查语义完成状态。"""
+    try:
+        if any(
+            (job / "logs" / name).read_text().strip() != "0"
+            for name in ("agent.exit", "evaluation.exit")
+        ):
+            return "execution_or_evaluation_failed"
+        manifest = json.loads((output / "manifest.json").read_text())
+        if manifest.get("termination_reason") != "stream_exhausted":
+            return "stream_not_completed"
+        if manifest.get("status") == "failed" or not manifest.get("done"):
+            return "run_not_completed"
+        metrics = json.loads((output / "metrics.json").read_text())
+        if not metrics:
+            return "evaluation_missing"
+        if not (output / "final_alerts.json").is_file():
+            return "alerts_missing"
+    except (OSError, ValueError):
+        return "results_not_ready"
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--execute", action="store_true", help="实际关闭实例；默认仅检查"
+    )
+    args = parser.parse_args()
+    reason = completion_reason(args.job, args.output)
+    if reason:
+        print("Shutdown withheld: " + reason, flush=True)
+        return 2
+    print("Complete stream and evaluation saved; shutdown eligible.", flush=True)
+    if args.execute:
+        os.sync()
+        # AutoDL 官方容器关机入口：关闭实例，不释放或删除实例。
+        subprocess.run(["/usr/bin/shutdown"], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

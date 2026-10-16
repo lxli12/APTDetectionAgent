@@ -66,3 +66,7 @@ Agent/teacher 的公开配置必须同时包含 `environment.worker_socket` 和�
 先在本地从公开 registry 生成本轮子集配置，保持官方日期/归属和参数。服务器运行 `python ops/autodl/prepare_statistics.py --config <已审阅配置.yaml> --snapshot <RESTORED_VERIFIED.json> --credentials <0600凭据.json> --output <数据盘新作业.json> --estimated-minutes <下界> <上界>`。只有单个统计 adapter 和官方 Agent-Train 快照能进入此入口；凭据仅注入子进程环境。需由 tmux 等后台执行，输出 `.run.json`、日志、有效配置及部署清单；时间估计不替代实际验收。
 
 开发诊断不属于正式实验入口；仅显式同步私有检查代码后使用 `python -m development.checks.analyze_scores --manifest <部署manifest.json> --output <诊断.json>` 完整校验部署并汇总分数/阈值/分位数分布，不读取标签，不能据此声明检测效果或冷执行计时合格。
+
+## Agent 完成后关机
+
+`python ops/autodl/shutdown_after_agent.py --job <任务目录> --output <结果目录>` 只检查。加 `--execute` 后，只有 Agent 完整流结束 (`stream_exhausted`)、调查与评价退出码均为0且结果已写入，才同步磁盘并调用 AutoDL 官方 `/usr/bin/shutdown`。预算停止、连续无效动作或执行失败均不关机。应在工具子进程结束后调用，不会释放实例或删除实验数据。参见 https://www.autodl.com/docs/save_money/ 。
