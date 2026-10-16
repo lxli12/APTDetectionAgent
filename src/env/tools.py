@@ -182,7 +182,10 @@ def default_registry(limits=None):
             "detector",
             {
                 "detector_id": string,
-                "target_scope": string,
+                "target_scope": {
+                    "type": "string",
+                    "description": "Exact current task partition, for example CADETS_E3. This is not target_level; do not pass candidate_set, entity, or local_subgraph.",
+                },
                 "time_range": tr,
                 "entity_types": strings,
                 "top_k": integer(100),
