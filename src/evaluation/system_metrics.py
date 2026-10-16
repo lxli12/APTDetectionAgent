@@ -1091,6 +1091,31 @@ def summarize_usage(usage):
             "tool." + tool,
             [t["seconds"] for t in usage["tool_timings"] if t["tool"] == tool],
         )
+    measurements = [d for w in windows for d in w["detectors"]]
+    efficiency["detector_peak_gpu_allocated_bytes"] = max(
+        (
+            d["peak_gpu_allocated_bytes"]
+            for d in measurements
+            if d.get("peak_gpu_allocated_bytes") is not None
+        ),
+        default=None,
+    )
+    efficiency["detector_peak_gpu_reserved_bytes"] = max(
+        (
+            d["peak_gpu_reserved_bytes"]
+            for d in measurements
+            if d.get("peak_gpu_reserved_bytes") is not None
+        ),
+        default=None,
+    )
+    efficiency["detector_peak_cpu_rss_bytes"] = max(
+        (
+            d["peak_cpu_rss_bytes"]
+            for d in measurements
+            if d.get("peak_cpu_rss_bytes") is not None
+        ),
+        default=None,
+    )
     efficiency["phase_seconds"] = phases
     efficiency["phase_accounting"] = (
         "nested timings; do not sum phases as end-to-end wall time"

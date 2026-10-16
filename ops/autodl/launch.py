@@ -19,6 +19,9 @@ ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
     "CUDA_VISIBLE_DEVICES",
+    "CUBLAS_WORKSPACE_CONFIG",
+    "NLTK_DATA",
+    "APT_DATABASE_DSN",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "HF_HOME",
@@ -107,7 +110,9 @@ def validate_config(c, role):
         isinstance(v, str) and "\0" not in v for v in extra.values()
     ):
         raise ValueError("environment contains unsupported keys/values")
-    if role not in ("tool", "evaluator") and any(k.startswith("PG") for k in extra):
+    if role not in ("tool", "evaluator") and any(
+        k.startswith("PG") or k == "APT_DATABASE_DSN" for k in extra
+    ):
         raise ValueError("database credentials are reserved for tool/evaluator roles")
     return identities[role]
 
