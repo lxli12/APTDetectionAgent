@@ -9,7 +9,7 @@ import yaml
 
 from apt_agent.context import ContextBuilder
 from apt_agent.loop import AgentRunner
-from apt_agent.policy import APIClient
+from apt_agent.policy import APIClient, load_local_policy
 from config import DetectorConfig, load_config as detectorctl_load_config
 from detectors.training import execute
 from env.environment import (
@@ -17,6 +17,7 @@ from env.environment import (
     create_environment,
     data_preflight,
 )
+from env.schemas import EpisodeTask
 from env.knowledge import (
     build_index,
     identity,
@@ -45,39 +46,51 @@ def cli_main():
     args = parser.parse_args()
 
     config = yaml.safe_load(Path(args.config).read_text())
-    from env.schemas import EpisodeTask
-
     task = EpisodeTask.model_validate(config["task"])
-    env = create_environment(config["environment"], task)
+    # 先解析策略/上下文配置，避免配置错误时已启动数据库与检测推理。
     policy_config = dict(config["policy"])
     kind = policy_config.pop("kind", "api")
-    # 按策略类型选择本地模型或远程 API，并配置上下文计量。
     if kind == "local":
-        from apt_agent.policy import load_local_policy
-
         policy, tokenizer = load_local_policy(policy_config)
         builder = ContextBuilder(
             config.get("context_budget", 16384),
             lambda text: len(tokenizer.encode(text, add_special_tokens=False)),
+            limits=config.get("context_limits"),
         )
     elif kind == "api":
         policy = APIClient(**policy_config)
-        builder = ContextBuilder(token_budget=config.get("context_budget", 65536))
+        builder = ContextBuilder(
+            token_budget=config.get("context_budget", 65536),
+            limits=config.get("context_limits"),
+        )
     else:
         raise ValueError("unknown policy kind")
-    result = AgentRunner(
-        env, policy, args.output, builder, ablations=config.get("ablations")
-    ).run(task, resume=args.resume, source_checkpoint=config.get("source_checkpoint"))
-    print(
-        json.dumps(
-            {
-                "run_id": task.run_id,
-                "termination_reason": result["environment"]["counters"]["reason"],
-                "active_alerts": len(result["alerts"]),
-            }
+    env = create_environment(config["environment"], task)
+    try:
+        result = AgentRunner(
+            env,
+            policy,
+            args.output,
+            builder,
+            ablations=config.get("ablations"),
+            memory_lifecycle=config.get("memory_lifecycle"),
+        ).run(
+            task, resume=args.resume, source_checkpoint=config.get("source_checkpoint")
         )
-    )
-    env.adapter.close()
+        reason = result["environment"]["counters"]["reason"]
+        print(
+            json.dumps(
+                {
+                    "run_id": task.run_id,
+                    "termination_reason": reason,
+                    "active_alerts": len(result["alerts"]),
+                }
+            )
+        )
+        if reason in {"policy_error", "runtime_error", "tool_error"}:
+            raise SystemExit(1)
+    finally:
+        env.adapter.close()
 
 
 # 提供离线知识库规范化、索引构建与校验命令。

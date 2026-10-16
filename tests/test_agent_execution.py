@@ -1,0 +1,243 @@
+"""调查循环的失败边界；不调用 API 或真实检测模型。"""
+
+import json
+
+import pytest
+
+from apt_agent.context import ContextBuilder
+from apt_agent.loop import AgentRunner
+from apt_agent.policy import APIClient
+from env.trace import validate_trace
+from evaluation.system_metrics import read_completed_run
+from tests.test_runtime import WaitPolicy, environment
+
+
+def run(env, task, policy, output):
+    return AgentRunner(env, policy, output, ContextBuilder(100000)).run(task)
+
+
+def test_policy_service_failure_is_not_invalid_action_or_stale_result(tmp_path):
+    class BrokenPolicy(WaitPolicy):
+        def act(self, context, tools):
+            if self.n:
+                raise OSError("sensitive URL must not enter trace")
+            return super().act(context, tools)
+
+    env, task = environment()
+    result = run(env, task, BrokenPolicy(), tmp_path)
+    counters = result["environment"]["counters"]
+    assert counters["reason"] == "policy_error"
+    assert counters["calls"] == 1
+    assert counters["invalid_streak"] == 0
+    calls = validate_trace(result["spans"])
+    assert len(calls) == 2
+    assert calls[-1]["end"]["result"] is None
+    assert "result" not in calls[-1]
+    assert "sensitive URL" not in (tmp_path / "spans.jsonl").read_text()
+    assert json.loads((tmp_path / "manifest.json").read_text())["status"] == "failed"
+    with pytest.raises(ValueError, match="failed execution"):
+        read_completed_run(tmp_path)
+
+
+def test_invalid_decision_can_recover_without_executing_tool(tmp_path):
+    class InvalidOnce(WaitPolicy):
+        def act(self, context, tools):
+            if self.n == 0:
+                self.n += 1
+                return {"not_a_decision": True}
+            return super().act(context, tools)
+
+    env, task = environment()
+    result = run(env, task, InvalidOnce(), tmp_path)
+    assert result["environment"]["counters"]["reason"] == "stream_exhausted"
+    calls = validate_trace(result["spans"])
+    assert calls[0]["result"]["status"] == "invalid"
+    assert (
+        calls[0]["result"]["state_version_before"]
+        == calls[0]["result"]["state_version_after"]
+    )
+
+
+def test_backend_failure_stops_and_rolls_back_window(tmp_path, monkeypatch):
+    env, task = environment()
+    original = env.detectors.advance_window
+
+    def broken(start, end, edges):
+        if start > task.start_ns:
+            raise RuntimeError("model failure")
+        return original(start, end, edges)
+
+    monkeypatch.setattr(env.detectors, "advance_window", broken)
+    result = run(env, task, WaitPolicy(), tmp_path)
+    assert result["environment"]["counters"]["reason"] == "tool_error"
+    assert env.replay.visible.event_ns == task.interval_ns
+    assert validate_trace(result["spans"])[-1]["result"]["status"] == "tool_error"
+
+
+def test_resume_missing_checkpoint_does_not_reset_environment(tmp_path, monkeypatch):
+    env, task = environment()
+
+    def forbidden(*args):
+        pytest.fail("reset must not run for an invalid resume")
+
+    monkeypatch.setattr(env, "reset", forbidden)
+    with pytest.raises(FileNotFoundError, match="checkpoint"):
+        AgentRunner(env, WaitPolicy(), tmp_path).run(task, resume=True)
+
+
+def test_context_implementation_error_is_not_budget_exhaustion(tmp_path):
+    class BrokenContext(ContextBuilder):
+        def build(self, *args):
+            raise ValueError("internal context bug")
+
+    env, task = environment()
+    with pytest.raises(ValueError, match="internal context bug"):
+        AgentRunner(env, WaitPolicy(), tmp_path, BrokenContext()).run(task)
+    assert env.reason != "context_budget"
+
+
+def test_api_seed_is_part_of_sampling_identity():
+    kwargs = dict(
+        base_url="https://example.invalid",
+        model="fixture",
+        snapshot="fixture",
+        api_key_env="UNUSED",
+    )
+    assert (
+        APIClient(**kwargs, supports_seed=True, seed=42).policy_hash
+        != APIClient(**kwargs, supports_seed=True, seed=2026).policy_hash
+    )
+    assert (
+        APIClient(**kwargs, seed=42).policy_hash
+        == APIClient(**kwargs, seed=2026).policy_hash
+    )
+
+
+def test_runner_finalizes_policy_after_context_failure(tmp_path):
+    class Policy(WaitPolicy):
+        finalized = False
+
+        def finalize(self):
+            self.finalized = True
+
+    class BrokenContext(ContextBuilder):
+        def build(self, *args):
+            raise RuntimeError("context implementation failure")
+
+    env, task = environment()
+    policy = Policy()
+    with pytest.raises(RuntimeError):
+        AgentRunner(env, policy, tmp_path, BrokenContext()).run(task)
+    assert policy.finalized
+
+
+def test_context_limits_are_configurable_and_validated():
+    from apt_agent.memory import MemoryController
+
+    env, task = environment()
+    builder = ContextBuilder(100000, limits={"hypotheses": 2, "recent_actions": 1})
+    context = builder.build(
+        env.observe(), MemoryController(task.run_id, task.partition), env.registry
+    )
+    assert context["selection_limits"]["hypotheses"] == 2
+    with pytest.raises(ValueError, match="limits"):
+        ContextBuilder(limits={"typo": 10})
+    with pytest.raises(ValueError, match="limits"):
+        ContextBuilder(limits={"cards": 0})
+
+
+def test_resume_rejects_changed_settings_before_reset(tmp_path, monkeypatch):
+    env, task = environment()
+    run(env, task, WaitPolicy(), tmp_path)
+
+    def forbidden(*args):
+        pytest.fail("must reject before database/model work")
+
+    monkeypatch.setattr(env, "reset", forbidden)
+    with pytest.raises(ValueError, match="context or memory"):
+        AgentRunner(env, WaitPolicy(), tmp_path, ContextBuilder(99999)).run(
+            task, resume=True
+        )
+
+
+def test_memory_residency_can_be_disabled_without_deleting_memory(
+    tmp_path, monkeypatch
+):
+    from apt_agent.memory import MemoryController
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unapproved TTL must not be applied")
+
+    monkeypatch.setattr(MemoryController, "maintain_lifecycle", forbidden)
+    env, task = environment()
+    result = AgentRunner(
+        env,
+        WaitPolicy(),
+        tmp_path,
+        ContextBuilder(100000),
+        memory_lifecycle={"cold_after_ns": None, "archive_after_ns": None},
+    ).run(task)
+    assert result["environment"]["counters"]["reason"] == "stream_exhausted"
+
+
+def test_read_only_tools_do_not_copy_detector_state(monkeypatch):
+    from tests.test_runtime import call
+
+    env, task = environment()
+    before = env.detectors.snapshot()
+
+    def forbidden():
+        pytest.fail("read-only tools must not copy all historical scores/model state")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.detectors, "snapshot", forbidden)
+        call(env, "describe_detector", {"template_id": "velox_edge_semantic"})
+        assert env.last_result.status == "ok"
+        call(
+            env,
+            "query_detector",
+            {
+                "detector_id": "velox_edge_semantic",
+                "target_scope": task.partition,
+                "time_range": {"start": 0, "end": task.interval_ns},
+                "top_k": 1,
+            },
+        )
+        assert env.last_result.status == "ok"
+    assert env.detectors.snapshot() == before
+
+
+def test_explicit_resume_after_policy_outage_preserves_prior_attempt(tmp_path):
+    class Outage(WaitPolicy):
+        def act(self, context, tools):
+            raise TimeoutError("temporary outage")
+
+    env, task = environment()
+    failed = run(env, task, Outage(), tmp_path)
+    assert failed["environment"]["counters"]["decisions"] == 1
+    resumed = AgentRunner(env, WaitPolicy(), tmp_path, ContextBuilder(100000)).run(
+        task, resume=True
+    )
+    assert resumed["environment"]["counters"]["reason"] == "stream_exhausted"
+    calls = validate_trace(resumed["spans"])
+    assert calls[0]["execution_error"]["stage"] == "policy"
+    assert len(calls) > 1
+
+
+@pytest.mark.parametrize(
+    "reason,expected_done",
+    [("policy_error", False), ("token_budget", True), ("stream_exhausted", True)],
+)
+def test_worker_retry_uses_authoritative_state_without_resetting_budget(
+    tmp_path, reason, expected_done
+):
+    from env.tool_server import ToolWorker
+
+    env, task = environment()
+    worker = ToolWorker(env, task, tmp_path)
+    env.invocation(input_tokens=17)
+    env.stop(reason)
+    state = worker.dispatch("snapshot", {})["result"]
+    worker.dispatch("restore", {"state": state, "retry_policy_error": True})
+    assert env.done is expected_done
+    assert env.decisions == 1 and env.input_tokens == 17

@@ -105,3 +105,8 @@ CADETS_E3/OCR/seed3407已exit0，未启动下一项。result/index.json列8组�
 2026-10-11：用户要求合并目录并同步路径代码。合并346项到jobs/training/configurations、jobs/training/logs、logs/audits、logs/history、private/audits、envs/metadata，顶层configs/manifests移除。配置内容不变，计划和结果链接已更新；修正result/layout.json残留decition。初始化按需建目录，结果根result，临时角色tmp/roles。先本地Black/pyflakes/bash语法和路径CLI检查、11控制器测试，再上传6个脚本/配置；服务器校验迁移哈希和160配置。实验仍暂停，未经用户确认不得继续。
 
 2026-10-12：双任务矩阵已完成Velox/CLEARSCOPE seed12训练和效果：TP1 FP2164 FN40，12轮到epoch_limit（best12），训练含验证27.783s，不称收敛。NODLINK文本预处理失败，真实数据库短地址128.55.12.166:32993->0:0触发上游sanitize_string固定pop下标越界。已本地补short_network_tokens仅去端口保留原地址，正常输入继续原函数；本地4passed1skip，服务器/tmp隔离真实上游2失败复现/修复、3正常输入一致。补丁未部署，等待在途ORTHRUS与父队列结束；不改活跃源码。队列有failure已停派发。盘53GiB，cgroup high91、oom0，主要file缓存；不误称OOM。
+
+
+### 2026-10-16 Agent 框架本地审查（未启动实验）
+
+用户选择 CADETS_E3 四方法 seed42 既有产物作为后续调查输入；接入 DeepSeek 和真实流式 Agent 测试须用户检查确认。本轮修正服务/工具故障分类、失败轮次旧结果复用、显式恢复接口与预算保留、只读工具全量状态复制、上下文配置及直接 run.json 引用。本地273 passed、35 skipped（18.32秒），Black/Pyflakes通过。SSH13413 Connection refused，未同步服务器或验证实际资源；原实时性前置验收与 Agent-Train 调试入口的选择尚待用户答复。设计对应与接入限制见 implementation-review.md。未重训检测器、未调用LLM、未冻结Registry。

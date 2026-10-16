@@ -142,9 +142,18 @@ def execution_resources(config, task):
     }
     if not admitted or set(config["detector_artifacts"]) != admitted:
         raise ValueError("every admitted partition detector must be deployed")
-    artifacts = {
-        key: read_json(path) for key, path in config["detector_artifacts"].items()
-    }
+    artifacts = {}
+    for key, path in config["detector_artifacts"].items():
+        body = read_json(path)
+        if Path(path).name == "run.json":
+            # 直接引用训练产物，无须复制 score_artifact 或建立链接。
+            deployment = body.get("deployment")
+            if not deployment:
+                raise FileNotFoundError("detector run has no completed deployment")
+            body = deployment["artifact"]
+            if Path(body["deployment_manifest"]).resolve() != Path(path).resolve():
+                raise ValueError("detector run points to a different deployment")
+        artifacts[key] = body
     if any(
         a.get("production_data") is not True or a.get("partition") != task.partition
         for a in artifacts.values()
@@ -722,8 +731,9 @@ class APTStreamEnv:
         self.categories[category] += 1
         # Advance changes private detector/replay state. Snapshot these
         # so a rejected oversized output cannot invisibly change state.
-        replay_before = self.replay.snapshot()
-        detectors_before = self.detectors.snapshot()
+        changes_window = name == "advance_time" and not forced_error
+        replay_before = self.replay.snapshot() if changes_window else None
+        detectors_before = self.detectors.snapshot() if changes_window else None
         timings_before = copy.deepcopy(self.detector_window_timings)
         clocks_before = (
             self.window_started_monotonic,
@@ -819,8 +829,9 @@ class APTStreamEnv:
                 ):
                     self.empty_queries += 1
         except Exception as exc:
-            self.replay.restore(replay_before)
-            self.detectors.restore(detectors_before)
+            if changes_window:
+                self.replay.restore(replay_before)
+                self.detectors.restore(detectors_before)
             self.detector_window_timings = timings_before
             self.window_started_monotonic, self.previous_window_finished_monotonic = (
                 clocks_before
@@ -833,6 +844,8 @@ class APTStreamEnv:
                 status, error = "budget_exceeded", "budget_exceeded"
             elif isinstance(exc, FileNotFoundError):
                 status, error = "not_ready", "not_ready"
+            elif name == "advance_time" and not forced_error:
+                status, error = "tool_error", "window processing failed"
             elif isinstance(exc, (ValueError, KeyError, jsonschema.ValidationError)):
                 status, error = "invalid", "invalid tool request"
             else:
@@ -1223,7 +1236,7 @@ class APTStreamEnv:
         }
 
     # 校验资源身份并恢复完整环境快照。
-    def restore(self, state):
+    def restore(self, state, retry_policy_error=False):
         if state["task"] != self.task.model_dump():
             raise ValueError("resume task mismatch")
         self.replay.restore(state["replay"])
@@ -1250,6 +1263,9 @@ class APTStreamEnv:
         }
         for k, v in state["counters"].items():
             setattr(self, k, v)
+        # 显式恢复仅解除策略服务故障；预算、工具故障和流终点不被绕过。
+        if retry_policy_error and self.done and self.reason == "policy_error":
+            self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。
     def start_from_snapshot(self, state, task):

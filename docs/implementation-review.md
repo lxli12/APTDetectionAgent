@@ -1,26 +1,84 @@
-# 本地实现检查
+# Agent 运行框架实现检查
 
-范围：用户确认的产物路径，以及它对训练、评分读取、Agent/环境、SFT/RL 接口的影响。依据 v3(3) 设计文档，存储形式以用户最新确认的可读目录为准。本次未进行服务器迁移或正式模型实验。
+2026-10-16。范围：按 v3(3) 第5–9节检查 Agent 调查框架，保留用户确认的 `apt_agent/` 与 `env/` 分工。下一次真实调查选用 **CADETS_E3、四检测器 seed42** 的既有权重和评分，不重训。当前没有接入 DeepSeek、调用付费 API 或运行真实 Agent 实验。
 
-## 已检查与修正
+## 模块与调用顺序
 
-- 检测器准备、重用验证、队列恢复和评价统一读取 `run.json`，不再各自猜测旧部署目录；权重与评分仍核验真实文件，损坏产物不会静默重训覆盖。
-- 内容依赖身份保持不变：改标定可复用特征和权重；改模型参数/来源必须选择新实验目录。共享产物写入通过锁、临时目录、内容校验和原子发布完成。
-- Agent 计划和执行使用同一个 traces 路径。`AgentLoop` 仍通过环境执行工具动作；时间可见性、引用合法性、证据与异常卡边界由原有测试覆盖，没有为改目录放宽这些规则。
-- SFT 检查点仍包含 RL 所需的训练元信息；RL 配置改为直接引用具体 SFT 检查点。断点恢复使用原优化器和随机状态逻辑，不再通过 final 软链接选模型。
-- 效果评价不写完整 coverage 或重复 CSV；公开模型资源不包含 TP/FP、标签或奖励。计时记录不混淆准备、训练、报告生成和实时推理。
+```text
+main.py 读取运行配置
+  → env/environment.py 装配环境（或连接独立 tool_server）
+  → apt_agent/loop.py 调用 reset，释放首个完整15分钟窗口
+  → context.py 根据当前观察和 memory.py 构造上下文
+  → policy.py 返回一个 DecisionEnvelope
+  → loop.ActionValidator 校验上一轮引用、阶段、参数与时间边界
+  → memory.transaction 原子应用案件/假设/告警更新
+  → environment.step 执行一个工具；新证据仅供下一轮解释
+  → env.trace 保存观察、决策、证据与检查点
+  → 只有 advance_time 释放下一窗口；调查结束后独立评价
+```
 
-## 尚未实现或未证明的部分
+`env/tools.py` 定义工具合同；`environment.py` 执行并限制可见性；`tool_server.py` 提供同一接口的进程通信。没有第二套工具算法，也没有新建 harness/protocol 文件。私有标签只由 `evaluation` 读取。
 
-- OCR-APT/NODLINK 的真实流式后端已接线，直接执行特征构造和模型推理；尚未完成真实数据/GPU实验验证。
-- NODLINK 已切换到 PIDSMaker 的文本、构图与重构实现，差异和训练兼容性见 detector-implementations.md；没有添加自定义 IPv6 规则。
-- Agent 评价输出仍由隔离评价命令显式指定，不因调查结束自动访问私有标签。
-- 本地工程测试验证接口及合成数据行为；跳过的 GPU/数据库测试与完整实验矩阵不能据此宣布通过。
+## 设计逐项对应
 
-设计第 7.8 节原本描述每份缓存的 manifest/READY。新写入以集中索引与 run.json 保存相同的依赖/完整性信息，实体放在可读目录；历史读取接口保留。检查点内部的恢复校验文件仍有实际用途，不应与多份实验目录混淆。
+| 设计要求 | 实现 | 工程验证 |
+|---|---|---|
+| 同一事件集合、15分钟半开窗口、空窗口也推进 | preprocessing.datasets、TimeGatedReplayEngine | test_window_protocol、test_runtime_windows |
+| 检测器随时钟推进，Agent 查询不触发训练或重复推理 | detectors.service、environment._advance_window | query 不改变检测器状态；边界/等待缓冲回归 |
+| 一次决策一个动作，非法记忆事务不执行工具 | ActionValidator、MemoryController.transaction | test_runtime、test_knowledge_runtime |
+| 告警必须有原始证据，知识/异常卡不能直接证明恶意 | memory._alert_ready、事务引用校验 | test_memory_context、test_knowledge_runtime |
+| 跨窗口保留案件，真实事件/时间触发唤醒 | memory.wake、context.Scheduler | 延后案件唤醒、旧事实保留回归 |
+| 上下文可压缩但原始证据不删除 | context.ContextBuilder、卡片存储 | 上下文预算、引用闭包与身份检查 |
+| 策略/工具/评价进程分离 | tool_server、ops/autodl/launch.py | Unix套接字集成、对端身份与私有状态测试；服务器权限尚未核实 |
+| 轨迹、告警版本、TTD、资源与实时性分开记录 | env.trace、runtime_metrics、evaluation.system_metrics | trace、窗口计时与独立评价回归；尚未证明真实数据实时性 |
 
-## 验证结果
+## 本次实际修正
 
-完整本地回归：249 passed、31 skipped。Black 和本次修改模块的 Pyflakes 通过。另用本地模型环境完成8项小样本测试（其中OCR全图批次由测试提供，未覆盖缺失的邻居采样扩展），覆盖真实前向、窗口可见性、日终释放、随机状态回滚、资源完整性、准备产物加载及注册表发布。NODLINK 与固定 PIDSMaker SumAggregation＋VAE 在相同权重及随机状态下的 CPU 前向结果逐值一致。
+- 服务故障、程序故障与非法决策分开：仅非法决策返回策略纠正；服务或工具执行失败停止，保留阶段和错误类型，不循环调用 API。
+- 失败决策不重复使用上一轮工具结果。失败运行不能进入“已完成轨迹”的训练评价入口。
+- 显式续跑在读取数据/推理前检查检查点、任务、策略和上下文设置。服务故障可通过 `--resume` 重试；保留已花费预算和轨迹，不解除预算终止或流终止。独立工具进程使用同一恢复语义。
+- 查询检测器、取证等只读工具不再复制全量检测器历史状态；只有推进窗口保留回滚快照。
+- 环境可以直接引用既有 `run.json`；不复制评分、权重或建立映射链接。实际装配仍校验被引用产物，未完成产物会明确拒绝。
+- 上下文索引条数、假设条数、最近动作条数和记忆驻留时长可从运行 YAML 配置；改变设置不能悄悄接续旧轨迹。API 支持 seed 时，seed 纳入策略身份。
+- CLI 在结束或异常时关闭环境；执行故障返回非零退出码，策略 finalize 在异常退出时也执行。
 
-未部署服务器，未运行正式数据实验；GPU/真实数据库及OCR邻居采样扩展尚待服务器验证。旧NODLINK Sysdig产物不兼容，不复用为本次实现的权重或特征。
+运行配置可加入以下字段（这段只说明接口，不代表已批准实验参数）：
+
+```yaml
+context_budget: 65536
+context_limits:
+  cases: 20
+  cards: 30
+  entities: 40
+  alerts: 20
+  candidates: 20
+  hypotheses: 4
+  recent_actions: 3
+memory_lifecycle:
+  cold_after_ns: null
+  archive_after_ns: null
+```
+
+两个 null 表示不按时间自动降温，不删除事实、不禁用案件唤醒。此前没有确定 MemoryTTL，不能自行把某个时长当成实验决定。省略该字段时旧调用保持兼容；这次新运行应显式配置。策略版本、预算、工具上限和数据边界仍来自运行配置，不由 LLM 修改。
+
+## seed42 产物与尚未解决的接入条件
+
+目标输入均为现有结果路径：
+
+```text
+/root/autodl-tmp/result/detectors/CADETS_E3/
+  velox/seed-42/cadets-e3-42/run.json
+  orthrus/seed-42/cadets-e3-42/run.json
+  ocr_apt/seed-42/cadets-e3-42/run.json
+  nodlink/seed-42/cadets-e3-42/run.json
+```
+
+这些是已知目标路径，本轮 SSH 13413 返回 Connection refused，**没有完成当前服务器文件核实、同步或工程联调**。还需核实知识索引、数据库连接、工具进程权限和实际运行配置；不能以本地合成测试代替这些条件。
+
+另一个已发现的接入限制：现有生产环境入口要求覆盖完整流的实时性验收报告。已向用户提出仅 Agent-Train 调试时直接执行真实推理并现场记录时间的方案；该语义变更尚未确认，**未绕过原检查、未生成虚假验收结果、未开始重复回放**。正式 Agent-Test 的隔离与冻结要求不变。
+
+因此当前交付是本地代码修正和设计检查，不能宣称服务器端整体接入已经完成。用户检查并确认后才配置 DeepSeek V4 Pro 并启动 CADETS 流式 Agent；这与检测器训练已完成是不同阶段。
+
+## 验证
+
+本轮本地全仓：**273 passed、35 skipped，18.32秒**；修改模块 Black、Pyflakes 与 git diff --check 通过。覆盖本地循环、真实 Unix 套接字通信和故障恢复。模型/GPU/数据库依赖缺失的跳过项不算通过；真实检测效果、实时性与 DeepSeek 行为均未在本轮测量。

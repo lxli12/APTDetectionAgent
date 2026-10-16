@@ -161,6 +161,17 @@ def test_execution_factory_pins_timing_coverage_and_all_deployments(tmp_path):
         patch("runtime_metrics.verify_timing_evidence"),
     ):
         assert execution_resources(cfg, task)[0]["profile"] == "warm_cached"
+        # Agent 直接引用可读结果路径，不复制评分文件。
+        run_path = tmp_path / "run.json"
+        run_artifact = {**artifact, "deployment_manifest": str(run_path)}
+        run_path.write_text(json.dumps({"deployment": {"artifact": run_artifact}}))
+        run_cfg = {**cfg, "detector_artifacts": {"statistical_profile": str(run_path)}}
+        assert (
+            execution_resources(run_cfg, task)[2]["statistical_profile"] == run_artifact
+        )
+        run_path.write_text(json.dumps({"status": "failed"}))
+        with pytest.raises(FileNotFoundError, match="completed deployment"):
+            execution_resources(run_cfg, task)
         with pytest.raises(ValueError, match="cover every"):
             execution_resources(cfg, task.model_copy(update={"end_ns": 2 * W}))
         with pytest.raises(ValueError, match="every admitted"):

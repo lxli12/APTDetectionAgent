@@ -674,6 +674,8 @@ def read_completed_run(path):
     hashes = {name: file_hash(root / name) for name in names}
     manifest = json.loads((root / "manifest.json").read_text())
     task = manifest["task"]
+    if manifest.get("status") == "failed":
+        raise ValueError("failed execution cannot be used as a completed rollout")
     if task["split_role"] != "agent_train" or manifest.get("done") is not True:
         raise ValueError("training signals require completed Agent-Train rollouts")
     if not manifest.get("policy_hash") or not manifest.get("termination_reason"):

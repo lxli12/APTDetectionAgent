@@ -63,8 +63,8 @@ SFT/RL 的轮数、学习率、批量/采样组和 DEC 参数由配置传入实�
 
 SFT 输入：`/root/autodl-tmp/data/sft/<版本>/`；RL 任务输入：`/root/autodl-tmp/data/rl/<版本>/`。训练输出为 `/root/autodl-tmp/result/learning/{sft,rl}/<运行>/`。检测器结果沿用 `result/detectors/<数据集>/<方法>/seed-N/`，Agent 结果沿用 `result/test_env/<数据集>/<系统>/`。配置必须在使用前填入真实输入和身份信息，不因整理自动启动实验。
 
-## 本地验证边界
+## 验证边界
 
-产物路径调整后，本地完整工程回归 247 passed、26 skipped；跳过项含模型重依赖和数据库集成环境，不替代 GPU 实验。Black 检查通过；Pyflakes 仅保留参考 OCR-APT 的两处 TorchScript overload 重名提示。合成环境示例与命令入口已验证。服务器未同步，正式实验未启动。
+当前 Agent 框架的设计对应、测试和服务器接入限制见 [实现检查](implementation-review.md)。本地合成环境测试不替代真实数据库/GPU或 Agent 效果实验。seed42 检测器结果作为下一轮调查输入，不因框架修改重新训练。
 
-产物新路径及复用关系以 [存储说明](storage-layout.md) 为准；本轮接口检查与尚缺实现见 [实现检查](implementation-review.md)。
+产物路径及复用关系见 [存储说明](storage-layout.md)。

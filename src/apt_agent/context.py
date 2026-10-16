@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 
+from env.schemas import PHASE_MEMORY_OPS
 from storage import canonical, digest
 
 # 上下文构建和案件调度共同决定本轮策略输入，集中在一个模块；案件状态仍由 memory 管理。
@@ -48,8 +49,29 @@ class Scheduler:
 
 
 # 将任务、观测和案件记忆整理为策略消息。
+class ContextBudgetExceeded(ValueError):
+    """必需上下文超过预算；与实现错误分开处理。"""
+
+
 class ContextBuilder:
-    def __init__(self, token_budget=16384, token_counter=None):
+    def __init__(self, token_budget=16384, token_counter=None, limits=None):
+        self.limits = {
+            "cases": 20,
+            "cards": 30,
+            "entities": 40,
+            "alerts": 20,
+            "candidates": 20,
+            "hypotheses": 4,
+            "recent_actions": 3,
+        }
+        supplied = limits or {}
+        if set(supplied) - self.limits.keys() or any(
+            type(v) is not int or v <= 0 for v in supplied.values()
+        ):
+            raise ValueError("context limits must be known positive integers")
+        if type(token_budget) is not int or token_budget <= 0:
+            raise ValueError("context token budget must be a positive integer")
+        self.limits.update(supplied)
         self.token_budget = token_budget
         # Byte length is a conservative bound until a serving tokenizer is supplied.
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
@@ -128,27 +150,25 @@ class ContextBuilder:
                     reverse=True,
                 )
                 if c["case_id"] != focus
-            ][:20],
-            "knowledge_ids": list(memory.knowledge)[-30:],
-            "evidence_ids": list(memory.evidence)[-30:],
-            "anomaly_ids": list(memory.anomalies)[-30:],
-            "entity_ids": list(memory.entities)[-40:],
-            "alert_ids": list(memory.alerts)[-20:],
-            "candidate_ids": list(memory.candidates)[-20:],
+            ][: self.limits["cases"]],
+            "knowledge_ids": list(memory.knowledge)[-self.limits["cards"] :],
+            "evidence_ids": list(memory.evidence)[-self.limits["cards"] :],
+            "anomaly_ids": list(memory.anomalies)[-self.limits["cards"] :],
+            "entity_ids": list(memory.entities)[-self.limits["entities"] :],
+            "alert_ids": list(memory.alerts)[-self.limits["alerts"] :],
+            "candidate_ids": list(memory.candidates)[-self.limits["candidates"] :],
         }
         if getattr(self, "disable_memory", False):
             index = {key: [] for key in index}
         working = {
             "observation": copy.deepcopy(observation),
             "focus_case": case,
-            "hypotheses": hypotheses[:4],
+            "hypotheses": hypotheses[: self.limits["hypotheses"]],
             "gaps": gaps,
             "cards": cards,
             "active_alerts": memory.active_alerts(),
-            "recent_actions": memory.queries[-3:],
+            "recent_actions": memory.queries[-self.limits["recent_actions"] :],
         }
-        from env.schemas import PHASE_MEMORY_OPS
-
         body = {
             "L0": {
                 "phase_memory_operations": {
@@ -218,12 +238,16 @@ class ContextBuilder:
                 index[key].pop(0)
         actual = self.count(canonical(messages()))
         if actual > self.token_budget:
-            raise ValueError("context structural minimum exceeds token budget")
+            raise ContextBudgetExceeded(
+                "context structural minimum exceeds token budget"
+            )
         included = set(cards)
         if case:
             included.add(case["case_id"])
             included.update(case["frontier"])
-        included.update(h["hypothesis_id"] for h in hypotheses[:4])
+        included.update(
+            h["hypothesis_id"] for h in hypotheses[: self.limits["hypotheses"]]
+        )
         included.update(g["gap_id"] for g in gaps)
         for key, items in index.items():
             if key == "cases":
@@ -242,11 +266,12 @@ class ContextBuilder:
             "included_record_ids": sorted(included),
             "omitted_record_counts": {
                 "knowledge": len(memory.knowledge) - len(index["knowledge_ids"]),
-                "hypotheses": max(0, len(hypotheses) - 4),
+                "hypotheses": max(0, len(hypotheses) - self.limits["hypotheses"]),
                 "evidence": len(memory.evidence) - len(index["evidence_ids"]),
                 "anomalies": len(memory.anomalies) - len(index["anomaly_ids"]),
             },
             "token_budget": self.token_budget,
+            "selection_limits": self.limits,
             "serialized_token_count": actual,
             "body": body,
             "messages": messages(),

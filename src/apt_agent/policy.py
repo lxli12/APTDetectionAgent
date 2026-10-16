@@ -115,6 +115,7 @@ class APIClient:
                 "wire_model": self.wire_model,
                 "reported_model": self.reported_model,
                 "supports_seed": supports_seed,
+                "seed": seed if supports_seed else None,
                 "generation_options": self.generation_options,
                 "base_url": self.base_url,
             }

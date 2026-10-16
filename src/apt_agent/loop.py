@@ -7,12 +7,15 @@ import copy
 import json
 import time
 
-from apt_agent.context import ContextBuilder
+from jsonschema import ValidationError as ToolValidationError
+
+from apt_agent.context import ContextBuilder, ContextBudgetExceeded
 from apt_agent.memory import MemoryController
 from env.schemas import DecisionEnvelope, PHASE_MEMORY_OPS
-from env.tools import PHASE_TOOLS
-from env.trace import TraceRecorder
-from storage import digest
+from env.tools import PHASE_TOOLS, ToolRegistry
+from env.trace import TraceRecorder, load_checkpoint
+from runtime_metrics import ResourceMeter
+from storage import canonical, digest
 
 # 推断调查动作对应的工作流阶段。
 
@@ -256,9 +259,31 @@ class ActionValidator:
 class AgentRunner:
     """The single execution loop used by teachers, policy testing and on-policy RL."""
 
-    def __init__(self, env, policy, output, context_builder=None, ablations=None):
+    def __init__(
+        self,
+        env,
+        policy,
+        output,
+        context_builder=None,
+        ablations=None,
+        memory_lifecycle=None,
+    ):
         self.env, self.policy, self.output = env, policy, output
         self.builder = context_builder or ContextBuilder()
+        # None 保持已有调用接口；新运行可显式关闭自动降温或配置时长。
+        self.memory_lifecycle = memory_lifecycle
+        if memory_lifecycle is not None:
+            if set(memory_lifecycle) != {"cold_after_ns", "archive_after_ns"}:
+                raise ValueError("memory lifecycle requires both residency durations")
+            values = list(memory_lifecycle.values())
+            if not all(v is None for v in values) and (
+                any(type(v) is not int or v <= 0 for v in values)
+                or memory_lifecycle["archive_after_ns"]
+                < memory_lifecycle["cold_after_ns"]
+            ):
+                raise ValueError(
+                    "memory residency durations must be ordered positive integers or both null"
+                )
         self.ablations = {
             name: False
             for name in ("disable_knowledge", "disable_memory", "disable_detector")
@@ -273,8 +298,6 @@ class AgentRunner:
 
     # 将当前工具合同与可用能力配置给策略。
     def _configure_tools(self, env):
-        from env.tools import ToolRegistry
-
         env.registry = ToolRegistry(
             [
                 spec
@@ -292,8 +315,34 @@ class AgentRunner:
 
     # 运行或恢复完整调查并记录决策轨迹与检查点。
     def run(self, task, resume=False, source_checkpoint=None):
-        from runtime_metrics import ResourceMeter
+        try:
+            return self._run(task, resume, source_checkpoint)
+        finally:
+            if hasattr(self.policy, "finalize"):
+                self.policy.finalize()
 
+    def _run(self, task, resume, source_checkpoint):
+        checkpoint = Path(self.output) / "checkpoint.json"
+        if resume and not checkpoint.is_file():
+            raise FileNotFoundError("resume requires an existing checkpoint.json")
+        if resume and source_checkpoint:
+            raise ValueError("choose resume or source_checkpoint, not both")
+        if not resume and (Path(self.output) / "spans.jsonl").exists():
+            if (Path(self.output) / "spans.jsonl").stat().st_size:
+                raise ValueError("run output exists; use resume")
+        settings = {
+            "context_budget": self.builder.token_budget,
+            "context_limits": self.builder.limits,
+            "memory_lifecycle": self.memory_lifecycle,
+        }
+        if resume:
+            header = json.loads(checkpoint.read_text())
+            if header["policy_hash"] != self.policy.policy_hash:
+                raise ValueError("policy changed: cannot resume rollout")
+            if header.get("runner_settings", settings) != settings:
+                raise ValueError("resume changes context or memory settings")
+            if header["environment"]["task"] != task.model_dump():
+                raise ValueError("resume task mismatch")
         meter = ResourceMeter()
         env = self.env
         observation = env.reset(task)
@@ -302,7 +351,6 @@ class AgentRunner:
         self._configure_tools(env)
         memory = MemoryController(task.run_id, task.partition)
 
-        checkpoint = Path(self.output) / "checkpoint.json"
         recover_sequence = None
         if resume and checkpoint.exists():
             resume_header = json.loads(checkpoint.read_text())
@@ -325,7 +373,7 @@ class AgentRunner:
             state = json.loads(checkpoint.read_text())
             if state["policy_hash"] != self.policy.policy_hash:
                 raise ValueError("policy changed: cannot reuse on-policy rollout")
-            env.restore(state["environment"])
+            env.restore(state["environment"], retry_policy_error=True)
             memory.restore(state["memory"])
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
@@ -335,8 +383,6 @@ class AgentRunner:
         initial_decisions = 0
         # 从公开检查点恢复调查前缀，并保留续跑来源。
         if source_checkpoint and not resume:
-            from env.trace import load_checkpoint
-
             bundle = load_checkpoint(source_checkpoint, task.source_checkpoint_hash)
             state = bundle["state"]
             if state.get("ablations") != self.ablations:
@@ -389,7 +435,7 @@ class AgentRunner:
             prior_window = observation.get("window")
             try:
                 context = self.builder.build(observation, memory, env.registry)
-            except ValueError:
+            except ContextBudgetExceeded:
                 env.stop("context_budget", "token")
                 break
             recorder.append_file("context_packages.jsonl", context)
@@ -405,6 +451,8 @@ class AgentRunner:
             response = None
             decision = None
             policy_meta = {}
+            result = None
+            stage = "policy"
             try:
                 if hasattr(self.policy, "first_corrected_decision"):
                     output = self.policy.first_corrected_decision
@@ -442,7 +490,9 @@ class AgentRunner:
                 if env.input_tokens >= task.budgets.max_input_tokens:
                     env.stop("token_budget", "token")
                     raise ValueError("input token budget exceeded")
+                stage = "validation"
                 decision = ActionValidator().validate(response, context, memory, env)
+                stage = "memory"
                 prior = memory.version
                 memory.transaction(
                     decision.memory_ops,
@@ -465,33 +515,58 @@ class AgentRunner:
                     },
                     parent,
                 )
+                stage = "tool"
                 observation = env.step(decision.next_action)
+                result = env.last_result
+                if result.status == "tool_error":
+                    env.stop("tool_error")
                 if decision.focus_case_id and memory.focus != decision.focus_case_id:
                     memory.focus = decision.focus_case_id
                     memory.version += 1
             except Exception as exc:
-                # Invalid generations are real attempts, retained as recovery context.
-                intended = None
-                try:
-                    if isinstance(response, dict) and "next_action" in response:
-                        intended = response["next_action"]
-                except Exception:
-                    pass
-                observation = (
-                    env.observe()
-                    if env.done
-                    else env.reject(intended, "invalid decision: " + type(exc).__name__)
-                )
-                recorder.append(
-                    "validation_error", {"error_type": type(exc).__name__}, parent
-                )
-            result = env.last_result
+                # 只把决策合同错误交回策略纠正。服务/代码故障立即停止，
+                # 不反复消耗 API，也不把上一轮工具结果记成新观察。
+                if stage == "validation" and isinstance(
+                    exc, (ValueError, ToolValidationError)
+                ):
+                    intended = (
+                        response.get("next_action")
+                        if isinstance(response, dict)
+                        else None
+                    )
+                    observation = env.reject(
+                        intended, "invalid decision: " + type(exc).__name__
+                    )
+                    result = env.last_result
+                    recorder.append(
+                        "validation_error", {"error_type": type(exc).__name__}, parent
+                    )
+                else:
+                    if not env.done:
+                        env.stop(
+                            "policy_error" if stage == "policy" else "runtime_error"
+                        )
+                    observation = env.observe()
+                    # 错误文本可能包含 URL/凭据/SQL；轨迹只记录阶段和类型。
+                    recorder.append(
+                        "execution_error",
+                        {
+                            "stage": stage,
+                            "error_type": type(exc).__name__,
+                        },
+                        parent,
+                    )
             if result:
                 recorder.append("tool", result.model_dump(), parent)
                 memory.ingest(env)
                 if result.tool_name == "advance_time" and result.status == "ok":
                     wake = {} if self.ablations["disable_memory"] else memory.wake(env)
-                    memory.maintain_lifecycle(env.replay.visible.event_ns)
+                    if self.memory_lifecycle is None:
+                        memory.maintain_lifecycle(env.replay.visible.event_ns)
+                    elif self.memory_lifecycle["cold_after_ns"] is not None:
+                        memory.maintain_lifecycle(
+                            env.replay.visible.event_ns, **self.memory_lifecycle
+                        )
                     if wake:
                         recorder.append("wake", wake, parent)
                 recorder.append(
@@ -547,6 +622,7 @@ class AgentRunner:
             recorder.append_file("trajectory.jsonl", record)
             state = {
                 "policy_hash": self.policy.policy_hash,
+                "runner_settings": settings,
                 "ablations": self.ablations,
                 "trace_sequence": recorder.sequence,
                 "environment": env.snapshot(),
@@ -580,8 +656,6 @@ class AgentRunner:
             ("knowledge_cards.jsonl", list(memory.knowledge.values())),
         ]:
             with (recorder.root / name).open("w") as f:
-                from storage import canonical
-
                 for row in rows:
                     f.write(canonical(row) + "\n")
         recorder.write(
@@ -589,9 +663,15 @@ class AgentRunner:
             {
                 "task": task.model_dump(),
                 "policy_hash": self.policy.policy_hash,
+                "runner_settings": settings,
                 "ablations": self.ablations,
                 "tool_registry_hash": env.registry.hash,
                 "done": env.done,
+                "status": (
+                    "failed"
+                    if env.reason in {"policy_error", "runtime_error", "tool_error"}
+                    else "completed" if env.reason == "stream_exhausted" else "stopped"
+                ),
                 "termination_reason": env.reason,
                 "production_data": env.adapter.production,
                 "execution_profile": env.detector_window_timings[-1]["profile"],
@@ -683,8 +763,6 @@ class AgentRunner:
                 },
             )
         self.memory, self.recorder = memory, recorder
-        if hasattr(self.policy, "finalize"):
-            self.policy.finalize()
         return {
             "alerts": memory.active_alerts(),
             "history": memory.alert_history,

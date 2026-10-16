@@ -164,7 +164,10 @@ class ToolWorker:
             state = json.loads((self.root / (key[7:] + ".json")).read_text())
             if digest(state) != key:
                 raise ValueError("worker checkpoint corrupt")
-            e.restore(state)
+            retry = args.get("retry_policy_error", False)
+            if type(retry) is not bool:
+                raise ValueError("retry_policy_error must be boolean")
+            e.restore(state, retry_policy_error=retry)
             result = None
         elif method == "wake":
             # Predicate-only matching on newly released events. Returns reasons,
@@ -427,8 +430,8 @@ class RemoteEnvironment:
         return self.rpc("snapshot")
 
     # 请求远程环境恢复指定快照。
-    def restore(self, state):
-        return self.rpc("restore", state=state)
+    def restore(self, state, retry_policy_error=False):
+        return self.rpc("restore", state=state, retry_policy_error=retry_policy_error)
 
     # 在工具进程中检查案件唤醒条件。
     def match_wake(self, cases, gaps):

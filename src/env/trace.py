@@ -257,6 +257,8 @@ def validate_trace(records):
             current["valid"] = True
         elif kind == "validation_error":
             current["validation_error"] = p
+        elif kind == "execution_error":
+            current["execution_error"] = p
         elif kind == "tool":
             if "result" in current:
                 raise ValueError("multiple tools in one decision")
