@@ -20,7 +20,7 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from env.tools import default_registry
+from env.tools import default_registry, public_validation_error
 from preprocessing.datasets import Visibility
 from storage import atomic_json, canonical, digest
 
@@ -542,7 +542,8 @@ class APTStreamEnv:
             ),
             "remaining_budget": self.remaining(),
             "background_due": bool(self.detectors.catalog())
-            and self.decisions - self.last_background_decision
+            # 观测描述下一次决策；invocation 随后才增加计数。
+            and self.decisions + 1 - self.last_background_decision
             >= self.task.background_interval_decisions,
             "done": self.done,
             "termination_reason": self.reason,
@@ -867,7 +868,7 @@ class APTStreamEnv:
             elif name == "advance_time" and not forced_error:
                 status, error = "tool_error", "window processing failed"
             elif isinstance(exc, (ValueError, KeyError, jsonschema.ValidationError)):
-                status, error = "invalid", "invalid tool request"
+                status, error = "invalid", public_validation_error(exc)
             else:
                 status, error = "tool_error", "tool execution failed"
             result = ToolResult(

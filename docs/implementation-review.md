@@ -92,3 +92,9 @@ memory_lifecycle:
 统一评价器保留共同 U 的 TP/FP/TN/FN、P/R/F1/MCC、campaign 检出、节点覆盖、告警一一匹配和版本化 TTD。没有逐边恶意标签及完整链标注，故不报告边级攻击准确率或完整链时延。TTD 是窗口事件时钟，实际 LLM/上下文/工具/源事件读取/各检测器阶段耗时独立记录；阶段嵌套或并行不能相加冒充墙钟。已有数据库不计为新测的原始日志建图时间，缺测为 null。
 
 入口 configs/agent-cadets.yaml 与 scripts/agent_train.py：prepare 只读公开日期和模型资源；evaluate 在调查后独立加载 GT。API 使用滚动 deepseek-v4-pro，记录响应身份，不声称 API 支持可复现 seed。
+
+## 2026-10-17 暂停期间的调查接口修复
+
+依据本次 trajectory/context 日志修复三处链路：fetch 返回的既有卡片从 payload.cards 纳入上下文选择，不改新卡 ID/原始生产者语义；background_due 按即将开始的决策计数提示，与 invocation 后的校验一致；后台采样到期及重复决策 ID 使用固定纠正提示，跨 Unix RPC 和 reject 保留，未知异常仍不暴露 SQL、凭据等内容。提示词明确到期动作和 ID 唯一性，不提高连续失败上限。
+
+本地完整284 passed、35 skipped（19.88秒），包含批量取回后压缩、后台采样拒绝后纠正、重复 ID 提示、真实 Unix socket 透传，以及既有卡片来源不变回归。用户暂停继续有效；未调用 API、未重启实验。恢复前须重新生成与新工具代码匹配的任务/知识配置，不能直接沿用旧冻结配置启动。

@@ -106,8 +106,16 @@ class ContextBuilder:
         )
         case = copy.deepcopy(memory.cases.get(focus))
         fresh = observation.get("last_result") or {}
+        # fetch 返回既有卡片，不生成新卡 ID；按实际返回的卡片恢复本轮可见内容。
+        fetched_refs = [
+            card[key]
+            for card in fresh.get("payload", {}).get("cards", [])
+            for key in ("anomaly_id", "evidence_id", "knowledge_id")
+            if key in card
+        ]
         refs = set(
-            fresh.get("evidence_card_ids", [])
+            fetched_refs
+            + fresh.get("evidence_card_ids", [])
             + fresh.get("anomaly_card_ids", [])
             + fresh.get("knowledge_card_ids", [])
         )
@@ -124,7 +132,8 @@ class ContextBuilder:
         # 案件关联证据保留；新查询按返回顺序展开有限张卡，其余仍通过稳定 ID 检索。
         fresh_refs = list(
             dict.fromkeys(
-                fresh.get("anomaly_card_ids", [])
+                fetched_refs
+                + fresh.get("anomaly_card_ids", [])
                 + fresh.get("evidence_card_ids", [])
                 + fresh.get("knowledge_card_ids", [])
             )

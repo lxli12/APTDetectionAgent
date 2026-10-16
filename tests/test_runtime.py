@@ -265,6 +265,15 @@ def test_unix_remote_worker_same_loop(tmp_path):
                 break
             time.sleep(0.01)
         remote = RemoteEnvironment(sock, task)
+        for _ in range(task.background_interval_decisions):
+            remote.invocation()
+        with pytest.raises(ValueError, match="background_monitoring_due"):
+            remote.validate(
+                ToolCall(
+                    tool_name="describe_detector",
+                    arguments={"template_id": "velox_edge_semantic"},
+                )
+            )
         run = AgentRunner(
             remote, WaitPolicy(), tmp_path / "run", ContextBuilder(token_budget=100000)
         ).run(task)

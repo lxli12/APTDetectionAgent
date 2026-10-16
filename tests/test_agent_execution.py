@@ -387,3 +387,98 @@ def test_bulk_anomaly_cards_remain_retrievable_without_exhausting_context():
     assert context["serialized_token_count"] <= 65536
     assert len(memory.anomalies) == 100
     assert observation["last_result"]["payload"]["cards"]
+
+
+@pytest.mark.parametrize("kind", ["anomalies", "evidence"])
+def test_fetched_cards_survive_payload_compaction(kind):
+    from apt_agent.memory import MemoryController
+    from env.schemas import AnomalyCard
+    from tests.test_runtime import call
+
+    env, task = environment()
+    if kind == "anomalies":
+        card = AnomalyCard(
+            anomaly_id="A-1",
+            produced_by_call_id="original",
+            detector_id="velox_edge_semantic",
+            template_id="velox_edge_semantic",
+            granularity="node",
+            anomaly_view="semantic",
+            event_time_min=5,
+            event_time_max=5,
+            visible_until_exclusive=6,
+            raw_score=2,
+            calibrated_percentile=1,
+            threshold=1,
+            node_uuids=["node:a"],
+            edge_ids=["edge:0"],
+            raw_refs=["edge:0"],
+            observation="lead",
+            artifact_hash="fixture",
+        )
+        env.anomalies[card.anomaly_id] = card
+        ids = [card.anomaly_id]
+        args = {"anomaly_ids": ids}
+    else:
+        call(
+            env,
+            "sample_background",
+            {"time_range": {"start": 0, "end": 6}, "sample_size": 100},
+        )
+        ids = list(env.evidence)
+        args = {"evidence_ids": ids}
+    call(env, "fetch_" + kind, args)
+    assert env.last_result.status == "ok"
+    memory = MemoryController(task.run_id, task.partition)
+    memory.ingest(env)
+    observation = env.observe()
+    observation["last_result"]["payload"]["padding"] = "x" * 200000
+    context = ContextBuilder(100000).build(observation, memory, env.registry)
+    assert set(ids) <= context["body"]["L1"]["cards"].keys()
+    assert context["body"]["L1"]["observation"]["last_result"]["payload"] == {
+        "retrievable_by_id": True
+    }
+    if kind == "anomalies":
+        assert env.anomalies[ids[0]].produced_by_call_id == "original"
+
+
+def test_background_boundary_is_visible_before_invocation_and_recoverable():
+    from env.schemas import ToolCall
+
+    env, task = environment()
+    env.decisions = task.background_interval_decisions - 1
+    assert env.observe()["background_due"]
+    env.invocation()
+    env.step(
+        ToolCall(
+            tool_name="describe_detector",
+            arguments={"template_id": "velox_edge_semantic"},
+        )
+    )
+    assert env.last_result.error.startswith("background_monitoring_due:")
+    assert env.invalid_streak == 1
+    env.invocation()
+    env.step(
+        ToolCall(
+            tool_name="sample_background",
+            arguments={"time_range": {"start": 0, "end": 6}, "sample_size": 100},
+        )
+    )
+    assert env.last_result.status == "ok"
+    assert env.invalid_streak == 0
+    assert not env.observe()["background_due"]
+
+
+def test_safe_validation_feedback_survives_rejection_without_leaking_details():
+    from env.tools import public_validation_error
+
+    env, task = environment()
+    action = {"tool_name": "fetch_anomalies", "arguments": {"anomaly_ids": []}}
+    message = public_validation_error(ValueError("duplicate decision id"))
+    env.reject(action, message)
+    assert env.last_result.error == message
+    assert "use a new decision_id" in message
+    assert (
+        public_validation_error(ValueError("secret SQL password=example"))
+        == "invalid tool request"
+    )

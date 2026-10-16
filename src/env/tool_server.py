@@ -23,6 +23,7 @@ from env.schemas import (
     ToolResult,
 )
 from preprocessing.datasets import Visibility
+from env.tools import public_validation_error
 from storage import atomic_json, canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
@@ -264,7 +265,10 @@ class ToolWorker:
                             request["method"], request.get("arguments", {})
                         )
                     except Exception as exc:
-                        response = {"error": type(exc).__name__}
+                        response = {
+                            "error": type(exc).__name__,
+                            "validation_error": public_validation_error(exc),
+                        }
                     stream.write((canonical(response) + "\n").encode())
                     stream.flush()
 
@@ -339,7 +343,9 @@ class RemoteEnvironment:
             )
             response = json.loads(line)
         if "error" in response:
-            raise ValueError("tool worker rejected " + response["error"])
+            raise ValueError(
+                public_validation_error(response.get("validation_error", ""))
+            )
         self._state = response["state"]
         self._sync()
         return response["result"]

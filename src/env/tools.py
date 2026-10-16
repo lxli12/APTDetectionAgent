@@ -7,6 +7,20 @@ import jsonschema
 from env.schemas import ToolSpec, default_tool_limits
 from storage import digest
 
+# 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
+_VALIDATION_MESSAGES = {
+    "reserved background monitoring slot is due": "background_monitoring_due: call sample_background before other investigation tools (fetch_case_digest is also allowed).",
+    "duplicate decision id": "duplicate_decision_id: use a new decision_id; do not reuse a prior decision ID.",
+}
+
+
+def public_validation_error(exc):
+    message = str(exc)
+    if message in _VALIDATION_MESSAGES.values():
+        return message
+    return _VALIDATION_MESSAGES.get(message, "invalid tool request")
+
+
 # 集中维护工具描述、参数合同和注册表；实际查询由 environment 执行，不在此触发训练。
 # 定义工具参数合同、适用范围与策略可见说明。
 

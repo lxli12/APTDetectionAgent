@@ -12,7 +12,7 @@ from jsonschema import ValidationError as ToolValidationError
 from apt_agent.context import ContextBuilder, ContextBudgetExceeded
 from apt_agent.memory import MemoryController
 from env.schemas import DecisionEnvelope, PHASE_MEMORY_OPS
-from env.tools import PHASE_TOOLS, ToolRegistry
+from env.tools import PHASE_TOOLS, ToolRegistry, public_validation_error
 from env.trace import TraceRecorder, load_checkpoint
 from runtime_metrics import ResourceMeter
 from storage import canonical, digest
@@ -538,12 +538,15 @@ class AgentRunner:
                         if isinstance(response, dict)
                         else None
                     )
-                    observation = env.reject(
-                        intended, "invalid decision: " + type(exc).__name__
-                    )
+                    observation = env.reject(intended, public_validation_error(exc))
                     result = env.last_result
                     recorder.append(
-                        "validation_error", {"error_type": type(exc).__name__}, parent
+                        "validation_error",
+                        {
+                            "error_type": type(exc).__name__,
+                            "error": public_validation_error(exc),
+                        },
+                        parent,
                     )
                 else:
                     if not env.done:
