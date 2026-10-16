@@ -18,7 +18,7 @@ from preprocessing.datasets import (
     date_bounds,
     source_TRAIN,
 )
-from storage import atomic_json, digest
+from storage import atomic_json, digest, file_hash
 
 
 def prepare(settings, job, knowledge, tool_uid):
@@ -146,7 +146,9 @@ def evaluate(settings, output):
     )
     universe = json.loads(Path(settings["evaluation"]["universe"]).read_text())
     if isinstance(universe, dict):
-        universe = universe["nodes"]
+        if file_hash(universe["path"]) != universe["hash"]:
+            raise ValueError("evaluation universe changed")
+        universe = json.loads(Path(universe["path"]).read_text())
     alerts = json.loads((output / "final_alerts.json").read_text())
     history = [
         json.loads(line)

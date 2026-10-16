@@ -82,3 +82,13 @@ memory_lifecycle:
 ## 验证
 
 本轮本地全仓：**273 passed、35 skipped，18.32秒**；修改模块 Black、Pyflakes 与 git diff --check 通过。覆盖本地循环、真实 Unix 套接字通信和故障恢复。模型/GPU/数据库依赖缺失的跳过项不算通过；真实检测效果、实时性与 DeepSeek 行为均未在本轮测量。
+
+## 2026-10-16 CADETS 接入补充
+
+用户已批准 CADETS Agent-Train 直接复用四方法 seed42 权重并随时间真实推理，无需先取得完整实时性报告。新增显式 training_diagnostic，仅适用于 Agent-Train 真实后端；Agent-Test 的冻结与验收不变。原生后端检查实际使用的权重、标定和特征，不扫描此次未使用的历史评分。
+
+按设计全文检查：1–4 数据/标签与输出；5–9 时间门控、工具/证据、状态与记忆；10–13 训练与隔离边界；14–15 评价/输出；16–17 实施与来源。当前仅运行单个 Agent-Train 调查，不启动 SFT、RL 或教师语料生成；目录以用户后来批准的简化结构为准。
+
+统一评价器保留共同 U 的 TP/FP/TN/FN、P/R/F1/MCC、campaign 检出、节点覆盖、告警一一匹配和版本化 TTD。没有逐边恶意标签及完整链标注，故不报告边级攻击准确率或完整链时延。TTD 是窗口事件时钟，实际 LLM/上下文/工具/源事件读取/各检测器阶段耗时独立记录；阶段嵌套或并行不能相加冒充墙钟。已有数据库不计为新测的原始日志建图时间，缺测为 null。
+
+入口 configs/agent-cadets.yaml 与 scripts/agent_train.py：prepare 只读公开日期和模型资源；evaluate 在调查后独立加载 GT。API 使用滚动 deepseek-v4-pro，记录响应身份，不声称 API 支持可复现 seed。

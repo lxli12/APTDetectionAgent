@@ -110,3 +110,7 @@ CADETS_E3/OCR/seed3407已exit0，未启动下一项。result/index.json列8组�
 ### 2026-10-16 Agent 框架本地审查（未启动实验）
 
 用户选择 CADETS_E3 四方法 seed42 既有产物作为后续调查输入；接入 DeepSeek 和真实流式 Agent 测试须用户检查确认。本轮修正服务/工具故障分类、失败轮次旧结果复用、显式恢复接口与预算保留、只读工具全量状态复制、上下文配置及直接 run.json 引用。本地273 passed、35 skipped（18.32秒），Black/Pyflakes通过。SSH13413 Connection refused，未同步服务器或验证实际资源；原实时性前置验收与 Agent-Train 调试入口的选择尚待用户答复。设计对应与接入限制见 implementation-review.md。未重训检测器、未调用LLM、未冻结Registry。
+
+### 2026-10-16 CADETS Agent-Train 接入准备
+
+用户批准现有 seed42 四检测器真实流式推理与 DeepSeek v4 pro 调查。沿用统一节点/campaign/告警/TTD评价，补充分阶段耗时。完整链及日志导入建图缺测不填零。本地276 passed、35 skipped；服务器 GPU/110GiB 内存已恢复，PG17/main 已启动；知识索引尚在准备，不声称 Agent 已完成。
