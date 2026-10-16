@@ -482,3 +482,37 @@ def test_safe_validation_feedback_survives_rejection_without_leaking_details():
         public_validation_error(ValueError("secret SQL password=example"))
         == "invalid tool request"
     )
+
+
+@pytest.mark.parametrize(
+    "arguments,message",
+    [
+        ({"anomaly_ids": ["A-1"], "target_refs": []}, "invalid_target_refs:"),
+        ({"anomaly_ids": ["A-1"], "basis_refs": ["A-1"]}, "basis_refs_mismatch:"),
+    ],
+)
+def test_tool_contract_errors_give_correction(arguments, message):
+    from env.schemas import ToolCall
+
+    env, task = environment()
+    env.invocation()
+    env.step(ToolCall(tool_name="fetch_anomalies", arguments=arguments))
+    assert env.last_result.status == "invalid"
+    assert env.last_result.error.startswith(message)
+
+
+def test_nonknowledge_level_rejection_has_corrective_feedback():
+    from apt_agent.loop import ActionValidator
+    from apt_agent.memory import MemoryController
+    from env.tools import public_validation_error
+
+    env, task = environment()
+    memory = MemoryController(task.run_id, task.partition)
+    context = ContextBuilder(100000).build(env.observe(), memory, env.registry)
+    response = WaitPolicy().act(context, env.registry)
+    response["next_action"]["knowledge_level"] = "observable"
+    with pytest.raises(ValueError, match="non-knowledge action") as error:
+        ActionValidator().validate(response, context, memory, env)
+    assert public_validation_error(error.value).startswith("knowledge_level_mismatch:")
+    response["next_action"]["knowledge_level"] = "none"
+    ActionValidator().validate(response, context, memory, env)

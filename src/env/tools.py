@@ -9,6 +9,10 @@ from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _VALIDATION_MESSAGES = {
+    "non-knowledge action must use knowledge_level none": "knowledge_level_mismatch: raw provenance and memory tools require knowledge_level=none; observable/tactic/technique levels are for knowledge lookup only.",
+    "target refs must be unique and nonempty": "invalid_target_refs: omit optional target_refs, or supply a nonempty unique list matching the tool targets.",
+    "target refs differ from retrieval IDs": "target_refs_mismatch: target_refs must equal the requested evidence_ids/anomaly_ids/knowledge_ids, or omit target_refs.",
+    "argument basis differs from action basis": "basis_refs_mismatch: put basis_refs on next_action; if also supplied inside arguments, both lists must match exactly.",
     "reserved background monitoring slot is due": "background_monitoring_due: call sample_background before other investigation tools (fetch_case_digest is also allowed).",
     "duplicate decision id": "duplicate_decision_id: use a new decision_id; do not reuse a prior decision ID.",
 }
