@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import jsonschema
+from pydantic import ValidationError
 
 from env.schemas import EvidenceCard, ToolSpec, card_view, default_tool_limits
 from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _VALIDATION_MESSAGES = {
+    "memory operation unavailable in requested phase": "memory_phase_mismatch: select memory_ops from context.L0.phase_memory_operations for next_action.workflow_phase; record_detector_choice is available in bootstrap or investigate.",
+    "phase requires a focus case": "focus_case_required: investigate/explain/corroborate/decide require an existing focus case or open_case in a permitted phase first; initial detector selection can use bootstrap.",
     "non-knowledge action must use knowledge_level none": "knowledge_level_mismatch: raw provenance and memory tools require knowledge_level=none; observable/tactic/technique levels are for knowledge lookup only.",
     "target refs must be unique and nonempty": "invalid_target_refs: omit optional target_refs, or supply a nonempty unique list matching the tool targets.",
     "target refs differ from retrieval IDs": "target_refs_mismatch: target_refs must equal the requested evidence_ids/anomaly_ids/knowledge_ids, or omit target_refs.",
@@ -20,6 +23,24 @@ _VALIDATION_MESSAGES = {
 
 # 把内部校验失败映射为可向策略公开的固定说明。
 def public_validation_error(exc):
+    # Pydantic 包装的错误只提取已知合同提示，不回传输入值或原始异常正文。
+    if isinstance(exc, ValidationError):
+        messages = []
+        for error in exc.errors(
+            include_input=False, include_context=False, include_url=False
+        ):
+            if error["type"] == "extra_forbidden" and error["loc"] == (
+                "next_action",
+                "target_refs",
+            ):
+                messages.append(
+                    "target_refs_location: place target_refs inside next_action.arguments when supported by the tool; omit it for an unrestricted window query."
+                )
+            else:
+                message = error["msg"].removeprefix("Value error, ")
+                if message in _VALIDATION_MESSAGES:
+                    messages.append(_VALIDATION_MESSAGES[message])
+        return " ".join(dict.fromkeys(messages)) or "invalid tool request"
     message = str(exc)
     if message in _VALIDATION_MESSAGES.values():
         return message

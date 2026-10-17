@@ -526,3 +526,69 @@ def test_nonknowledge_level_rejection_has_corrective_feedback():
     assert public_validation_error(error.value).startswith("knowledge_level_mismatch:")
     response["next_action"]["knowledge_level"] = "none"
     ActionValidator().validate(response, context, memory, env)
+
+
+@pytest.mark.parametrize(
+    "internal,prefix",
+    [
+        ("memory operation unavailable in requested phase", "memory_phase_mismatch:"),
+        ("phase requires a focus case", "focus_case_required:"),
+    ],
+)
+def test_phase_feedback_is_specific_and_survives_rpc(internal, prefix):
+    from env.tools import public_validation_error
+
+    message = public_validation_error(ValueError(internal))
+    assert message.startswith(prefix)
+    assert public_validation_error(ValueError(message)) == message
+
+
+def test_misplaced_target_refs_feedback_omits_untrusted_values():
+    from env.schemas import DecisionEnvelope
+    from env.tools import public_validation_error
+    from pydantic import ValidationError
+
+    response = {
+        "decision_id": "d-1",
+        "decision_summary": "Query visible anomalies",
+        "memory_ops": [],
+        "next_action": {
+            "tool_name": "query_detector",
+            "arguments": {},
+            "workflow_phase": "bootstrap",
+            "target_level": "window",
+            "temporal_scope": "current_window",
+            "knowledge_level": "none",
+            "target_refs": ["private-value-must-stay-local"],
+        },
+    }
+    with pytest.raises(ValidationError) as error:
+        DecisionEnvelope.model_validate(response)
+    message = public_validation_error(error.value)
+    assert message.startswith("target_refs_location:")
+    assert "next_action.arguments" in message
+    assert "private-value" not in message
+
+
+def test_wrapped_contract_error_retains_fixed_public_feedback():
+    from pydantic import ValidationError
+    from env.tools import public_validation_error
+
+    error = ValidationError.from_exception_data(
+        "DecisionEnvelope",
+        [
+            {
+                "type": "value_error",
+                "loc": ("next_action",),
+                "input": {"secret": "private-value"},
+                "ctx": {
+                    "error": ValueError(
+                        "non-knowledge action must use knowledge_level none"
+                    )
+                },
+            }
+        ],
+    )
+    message = public_validation_error(error)
+    assert message.startswith("knowledge_level_mismatch:")
+    assert "private-value" not in message

@@ -10,8 +10,8 @@ is settled.
 
 Return one DecisionEnvelope JSON with a unique decision_id, concise decision_summary, typed
 memory_ops and one next_action. Use references available in the current context and follow the
-supplied tool schema. Put basis_refs on next_action. When needed, target_refs identifies the
-requested targets. Set knowledge_level=none for provenance queries and memory reads.
+supplied tool schema. Put basis_refs on next_action. When required by a tool, put target_refs inside
+next_action.arguments to identify the requested targets. Set knowledge_level=none for provenance queries and memory reads.
 
 When observation.background_due is true, sample_background is due; fetch_case_digest may first
 retrieve case context. Use the latest action, arguments and tool feedback to correct rejected
