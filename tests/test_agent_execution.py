@@ -592,3 +592,31 @@ def test_wrapped_contract_error_retains_fixed_public_feedback():
     message = public_validation_error(error)
     assert message.startswith("knowledge_level_mismatch:")
     assert "private-value" not in message
+
+
+def test_http_failure_records_status_without_request_or_response_secrets(tmp_path):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    class Unavailable(WaitPolicy):
+        def act(self, context, tools):
+            raise HTTPError(
+                "https://private.example/?key=private-secret",
+                503,
+                "private-response-message",
+                {},
+                BytesIO(b"private-response-body"),
+            )
+
+    env, task = environment()
+    failed = run(env, task, Unavailable(), tmp_path)
+    assert failed["environment"]["counters"]["reason"] == "policy_error"
+    errors = [x["payload"] for x in failed["spans"] if x["kind"] == "execution_error"]
+    assert errors == [
+        {"stage": "policy", "error_type": "HTTPError", "http_status": 503}
+    ]
+    assert "private-" not in (tmp_path / "spans.jsonl").read_text()
+    resumed = AgentRunner(env, WaitPolicy(), tmp_path, ContextBuilder(100000)).run(
+        task, resume=True
+    )
+    assert resumed["environment"]["counters"]["reason"] == "stream_exhausted"

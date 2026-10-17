@@ -15,6 +15,9 @@ import json
 # 使用单调时钟记录实际耗时。
 import time
 
+# 识别 HTTP 服务错误，仅记录数值状态码，不记录 URL、响应正文或凭据。
+from urllib.error import HTTPError
+
 # 引入 ValidationError，供本模块下面的接口使用。
 from jsonschema import ValidationError as ToolValidationError
 
@@ -1021,6 +1024,19 @@ class AgentRunner:
                             "stage": stage,
                             # 字段 error_type：记录 exc的类型.__name__。
                             "error_type": type(exc).__name__,
+                            # HTTP 状态码可区分鉴权、限流和服务故障；其他异常不添加此字段。
+                            **(
+                                # 仅保留标准 HTTP 错误的数值状态，不复制任意异常属性。
+                                {"http_status": exc.code}
+                                # 通过类型和范围限制，避免异常载荷进入公开轨迹。
+                                if isinstance(exc, HTTPError)
+                                # 状态码必须是整数，不能携带自由文本。
+                                and isinstance(exc.code, int)
+                                # 仅接受 HTTP 标准状态码范围。
+                                and 100 <= exc.code <= 599
+                                # 非 HTTP 异常沿用原有阶段和类型记录。
+                                else {}
+                            ),
                         },
                         # 取值：当前决策的父轨迹标识。
                         parent,
