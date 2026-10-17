@@ -10,8 +10,9 @@ from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _VALIDATION_MESSAGES = {
-    "memory operation unavailable in requested phase": "memory_phase_mismatch: select memory_ops from context.L0.phase_memory_operations for next_action.workflow_phase; record_detector_choice is available in bootstrap or investigate.",
-    "phase requires a focus case": "focus_case_required: investigate/explain/corroborate/decide require an existing focus case or open_case in a permitted phase first; initial detector selection can use bootstrap.",
+    "memory operation unavailable in requested phase": "memory_phase_mismatch: select memory_ops from context.L0.phase_memory_operations for next_action.workflow_phase; tool allowed_phases and memory operation permissions must both match; use separate decisions when necessary.",
+    "tool unavailable in current phase": "tool_phase_mismatch: select workflow_phase from the chosen tool allowed_phases and use compatible memory_ops.",
+    "phase requires a focus case": "focus_case_required: investigate/explain/corroborate/decide require an existing focus case or open_case in a permitted phase first; an initial window query can use an allowed monitor/triage phase with compatible memory_ops.",
     "non-knowledge action must use knowledge_level none": "knowledge_level_mismatch: raw provenance and memory tools require knowledge_level=none; observable/tactic/technique levels are for knowledge lookup only.",
     "target refs must be unique and nonempty": "invalid_target_refs: omit optional target_refs, or supply a nonempty unique list matching the tool targets.",
     "target refs differ from retrieval IDs": "target_refs_mismatch: target_refs must equal the requested evidence_ids/anomaly_ids/knowledge_ids, or omit target_refs.",
