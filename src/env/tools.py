@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import jsonschema
 
-from env.schemas import ToolSpec, default_tool_limits
+from env.schemas import EvidenceCard, ToolSpec, card_view, default_tool_limits
 from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
@@ -18,6 +18,7 @@ _VALIDATION_MESSAGES = {
 }
 
 
+# 把内部校验失败映射为可向策略公开的固定说明。
 def public_validation_error(exc):
     message = str(exc)
     if message in _VALIDATION_MESSAGES.values():
@@ -25,7 +26,7 @@ def public_validation_error(exc):
     return _VALIDATION_MESSAGES.get(message, "invalid tool request")
 
 
-# 集中维护工具描述、参数合同和注册表；实际查询由 environment 执行，不在此触发训练。
+# 集中维护工具描述、参数合同和注册表；查询使用环境提供的可见范围，不在此触发训练。
 # 定义工具参数合同、适用范围与策略可见说明。
 
 # 声明各调查工作流阶段可调用的工具。
@@ -317,7 +318,15 @@ def default_registry(limits=None):
             ["knowledge_ids"],
         ),
         "fetch_anomalies": ("memory_read", {"anomaly_ids": strings}, ["anomaly_ids"]),
-        "fetch_evidence": ("memory_read", {"evidence_ids": strings}, ["evidence_ids"]),
+        "fetch_evidence": (
+            "memory_read",
+            {
+                "evidence_ids": strings,
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": integer(limits["trace_provenance"]["edge_limit"]),
+            },
+            ["evidence_ids"],
+        ),
         "fetch_case_digest": ("memory_read", {"case_id": string}, ["case_id"]),
         "advance_time": ("control", {}, []),
     }
@@ -374,7 +383,7 @@ def default_registry(limits=None):
         "compare_baseline": "Compare an observed entity against this partition normal-train reference. Returns reference sample counts and insufficient_reference when absent. Never uses mixed-test prevalence or hidden attack labels.",
         "search_observed_entities": "Search only previously observed entities by one original attribute and a visible activity range. Does not enumerate unseen or cross-host nodes; limit <= 100.",
         "fetch_anomalies": "Retrieve known immutable AnomalyCards by ID. Original producer and anomaly view are preserved. Retrieval creates no new anomaly credit.",
-        "fetch_evidence": "Retrieve known raw EvidenceCards by ID. Original producer, time, coverage and raw UUIDs are preserved; retrieval does not create new evidence or producer credit.",
+        "fetch_evidence": "Retrieve known EvidenceCards by ID, optionally with offset and limit for the event page. Use card.page.next_offset for the next page, not a graph-query cursor. Original producer, source-query coverage and event identities are preserved; no new evidence credit.",
         "fetch_case_digest": "Read the current version of a known case from the local memory controller. This read does not alter the case, hypothesis, alert or evidence.",
         "advance_time": "Release the next complete UTC-aligned 15-minute window. Legal only when urgent current questions are settled or waiting for future evidence. One control attempt; does not declare the window benign.",
     }
@@ -475,3 +484,331 @@ def default_registry(limits=None):
             )
         )
     return ToolRegistry(specs)
+
+
+# 执行工具业务；环境负责权限、预算、事务回滚和时间前沿。
+def execute_tool(env, call, call_id):
+    a = call.arguments
+    name = call.tool_name
+    visible = env.replay.visible
+    page = {"cursor": None, "truncated": False}
+    if name == "advance_time":
+        env._advance_window()
+        if env.manifest is None:
+            env.stop("stream_exhausted")
+        return (
+            {
+                "window": env.manifest,
+                "detector_processing": (
+                    env.detector_window_timings[-1].get("processing", {})
+                    if env.manifest
+                    else {}
+                ),
+            },
+            page,
+            [],
+            [],
+        )
+    if name == "describe_detector":
+        return (
+            {
+                "capability": next(
+                    t
+                    for t in env.detectors.capabilities()
+                    if t["template_id"] == a["template_id"]
+                )
+            },
+            page,
+            [],
+            [],
+        )
+    # 知识请求通过独立服务返回，保持知识与原始证据分离。
+    if env.registry.specs[name].category == "knowledge":
+        if env.knowledge_service is None:
+            raise FileNotFoundError("frozen knowledge service unavailable")
+        if (
+            name == "search_attack_knowledge"
+            and not set(a.get("evidence_refs", [])) <= env.evidence.keys()
+        ):
+            raise ValueError("unknown knowledge evidence basis")
+        response = env.knowledge_service.execute(name, a, call_id)
+        return (
+            {
+                "knowledge_cards": response["knowledge_cards"],
+                "relations": response.get("relations", []),
+                "relations_truncated": response.get("relations_truncated", False),
+            },
+            response["page"],
+            [],
+            [],
+        )
+    if name == "fetch_knowledge":
+        return (
+            {
+                "knowledge_cards": [
+                    env.knowledge[k].model_dump() for k in a["knowledge_ids"]
+                ]
+            },
+            page,
+            [],
+            [],
+        )
+    # 仅获取已存在且允许引用的调查卡片。
+    if name.startswith("fetch_"):
+        if name == "fetch_evidence":
+            cards = [env.evidence[x] for x in a["evidence_ids"]]
+        elif name == "fetch_anomalies":
+            cards = [env.anomalies[x] for x in a["anomaly_ids"]]
+        else:
+            if env.memory_reader is None:
+                raise ValueError("memory reader unavailable")
+            return {"case": env.memory_reader(a["case_id"])}, page, [], []
+        return (
+            {
+                "cards": [
+                    (
+                        card_view(
+                            c.model_dump(), a.get("offset", 0), a.get("limit", 20)
+                        )
+                        if name == "fetch_evidence"
+                        else c.model_dump()
+                    )
+                    for c in cards
+                ],
+                "node_uuids": sorted({n for c in cards for n in c.node_uuids}),
+                "edge_ids": sorted({e for c in cards for e in c.edge_ids}),
+            },
+            page,
+            [],
+            [],
+        )
+    # 从后台已释放评分生成异常线索，查询不触发模型运行。
+    if name in ("query_detector", "scan_statistical_anomalies"):
+        if name == "scan_statistical_anomalies":
+            if a["profile_id"] != "statistical_profile":
+                raise ValueError("unknown profile")
+            a = {**a, "detector_id": "statistical_profile"}
+        tr = a["time_range"]
+        offset = env._cursor(a)
+        cards = env.detectors.query(
+            a["detector_id"],
+            tr["start"],
+            tr["end"],
+            visible,
+            env.replay.edges,
+            call_id,
+            env.anomalies,
+        )
+        if a.get("entity_types"):
+            cards = [
+                c
+                for c in cards
+                if any(
+                    env.adapter.node(n, visible).node_type in a["entity_types"]
+                    for n in c.node_uuids
+                )
+            ]
+        if a.get("target_refs"):
+            cards = [c for c in cards if set(c.node_uuids) & set(a["target_refs"])]
+        selected = cards[offset : offset + a["top_k"]]
+        if offset + len(selected) < len(cards):
+            page = {
+                "cursor": env._cursor(a, offset + len(selected)),
+                "truncated": True,
+            }
+        selected = [env.anomalies.get(c.anomaly_id, c) for c in selected]
+        processing = (
+            env.detector_window_timings[-1]
+            .get("processing", {})
+            .get(a["detector_id"], {})
+        )
+        return (
+            {
+                "anomalies": [c.model_dump() for c in selected],
+                "processing": processing,
+            },
+            page,
+            [],
+            selected,
+        )
+    # 按工具类型分派统计比较、节点搜索和原始事件查询。
+    if name == "compare_baseline":
+        if a["reference_scope"] != env.task.partition:
+            raise ValueError("cross-partition baseline")
+        from detectors.inference import compare_reference
+
+        node = env.adapter.node(a["node_uuid"], visible)
+        interval = env.profiles.get("interval_ns", env.task.interval_ns)
+        end = a.get("time_range", {}).get("end", visible.event_ns)
+        start = a.get("time_range", {}).get(
+            "start", max(env.task.start_ns, end - interval)
+        )
+        limit = a.get("limit", env.task.tool_limits[name]["limit"])
+        found = env.adapter.query(
+            visible,
+            start,
+            end,
+            {node.node_uuid},
+            direction="forward",
+            limit=limit + 1,
+        )
+        rows = found[:limit]
+        truncated = len(found) > limit
+        if truncated:
+            page = {"cursor": None, "truncated": True}
+        coverage = {
+            "start_ns": start,
+            "end_ns": end,
+            "direction": "outgoing",
+            "current_sampling": "trailing interval visible prefix",
+            "reference_sampling": "fixed interval active entity windows",
+            "returned_edges": len(rows),
+            "edge_limit": limit,
+            "truncated": truncated,
+            "partial_window": end - start < interval,
+        }
+        payload = {
+            **compare_reference(rows, env.profiles, a["feature_set"], coverage),
+            "node_uuids": sorted({node.node_uuid} | {e.dst_uuid for e in rows}),
+            "edge_ids": [e.edge_id for e in rows],
+            "edges": [e.model_dump() for e in rows],
+        }
+    elif name == "search_observed_entities":
+        tr = a["time_range"]
+        nodes = []
+        for uuid in sorted(set(a.get("target_refs", env.observed_nodes))):
+            node = env.adapter.node(uuid, visible)
+            if str(node.attributes.get(a["attribute_name"])) == a[
+                "attribute_value"
+            ] and env.adapter.query(visible, tr["start"], tr["end"], {uuid}, limit=1):
+                nodes.append(node)
+        offset = env._cursor(a)
+        more = offset + a["limit"] < len(nodes)
+        nodes = nodes[offset : offset + a["limit"]]
+        if more:
+            page = {
+                "cursor": env._cursor(a, offset + len(nodes)),
+                "truncated": True,
+            }
+        rows = []
+        payload = {
+            "nodes": [n.model_dump() for n in nodes],
+            "node_uuids": [n.node_uuid for n in nodes],
+            "edge_ids": [],
+        }
+    else:
+        tr = a["time_range"]
+        offset = env._cursor(a)
+        limit = a.get(
+            "edge_limit",
+            a.get(
+                "limit",
+                a.get("sample_size", env.task.tool_limits[name].get("limit")),
+            ),
+        )
+        seed = a.get("seed_uuid", a.get("node_uuid"))
+        # Keyset pagination, bounded database reads even on very large graphs.
+        after = None
+        if offset:
+            if not isinstance(offset, int):
+                raise ValueError("invalid cursor")
+            # Cursor stores bounded page index; reconstruct from prior page cache.
+            key = (
+                name,
+                digest({k: v for k, v in a.items() if k != "cursor"}),
+                env.replay.sequence,
+                offset,
+            )
+            if not hasattr(env, "page_keys") or key not in env.page_keys:
+                raise ValueError("unknown cursor")
+            after = env.page_keys[key]
+        rows = env.adapter.query(
+            visible,
+            tr["start"],
+            tr["end"],
+            {seed} if seed else None,
+            a.get("direction", "both"),
+            a.get("relation_types", ()),
+            after,
+            limit + 1,
+        )
+        more = len(rows) > limit
+        rows = rows[:limit]
+        scanned_rows = rows
+        if name == "sample_background" and a.get("node_types"):
+            rows = [
+                e
+                for e in rows
+                if any(
+                    env.adapter.node(n, visible).node_type in a["node_types"]
+                    for n in (e.src_uuid, e.dst_uuid)
+                )
+            ]
+        nodes = sorted(
+            {n for e in rows for n in (e.src_uuid, e.dst_uuid)}
+            | ({seed} if seed else set())
+        )
+        if name == "trace_provenance" and len(nodes) > a["node_limit"]:
+            kept = []
+            seen = {seed}
+            for e in rows:
+                if len(seen | {e.src_uuid, e.dst_uuid}) > a["node_limit"]:
+                    more = True
+                    break
+                kept.append(e)
+                seen |= {e.src_uuid, e.dst_uuid}
+            rows = kept
+            nodes = sorted(seen)
+        # Filtered background pages may be empty while later pages match.
+        # Move past scanned rows, not only matches; provenance node limits
+        # must instead resume after the last edge actually returned.
+        cursor_rows = scanned_rows if name == "sample_background" else rows
+        if more:
+            page = {"cursor": None, "truncated": True}
+        if more and cursor_rows:
+            next_offset = offset + len(cursor_rows)
+            if not hasattr(env, "page_keys"):
+                env.page_keys = {}
+            key = (
+                name,
+                digest({k: v for k, v in a.items() if k != "cursor"}),
+                env.replay.sequence,
+                next_offset,
+            )
+            env.page_keys[key] = (
+                cursor_rows[-1].event_ns,
+                cursor_rows[-1].edge_id,
+            )
+            page = {"cursor": env._cursor(a, next_offset), "truncated": True}
+        payload = {
+            "nodes": [env.adapter.node(n, visible).model_dump() for n in nodes],
+            "edges": [e.model_dump() for e in rows],
+            "node_uuids": nodes,
+            "edge_ids": [e.edge_id for e in rows],
+        }
+    event_times = [e.event_ns for e in rows]
+    body = {
+        "visible_until_exclusive": visible.event_ns,
+        "tool": name,
+        "args": {k: v for k, v in a.items() if k != "cursor"},
+        "payload": payload,
+        "page": {"truncated": page["truncated"]},
+    }
+    card_id = "EV-" + digest(body)[7:27]
+    card = env.evidence.get(card_id) or EvidenceCard(
+        evidence_id=card_id,
+        query_id="QRY-" + digest(body)[7:27],
+        produced_by_call_id=call_id,
+        basis_refs=call.basis_refs,
+        event_time_min=min(event_times, default=None),
+        event_time_max=max(event_times, default=None),
+        visible_until_exclusive=visible.event_ns,
+        source=name,
+        node_uuids=payload["node_uuids"],
+        edge_ids=payload["edge_ids"],
+        observation=payload,
+        raw_refs=payload["node_uuids"] + payload["edge_ids"],
+        coverage=page,
+        data_quality="truncated" if page["truncated"] else "complete",
+    )
+    return {"evidence": [card.model_dump()]}, page, [card], []

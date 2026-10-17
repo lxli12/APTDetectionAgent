@@ -31,11 +31,15 @@ def completion_reason(job, output):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Check completed Agent evaluation before authorized shutdown"
+    )
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "--execute", action="store_true", help="实际关闭实例；默认仅检查"
+        "--execute",
+        action="store_true",
+        help="Shut down the instance; the default only checks readiness",
     )
     args = parser.parse_args()
     reason = completion_reason(args.job, args.output)

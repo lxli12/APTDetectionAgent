@@ -1,100 +1,264 @@
-# Agent 运行框架实现检查
+# Repository implementation review
 
-2026-10-16。范围：按 v3(3) 第5–9节检查 Agent 调查框架，保留用户确认的 `apt_agent/` 与 `env/` 分工。下一次真实调查选用 **CADETS_E3、四检测器 seed42** 的既有权重和评分，不重训。当前没有接入 DeepSeek、调用付费 API 或运行真实 Agent 实验。
+## Scope and evidence
 
-## 模块与调用顺序
+This review covers each maintained Python file, configuration, shell entry point, documentation page and packaging/CI file. Per-file structural checks include syntax, duplicate top-level definitions, imports, stale module references and module ownership. Behavioral evidence comes from the local regression suite; this is not a claim that every possible branch or scientific result has been verified.
 
-```text
-main.py 读取运行配置
-  → env/environment.py 装配环境（或连接独立 tool_server）
-  → apt_agent/loop.py 调用 reset，释放首个完整15分钟窗口
-  → context.py 根据当前观察和 memory.py 构造上下文
-  → policy.py 返回一个 DecisionEnvelope
-  → loop.ActionValidator 校验上一轮引用、阶段、参数与时间边界
-  → memory.transaction 原子应用案件/假设/告警更新
-  → environment.step 执行一个工具；新证据仅供下一轮解释
-  → env.trace 保存观察、决策、证据与检查点
-  → 只有 advance_time 释放下一窗口；调查结束后独立评价
-```
+The immutable author-source attribution and required TorchScript overload declarations are retained. Optional dependency imports remain lazy where necessary. No server process, experiment or result was modified by this local review.
 
-`env/tools.py` 定义工具合同；`environment.py` 执行并限制可见性；`tool_server.py` 提供同一接口的进程通信。没有第二套工具算法，也没有新建 harness/protocol 文件。私有标签只由 `evaluation` 读取。
+## Corrected findings
 
-## 设计逐项对应
+- Removed the extra Agent jobs and detector queue modules. Configuration/planning is in `config`, snapshots in `storage`, environment preparation in `env.environment`, and single-run detector preparation in `detectors.training`.
+- Moved actual tool execution from the environment into `env.tools`; visibility, budgets and rollback remain with the environment.
+- Moved prepared-score evaluation out of deployment utilities and into `evaluation.detection_metrics`.
+- Moved detector timing/comparison functions into `evaluation.system_metrics` and process sampling into `runtime_metrics`.
+- Removed stale CI commands for deleted Python scripts; all experiment shell entries remain under `scripts/`.
+- Removed the duplicate configuration-merge helper; Agent and detector configuration use the existing recursive merge.
+- Fixed same-process JSON publication races by using a unique temporary file for every write.
+- Fixed RL policy-seed spacing to use configured `num_generations` instead of a literal four.
+- Included full-system baseline sources in the optional deployment staging whitelist.
+- Replaced obsolete public architecture/configuration instructions with English documentation and retained Chinese implementation comments. Runtime CLI descriptions are English.
 
-| 设计要求 | 实现 | 工程验证 |
-|---|---|---|
-| 同一事件集合、15分钟半开窗口、空窗口也推进 | preprocessing.datasets、TimeGatedReplayEngine | test_window_protocol、test_runtime_windows |
-| 检测器随时钟推进，Agent 查询不触发训练或重复推理 | detectors.service、environment._advance_window | query 不改变检测器状态；边界/等待缓冲回归 |
-| 一次决策一个动作，非法记忆事务不执行工具 | ActionValidator、MemoryController.transaction | test_runtime、test_knowledge_runtime |
-| 告警必须有原始证据，知识/异常卡不能直接证明恶意 | memory._alert_ready、事务引用校验 | test_memory_context、test_knowledge_runtime |
-| 跨窗口保留案件，真实事件/时间触发唤醒 | memory.wake、context.Scheduler | 延后案件唤醒、旧事实保留回归 |
-| 上下文可压缩但原始证据不删除 | context.ContextBuilder、卡片存储 | 上下文预算、引用闭包与身份检查 |
-| 策略/工具/评价进程分离 | tool_server、ops/autodl/launch.py | Unix套接字集成、对端身份与私有状态测试；服务器权限尚未核实 |
-| 轨迹、告警版本、TTD、资源与实时性分开记录 | env.trace、runtime_metrics、evaluation.system_metrics | trace、窗口计时与独立评价回归；尚未证明真实数据实时性 |
+## Validation
 
-## 本次实际修正
+The preceding architecture regression run passed **298 tests**, with **35 skips**. See the validation summary below. Skips include unavailable optional model dependencies and external resources. Unix socket isolation was tested outside the restrictive execution sandbox. This does not replace GPU, PostgreSQL or API integration experiments.
 
-- 服务故障、程序故障与非法决策分开：仅非法决策返回策略纠正；服务或工具执行失败停止，保留阶段和错误类型，不循环调用 API。
-- 失败决策不重复使用上一轮工具结果。失败运行不能进入“已完成轨迹”的训练评价入口。
-- 显式续跑在读取数据/推理前检查检查点、任务、策略和上下文设置。服务故障可通过 `--resume` 重试；保留已花费预算和轨迹，不解除预算终止或流终止。独立工具进程使用同一恢复语义。
-- 查询检测器、取证等只读工具不再复制全量检测器历史状态；只有推进窗口保留回滚快照。
-- 环境可以直接引用既有 `run.json`；不复制评分、权重或建立映射链接。实际装配仍校验被引用产物，未完成产物会明确拒绝。
-- 上下文索引条数、假设条数、最近动作条数和记忆驻留时长可从运行 YAML 配置；改变设置不能悄悄接续旧轨迹。API 支持 seed 时，seed 纳入策略身份。
-- CLI 在结束或异常时关闭环境；执行故障返回非零退出码，策略 finalize 在异常退出时也执行。
+Pyflakes reports only the two expected redefinition diagnostics for the author's `torch.jit._overload` declarations of `masked_edge_index`. These are typed declarations followed by their implementation, not duplicate runtime implementations. No other undefined-name or unused-import diagnostics are accepted.
 
-运行配置可加入以下字段（这段只说明接口，不代表已批准实验参数）：
+Previous architecture validation (before the training-boundary correction):
 
-```yaml
-context_budget: 65536
-context_limits:
-  cases: 20
-  cards: 30
-  entities: 40
-  alerts: 20
-  candidates: 20
-  hypotheses: 4
-  recent_actions: 3
-memory_lifecycle:
-  cold_after_ns: null
-  archive_after_ns: null
-```
+- Full local regression: 298 passed, 35 skipped.
+- Black: all 125 maintained Python files pass formatting checks.
+- All 15 YAML configurations and retained JSON assets parse successfully.
+- Shell syntax checks and current public Markdown links pass.
+- A wheel was built without dependency downloads; 12 installed-wheel command entry points passed outside the checkout. The subsequent unique-temporary-file and shared-merge changes were covered by local regressions.
+- The README synthetic example returns an `ok` tool result with four observed nodes and one evidence card.
+- `git diff --check` passes.
 
-两个 null 表示不按时间自动降温，不删除事实、不禁用案件唤醒。此前没有确定 MemoryTTL，不能自行把某个时长当成实验决定。省略该字段时旧调用保持兼容；这次新运行应显式配置。策略版本、预算、工具上限和数据边界仍来自运行配置，不由 LLM 修改。
+The source-layout regression fixes the approved Python module set and enforces shell-only experiment scripts. A synchronized two-writer regression verifies that atomic JSON publication uses separate temporary files and leaves a complete result.
 
-## seed42 产物与尚未解决的接入条件
+No remote deployment, API request, detector training, Agent experiment or scientific performance claim is included. The previous direct bulk migration rejection was resolved by an isolated working copy, complete pre-change backups, regression checks and individually verified application. Backups are outside the repository; existing unrelated user changes were retained.
 
-目标输入均为现有结果路径：
+Obsolete `development/tests`, `development/checks` and `development/fixtures.py` copies were removed after checking that maintained code does not import them. They referenced removed package paths; current regressions reside only in `tests/`. Private user-authored design documents and historical records were preserved and are not presented as current public documentation.
 
-```text
-/root/autodl-tmp/result/detectors/CADETS_E3/
-  velox/seed-42/cadets-e3-42/run.json
-  orthrus/seed-42/cadets-e3-42/run.json
-  ocr_apt/seed-42/cadets-e3-42/run.json
-  nodlink/seed-42/cadets-e3-42/run.json
-```
+## Training boundary and core annotation review
 
-这些是已知目标路径，本轮 SSH 13413 返回 Connection refused，**没有完成当前服务器文件核实、同步或工程联调**。还需核实知识索引、数据库连接、工具进程权限和实际运行配置；不能以本地合成测试代替这些条件。
+Current correction validation: **295 passed, 35 skipped** in the complete local suite. All skips retain the external-resource/optional-dependency limitations above. The obsolete queue tests were removed with the controller; public-command forwarding, CLI concurrency ownership and core Chinese-comment coverage are tested instead.
 
-另一个已发现的接入限制：现有生产环境入口要求覆盖完整流的实时性验收报告。已向用户提出仅 Agent-Train 调试时直接执行真实推理并现场记录时间的方案；该语义变更尚未确认，**未绕过原检查、未生成虚假验收结果、未开始重复回放**。正式 Agent-Test 的隔离与冻结要求不变。
+The detector library no longer contains the personal-server queue, cgroup/GPU capacity gates, pause files, database account construction or the obsolete queue YAML. `scripts/run_detectors.sh` calls `main detector`; generic process/thread concurrency is selected by the public CLI from the detector configuration. `training.execute` remains sequential and its preparation functions retain training, validation and artifact persistence only. No replacement queue module was added.
 
-因此当前交付是本地代码修正和设计检查，不能宣称服务器端整体接入已经完成。用户检查并确认后才配置 DeepSeek V4 Pro 并启动 CADETS 流式 Agent；这与检测器训练已完成是不同阶段。
+All 13 Python files in `apt_agent` and `learning`, including package markers, have Chinese implementation comments. Core statement coverage is enforced by a regression. Multiline string values and delimiter-only continuation lines are not modified to insert comments. Lightweight shared imports were moved to module scope; optional GPU/tokenizer packages and evaluator imports that would create dependency cycles remain local. Stale descriptions of `from_config`, fixed two-epoch SFT and final checkpoint symlinks were corrected.
 
-## 验证
+The RL summary now records `config["epochs"]` instead of the literal `2`. An AST comparison excluding imports and documentation found behavioral changes only in `main.py`, `detectors/training.py` and this RL summary field. This comparison verifies preservation of executable structure for the comment-only edits; it does not establish model quality or exhaustively prove program correctness.
 
-本轮本地全仓：**273 passed、35 skipped，18.32秒**；修改模块 Black、Pyflakes 与 git diff --check 通过。覆盖本地循环、真实 Unix 套接字通信和故障恢复。模型/GPU/数据库依赖缺失的跳过项不算通过；真实检测效果、实时性与 DeepSeek 行为均未在本轮测量。
+The source inventory was rechecked for headers, callable ownership and imports. The core review followed context selection/eviction, policy serialization, transactional memory, rollout restoration, SFT masking/checkpoints and DEC credit/optimization. The optional baseline mathematical layers retain attribution and overload declarations. No experiment was started and no server was contacted.
 
-## 2026-10-16 CADETS 接入补充
+## Per-file Python inventory
 
-用户已批准 CADETS Agent-Train 直接复用四方法 seed42 权重并随时间真实推理，无需先取得完整实时性报告。新增显式 training_diagnostic，仅适用于 Agent-Train 真实后端；Agent-Test 的冻结与验收不变。原生后端检查实际使用的权重、标定和特征，不扫描此次未使用的历史评分。
+Every file below was parsed and checked for duplicate definitions and import/reference consistency. Files with optional dependencies also require their corresponding runtime integration checks; a syntax pass is not a model-math verification.
 
-按设计全文检查：1–4 数据/标签与输出；5–9 时间门控、工具/证据、状态与记忆；10–13 训练与隔离边界；14–15 评价/输出；16–17 实施与来源。当前仅运行单个 Agent-Train 调查，不启动 SFT、RL 或教师语料生成；目录以用户后来批准的简化结构为准。
+| File | Top-level functions/classes |
+| --- | ---: |
+| `src/apt_agent/__init__.py` | 0 |
+| `src/apt_agent/context.py` | 6 |
+| `src/apt_agent/loop.py` | 3 |
+| `src/apt_agent/memory.py` | 2 |
+| `src/apt_agent/policy.py` | 3 |
+| `src/config.py` | 23 |
+| `src/detectors/__init__.py` | 0 |
+| `src/detectors/inference.py` | 9 |
+| `src/detectors/models.py` | 54 |
+| `src/detectors/service.py` | 9 |
+| `src/detectors/training.py` | 33 |
+| `src/env/__init__.py` | 0 |
+| `src/env/environment.py` | 8 |
+| `src/env/knowledge.py` | 24 |
+| `src/env/schemas.py` | 32 |
+| `src/env/tool_server.py` | 7 |
+| `src/env/tools.py` | 5 |
+| `src/env/trace.py` | 5 |
+| `src/evaluation/__init__.py` | 0 |
+| `src/evaluation/detection_metrics.py` | 7 |
+| `src/evaluation/ground_truth.py` | 5 |
+| `src/evaluation/system_metrics.py` | 36 |
+| `src/learning/__init__.py` | 0 |
+| `src/learning/dec_grpo.py` | 3 |
+| `src/learning/rl.py` | 5 |
+| `src/learning/sft.py` | 11 |
+| `src/learning/sft_dataset.py` | 2 |
+| `src/learning/trajectory_generation/__init__.py` | 0 |
+| `src/learning/trajectory_generation/filter.py` | 8 |
+| `src/learning/trajectory_generation/generate.py` | 12 |
+| `src/main.py` | 12 |
+| `src/preprocessing/__init__.py` | 0 |
+| `src/preprocessing/datasets.py` | 33 |
+| `src/preprocessing/features.py` | 36 |
+| `src/preprocessing/graphs.py` | 27 |
+| `src/runtime_metrics.py` | 13 |
+| `src/storage.py` | 25 |
+| `baseline/__init__.py` | 0 |
+| `baseline/__main__.py` | 1 |
+| `baseline/ocr_apt/__init__.py` | 0 |
+| `baseline/ocr_apt/data.py` | 4 |
+| `baseline/ocr_apt/features.py` | 1 |
+| `baseline/ocr_apt/investigation.py` | 1 |
+| `baseline/ocr_apt/pipeline.py` | 5 |
+| `baseline/ocr_apt/subgraphs.py` | 1 |
+| `baseline/ocr_apt/training.py` | 3 |
+| `baseline/services.py` | 1 |
+| `ops/autodl/asset_plan.py` | 2 |
+| `ops/autodl/common.py` | 4 |
+| `ops/autodl/deduplicate_cache.py` | 3 |
+| `ops/autodl/download_dumps.py` | 4 |
+| `ops/autodl/environment.py` | 0 |
+| `ops/autodl/import_training_dump.py` | 2 |
+| `ops/autodl/launch.py` | 13 |
+| `ops/autodl/layout.py` | 0 |
+| `ops/autodl/postgres.py` | 2 |
+| `ops/autodl/preflight.py` | 2 |
+| `ops/autodl/prepare_roles.py` | 1 |
+| `ops/autodl/prepare_statistics.py` | 1 |
+| `ops/autodl/prepare_training_databases.py` | 1 |
+| `ops/autodl/probe_teacher_models.py` | 1 |
+| `ops/autodl/shutdown_after_agent.py` | 2 |
+| `ops/autodl/sync.py` | 2 |
+| `ops/autodl/verify_isolation.py` | 0 |
+| `ops/autodl/verify_teacher_protocol.py` | 1 |
+| `tests/__init__.py` | 0 |
+| `tests/audit/test_baselines.py` | 1 |
+| `tests/audit/test_coverage.py` | 1 |
+| `tests/audit/test_dec_credit.py` | 1 |
+| `tests/audit/test_evaluator.py` | 4 |
+| `tests/audit/test_feature_views.py` | 4 |
+| `tests/audit/test_qualification.py` | 9 |
+| `tests/audit/test_quality_boundaries.py` | 2 |
+| `tests/audit/test_replay_runtime.py` | 3 |
+| `tests/audit/test_reporting.py` | 1 |
+| `tests/audit/test_reward_service.py` | 5 |
+| `tests/audit/test_source_artifacts.py` | 4 |
+| `tests/audit/test_tool_identity.py` | 2 |
+| `tests/demo.py` | 1 |
+| `tests/fixtures.py` | 3 |
+| `tests/helpers/__init__.py` | 0 |
+| `tests/helpers/identity_differences.py` | 4 |
+| `tests/helpers/protocol.py` | 1 |
+| `tests/ops/test_launch.py` | 1 |
+| `tests/ops/test_sync.py` | 3 |
+| `tests/test_agent_config.py` | 5 |
+| `tests/test_agent_execution.py` | 24 |
+| `tests/test_baseline_services.py` | 3 |
+| `tests/test_batch_and_measure.py` | 23 |
+| `tests/test_bundled_core.py` | 4 |
+| `tests/test_cache_class_migration.py` | 1 |
+| `tests/test_configured_learning.py` | 2 |
+| `tests/test_context_config.py` | 6 |
+| `tests/test_core_math.py` | 1 |
+| `tests/test_design_audit_regressions.py` | 2 |
+| `tests/test_detector_early_stopping.py` | 9 |
+| `tests/test_detectorctl.py` | 14 |
+| `tests/test_download_dumps.py` | 7 |
+| `tests/test_feature_source.py` | 4 |
+| `tests/test_graph_universe.py` | 5 |
+| `tests/test_identity_differences.py` | 10 |
+| `tests/test_input_manifest.py` | 5 |
+| `tests/test_knowledge.py` | 11 |
+| `tests/test_knowledge_runtime.py` | 16 |
+| `tests/test_learning.py` | 7 |
+| `tests/test_memory_context.py` | 6 |
+| `tests/test_ocr_baseline.py` | 6 |
+| `tests/test_offline_experiments.py` | 2 |
+| `tests/test_phase1_integrity.py` | 17 |
+| `tests/test_preparation_paths.py` | 1 |
+| `tests/test_reconstruction_stream.py` | 2 |
+| `tests/test_result_index.py` | 5 |
+| `tests/test_revision_cpu.py` | 3 |
+| `tests/test_runtime.py` | 16 |
+| `tests/test_runtime_windows.py` | 4 |
+| `tests/test_score_store.py` | 1 |
+| `tests/test_sft_resume_torch.py` | 1 |
+| `tests/test_shutdown_after_agent.py` | 2 |
+| `tests/test_snapshot_config.py` | 1 |
+| `tests/test_source_dependencies.py` | 3 |
+| `tests/test_statistical_pipeline.py` | 10 |
+| `tests/test_training_checkpoints.py` | 2 |
+| `tests/test_training_telemetry.py` | 2 |
+| `tests/test_window_protocol.py` | 9 |
 
-统一评价器保留共同 U 的 TP/FP/TN/FN、P/R/F1/MCC、campaign 检出、节点覆盖、告警一一匹配和版本化 TTD。没有逐边恶意标签及完整链标注，故不报告边级攻击准确率或完整链时延。TTD 是窗口事件时钟，实际 LLM/上下文/工具/源事件读取/各检测器阶段耗时独立记录；阶段嵌套或并行不能相加冒充墙钟。已有数据库不计为新测的原始日志建图时间，缺测为 null。
+## Other maintained files
 
-入口 configs/agent-cadets.yaml 与 scripts/agent_train.py：prepare 只读公开日期和模型资源；evaluate 在调查后独立加载 GT。API 使用滚动 deepseek-v4-pro，记录响应身份，不声称 API 支持可复现 seed。
+Configuration and JSON entries were syntax-checked; public documentation links, source references and shell entry targets were checked. License and source-resource contents were preserved. Configuration comments may be Chinese; public documentation and runtime text are English. Unicode test input strings intentionally exercise non-ASCII data.
 
-## 2026-10-17 暂停期间的调查接口修复
-
-依据本次 trajectory/context 日志修复三处链路：fetch 返回的既有卡片从 payload.cards 纳入上下文选择，不改新卡 ID/原始生产者语义；background_due 按即将开始的决策计数提示，与 invocation 后的校验一致；后台采样到期及重复决策 ID 使用固定纠正提示，跨 Unix RPC 和 reject 保留，未知异常仍不暴露 SQL、凭据等内容。提示词明确到期动作和 ID 唯一性，不提高连续失败上限。
-
-本地完整284 passed、35 skipped（19.88秒），包含批量取回后压缩、后台采样拒绝后纠正、重复 ID 提示、真实 Unix socket 透传，以及既有卡片来源不变回归。用户暂停继续有效；未调用 API、未重启实验。恢复前须重新生成与新工具代码匹配的任务/知识配置，不能直接沿用旧冻结配置启动。
+| File | Review category |
+| --- | --- |
+| `.github/workflows/source.yml` | Configuration syntax and path references |
+| `.gitignore` | Prompt/resource/license or repository metadata |
+| `LICENSE` | Prompt/resource/license or repository metadata |
+| `NOTICE` | Prompt/resource/license or repository metadata |
+| `README.md` | Public instructions and references |
+| `THIRD_PARTY_NOTICES.md` | Public instructions and references |
+| `baseline/README.md` | Public instructions and references |
+| `baseline/ocr_apt/LICENSE` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/augment_comp_report.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/following_key_ioc.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/instructions.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/judge_instructions.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/key_ioc.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/retrieve_ioc.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/retrieve_ioc_comp.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/retrieve_ioc_multiStage.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/retrieve_ioc_multiStage_comp.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/standard_summarize_comp_report.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/standard_summarize_report.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/summarize_comp_report_iocs.txt` | Prompt/resource/license or repository metadata |
+| `baseline/ocr_apt/prompts/summarize_report.txt` | Prompt/resource/license or repository metadata |
+| `baseline/requirements.txt` | Prompt/resource/license or repository metadata |
+| `configs/agent.yaml` | Configuration syntax and path references |
+| `configs/baselines.yaml` | Configuration syntax and path references |
+| `configs/detectors/profiles/default.yml` | Configuration syntax and path references |
+| `configs/detectors/profiles/orthrus.yml` | Configuration syntax and path references |
+| `configs/detectors/profiles/orthrus_non_snooped.yml` | Configuration syntax and path references |
+| `configs/detectors/profiles/velox.yml` | Configuration syntax and path references |
+| `configs/detectors/registry.yaml` | Configuration syntax and path references |
+| `configs/knowledge/attack.yaml` | Configuration syntax and path references |
+| `configs/knowledge/provenance_observable_map.yaml` | Configuration syntax and path references |
+| `configs/learning/rl.yaml` | Configuration syntax and path references |
+| `configs/learning/sft.yaml` | Configuration syntax and path references |
+| `configs/learning/teacher.yaml` | Configuration syntax and path references |
+| `configs/local/statistics-cadets.yaml` | Configuration syntax and path references |
+| `configs/local/teacher-credentials.json` | Configuration syntax and path references |
+| `configs/paths.example.yaml` | Configuration syntax and path references |
+| `docs/.DS_Store` | Prompt/resource/license or repository metadata |
+| `docs/architecture.md` | Public instructions and references |
+| `docs/autodl.md` | Public instructions and references |
+| `docs/configuration.md` | Public instructions and references |
+| `docs/detector-implementations.md` | Public instructions and references |
+| `docs/detector-source-manifest.json` | Configuration syntax and path references |
+| `docs/implementation-review.md` | Public instructions and references |
+| `docs/knowledge.md` | Public instructions and references |
+| `docs/model-versions.md` | Public instructions and references |
+| `docs/statistical-profiles.md` | Public instructions and references |
+| `docs/storage-layout.md` | Public instructions and references |
+| `docs/teacher-protocol.md` | Public instructions and references |
+| `licenses/PIDSMaker-Apache-2.0.txt` | Prompt/resource/license or repository metadata |
+| `ops/autodl/README.md` | Public instructions and references |
+| `ops/autodl/bootstrap_runtime.sh` | Shell syntax and entry target |
+| `ops/autodl/config.example.json` | Configuration syntax and path references |
+| `ops/autodl/launch.example.json` | Configuration syntax and path references |
+| `ops/autodl/launch.train.example.json` | Configuration syntax and path references |
+| `ops/autodl/reward-service.example.json` | Configuration syntax and path references |
+| `ops/autodl/trainer-reward.example.json` | Configuration syntax and path references |
+| `ops/build_knowledge.sh` | Shell syntax and entry target |
+| `prompts/agent.txt` | Prompt/resource/license or repository metadata |
+| `pyproject.toml` | Configuration syntax and path references |
+| `resources/attack/README.md` | Public instructions and references |
+| `resources/attack/v19.2/LICENSE.txt` | Prompt/resource/license or repository metadata |
+| `resources/attack/v19.2/SOURCE_MANIFEST.json` | Configuration syntax and path references |
+| `resources/attack/v19.2/USAGE.md` | Public instructions and references |
+| `resources/attack/v19.2/enterprise-attack-19.2.json` | Configuration syntax and path references |
+| `resources/attack/v19.2/mobile-attack-19.2.json` | Configuration syntax and path references |
+| `resources/protocols/teacher-version-receipt-20260923.json` | Configuration syntax and path references |
+| `scripts/run_agent.sh` | Shell syntax and entry target |
+| `scripts/run_baseline.sh` | Shell syntax and entry target |
+| `scripts/run_detectors.sh` | Shell syntax and entry target |
+| `scripts/train_rl.sh` | Shell syntax and entry target |
+| `scripts/train_sft.sh` | Shell syntax and entry target |

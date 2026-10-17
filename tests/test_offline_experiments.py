@@ -1,11 +1,10 @@
 # 回归测试：正式实验网格、消融配置与执行计划完整性。
 """Plan-only formal grid/approval tests. No worker or experimental run executes."""
 
-import json
-from pathlib import Path
 import yaml
 import pytest
-from scripts.run_agent import ExperimentConfig, plan, execute_plan
+from config import ExperimentConfig, plan
+from main import execute_plan
 from storage import atomic_json
 from preprocessing.datasets import source_TEST as TEST
 from evaluation.system_metrics import summarize_usage

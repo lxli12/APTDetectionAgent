@@ -112,7 +112,9 @@ def merge(root, status):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Deduplicate identical immutable cache files"
+    )
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--status", type=Path, required=True)
     args = parser.parse_args()

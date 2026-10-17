@@ -9,12 +9,12 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -e '.[dev]'
-      - run: python -m black --check src scripts ops tests
+      - run: python -m black --check src baseline ops tests
       - run: python -m pytest
       - run: for script in scripts/*.sh; do bash -n "$script"; done
       - run: apt-agent --help
       - run: apt-control --help
       - run: apt-trajectories --help
       - run: apt-detector --help
-      - run: python -m scripts.run_agent --help
-      - run: python -m scripts.run_detectors --help
+      - run: bash scripts/run_agent.sh --help
+      - run: bash scripts/run_detectors.sh --help

@@ -7,7 +7,7 @@ import yaml
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Run a full-system baseline")
     parser.add_argument("--system", choices=["ocr_apt"], required=True)
     parser.add_argument("--dataset", choices=["CADETS_E3"], required=True)
     parser.add_argument("--seed", type=int, required=True)

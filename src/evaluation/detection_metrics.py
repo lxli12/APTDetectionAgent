@@ -2,48 +2,31 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import defaultdict
-from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
 from pathlib import Path
 import argparse
+import csv
 import hashlib
 import json
-import math
-import os
-import platform
 import sys
 import time
-
-import yaml
 
 from config import CANDIDATE_METADATA, CORE
 from evaluation.ground_truth import load_ground_truth
 from evaluation.system_metrics import evaluation_scope, node_metrics
-from preprocessing.datasets import date_bounds, public_dataset, source_TRAIN as TRAIN
-from runtime_metrics import WINDOW_NS, verify_timing_evidence
+from preprocessing.datasets import source_TRAIN as TRAIN
 from storage import (
     atomic_json,
     canonical,
-    compact_score_rows,
     digest,
     file_hash,
     iter_visible_rows,
+    load_deployment,
+    refresh_result_index,
     score_release_end,
+    update_run,
 )
-
-# 分别聚合分区指标与随机种子统计，避免混合预测集合。
-
-
-# 计算数值序列的均值与总体标准差。
-
-
-# 合并同一种子下各分区的评估计数与指标。
-
-
-# 对固定实验网格中各随机种子的指标计算统计摘要。
-
 
 # 生成候选检测器在训练分区上的私有准入证据。
 
@@ -57,6 +40,7 @@ def _row_digest_factory():
     previous = None
     encoded = None
 
+    # 计算评分行的稳定排序身份。
     def row_digest(row):
         nonlocal previous, encoded
         value = hashlib.sha256()
@@ -302,7 +286,9 @@ def run_qualification(config):
 
 # 解析资格评估参数并保存私有报告。
 def qualification_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Evaluate detector outputs against private ground truth"
+    )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--private-report", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -312,463 +298,87 @@ def qualification_main(argv=None):
     args.private_report.chmod(0o600)
 
 
-# 测量完整公开事件窗口的冷推理耗时并核对缓存评分一致性。
-
-
-# 采集用于计时证据绑定的硬件信息。
-def hardware_inventory():
-    result = {
-        "system": platform.system(),
-        "machine": platform.machine(),
-        "processor": platform.processor(),
-        "python": platform.python_version(),
-        "logical_cpus": os.cpu_count(),
-    }
-    for name, path in {
-        "cpu_quota": "/sys/fs/cgroup/cpu.max",
-        "memory_limit": "/sys/fs/cgroup/memory.max",
-    }.items():
-        result[name] = Path(path).read_text().strip() if Path(path).is_file() else None
-    for package in ("torch", "torch-geometric", "numpy", "scipy"):
-        try:
-            result[package] = version(package)
-        except PackageNotFoundError:
-            result[package] = None
-    if result["torch"]:
-        import torch
-
-        result["cuda_runtime"] = torch.version.cuda
-        result["gpus"] = [
-            {
-                "name": torch.cuda.get_device_name(i),
-                "memory_bytes": torch.cuda.get_device_properties(i).total_memory,
-            }
-            for i in range(torch.cuda.device_count())
-        ]
-    return result
-
-
-# 按身份字段、浮点容差和阈值决策比较两组评分。
-def comparison_summary(
-    actual, expected, atol=1e-8, rtol=1e-5, threshold=None, calibration=None
-):
-    """PyTorch allclose defaults/formula; cached values are the reference.
-
-    https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html
-    Identity fields and strict score > threshold decisions remain exact.
-    Nonfinite scores are invalid even when both executions produce them.
-    ECDF is a step function, so validate each percentile from its own score
-    against the same frozen calibration rather than tolerancing CDF jumps.
-    https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html
-    """
-
-    # 生成评分行的确定性身份键。
-    def key(row):
-        return digest(
-            {k: v for k, v in row.items() if k not in {"score", "percentile"}}
-        )
-
-    left, right = sorted(compact_score_rows(actual), key=key), sorted(
-        compact_score_rows(expected), key=key
-    )
-    identity = len(left) == len(right) and all(
-        key(a) == key(b) for a, b in zip(left, right)
-    )
-    result = {
-        "passed": False,
-        "identity_equal": identity,
-        "numeric_equal": False,
-        "percentiles_valid": None,
-        "percentile_changed_rows": None,
-        "alarm_decisions_equal": None,
-        "max_absolute_error": {"score": None, "percentile": None},
-    }
-    if not identity:
-        return result
-    finite = all(
-        math.isfinite(row[k])
-        for rows in (left, right)
-        for row in rows
-        for k in ("score", "percentile")
-    )
-    if not finite:
-        return result
-    result["max_absolute_error"] = {
-        k: max((abs(a[k] - b[k]) for a, b in zip(left, right)), default=0.0)
-        for k in ("score", "percentile")
-    }
-    fields = ("score", "percentile")
-    if calibration is not None:
-        if (
-            not calibration
-            or any(not math.isfinite(v) for v in calibration)
-            or any(a > b for a, b in zip(calibration, calibration[1:]))
-        ):
-            raise ValueError("finite sorted nonempty calibration required")
-        fields = ("score",)
-        result["percentiles_valid"] = all(
-            row["percentile"]
-            == bisect_right(calibration, row["score"]) / len(calibration)
-            for rows in (left, right)
-            for row in rows
-        )
-    result["percentile_changed_rows"] = sum(
-        a["percentile"] != b["percentile"] for a, b in zip(left, right)
-    )
-    result["numeric_equal"] = all(
-        abs(a[k] - b[k]) <= atol + rtol * abs(b[k])
-        for a, b in zip(left, right)
-        for k in fields
-    )
-    if threshold is not None:
-        if not math.isfinite(threshold):
-            raise ValueError("nonfinite alarm threshold")
-        result["alarm_decisions_equal"] = all(
-            (a["score"] > threshold) == (b["score"] > threshold)
-            for a, b in zip(left, right)
-        )
-    result["passed"] = (
-        result["numeric_equal"]
-        and result["alarm_decisions_equal"] is not False
-        and result["percentiles_valid"] is not False
-    )
-    return result
-
-
 # 判断两组评分是否满足等价性要求。
-def rows_equivalent(actual, expected, atol, rtol):
-    return comparison_summary(actual, expected, atol, rtol)["passed"]
 
 
 # 遍历公开窗口收集冷推理耗时与缓存对照证据。
-def collect(
-    manager,
-    adapter,
-    windows,
-    output,
-    atol=1e-8,
-    rtol=1e-5,
-    page_size=10000,
-    stop_on_mismatch=False,
-):
-    from storage import iter_visible_rows, score_release_end
-
-    if manager.profile != "cold_integrated" or not manager.qualification_mode:
-        raise ValueError("cold preparation registry required")
-    if (
-        not windows
-        or windows != sorted(windows)
-        or len({tuple(w) for w in windows}) != len(windows)
-        or any(s % WINDOW_NS or e - s != WINDOW_NS for s, e in windows)
-        or page_size < 1
-        or any(not math.isfinite(v) or v < 0 for v in (atol, rtol))
-    ):
-        raise ValueError("invalid full-window measurement configuration")
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
-    manager.reset()
-    report = {
-        "schema_version": 1,
-        "profile": "cold_integrated",
-        "cold_start": True,
-        "complete": False,
-        "production_data": adapter.production,
-        "partition": manager.partition,
-        "hardware_profile": manager.hardware_profile,
-        "concurrency_profile": manager.concurrency_profile,
-        "artifact_hashes": manager.artifact_hashes,
-        "expected_windows": windows,
-        "windows": [],
-        "equivalence_tolerance": {"absolute": atol, "relative": rtol},
-        "equivalence_rule": {
-            "formula": "abs(cold-cached) <= absolute + relative*abs(cached)",
-            "reference": "https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html",
-            "alarm_decisions": "strict score > threshold must agree",
-            "percentiles": "exact ECDF reconstruction using shared frozen calibration when available; otherwise numeric comparison",
-            "percentile_reference": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html",
-        },
-        "equivalence": [],
-        "row_hash_encoding": "shared_input_references_v1",
-    }
-    atomic_json(output / "progress.json", report)
-    try:
-        # 遍历完整公开窗口，比较冷推理输出与可见缓存评分。
-        for start, end in windows:
-            phase = {"window_start_ns": start, "window_end_ns": end}
-            atomic_json(
-                output / "current-phase.json", {**phase, "phase": "source_read"}
-            )
-            source_started = time.perf_counter()
-            edges, after = [], None
-            while True:
-                page = adapter.scan(start, end, after=after, limit=page_size)
-                if any(not start <= e.event_ns < end for e in page):
-                    raise ValueError("source page crosses window")
-                if (
-                    any((e.event_ns, e.edge_id) <= after for e in page)
-                    if after
-                    else False
-                ):
-                    raise ValueError("nonadvancing source page")
-                edges.extend(page)
-                if len(page) < page_size:
-                    break
-                after = (page[-1].event_ns, page[-1].edge_id)
-            source_read_ms = (time.perf_counter() - source_started) * 1000
-            before = {key: len(rows) for key, rows in manager.rows.items()}
-            atomic_json(
-                output / "current-phase.json",
-                {**phase, "phase": "cold_execution", "edge_count": len(edges)},
-            )
-            row = manager.advance_window(start, end, edges)
-            row["source_read_ms"] = source_read_ms
-            row["all_detectors_ms"] += source_read_ms
-            checks = {}
-            mismatch = {}
-            mismatch_inputs = {}
-            for key, artifact in manager.artifacts.items():
-                atomic_json(
-                    output / "current-phase.json",
-                    {**phase, "phase": "cache_comparison", "detector": key},
-                )
-                actual = manager.rows[key][before[key] :]
-                expected = [
-                    r
-                    for r in iter_visible_rows(artifact, end)
-                    if start < score_release_end(r) <= end
-                ]
-                calibration = getattr(
-                    getattr(manager, "backends", {}).get(key), "calibration", None
-                )
-                if isinstance(calibration, dict):
-                    calibration = calibration.get("sorted_benign_scores")
-                checks[key] = {
-                    **comparison_summary(
-                        actual, expected, atol, rtol, artifact["threshold"], calibration
-                    ),
-                    "cold_rows": len(actual),
-                    "cached_rows": len(expected),
-                    "cold_hash": digest(list(compact_score_rows(actual))),
-                    "cached_hash": digest(list(compact_score_rows(expected))),
-                }
-                if not checks[key]["passed"]:
-                    mismatch[key] = {
-                        "cold": list(compact_score_rows(actual, mismatch_inputs)),
-                        "cached": list(compact_score_rows(expected, mismatch_inputs)),
-                    }
-            # Preserve the first example of each failure class. A harmless
-            # numeric difference must not hide a later structural/decision bug.
-            failures = (
-                ("identity", "identity_equal"),
-                ("alarm", "alarm_decisions_equal"),
-                ("percentile", "percentiles_valid"),
-                ("numeric", "numeric_equal"),
-            )
-            categories = {
-                next(name for name, field in failures if check[field] is False)
-                for check in checks.values()
-                if not check["passed"]
-            }
-            pending = [
-                category
-                for category in sorted(categories)
-                if not (output / f"first-{category}-mismatch.json").exists()
-            ]
-            if pending:
-                # Multiple categories in one window share one payload; the
-                # remaining files point to it instead of copying large inputs.
-                diagnostic = f"first-{pending[0]}-mismatch.json"
-                atomic_json(
-                    output / diagnostic,
-                    {
-                        "window_start_ns": start,
-                        "window_end_ns": end,
-                        "tolerance": {"absolute": atol, "relative": rtol},
-                        "detectors": mismatch,
-                        "scorer_inputs": mismatch_inputs,
-                        "row_encoding": "shared_input_references_v1",
-                    },
-                )
-                for category in pending[1:]:
-                    atomic_json(
-                        output / f"first-{category}-mismatch.json",
-                        {"diagnostic_file": diagnostic},
-                    )
-            report["windows"].append(row)
-            report["equivalence"].append(
-                {"window_start_ns": start, "detectors": checks}
-            )
-            atomic_json(output / "progress.json", report)
-            atomic_json(
-                output / "current-phase.json", {**phase, "phase": "window_complete"}
-            )
-            if mismatch and stop_on_mismatch:
-                raise ValueError(
-                    "cold/cache mismatch; first divergent rows per failure class saved"
-                )
-    except BaseException as exc:
-        atomic_json(
-            output / "failure.json",
-            {
-                "error_type": type(exc).__name__,
-                "completed_windows": len(report["windows"]),
-                "complete": False,
-            },
-        )
-        raise
-    report["complete"] = True
-    report["report_hash"] = digest(report)
-    atomic_json(output / "timing-evidence.json", report)
-    equivalence = all(
-        item["passed"]
-        for row in report["equivalence"]
-        for item in row["detectors"].values()
-    )
-    try:
-        summary = verify_timing_evidence(
-            report,
-            manager.partition,
-            manager.artifact_hashes,
-            manager.hardware_profile,
-            manager.concurrency_profile,
-            require_production=adapter.production,
-        )
-        timing_passed = True
-    except ValueError:
-        summary, timing_passed = {}, False
-    result = {
-        "complete": True,
-        "timing_passed": timing_passed,
-        "equivalence_passed": equivalence,
-        "production_data": adapter.production,
-        "admitted": False,
-        "execution_checks_passed": bool(
-            adapter.production and timing_passed and equivalence
-        ),
-        "timing_report_hash": report["report_hash"],
-        "summary": summary,
-    }
-    atomic_json(output / "metrics.json", result)
-    return result
 
 
 # 获取私有准备阶段需要测量的检测器描述。
-def measurement_templates(cfg, partition):
-    """Private Train preparation does not imply an admitted public Registry."""
-    from storage import file_hash
-    from config import load_config
-    from detectors.service import load_public_registry
-
-    if "preparation_config" in cfg:
-        if partition not in TRAIN:
-            raise PermissionError("private preparation measurement is Train-only")
-        path = cfg["preparation_config"]
-        if file_hash(path) != cfg["preparation_config_hash"]:
-            raise ValueError("preparation configuration changed")
-        preparation = load_config(path)
-        selected = [
-            s
-            for s in preparation.detectors
-            if s.enabled and partition in s.supported_partitions
-        ]
-        if not selected or any(cfg["seed"] not in s.seeds for s in selected):
-            raise ValueError("measurement seed is outside preparation matrix")
-        return {s.template_id: s.public_metadata() for s in selected}
-    return load_public_registry(cfg["detector_registry"], cfg["detector_registry_hash"])
 
 
 # 解析测量参数并保存真实窗口执行证据。
-def measure_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hardware", action="store_true")
-    parser.add_argument("--config", type=Path)
-    args = parser.parse_args(argv)
-    if args.hardware:
-        print(json.dumps(hardware_inventory(), indent=2))
-        return
-    if not args.config:
-        parser.error("--config required")
-    from preprocessing.datasets import DatasetAdapter
-    from detectors.service import FrozenDetectorRegistry
-    from detectors.service import load_backends
-    from storage import load_deployment
 
-    cfg = (
-        json.loads(args.config.read_text())
-        if args.config.suffix.lower() == ".json"
-        else yaml.safe_load(args.config.read_text())
-    )
-    partition = cfg["partition"]
-    if partition not in TRAIN:
-        from env.tool_server import verify_public_receipt
 
-        verify_public_receipt(cfg["public_freeze_receipt"], cfg["frozen_config_hash"])
-    if cfg["hardware_profile"] != hardware_inventory():
-        raise ValueError("hardware/runtime differs from frozen measurement profile")
-    root, output = Path(cfg["data_root"]).resolve(), Path(cfg["output"]).resolve()
-    if root not in output.parents:
-        raise ValueError("timing output must be on data_root")
-    templates = measurement_templates(cfg, partition)
-    artifacts = {
-        key: load_deployment(path)[0] for key, path in cfg["deployments"].items()
+def write_effectiveness(out, result):
+    """小型指标与逐点明细分开保存；单事件阶跃图无额外信息，不再绘制。"""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    summary = {
+        k: v for k, v in result.items() if k not in ("curve", "false_positive_nodes")
     }
-    selected = {
-        key
-        for key, meta in templates.items()
-        if partition in meta.get("supported_partitions", [partition])
-    }
-    if set(artifacts) != selected or any(
-        a.get("production_data") is not True
-        or ("preparation_config" in cfg and a["seed"] != cfg["seed"])
-        for a in artifacts.values()
-    ):
-        raise ValueError(
-            "time every admitted real detector, without dropping slow ones"
+    summary["details"] = {"false_positive_nodes": "false-positive-nodes.csv"}
+    with (out / "false-positive-nodes.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["node_uuid"])
+        writer.writerows((node,) for node in result["false_positive_nodes"])
+    atomic_json(out / "metrics.json", summary, indent=2)
+    return summary
+
+
+# 读取已准备评分并生成检测效果结果。
+def evaluate_prepared(base, runs):
+    source = base / "data/evaluation/source-metadata"
+    manifest_path = source / "source_manifest.json"
+    source_manifest = json.loads(manifest_path.read_text())
+    for run in runs:
+        artifact, manifest = load_deployment(run / "run.json")
+        partition = artifact["partition"]
+        ref_path = base / "data/evaluation/universes" / (partition + ".json")
+        ref = json.loads(ref_path.read_text())
+        if file_hash(ref["path"]) != ref["hash"]:
+            raise ValueError("evaluation universe changed")
+        universe = json.loads(Path(ref["path"]).read_text())
+        attacks, _ = load_ground_truth(source, partition, source_manifest)
+        out = run / "evaluation"
+        target = out / "metrics.json"
+        if target.exists():
+            raise FileExistsError(target)
+        start = time.perf_counter()
+        result = summarize_ranked_scores([artifact], universe, attacks)
+        write_effectiveness(out, result)
+        update_run(
+            run,
+            evaluation={
+                "effectiveness": "complete",
+                "partition": partition,
+                "seed": artifact["seed"],
+                "method": artifact["template_id"],
+                "deployment_hash": manifest["deployment_hash"],
+                "universe_hash": ref["hash"],
+                "labels_hash": file_hash(manifest_path),
+                "report_generation_seconds": time.perf_counter() - start,
+            },
         )
-    dates = sorted(public_dataset(partition)["test_dates"])
-    bounds = [date_bounds(d) for d in dates]
-    windows = [
-        [s, s + WINDOW_NS]
-        for start, end in bounds
-        for s in range(start, end, WINDOW_NS)
-    ]
-    db = cfg["database"]
-    adapter = DatasetAdapter(
-        os.environ[db["dsn_env"]],
-        partition,
-        bounds,
-        db["relations"],
-        db["snapshot_id"],
-        db["dump_hash"],
-    )
-    try:
-        manager = FrozenDetectorRegistry(
-            partition,
-            artifacts,
-            templates,
-            profile="cold_integrated",
-            hardware_profile=cfg["hardware_profile"],
-            concurrency_profile=cfg["concurrency_profile"],
-            qualification_mode=True,
-            backends=load_backends(
-                {k: v["runtime_backend"] for k, v in artifacts.items()}, adapter
+        refresh_result_index(base, result_root=run.parents[4])
+        print(
+            json.dumps(
+                {
+                    "run": str(run),
+                    "metrics": {
+                        k: v
+                        for k, v in result.items()
+                        if k not in ("curve", "false_positive_nodes")
+                    },
+                }
             ),
+            flush=True,
         )
-        result = collect(
-            manager, adapter, windows, output, **cfg.get("measurement", {})
-        )
-        print(json.dumps(result))
-        if not result["execution_checks_passed"]:
-            raise SystemExit(2)
-    finally:
-        adapter.close()
 
 
 if __name__ == "__main__":
 
     if sys.argv[1:2] == ["qualify"]:
         qualification_main(sys.argv[2:])
-    elif sys.argv[1:2] == ["measure"]:
-        measure_main(sys.argv[2:])
     else:
-        raise SystemExit("usage: detection_metrics {qualify,measure} [arguments]")
+        raise SystemExit("usage: detection_metrics qualify [arguments]")

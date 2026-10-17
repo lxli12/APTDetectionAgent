@@ -9,11 +9,13 @@ from tests.fixtures import fixture_environment
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Run a synthetic provenance environment example"
+    )
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "configs/demo.yaml",
+        default=Path(__file__).resolve().with_name("demo.yaml"),
     )
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())

@@ -50,6 +50,7 @@ from storage import load_tensor_artifact
 # Project modifications: Remove all mimicry/GT-time branches; guard empty whitelisted days; preserve official graph fusion and time-window math. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 构造节点编号到原始属性描述的映射。
 def compute_indexid2msg(cfg):
     """Compute mapping from node index IDs to node types and feature labels.
 
@@ -72,6 +73,7 @@ def compute_indexid2msg(cfg):
         node_label_features = get_darpa_tc_node_feats_from_cfg(cfg)
         indexid2msg = {}
 
+        # 由已配置属性生成节点文本。
         def get_label_str_from_features(attrs, node_type):
             """Extract feature label from node attributes based on configured features.
 
@@ -151,6 +153,7 @@ def compute_indexid2msg(cfg):
         connect.close()
 
 
+# 保存节点描述映射。
 def save_indexid2msg(indexid2msg, split2nodes, cfg):
     """Save filtered node index-to-feature mapping to disk.
 
@@ -173,6 +176,7 @@ def save_indexid2msg(indexid2msg, split2nodes, cfg):
     torch.save(indexid2msg, os.path.join(out_dir, "indexid2msg.pkl"))
 
 
+# 统计并保存各划分的节点集合。
 def compute_and_save_split2nodes(cfg):
     """Compute and save mapping of dataset splits to their node sets.
 
@@ -204,6 +208,7 @@ def compute_and_save_split2nodes(cfg):
     return split2nodes
 
 
+# 按原生边融合与窗口规则构造图。
 def gen_edge_fused_tw(indexid2msg, cfg):
     """Generate time-windowed provenance graphs from database events.
 
@@ -229,6 +234,7 @@ def gen_edge_fused_tw(indexid2msg, cfg):
         if cfg.construction.mimicry_edge_num:
             raise ValueError("Mimicry is excluded from the frozen core pipeline")
 
+        # 按配置边界生成事件批次。
         def get_batches(arr, batch_size):
             """Yield consecutive batches of specified size from array.
 
@@ -518,6 +524,7 @@ def gen_edge_fused_tw(indexid2msg, cfg):
         connect.close()
 
 
+# 根据当前模块参数执行公开处理入口。
 def main(cfg):
     """Main construction pipeline: build graphs from database and save metadata.
 
@@ -547,6 +554,7 @@ def main(cfg):
 # Project modifications: Local namespace; retain original algorithms. Remove upstream debug test dependency; defer torch_scatter import to feature reshaping (math unchanged). Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 表示支持拼接的时序事件数据。
 class CollatableTemporalData(TemporalData):
     """
     We use this class instead of TemporalData in order to easily concatenate data
@@ -554,6 +562,7 @@ class CollatableTemporalData(TemporalData):
     Normal TemporalData doesn't support edge_index so we define it here.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         src=None,
@@ -565,6 +574,7 @@ class CollatableTemporalData(TemporalData):
         super().__init__(src=src, dst=dst, t=t, msg=msg, **kwargs)
         self.tgn_mode = False
 
+    # 指定拼接时需要递增的索引字段。
     def __inc__(self, key: str, value, *args, **kwargs):
         if (
             key == "original_edge_index"
@@ -576,15 +586,18 @@ class CollatableTemporalData(TemporalData):
             return self.num_nodes
         return 0
 
+    # 指定图字段的拼接维度。
     def __cat_dim__(self, key: str, value, *args, **kwargs):
         return 1 if "edge_index" in key else 0
 
+    # 返回可读对象说明。
     def __repr__(self) -> str:
         cls = self.__class__.__name__
         info = ", ".join([size_repr(k, v) for k, v in self._store.items()])
         info += ", " + size_repr("edge_index", self.edge_index)
         return f"{cls}({info})"
 
+    # 按索引选取对应事件字段。
     def index_select(self, idx):
         """ "Indexing to handle (2, E) index attributes"""
         idx = prepare_idx(idx)
@@ -600,29 +613,35 @@ class CollatableTemporalData(TemporalData):
                 data[key] = value[:, idx]
         return data
 
+    # 统计当前数据中的节点数量。
     @property
     def num_nodes(self):
         if "original_n_id" in self:
             return self.original_n_id.numel()
         return self.edge_index.unique().numel()
 
+    # 读取独热节点类型的类别索引。
     @cached_property
     def node_type_argmax(self):
         return self.node_type.max(dim=1).indices
 
+    # 取得源节点类型索引。
     @cached_property
     def node_type_src_argmax(self):
         return self.node_type_src.max(dim=1).indices
 
+    # 取得边关系类型索引。
     @cached_property
     def edge_type_argmax(self):
         return self.edge_type.max(dim=1).indices
 
+    # 取得目标节点类型索引。
     @cached_property
     def node_type_dst_argmax(self):
         return self.node_type_dst.max(dim=1).indices
 
 
+# 加载配置中选定的数据集。
 def load_all_datasets(cfg, device, only_keep=None):
     multi_dataset = cfg.batching.multi_dataset_training
     train_data = load_data_set(cfg, split="train", multi_dataset=multi_dataset)
@@ -663,6 +682,7 @@ def load_all_datasets(cfg, device, only_keep=None):
     return train_data, val_data, test_data, max_node
 
 
+# 加载指定文件的图数据列表。
 def load_data_list(path, split, cfg):
     data_list = []
     for f in sorted(os.listdir(os.path.join(path, split))):
@@ -674,6 +694,7 @@ def load_data_list(path, split, cfg):
     return data_list
 
 
+# 加载指定划分的图集合。
 def load_data_set(cfg, split: str, multi_dataset=False) -> list[CollatableTemporalData]:
     """
     Returns a list of time window graphs for a given `split` (train/val/test set).
@@ -692,6 +713,7 @@ def load_data_set(cfg, split: str, multi_dataset=False) -> list[CollatableTempor
         return [load_data_list(path, split, cfg)]
 
 
+# 从图字段提取模型消息特征。
 def extract_msg_from_data(
     data_set: list[CollatableTemporalData], cfg
 ) -> list[CollatableTemporalData]:
@@ -831,6 +853,7 @@ def extract_msg_from_data(
     return data_set
 
 
+# 取得合法的节点类型与关系三元组。
 def get_possible_triplets(cfg):
     entity_map = get_node_map(from_zero=True)
     event_map = get_rel2id(cfg, from_zero=True)
@@ -844,6 +867,7 @@ def get_possible_triplets(cfg):
     return torch.tensor(possible_triplets, dtype=torch.long)
 
 
+# 根据三元组确定边类型。
 def get_triplet_edge_types(
     src_type, dst_type, edge_type, possible_triplets, num_edge_types
 ):
@@ -861,6 +885,7 @@ def get_triplet_edge_types(
     )
 
 
+# 构造事件边的输入特征。
 def build_edge_feats(fields, msg, edge_features, possible_triplets, num_edge_types):
     edge_feats = []
     if "edge_type" in edge_features:
@@ -880,6 +905,7 @@ def build_edge_feats(fields, msg, edge_features, possible_triplets, num_edge_typ
     return edge_feats
 
 
+# 合并给定划分的事件数据。
 def get_full_data(datasets):
     all_data = {
         k: []
@@ -903,6 +929,7 @@ def get_full_data(datasets):
     return full_data
 
 
+# 按方法边界迭代时序事件批次。
 def custom_temporal_data_loader(
     data: CollatableTemporalData, batch_size: int, *args, **kwargs
 ):
@@ -916,6 +943,7 @@ def custom_temporal_data_loader(
         yield batch
 
 
+# 拼接时序数据并保持索引语义。
 def collate_temporal_data(
     data_list: list[CollatableTemporalData],
 ) -> CollatableTemporalData:
@@ -934,6 +962,7 @@ def collate_temporal_data(
     return data
 
 
+# 按配置批量组合时序事件。
 def batch_temporal_data(
     data: CollatableTemporalData, batch_size: int, batch_mode: str, cfg, device
 ) -> list[CollatableTemporalData]:
@@ -1028,6 +1057,7 @@ def batch_temporal_data(
     raise ValueError(f"Invalid or missing batch mode {batch_mode}")
 
 
+# 应用全局事件批次规则。
 def run_global_batching(train_data, val_data, test_data, cfg, device):
     # Concatenates all data into a single data so that iterating over batches
     # of edges is more consistent with TGN
@@ -1067,6 +1097,7 @@ def run_global_batching(train_data, val_data, test_data, cfg, device):
     return train_data, val_data, test_data
 
 
+# 重编号图节点并保存特征映射。
 def run_reindexing_preprocessing(datasets, graph_reindexer, device, cfg):
     use_unique_edge_types = (
         "unique_edge_types" in cfg.batching.global_batching.used_method
@@ -1086,9 +1117,11 @@ def run_reindexing_preprocessing(datasets, graph_reindexer, device, cfg):
     return datasets
 
 
+# 在单图内部切分模型批次。
 def run_intra_graph_batching(
     datasets, full_data, device, max_node, cfg, graph_reindexer
 ):
+    # 按标准图内规则切分批次。
     def standard_intra_batching(dataset, method):
         result = []
         for data_list in dataset:
@@ -1146,6 +1179,7 @@ def run_intra_graph_batching(
     return datasets
 
 
+# 构造时序图模型使用的数据。
 def compute_tgn_graphs(
     datasets,
     full_data,
@@ -1267,7 +1301,9 @@ def compute_tgn_graphs(
     return datasets
 
 
+# 按跨图边界组合模型批次。
 def run_inter_graph_batching(datasets, cfg):
+    # 依次输出跨图组合后的批次。
     def inter_batching(dataset, method):
         if method == "none":
             return dataset
@@ -1295,22 +1331,28 @@ def run_inter_graph_batching(datasets, cfg):
     return datasets
 
 
+# 保存重编号过程的临时特征状态。
 class _Cache:
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, shape, device):
         self._cache = torch.zeros(shape, device=device)
 
+    # 保存当前临时特征。
     @property
     def cache(self):
         return self._cache
 
+    # 分离历史状态的自动求导图。
     def detach(self):
         self._cache = self._cache.detach()
 
+    # 把内部张量迁移到目标设备。
     def to(self, device):
         self._cache = self._cache.to(device)
         return self
 
 
+# 维护原节点编号与批内编号的映射。
 class GraphReindexer:
     """
     Simply transforms an edge_index and its src/dst node features of shape (E, d)
@@ -1319,6 +1361,7 @@ class GraphReindexer:
     This reindexing is essential for the graph to be computed by a standard GNN model with PyG.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, device, num_nodes=None, fix_buggy_graph_reindexer=True):
         self.num_nodes = num_nodes
         self.device = device
@@ -1328,6 +1371,7 @@ class GraphReindexer:
         self.cache = {}
         self.is_warning = False
 
+    # 调整节点特征的排列和维度。
     def node_features_reshape(
         self, edge_index, x_src, x_dst, max_num_node=None, x_is_tuple=False
     ):
@@ -1385,6 +1429,7 @@ class GraphReindexer:
 
             return output[:max_num_node]
 
+    # 为单图分配连续节点编号。
     def reindex_graph(self, data, x_is_tuple=False, use_tgn=False):
         """
         Reindexes edge_index from 0 + reshapes node features.
@@ -1406,6 +1451,7 @@ class GraphReindexer:
 
         return data
 
+    # 应用原编号到局部编号的映射。
     def _reindex_graph(
         self, edge_index, x_src=None, x_dst=None, x_is_tuple=False, max_num_node=None
     ):
@@ -1439,6 +1485,7 @@ class GraphReindexer:
 
         return x, edge_index, n_id
 
+    # 把内部张量迁移到目标设备。
     def to(self, device):
         self.device = device
         if self.assoc is not None:
@@ -1449,6 +1496,7 @@ class GraphReindexer:
         return self
 
 
+# 为图集合重建连续编号。
 def reindex_graphs(datasets, graph_reindexer, device, use_tgn, x_is_tuple=False):
     for dataset in datasets:
         for data_list in dataset:
@@ -1460,7 +1508,9 @@ def reindex_graphs(datasets, graph_reindexer, device, use_tgn, x_is_tuple=False)
                 batch.to("cpu")
 
 
+# 维护每个节点最近的事件邻居。
 class LastNeighborLoader:
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, num_nodes: int, size: int, directed=False, device=None):
         self.size = size
         self.directed = directed
@@ -1471,12 +1521,14 @@ class LastNeighborLoader:
 
         self.reset_state()
 
+    # 把内部张量迁移到目标设备。
     def to(self, device):
         self.neighbors = self.neighbors.to(device)
         self.e_id = self.e_id.to(device)
         self._assoc = self._assoc.to(device)
         return self
 
+    # 执行当前对象的对外调用接口。
     def __call__(self, n_id: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         neighbors = self.neighbors[n_id]
         nodes = n_id.view(-1, 1).repeat(1, self.size)
@@ -1493,6 +1545,7 @@ class LastNeighborLoader:
 
         return n_id, torch.stack([neighbors, nodes]), e_id
 
+    # 把新事件插入最近邻居缓存。
     def insert(self, src: Tensor, dst: Tensor):
         # Inserts newly encountered interactions into an ever-growing temporal graph.
 
@@ -1555,13 +1608,16 @@ class LastNeighborLoader:
         self.e_id[n_id] = e_id
         self.neighbors[n_id] = torch.gather(neighbors, 1, perm)
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         self.cur_e_id = 0
         self.e_id.fill_(-1)
 
 
+# 记录各数据划分的基本统计。
 def log_dataset_stats(datasets):
 
+    # 格式化单个划分的统计信息。
     def log_helper(label, dataset):
         edges = torch.tensor([d.src.shape[0] for d in dataset])
         nodes = torch.tensor([torch.unique(d.edge_index).shape[0] for d in dataset])

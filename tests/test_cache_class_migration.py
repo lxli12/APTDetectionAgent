@@ -1,3 +1,4 @@
+# 检查历史模型类路径与当前实现的读取兼容性。
 import sys
 import types
 import pytest

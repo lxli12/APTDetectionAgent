@@ -8,20 +8,33 @@ import base64
 import copy
 import json
 import os
+import platform
+import subprocess
 import time
 
 import jsonschema
+import yaml
 
+from config import CANDIDATE_METADATA, CORE
+from env.knowledge import verify_artifact
 from env.schemas import (
     AGENT_WINDOW_NS,
     Edge,
+    EpisodeTask,
     EvidenceCard,
     KnowledgeCard,
     ToolCall,
     ToolResult,
 )
-from env.tools import default_registry, public_validation_error
-from preprocessing.datasets import Visibility
+from env.tools import default_registry, execute_tool, public_validation_error
+from preprocessing.datasets import (
+    Visibility,
+    date_bounds,
+    public_dataset,
+    public_platform,
+    source_TRAIN,
+    source_relations,
+)
 from storage import atomic_json, canonical, digest
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
@@ -768,7 +781,9 @@ class APTStreamEnv:
             if forced_error:
                 raise ValueError(forced_error)
             self.validate(call)
-            payload, page, new_evidence, new_anomalies = self._execute(call, call_id)
+            payload, page, new_evidence, new_anomalies = execute_tool(
+                self, call, call_id
+            )
             new_knowledge = [
                 KnowledgeCard.model_validate(c)
                 for c in payload.get("knowledge_cards", [])
@@ -897,326 +912,6 @@ class APTStreamEnv:
         self._end_limits()
         return self.observe()
 
-    # 分派具体工具逻辑并组织证据或知识返回值。
-    def _execute(self, call, call_id):
-        a = call.arguments
-        name = call.tool_name
-        visible = self.replay.visible
-        page = {"cursor": None, "truncated": False}
-        if name == "advance_time":
-            self._advance_window()
-            if self.manifest is None:
-                self.stop("stream_exhausted")
-            return (
-                {
-                    "window": self.manifest,
-                    "detector_processing": (
-                        self.detector_window_timings[-1].get("processing", {})
-                        if self.manifest
-                        else {}
-                    ),
-                },
-                page,
-                [],
-                [],
-            )
-        if name == "describe_detector":
-            return (
-                {
-                    "capability": next(
-                        t
-                        for t in self.detectors.capabilities()
-                        if t["template_id"] == a["template_id"]
-                    )
-                },
-                page,
-                [],
-                [],
-            )
-        # 知识请求通过独立服务返回，保持知识与原始证据分离。
-        if self.registry.specs[name].category == "knowledge":
-            if self.knowledge_service is None:
-                raise FileNotFoundError("frozen knowledge service unavailable")
-            if (
-                name == "search_attack_knowledge"
-                and not set(a.get("evidence_refs", [])) <= self.evidence.keys()
-            ):
-                raise ValueError("unknown knowledge evidence basis")
-            response = self.knowledge_service.execute(name, a, call_id)
-            return (
-                {
-                    "knowledge_cards": response["knowledge_cards"],
-                    "relations": response.get("relations", []),
-                    "relations_truncated": response.get("relations_truncated", False),
-                },
-                response["page"],
-                [],
-                [],
-            )
-        if name == "fetch_knowledge":
-            return (
-                {
-                    "knowledge_cards": [
-                        self.knowledge[k].model_dump() for k in a["knowledge_ids"]
-                    ]
-                },
-                page,
-                [],
-                [],
-            )
-        # 仅获取已存在且允许引用的调查卡片。
-        if name.startswith("fetch_"):
-            if name == "fetch_evidence":
-                cards = [self.evidence[x] for x in a["evidence_ids"]]
-            elif name == "fetch_anomalies":
-                cards = [self.anomalies[x] for x in a["anomaly_ids"]]
-            else:
-                if self.memory_reader is None:
-                    raise ValueError("memory reader unavailable")
-                return {"case": self.memory_reader(a["case_id"])}, page, [], []
-            return (
-                {
-                    "cards": [c.model_dump() for c in cards],
-                    "node_uuids": sorted({n for c in cards for n in c.node_uuids}),
-                    "edge_ids": sorted({e for c in cards for e in c.edge_ids}),
-                },
-                page,
-                [],
-                [],
-            )
-        # 从后台已释放评分生成异常线索，查询不触发模型运行。
-        if name in ("query_detector", "scan_statistical_anomalies"):
-            if name == "scan_statistical_anomalies":
-                if a["profile_id"] != "statistical_profile":
-                    raise ValueError("unknown profile")
-                a = {**a, "detector_id": "statistical_profile"}
-            tr = a["time_range"]
-            offset = self._cursor(a)
-            cards = self.detectors.query(
-                a["detector_id"],
-                tr["start"],
-                tr["end"],
-                visible,
-                self.replay.edges,
-                call_id,
-                self.anomalies,
-            )
-            if a.get("entity_types"):
-                cards = [
-                    c
-                    for c in cards
-                    if any(
-                        self.adapter.node(n, visible).node_type in a["entity_types"]
-                        for n in c.node_uuids
-                    )
-                ]
-            if a.get("target_refs"):
-                cards = [c for c in cards if set(c.node_uuids) & set(a["target_refs"])]
-            selected = cards[offset : offset + a["top_k"]]
-            if offset + len(selected) < len(cards):
-                page = {
-                    "cursor": self._cursor(a, offset + len(selected)),
-                    "truncated": True,
-                }
-            selected = [self.anomalies.get(c.anomaly_id, c) for c in selected]
-            processing = (
-                self.detector_window_timings[-1]
-                .get("processing", {})
-                .get(a["detector_id"], {})
-            )
-            return (
-                {
-                    "anomalies": [c.model_dump() for c in selected],
-                    "processing": processing,
-                },
-                page,
-                [],
-                selected,
-            )
-        # 按工具类型分派统计比较、节点搜索和原始事件查询。
-        if name == "compare_baseline":
-            if a["reference_scope"] != self.task.partition:
-                raise ValueError("cross-partition baseline")
-            from detectors.inference import compare_reference
-
-            node = self.adapter.node(a["node_uuid"], visible)
-            interval = self.profiles.get("interval_ns", self.task.interval_ns)
-            end = a.get("time_range", {}).get("end", visible.event_ns)
-            start = a.get("time_range", {}).get(
-                "start", max(self.task.start_ns, end - interval)
-            )
-            limit = a.get("limit", self.task.tool_limits[name]["limit"])
-            found = self.adapter.query(
-                visible,
-                start,
-                end,
-                {node.node_uuid},
-                direction="forward",
-                limit=limit + 1,
-            )
-            rows = found[:limit]
-            truncated = len(found) > limit
-            if truncated:
-                page = {"cursor": None, "truncated": True}
-            coverage = {
-                "start_ns": start,
-                "end_ns": end,
-                "direction": "outgoing",
-                "current_sampling": "trailing interval visible prefix",
-                "reference_sampling": "fixed interval active entity windows",
-                "returned_edges": len(rows),
-                "edge_limit": limit,
-                "truncated": truncated,
-                "partial_window": end - start < interval,
-            }
-            payload = {
-                **compare_reference(rows, self.profiles, a["feature_set"], coverage),
-                "node_uuids": sorted({node.node_uuid} | {e.dst_uuid for e in rows}),
-                "edge_ids": [e.edge_id for e in rows],
-                "edges": [e.model_dump() for e in rows],
-            }
-        elif name == "search_observed_entities":
-            tr = a["time_range"]
-            nodes = []
-            for uuid in sorted(set(a.get("target_refs", self.observed_nodes))):
-                node = self.adapter.node(uuid, visible)
-                if str(node.attributes.get(a["attribute_name"])) == a[
-                    "attribute_value"
-                ] and self.adapter.query(
-                    visible, tr["start"], tr["end"], {uuid}, limit=1
-                ):
-                    nodes.append(node)
-            offset = self._cursor(a)
-            more = offset + a["limit"] < len(nodes)
-            nodes = nodes[offset : offset + a["limit"]]
-            if more:
-                page = {
-                    "cursor": self._cursor(a, offset + len(nodes)),
-                    "truncated": True,
-                }
-            rows = []
-            payload = {
-                "nodes": [n.model_dump() for n in nodes],
-                "node_uuids": [n.node_uuid for n in nodes],
-                "edge_ids": [],
-            }
-        else:
-            tr = a["time_range"]
-            offset = self._cursor(a)
-            limit = a.get(
-                "edge_limit",
-                a.get(
-                    "limit",
-                    a.get("sample_size", self.task.tool_limits[name].get("limit")),
-                ),
-            )
-            seed = a.get("seed_uuid", a.get("node_uuid"))
-            # Keyset pagination, bounded database reads even on very large graphs.
-            after = None
-            if offset:
-                if not isinstance(offset, int):
-                    raise ValueError("invalid cursor")
-                # Cursor stores bounded page index; reconstruct from prior page cache.
-                key = (
-                    name,
-                    digest({k: v for k, v in a.items() if k != "cursor"}),
-                    self.replay.sequence,
-                    offset,
-                )
-                if not hasattr(self, "page_keys") or key not in self.page_keys:
-                    raise ValueError("unknown cursor")
-                after = self.page_keys[key]
-            rows = self.adapter.query(
-                visible,
-                tr["start"],
-                tr["end"],
-                {seed} if seed else None,
-                a.get("direction", "both"),
-                a.get("relation_types", ()),
-                after,
-                limit + 1,
-            )
-            more = len(rows) > limit
-            rows = rows[:limit]
-            scanned_rows = rows
-            if name == "sample_background" and a.get("node_types"):
-                rows = [
-                    e
-                    for e in rows
-                    if any(
-                        self.adapter.node(n, visible).node_type in a["node_types"]
-                        for n in (e.src_uuid, e.dst_uuid)
-                    )
-                ]
-            nodes = sorted(
-                {n for e in rows for n in (e.src_uuid, e.dst_uuid)}
-                | ({seed} if seed else set())
-            )
-            if name == "trace_provenance" and len(nodes) > a["node_limit"]:
-                kept = []
-                seen = {seed}
-                for e in rows:
-                    if len(seen | {e.src_uuid, e.dst_uuid}) > a["node_limit"]:
-                        more = True
-                        break
-                    kept.append(e)
-                    seen |= {e.src_uuid, e.dst_uuid}
-                rows = kept
-                nodes = sorted(seen)
-            # Filtered background pages may be empty while later pages match.
-            # Move past scanned rows, not only matches; provenance node limits
-            # must instead resume after the last edge actually returned.
-            cursor_rows = scanned_rows if name == "sample_background" else rows
-            if more:
-                page = {"cursor": None, "truncated": True}
-            if more and cursor_rows:
-                next_offset = offset + len(cursor_rows)
-                if not hasattr(self, "page_keys"):
-                    self.page_keys = {}
-                key = (
-                    name,
-                    digest({k: v for k, v in a.items() if k != "cursor"}),
-                    self.replay.sequence,
-                    next_offset,
-                )
-                self.page_keys[key] = (
-                    cursor_rows[-1].event_ns,
-                    cursor_rows[-1].edge_id,
-                )
-                page = {"cursor": self._cursor(a, next_offset), "truncated": True}
-            payload = {
-                "nodes": [self.adapter.node(n, visible).model_dump() for n in nodes],
-                "edges": [e.model_dump() for e in rows],
-                "node_uuids": nodes,
-                "edge_ids": [e.edge_id for e in rows],
-            }
-        event_times = [e.event_ns for e in rows]
-        body = {
-            "visible_until_exclusive": visible.event_ns,
-            "tool": name,
-            "args": {k: v for k, v in a.items() if k != "cursor"},
-            "payload": payload,
-            "page": {"truncated": page["truncated"]},
-        }
-        card_id = "EV-" + digest(body)[7:27]
-        card = self.evidence.get(card_id) or EvidenceCard(
-            evidence_id=card_id,
-            query_id="QRY-" + digest(body)[7:27],
-            produced_by_call_id=call_id,
-            basis_refs=call.basis_refs,
-            event_time_min=min(event_times, default=None),
-            event_time_max=max(event_times, default=None),
-            visible_until_exclusive=visible.event_ns,
-            source=name,
-            node_uuids=payload["node_uuids"],
-            edge_ids=payload["edge_ids"],
-            observation=payload,
-            raw_refs=payload["node_uuids"] + payload["edge_ids"],
-            coverage=page,
-            data_quality="truncated" if page["truncated"] else "complete",
-        )
-        return {"evidence": [card.model_dump()]}, page, [card], []
-
     # 导出任务、回放、检测器和证据状态。
     def snapshot(self):
         return {
@@ -1340,6 +1035,7 @@ class APTStreamEnv:
         return result
 
 
+# 根据配置创建本地或隔离工具环境。
 def create_environment(config, task):
     if config.get("worker_socket"):
         from env.tool_server import RemoteEnvironment
@@ -1353,3 +1049,127 @@ def create_environment(config, task):
 
     env, _ = build_environment(config, task)
     return env
+
+
+# 为公开命令准备数据、检测器和环境配置。
+def prepare_agent_environment(settings, job, knowledge, tool_uid):
+    partition = settings["partition"]
+    if partition not in source_TRAIN:
+        raise ValueError("this entry is for Agent-Train only")
+    root = Path(settings["data_root"])
+    artifacts, descriptors, templates = {}, {}, {}
+    metadata = {**CORE, **CANDIDATE_METADATA}
+    for method, template in settings["detectors"].items():
+        path = (
+            root
+            / "result/detectors"
+            / partition
+            / method
+            / f"seed-{settings['detector_seed']}"
+            / settings["detector_run"]
+            / "run.json"
+        )
+        body = json.loads(path.read_text())
+        artifact = body["deployment"]["artifact"]
+        if (
+            artifact["partition"] != partition
+            or artifact["seed"] != settings["detector_seed"]
+            or artifact["template_id"] != template
+        ):
+            raise ValueError("detector identity differs from requested run")
+        artifacts[template] = str(path)
+        descriptors[template] = artifact["runtime_backend"]
+        templates[template] = metadata[template]
+    dates = public_dataset(partition)["test_dates"]
+    intervals = [date_bounds(date) for date in dates]
+    gpu = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,driver_version",
+            "--format=csv,noheader",
+        ],
+        text=True,
+    ).strip()
+    execution = {
+        "profile": "cold_integrated",
+        "training_diagnostic": True,
+        "timing_evidence": None,
+        "hardware_profile": {
+            "gpu": gpu,
+            "platform": platform.platform(),
+            "memory_limit_bytes": Path("/sys/fs/cgroup/memory.max").read_text().strip(),
+        },
+        "concurrency_profile": {
+            "workers": settings["detector_workers"],
+            "order": list(artifacts),
+        },
+    }
+    source = yaml.safe_load(Path(settings["detector_configuration"]).read_text())[
+        "partitions"
+    ][partition]
+    task = EpisodeTask(
+        run_id=settings["run_id"],
+        partition=partition,
+        host=partition,
+        platform=public_platform(partition),
+        split_role="agent_train",
+        seed=settings["seed"],
+        start_ns=min(a for a, b in intervals),
+        end_ns=max(b for a, b in intervals),
+        budgets=settings["budgets"],
+        resource_hashes={},
+    )
+    task.resource_hashes.update(
+        detector_registry=digest(templates),
+        tool_registry=default_registry(task.tool_limits).hash,
+        knowledge_manifest_hash=digest(verify_artifact(knowledge)),
+        execution_profile=digest({**execution, "backend_descriptors": descriptors}),
+    )
+    job.mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        job / "detectors.json",
+        {
+            "schema_version": 1,
+            "templates": templates,
+            "registry_hash": digest(templates),
+        },
+        indent=2,
+    )
+    env = {
+        "task": task.model_dump(),
+        "execution": execution,
+        "detector_registry": str(job / "detectors.json"),
+        "detector_artifacts": artifacts,
+        "knowledge_artifact_dir": str(knowledge),
+        "database": {
+            "dsn_env": "APT_DATABASE_DSN",
+            "date_intervals_ns": intervals,
+            "relations": source_relations(partition),
+            "snapshot_id": source["snapshot_id"],
+            "dump_hash": source["dump_hash"],
+        },
+    }
+    atomic_json(job / "environment.json", env, indent=2)
+    agent = {
+        "task": task.model_dump(),
+        "environment": {
+            "worker_socket": str(job / "tool.sock"),
+            "worker_uid": tool_uid,
+            "worker_timeout_seconds": settings["tool_timeout_seconds"],
+        },
+        **{
+            k: settings[k]
+            for k in (
+                "policy",
+                "context",
+                "context_budget",
+                "context_limits",
+                "memory_lifecycle",
+            )
+            if k in settings
+        },
+    }
+    (job / "agent.yaml").write_text(
+        yaml.safe_dump(agent, allow_unicode=True, sort_keys=False)
+    )
+    return task

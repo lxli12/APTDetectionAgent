@@ -1,32 +1,104 @@
-# Reviewable configuration, deliberately not runnable until confirmed server resources exist.
-experiment_id: qwen3_8b_v3
-python: /CONFIRM_DATA_DISK/apt/envs/agent/bin/python3
-launcher: /opt/apt/ops/autodl/launch.py
-data_root: /root/autodl-tmp
-output_root: /root/autodl-tmp/result/test_env
-seeds: [12, 42, 3407, 2026, 2027]
-partitions: [CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
-tasks:
-  CADETS_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CADETS_E5.json
-  THEIA_E5: /CONFIRM_DATA_DISK/apt/public/tasks/THEIA_E5.json
-  CLEARSCOPE_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CLEARSCOPE_E5.json
-  optc_h051: /CONFIRM_DATA_DISK/apt/public/tasks/optc_h051.json
-variants:
-  - policy: base
-    ablation: full
-    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/base/frozen.json
-    freeze_hash: sha256:CONFIRM_BASE_FREEZE
-    agent_template: /CONFIRM_DATA_DISK/apt/public/base-agent.yaml
-    launch_template: /opt/apt/config/base-launch.json
-  - policy: sft
-    ablation: full
-    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/sft/frozen.json
-    freeze_hash: sha256:CONFIRM_SFT_FREEZE
-    agent_template: /CONFIRM_DATA_DISK/apt/public/sft-agent.yaml
-    launch_template: /opt/apt/config/sft-launch.json
-  - policy: dec_grpo
-    ablation: full
-    frozen_inventory: /CONFIRM_DATA_DISK/apt/private/dec_grpo/frozen.json
-    freeze_hash: sha256:CONFIRM_RL_FREEZE
-    agent_template: /CONFIRM_DATA_DISK/apt/public/rl-agent.yaml
-    launch_template: /opt/apt/config/rl-launch.json
+# 通用 Agent 配置：只保存复用默认值、模型设置和正式测试矩阵。
+# 数据集/seed/检测器产物/运行名称由命令行选择；最终配置仅写入结果目录 config.yaml。
+defaults:
+  data_root: /root/autodl-tmp
+  detectors:
+    velox: velox_edge_semantic
+    orthrus: orthrus_ano_temporal_node
+    ocr_apt: ocrapt_local_subgraph
+    nodlink: nodlink_process_reconstruction
+  # 同一张 GPU 上先按确定顺序推理，四种方法均执行；不把并发时间相加。
+  detector_workers: 1
+  tool_timeout_seconds: 3600
+  # context_window 默认读取 API /models；无容量信息的服务需显式填写 model_info。
+  # 输入/输出单位均为 token；不是 UTF-8 字节。null 表示根据模型容量自动计算。
+  context:
+    max_input_tokens: null
+    max_output_tokens: 16384  # 单次生成预算；不得超过模型公布的输出上限。
+    model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。
+    safety_margin_tokens: 1024  # 为服务端模板差异预留；API usage 才是实际计费 token。
+    limits:
+      recent_actions: 12  # 先淘汰最早动作，至少保留最新动作和错误。
+      card_page_size: 20  # 每页证据边数；fetch_evidence 用 offset/limit 继续取回。
+  memory_lifecycle: {cold_after_ns: null, archive_after_ns: null}
+  # 全时段调查的明确上限；触及预算则报告部分运行，不能声称全流完成。
+  budgets:
+    max_policy_decisions: 10000
+    max_total_tool_calls: 10000
+    max_input_tokens: 50000000
+    max_tool_output_bytes: 500000000
+    max_unique_nodes_retrieved: 200000
+    max_unique_edges_retrieved: 1000000
+    max_consecutive_invalid: 5
+models:
+  deepseek-v4-pro:
+    policy:
+      kind: api
+      base_url: https://api.deepseek.com
+      model: DeepSeek-V4-Pro
+      wire_model: deepseek-v4-pro
+      reported_model: deepseek-v4-pro
+      snapshot: null
+      version_kind: rolling_api
+      api_key_env: DEEPSEEK_API_KEY
+      supports_seed: false
+      response_mode: json_object
+      request_timeout_seconds: 600
+      generation_options:
+        thinking: {type: enabled}
+        reasoning_effort: high
+      version_evidence:
+        source_url: https://api-docs.deepseek.com/api/create-chat-completion/
+        verified_on: '2026-10-16'
+        limitation: Provider alias is rolling; record actual response model and fingerprint.
+    context:
+      tokenizer:
+        backend: huggingface  # 也支持 tiktoken，并显式指定其 encoding name。
+        name: deepseek-ai/DeepSeek-V4-Pro
+        revision: main  # 正式冻结实验可固定 commit；模型切换时一起更新。
+        chat_template_kwargs: {enable_thinking: true}
+  local:
+    policy:
+      kind: local
+      base_model_path: null  # --set policy.base_model_path=/系统盘/模型
+      adapter_path: null     # SFT/RL可选adapter；base模型不填写。
+      device: cuda
+      dtype: bfloat16
+      temperature: 0.7
+    context:
+      tokenizer: {}  # 使用实际推理模型的tokenizer，不能用另一模型代替计数。
+# 既有Agent-Test矩阵；按项目设计保留输入隔离与冻结要求。
+# 不在这里添加一次性实验配置；填写可复用资源模板即可。
+test_grid:
+  # Reviewable configuration, deliberately not runnable until confirmed server resources exist.
+  experiment_id: qwen3_8b_v3
+  python: /CONFIRM_DATA_DISK/apt/envs/agent/bin/python3
+  launcher: /opt/apt/ops/autodl/launch.py
+  data_root: /root/autodl-tmp
+  output_root: /root/autodl-tmp/result/test_env
+  seeds: [12, 42, 3407, 2026, 2027]
+  partitions: [CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
+  tasks:
+    CADETS_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CADETS_E5.json
+    THEIA_E5: /CONFIRM_DATA_DISK/apt/public/tasks/THEIA_E5.json
+    CLEARSCOPE_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CLEARSCOPE_E5.json
+    optc_h051: /CONFIRM_DATA_DISK/apt/public/tasks/optc_h051.json
+  variants:
+    - policy: base
+      ablation: full
+      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/base/frozen.json
+      freeze_hash: sha256:CONFIRM_BASE_FREEZE
+      agent_template: /CONFIRM_DATA_DISK/apt/public/base-agent.yaml
+      launch_template: /opt/apt/config/base-launch.json
+    - policy: sft
+      ablation: full
+      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/sft/frozen.json
+      freeze_hash: sha256:CONFIRM_SFT_FREEZE
+      agent_template: /CONFIRM_DATA_DISK/apt/public/sft-agent.yaml
+      launch_template: /opt/apt/config/sft-launch.json
+    - policy: dec_grpo
+      ablation: full
+      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/dec_grpo/frozen.json
+      freeze_hash: sha256:CONFIRM_RL_FREEZE
+      agent_template: /CONFIRM_DATA_DISK/apt/public/rl-agent.yaml
+      launch_template: /opt/apt/config/rl-launch.json

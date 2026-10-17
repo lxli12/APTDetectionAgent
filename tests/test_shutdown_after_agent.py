@@ -1,3 +1,4 @@
+# 检查只有完整调查与独立评价成功才允许自动关机。
 import json
 
 from ops.autodl.shutdown_after_agent import completion_reason

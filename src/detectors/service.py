@@ -80,6 +80,7 @@ class FrozenCoreBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, descriptor, node_resolver):
         from config import as_config
 
@@ -399,6 +400,7 @@ class FrozenCoreBackend:
 class FrozenDetectorRegistry:
     """Background frozen detector clock; Agent queries never execute a model."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         partition,
@@ -912,6 +914,7 @@ class FrozenStatisticalBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, profile, sorted_benign_scores, threshold):
         if (
             profile.get("fit_split") != "train"
@@ -1019,6 +1022,7 @@ class FrozenReconstructionBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, descriptor, dataset):
         import torch
         from detectors.inference import load_reconstruction_model
@@ -1085,6 +1089,7 @@ class FrozenReconstructionBackend:
             )
         self.reset()
 
+    # 为新任务重置模型和可见数据状态。
     def reset(self):
         import torch
 
@@ -1102,6 +1107,7 @@ class FrozenReconstructionBackend:
             else None
         )
 
+    # 保存可恢复的运行状态。
     def snapshot(self):
         return {
             "identity": self.identity,
@@ -1118,6 +1124,7 @@ class FrozenReconstructionBackend:
             "cuda_rng": self.cuda_rng.tolist() if self.cuda_rng is not None else None,
         }
 
+    # 从已保存状态恢复模型或环境。
     def restore(self, state):
         import torch
 
@@ -1139,12 +1146,14 @@ class FrozenReconstructionBackend:
             else None
         )
 
+    # 等待设备计算完成以形成可靠时间边界。
     def synchronize(self):
         if str(self.device).startswith("cuda"):
             import torch
 
             torch.cuda.synchronize(self.device)
 
+    # 报告模型状态的内存用量。
     def memory_usage(self):
         if str(self.device).startswith("cuda"):
             import torch
@@ -1157,6 +1166,7 @@ class FrozenReconstructionBackend:
             }
         return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
 
+    # 按照原生模型边界读取事件批次。
     def native_batches(self, start, end, edges):
         if (
             start % self.interval
@@ -1197,6 +1207,7 @@ class FrozenReconstructionBackend:
                 )
         self.end = end
 
+    # 更新下一批所需的特征状态。
     def feature_update(self, batch):
         from preprocessing.datasets import Visibility
         from preprocessing.features import ocr_features, nodlink_features
@@ -1223,6 +1234,7 @@ class FrozenReconstructionBackend:
             return ocr_features(None, view)
         return nodlink_features(None, view, self.reference)
 
+    # 执行当前批次的真实模型评分。
     def infer(self, features):
         import torch
         from detectors.inference import reconstruction_scores
@@ -1240,6 +1252,7 @@ class FrozenReconstructionBackend:
                 self.cuda_rng = torch.cuda.get_rng_state(self.device)
         return scores
 
+    # 将当前事件写入后续推理状态。
     def update_state(self, features, scores):
         # 本方法每个完整窗口独立构图；不在测试流上拟合或改变冻结模型。
         pass

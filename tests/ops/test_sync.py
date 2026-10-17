@@ -23,6 +23,8 @@ class SyncTests(unittest.TestCase):
                 "docs/detector-source-manifest.json",
                 "ops/build_knowledge.sh",
                 "src/detectors/models.py",
+                "baseline/__main__.py",
+                "baseline/ocr_apt/LICENSE",
                 "configs/detectors/profiles/velox.yml",
                 "licenses/detectors/LICENSE",
                 "NOTICE",
@@ -70,7 +72,7 @@ def test_knowledge_bundles_separate_from_source(tmp_path):
         "resources/attack/v19.2/SOURCE_MANIFEST.json",
         "resources/attack/v19.2/LICENSE.txt",
         "development/private.py",
-        "scripts/run_agent.py",
+        "scripts/run_agent.sh",
     ]:
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +82,7 @@ def test_knowledge_bundles_separate_from_source(tmp_path):
     assert set(stage_source(source, stage)) == {
         "resources/attack/v19.2/SOURCE_MANIFEST.json",
         "resources/attack/v19.2/LICENSE.txt",
-        "scripts/run_agent.py",
+        "scripts/run_agent.sh",
     }
 
 

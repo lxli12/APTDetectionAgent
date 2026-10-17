@@ -51,6 +51,7 @@ class DatasetAdapter:
     UNION ALL SELECT node_uuid, hash_id, index_id, 'subject', jsonb_build_object('path',path,'cmd',cmd) FROM subject_node_table
     UNION ALL SELECT node_uuid, hash_id, index_id, 'netflow', jsonb_build_object('src_addr',src_addr,'src_port',src_port,'dst_addr',dst_addr,'dst_port',dst_port) FROM netflow_node_table"""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self, dsn, partition, date_intervals, relations, snapshot_id, dump_hash
     ):
@@ -619,6 +620,7 @@ ntype2id = {
 optc_datasets = {"optc_h201", "optc_h501", "optc_h051"}
 
 
+# 按规则更新计数字典。
 def decrement_dict(d):
     return {
         k - 1 if isinstance(k, int) else k: v - 1 if isinstance(v, int) else v
@@ -626,6 +628,7 @@ def decrement_dict(d):
     }
 
 
+# 读取数据集关系到类型编号的映射。
 def get_rel2id(cfg, from_zero=False):
     dataset_name = cfg.dataset.name.lower()
 
@@ -635,12 +638,14 @@ def get_rel2id(cfg, from_zero=False):
         return decrement_dict(rel2id_darpa_tc) if from_zero else rel2id_darpa_tc
 
 
+# 读取节点类型编号映射。
 def get_node_map(from_zero=False):
     if from_zero:
         return decrement_dict(ntype2id)
     return ntype2id
 
 
+# 返回关系类型数量。
 def get_num_edge_type(cfg):
     dataset_name = cfg.dataset.name.lower()
 
@@ -653,6 +658,7 @@ def get_num_edge_type(cfg):
     return cfg.dataset.num_edge_types
 
 
+# 读取该数据集支持的事件关系。
 def get_possible_events(cfg):
     return possible_events_darpa_tc
 
@@ -712,7 +718,7 @@ def prepare(output, fetch=None):
 
 # 解析输出目录并执行私有元数据准备。
 def prepare_source_metadata_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Prepare and inspect dataset metadata")
     parser.add_argument("--output-private-root", type=Path, required=True)
     args = parser.parse_args(argv)
     prepare(args.output_private_root)
@@ -854,7 +860,7 @@ def export(source_path, credentials, store_root, data_root, timeout_ms=3600000):
 
 # 解析数据库与输出参数并导出节点总体。
 def universe_main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description="Prepare and inspect dataset metadata")
     for name in ["source", "credentials", "store-root", "data-root", "output"]:
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--timeout-ms", type=int, default=3600000)
@@ -866,6 +872,7 @@ def universe_main():
     print(json.dumps(result), flush=True)
 
 
+# 生成源字符串的稳定索引摘要。
 def stringtomd5(originstr):
     """Convert string to MD5 hash (using SHA256).
 
@@ -881,6 +888,7 @@ def stringtomd5(originstr):
     return signaturemd5.hexdigest()
 
 
+# 将纳秒事件时间转换为数据集时区时间。
 def ns_time_to_datetime_US(ns):
     """
     :param ns: int nano timestamp
@@ -895,6 +903,7 @@ def ns_time_to_datetime_US(ns):
     return s
 
 
+# 将数据集时区时间转换为纳秒。
 def datetime_to_ns_time_US(date):
     """
     :param date: str   format: %Y-%m-%d %H:%M:%S   e.g. 2013-10-10 23:40:00
@@ -911,6 +920,7 @@ def datetime_to_ns_time_US(date):
     return int(timeStamp)
 
 
+# 从配置创建数据库连接。
 def init_database_connection(cfg):
     import psycopg
 
@@ -940,6 +950,7 @@ def init_database_connection(cfg):
     return cur, connect
 
 
+# 枚举输入目录中的文件。
 def get_all_files_from_folders(base_dir: str, folders: list[str]):
     paths = [
         os.path.abspath(os.path.join(base_dir, sub, f))
@@ -951,10 +962,12 @@ def get_all_files_from_folders(base_dir: str, folders: list[str]):
     return paths
 
 
+# 选择指定日期对应的图文件。
 def get_all_graphs_for_dates(base_dir: str, dates: list[str]):
     return get_all_files_from_folders(base_dir, [f"graph_{date}" for date in dates])
 
 
+# 按训练、验证和测试划分图文件。
 def get_split_to_files(cfg, base_dir):
     return {
         "train": get_all_graphs_for_dates(base_dir, cfg.dataset.train_dates),
@@ -963,6 +976,7 @@ def get_split_to_files(cfg, base_dir):
     }
 
 
+# 展开配置中的数据集选择。
 def get_multi_datasets(cfg):
     # The main dataset should be always the first one
     multi_dataset = cfg.construction.multi_dataset
@@ -984,6 +998,7 @@ class NativeGraphBuffer:
     The final daily batch is released only at the public day boundary.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, construction, dates):
         from preprocessing.datasets import date_bounds
 

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Union
+import copy
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 
+# 定义不可变交互契约的基础类型。
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
 
+# 描述原始溯源节点。
 class Node(Contract):
     node_uuid: str = Field(pattern=r"^node:.+")
     node_type: str
     attributes: dict = Field(default_factory=dict)
 
 
+# 描述原始审计事件边。
 class Edge(Contract):
     edge_id: str = Field(pattern=r"^edge:.+")
     src_uuid: str = Field(pattern=r"^node:.+")
@@ -26,6 +30,7 @@ class Edge(Contract):
     source_row_key: str
 
 
+# 拒绝未声明的交互字段。
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -609,3 +614,38 @@ PHASE_MEMORY_OPS = {
         "retract_alert",
     },
 }
+
+
+def card_view(card, offset=0, limit=20):
+    """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
+    view = copy.deepcopy(card)
+    for key in ("raw_refs", "query_id", "artifact_hash"):
+        view.pop(key, None)
+    observation = view.get("observation")
+    if (
+        "evidence_id" in view
+        and isinstance(observation, dict)
+        and "edges" in observation
+    ):
+        edges = observation["edges"]
+        if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
+            raise ValueError("invalid card page")
+        if offset > len(edges):
+            raise ValueError("card offset exceeds edge count")
+        selected = edges[offset : offset + limit]
+        endpoints = {e[k] for e in selected for k in ("src_uuid", "dst_uuid")}
+        nodes = observation.get("nodes", [])
+        # 无边的实体查询仍保留节点属性，不把无边误认为无证据。
+        nodes = [n for n in nodes if not edges or n["node_uuid"] in endpoints]
+        view["observation"] = {"nodes": nodes, "edges": selected}
+        view["node_uuids"] = [n["node_uuid"] for n in nodes]
+        view["edge_ids"] = [e["edge_id"] for e in selected]
+        view["page"] = {
+            "offset": offset,
+            "limit": limit,
+            "total_edges": len(edges),
+            "next_offset": (
+                offset + len(selected) if offset + len(selected) < len(edges) else None
+            ),
+        }
+    return view

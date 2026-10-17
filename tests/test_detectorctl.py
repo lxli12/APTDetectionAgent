@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import sys
 import types
-from concurrent.futures import ThreadPoolExecutor
 import pytest
 from storage import atomic_json, digest
 from config import DetectorConfig
@@ -241,7 +240,7 @@ def test_plugin_source_change_invalidates_ready_deployment(cfg, tmp_path):
 # 验证私有测量选择固定且仅限训练分区。
 def test_private_measurement_selection_is_pinned_and_train_only(cfg, tmp_path):
     from storage import file_hash
-    from evaluation.detection_metrics import measurement_templates
+    from evaluation.system_metrics import measurement_templates
 
     path = tmp_path / "preparation.json"
     atomic_json(path, cfg.model_dump(mode="json"))

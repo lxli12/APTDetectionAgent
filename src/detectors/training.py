@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-# NODLINK参考：PIDSMaker 32602734（Apache-2.0），按项目职责组织。
-# pidsmaker/objectives/reconstruct_node_feat.py
-
 from bisect import bisect_right
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
 from pathlib import Path
@@ -19,7 +14,6 @@ import importlib
 import importlib.util
 import json
 import math
-import multiprocessing
 import os
 import platform
 import random
@@ -28,6 +22,8 @@ import shutil
 import sys
 import tempfile
 import time
+
+import yaml
 
 from config import CORE, load_config, resource_root
 from detectors.inference import (
@@ -54,16 +50,20 @@ from preprocessing.features import (
 from storage import (
     ArtifactStore,
     ResultStore,
-    update_run,
     atomic_json,
     detector_result_root,
     digest,
     file_hash,
     load_deployment,
     load_tensor_artifact,
+    update_run,
     verify_score_artifact,
     write_score_shards,
 )
+
+# NODLINK参考：PIDSMaker 32602734（Apache-2.0），按项目职责组织。
+# pidsmaker/objectives/reconstruct_node_feat.py
+
 
 # 通过可插拔适配器调度离线检测器产物构建与部署。
 
@@ -161,7 +161,7 @@ def jobs(config, split):
                         yield spec, partition, seed, digest(identity), identity
 
 
-# 检查准备任务所需的阶段与资源门槛。
+# 检查数据划分及冻结输入条件，不读取机器资源门槛。
 def gate(config, split):
     if split not in ("agent_train", "agent_test"):
         raise ValueError("invalid Agent split")
@@ -235,8 +235,6 @@ def state(config, job, verify=False):
 
 def prepare_one(config, job):
     """准备一次实验；大文件由 ResultStore 直接写入最终职责目录。"""
-    import yaml
-
     spec, partition, seed, key, identity = job
     module, name = spec.adapter.split(":")
     plugin = getattr(importlib.import_module(module), name)
@@ -360,25 +358,16 @@ def execute(config, command, split):
     if not selected:
         raise ValueError("no enabled detector/partition/seed combinations")
     if command == "prepare":
-        executor = (
-            ProcessPoolExecutor if config.executor == "process" else ThreadPoolExecutor
-        )
-        options = (
-            {"mp_context": multiprocessing.get_context("spawn")}
-            if config.executor == "process"
-            else {}
-        )
-        with executor(max_workers=config.workers, **options) as pool:
-            return list(pool.map(partial(prepare_one, config), selected))
+        return [prepare_one(config, job) for job in selected]
     if command in ("status", "verify"):
         return [state(config, job, verify=command == "verify") for job in selected]
     raise ValueError("unsupported operation")
 
 
-# 提供核心、统计及候选检测器的内置离线适配器。
+# 内置离线准备适配器对接四种模型及统计检测方法。
 
 
-# Upstream torch/numpy/global RNG and device state must not race in one process.
+# 同一进程的训练共享随机数与设备状态，保留锁以避免线程调用相互干扰。
 _TRAIN_LOCK = Lock()
 
 
@@ -1234,6 +1223,7 @@ class DetectorTrainer:
 class SourceLineageResolver:
     """Offline provenance mapping for original graph minibatch score rows."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, cfg):
         from preprocessing.datasets import init_database_connection
         from preprocessing.datasets import get_rel2id
@@ -1323,6 +1313,7 @@ class SourceLineageResolver:
         self.connection.close()
 
 
+# 将早停参数解析为正常验证损失选择规则。
 def early_stopping_config(value):
     if value is None:
         return None
@@ -1363,6 +1354,7 @@ def validation_rng(seed):
 class ValidationStop:
     """只在严格改善时保存；连续配置轮数未改善停止，非有限损失直接报错。"""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, output, config, metric):
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
@@ -1377,6 +1369,7 @@ class ValidationStop:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
 
+    # 根据当前验证损失更新最佳轮次和停止计数。
     def update(self, epoch, loss, model, extras=None):
         import torch
 
@@ -1393,6 +1386,7 @@ class ValidationStop:
             self.bad_epochs += 1
         return self.bad_epochs >= self.config["patience"]
 
+    # 从已保存状态恢复模型或环境。
     def restore(self, model, epochs_completed, stopped):
         import torch
 
@@ -1676,6 +1670,7 @@ class OCRAPTTrainer(ReconstructionTrainer):
             stopper.restore(detector.model, epoch + 1, stopped)
         return self.model
 
+    # 对给定特征计算模型异常分数。
     def score(self, features, manifest):
         from detectors.inference import reconstruction_scores
 
@@ -1686,6 +1681,7 @@ class OCRAPTTrainer(ReconstructionTrainer):
 class NODLINKTrainer(ReconstructionTrainer):
     """PIDSMaker 的图级前向与均值 MSE，保留批准的正常验证早停。"""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, root, partition, profile, seed, **freeze):
         super().__init__(
             root, "nodlink_process_reconstruction", partition, profile, seed, **freeze
@@ -1708,6 +1704,7 @@ class NODLINKTrainer(ReconstructionTrainer):
         torch.manual_seed(seed)
         self.model = NODLINKModel(device=self.device).to(self.device)
 
+    # 拟合模型并保存评分状态。
     def fit(
         self, features, manifest, output=None, validation=None, early_stopping=None
     ):
@@ -1774,6 +1771,7 @@ class NODLINKTrainer(ReconstructionTrainer):
             stopper.restore(self.model, epoch + 1, stopped)
         return self.model
 
+    # 对给定特征计算模型异常分数。
     def score(self, features, manifest):
         from detectors.inference import reconstruction_scores
 
@@ -2041,6 +2039,7 @@ def validate_source_view_order(views, graph_mode):
             raise ValueError("source FeatureView windows overlap")
 
 
+# 准备 OCR 或 NODLINK 的特征、模型、标定与评分。
 def prepare_reconstruction_detector(config):
     import torch
 

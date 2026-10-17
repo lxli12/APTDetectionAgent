@@ -474,6 +474,7 @@ def main():
     ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
 
 
+# 产生仅含公开资源身份的环境回执。
 def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
     """Privileged coordinator verifies private resources before dropping UID.
 
@@ -532,6 +533,7 @@ def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
     return receipt
 
 
+# 核验公开环境回执的来源和内容。
 def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
     """Unprivileged worker verifies a coordinator-owned receipt, without GT access."""
     path = Path(path)

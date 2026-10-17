@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
+from importlib.metadata import PackageNotFoundError, version as package_version
 from math import ceil, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, median, pstdev
 import argparse
 import json
+import math
 import os
+import platform
 import socket
 import struct
 import sys
+import time
+
+import yaml
 
 from evaluation.ground_truth import load_ground_truth
-from storage import atomic_json, canonical, digest, file_hash
+from preprocessing.datasets import date_bounds, public_dataset, source_TRAIN as TRAIN
+from runtime_metrics import WINDOW_NS, verify_timing_evidence
+from storage import atomic_json, canonical, compact_score_rows, digest, file_hash
 
 # 提供确定性矩形匹配、告警图匹配与训练用事件奖励。
 
@@ -240,7 +249,9 @@ def build_report(config):
 
 # 读取报告配置并写出实验汇总结果。
 def report_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Evaluate system performance, investigation outcomes and detection delays"
+    )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -1050,6 +1061,7 @@ def summarize_usage(usage):
     efficiency["asynchronous_end_to_end_delay_seconds"] = None
     phases = {}
 
+    # 把实际测量样本加入聚合记录。
     def add_samples(name, samples):
         if any(
             not isinstance(v, (int, float)) or not isfinite(v) or v < 0 for v in samples
@@ -1128,7 +1140,9 @@ def summarize_usage(usage):
 
 # 读取已完成运行与私有标签并输出评估结果。
 def evaluate_main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Evaluate system performance, investigation outcomes and detection delays"
+    )
     parser.add_argument("--upstream", type=Path, required=True)
     parser.add_argument("--partition")
     parser.add_argument(
@@ -1416,7 +1430,9 @@ def request_reward(socket_path, run, expected_uid):
 
 # 启动指定配置和套接字的奖励服务。
 def worker_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Evaluate system performance, investigation outcomes and detection delays"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
     serve.add_argument("--config", type=Path, required=True)
@@ -1438,6 +1454,7 @@ def worker_main(argv=None):
         )
 
 
+# 汇总均值与标准差。
 def mean_std(values):
     valid = [value for value in values if value is not None]
     return {
@@ -1448,6 +1465,7 @@ def mean_std(values):
     }
 
 
+# 跨数据分区汇总评价结果。
 def aggregate_partitions(results):
     """Combine one seed only; caller must never concatenate different seeds."""
     if not results:
@@ -1493,6 +1511,7 @@ def aggregate_partitions(results):
     return output
 
 
+# 跨随机种子汇总评价结果。
 def aggregate_seeds(results_by_seed):
     """Summarize already computed metrics for a fixed experiment/partition set.
 
@@ -1528,10 +1547,496 @@ def aggregate_seeds(results_by_seed):
     }
 
 
+# 独立评价已保存的 Agent 调查结果。
+def evaluate_agent_output(settings, output):
+    # GT 仅在独立的完成后评价命令中加载，不进入准备配置、工具或策略。
+
+    attacks, starts = load_ground_truth(
+        settings["evaluation"]["source_metadata"], settings["partition"]
+    )
+    universe = json.loads(Path(settings["evaluation"]["universe"]).read_text())
+    if isinstance(universe, dict):
+        if file_hash(universe["path"]) != universe["hash"]:
+            raise ValueError("evaluation universe changed")
+        universe = json.loads(Path(universe["path"]).read_text())
+    alerts = json.loads((output / "final_alerts.json").read_text())
+    history = [
+        json.loads(line)
+        for line in (output / "alert_history.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    usage = json.loads((output / "resource_usage.json").read_text())
+    result = evaluate_run(universe, attacks, alerts, history, starts, usage)
+    manifest = json.loads((output / "manifest.json").read_text())
+    result["metadata"] = {
+        "partition": settings["partition"],
+        "seed": settings["seed"],
+        "detector_seed": settings["detector_seed"],
+        "run_status": manifest["status"],
+        "purpose": "agent_train_diagnostic",
+        "evaluation_period": "full_fixed_test_graph_population",
+    }
+    atomic_json(output / "metrics.json", result, indent=2)
+    return result["node"]
+
+
+# 检测器真实执行、缓存读取和窗口耗时的系统评价。
+def hardware_inventory():
+    result = {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "python": platform.python_version(),
+        "logical_cpus": os.cpu_count(),
+    }
+    for name, path in {
+        "cpu_quota": "/sys/fs/cgroup/cpu.max",
+        "memory_limit": "/sys/fs/cgroup/memory.max",
+    }.items():
+        result[name] = Path(path).read_text().strip() if Path(path).is_file() else None
+    for package in ("torch", "torch-geometric", "numpy", "scipy"):
+        try:
+            result[package] = package_version(package)
+        except PackageNotFoundError:
+            result[package] = None
+    if result["torch"]:
+        import torch
+
+        result["cuda_runtime"] = torch.version.cuda
+        result["gpus"] = [
+            {
+                "name": torch.cuda.get_device_name(i),
+                "memory_bytes": torch.cuda.get_device_properties(i).total_memory,
+            }
+            for i in range(torch.cuda.device_count())
+        ]
+    return result
+
+
+# 分类比较实际推理与既有评分。
+def comparison_summary(
+    actual, expected, atol=1e-8, rtol=1e-5, threshold=None, calibration=None
+):
+    """PyTorch allclose defaults/formula; cached values are the reference.
+
+    https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html
+    Identity fields and strict score > threshold decisions remain exact.
+    Nonfinite scores are invalid even when both executions produce them.
+    ECDF is a step function, so validate each percentile from its own score
+    against the same frozen calibration rather than tolerancing CDF jumps.
+    https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html
+    """
+
+    # 生成评分行的确定性身份键。
+    def key(row):
+        return digest(
+            {k: v for k, v in row.items() if k not in {"score", "percentile"}}
+        )
+
+    left, right = sorted(compact_score_rows(actual), key=key), sorted(
+        compact_score_rows(expected), key=key
+    )
+    identity = len(left) == len(right) and all(
+        key(a) == key(b) for a, b in zip(left, right)
+    )
+    result = {
+        "passed": False,
+        "identity_equal": identity,
+        "numeric_equal": False,
+        "percentiles_valid": None,
+        "percentile_changed_rows": None,
+        "alarm_decisions_equal": None,
+        "max_absolute_error": {"score": None, "percentile": None},
+    }
+    if not identity:
+        return result
+    finite = all(
+        math.isfinite(row[k])
+        for rows in (left, right)
+        for row in rows
+        for k in ("score", "percentile")
+    )
+    if not finite:
+        return result
+    result["max_absolute_error"] = {
+        k: max((abs(a[k] - b[k]) for a, b in zip(left, right)), default=0.0)
+        for k in ("score", "percentile")
+    }
+    fields = ("score", "percentile")
+    if calibration is not None:
+        if (
+            not calibration
+            or any(not math.isfinite(v) for v in calibration)
+            or any(a > b for a, b in zip(calibration, calibration[1:]))
+        ):
+            raise ValueError("finite sorted nonempty calibration required")
+        fields = ("score",)
+        result["percentiles_valid"] = all(
+            row["percentile"]
+            == bisect_right(calibration, row["score"]) / len(calibration)
+            for rows in (left, right)
+            for row in rows
+        )
+    result["percentile_changed_rows"] = sum(
+        a["percentile"] != b["percentile"] for a, b in zip(left, right)
+    )
+    result["numeric_equal"] = all(
+        abs(a[k] - b[k]) <= atol + rtol * abs(b[k])
+        for a, b in zip(left, right)
+        for k in fields
+    )
+    if threshold is not None:
+        if not math.isfinite(threshold):
+            raise ValueError("nonfinite alarm threshold")
+        result["alarm_decisions_equal"] = all(
+            (a["score"] > threshold) == (b["score"] > threshold)
+            for a, b in zip(left, right)
+        )
+    result["passed"] = (
+        result["numeric_equal"]
+        and result["alarm_decisions_equal"] is not False
+        and result["percentiles_valid"] is not False
+    )
+    return result
+
+
+# 按冻结比较规则判断评分行是否一致。
+def rows_equivalent(actual, expected, atol, rtol):
+    return comparison_summary(actual, expected, atol, rtol)["passed"]
+
+
+# 收集指定窗口的评分行。
+def collect(
+    manager,
+    adapter,
+    windows,
+    output,
+    atol=1e-8,
+    rtol=1e-5,
+    page_size=10000,
+    stop_on_mismatch=False,
+):
+    from storage import iter_visible_rows, score_release_end
+
+    if manager.profile != "cold_integrated" or not manager.qualification_mode:
+        raise ValueError("cold preparation registry required")
+    if (
+        not windows
+        or windows != sorted(windows)
+        or len({tuple(w) for w in windows}) != len(windows)
+        or any(s % WINDOW_NS or e - s != WINDOW_NS for s, e in windows)
+        or page_size < 1
+        or any(not math.isfinite(v) or v < 0 for v in (atol, rtol))
+    ):
+        raise ValueError("invalid full-window measurement configuration")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    manager.reset()
+    report = {
+        "schema_version": 1,
+        "profile": "cold_integrated",
+        "cold_start": True,
+        "complete": False,
+        "production_data": adapter.production,
+        "partition": manager.partition,
+        "hardware_profile": manager.hardware_profile,
+        "concurrency_profile": manager.concurrency_profile,
+        "artifact_hashes": manager.artifact_hashes,
+        "expected_windows": windows,
+        "windows": [],
+        "equivalence_tolerance": {"absolute": atol, "relative": rtol},
+        "equivalence_rule": {
+            "formula": "abs(cold-cached) <= absolute + relative*abs(cached)",
+            "reference": "https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html",
+            "alarm_decisions": "strict score > threshold must agree",
+            "percentiles": "exact ECDF reconstruction using shared frozen calibration when available; otherwise numeric comparison",
+            "percentile_reference": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html",
+        },
+        "equivalence": [],
+        "row_hash_encoding": "shared_input_references_v1",
+    }
+    atomic_json(output / "progress.json", report)
+    try:
+        # 遍历完整公开窗口，比较冷推理输出与可见缓存评分。
+        for start, end in windows:
+            phase = {"window_start_ns": start, "window_end_ns": end}
+            atomic_json(
+                output / "current-phase.json", {**phase, "phase": "source_read"}
+            )
+            source_started = time.perf_counter()
+            edges, after = [], None
+            while True:
+                page = adapter.scan(start, end, after=after, limit=page_size)
+                if any(not start <= e.event_ns < end for e in page):
+                    raise ValueError("source page crosses window")
+                if (
+                    any((e.event_ns, e.edge_id) <= after for e in page)
+                    if after
+                    else False
+                ):
+                    raise ValueError("nonadvancing source page")
+                edges.extend(page)
+                if len(page) < page_size:
+                    break
+                after = (page[-1].event_ns, page[-1].edge_id)
+            source_read_ms = (time.perf_counter() - source_started) * 1000
+            before = {key: len(rows) for key, rows in manager.rows.items()}
+            atomic_json(
+                output / "current-phase.json",
+                {**phase, "phase": "cold_execution", "edge_count": len(edges)},
+            )
+            row = manager.advance_window(start, end, edges)
+            row["source_read_ms"] = source_read_ms
+            row["all_detectors_ms"] += source_read_ms
+            checks = {}
+            mismatch = {}
+            mismatch_inputs = {}
+            for key, artifact in manager.artifacts.items():
+                atomic_json(
+                    output / "current-phase.json",
+                    {**phase, "phase": "cache_comparison", "detector": key},
+                )
+                actual = manager.rows[key][before[key] :]
+                expected = [
+                    r
+                    for r in iter_visible_rows(artifact, end)
+                    if start < score_release_end(r) <= end
+                ]
+                calibration = getattr(
+                    getattr(manager, "backends", {}).get(key), "calibration", None
+                )
+                if isinstance(calibration, dict):
+                    calibration = calibration.get("sorted_benign_scores")
+                checks[key] = {
+                    **comparison_summary(
+                        actual, expected, atol, rtol, artifact["threshold"], calibration
+                    ),
+                    "cold_rows": len(actual),
+                    "cached_rows": len(expected),
+                    "cold_hash": digest(list(compact_score_rows(actual))),
+                    "cached_hash": digest(list(compact_score_rows(expected))),
+                }
+                if not checks[key]["passed"]:
+                    mismatch[key] = {
+                        "cold": list(compact_score_rows(actual, mismatch_inputs)),
+                        "cached": list(compact_score_rows(expected, mismatch_inputs)),
+                    }
+            # Preserve the first example of each failure class. A harmless
+            # numeric difference must not hide a later structural/decision bug.
+            failures = (
+                ("identity", "identity_equal"),
+                ("alarm", "alarm_decisions_equal"),
+                ("percentile", "percentiles_valid"),
+                ("numeric", "numeric_equal"),
+            )
+            categories = {
+                next(name for name, field in failures if check[field] is False)
+                for check in checks.values()
+                if not check["passed"]
+            }
+            pending = [
+                category
+                for category in sorted(categories)
+                if not (output / f"first-{category}-mismatch.json").exists()
+            ]
+            if pending:
+                # Multiple categories in one window share one payload; the
+                # remaining files point to it instead of copying large inputs.
+                diagnostic = f"first-{pending[0]}-mismatch.json"
+                atomic_json(
+                    output / diagnostic,
+                    {
+                        "window_start_ns": start,
+                        "window_end_ns": end,
+                        "tolerance": {"absolute": atol, "relative": rtol},
+                        "detectors": mismatch,
+                        "scorer_inputs": mismatch_inputs,
+                        "row_encoding": "shared_input_references_v1",
+                    },
+                )
+                for category in pending[1:]:
+                    atomic_json(
+                        output / f"first-{category}-mismatch.json",
+                        {"diagnostic_file": diagnostic},
+                    )
+            report["windows"].append(row)
+            report["equivalence"].append(
+                {"window_start_ns": start, "detectors": checks}
+            )
+            atomic_json(output / "progress.json", report)
+            atomic_json(
+                output / "current-phase.json", {**phase, "phase": "window_complete"}
+            )
+            if mismatch and stop_on_mismatch:
+                raise ValueError(
+                    "cold/cache mismatch; first divergent rows per failure class saved"
+                )
+    except BaseException as exc:
+        atomic_json(
+            output / "failure.json",
+            {
+                "error_type": type(exc).__name__,
+                "completed_windows": len(report["windows"]),
+                "complete": False,
+            },
+        )
+        raise
+    report["complete"] = True
+    report["report_hash"] = digest(report)
+    atomic_json(output / "timing-evidence.json", report)
+    equivalence = all(
+        item["passed"]
+        for row in report["equivalence"]
+        for item in row["detectors"].values()
+    )
+    try:
+        summary = verify_timing_evidence(
+            report,
+            manager.partition,
+            manager.artifact_hashes,
+            manager.hardware_profile,
+            manager.concurrency_profile,
+            require_production=adapter.production,
+        )
+        timing_passed = True
+    except ValueError:
+        summary, timing_passed = {}, False
+    result = {
+        "complete": True,
+        "timing_passed": timing_passed,
+        "equivalence_passed": equivalence,
+        "production_data": adapter.production,
+        "admitted": False,
+        "execution_checks_passed": bool(
+            adapter.production and timing_passed and equivalence
+        ),
+        "timing_report_hash": report["report_hash"],
+        "summary": summary,
+    }
+    atomic_json(output / "metrics.json", result)
+    return result
+
+
+# 选取需要测量的检测器模板。
+def measurement_templates(cfg, partition):
+    """Private Train preparation does not imply an admitted public Registry."""
+    from storage import file_hash
+    from config import load_config
+    from detectors.service import load_public_registry
+
+    if "preparation_config" in cfg:
+        if partition not in TRAIN:
+            raise PermissionError("private preparation measurement is Train-only")
+        path = cfg["preparation_config"]
+        if file_hash(path) != cfg["preparation_config_hash"]:
+            raise ValueError("preparation configuration changed")
+        preparation = load_config(path)
+        selected = [
+            s
+            for s in preparation.detectors
+            if s.enabled and partition in s.supported_partitions
+        ]
+        if not selected or any(cfg["seed"] not in s.seeds for s in selected):
+            raise ValueError("measurement seed is outside preparation matrix")
+        return {s.template_id: s.public_metadata() for s in selected}
+    return load_public_registry(cfg["detector_registry"], cfg["detector_registry_hash"])
+
+
+# 解析实时推理测量命令。
+def measure_main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Evaluate system performance, investigation outcomes and detection delays"
+    )
+    parser.add_argument("--hardware", action="store_true")
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args(argv)
+    if args.hardware:
+        print(json.dumps(hardware_inventory(), indent=2))
+        return
+    if not args.config:
+        parser.error("--config required")
+    from preprocessing.datasets import DatasetAdapter
+    from detectors.service import FrozenDetectorRegistry
+    from detectors.service import load_backends
+    from storage import load_deployment
+
+    cfg = (
+        json.loads(args.config.read_text())
+        if args.config.suffix.lower() == ".json"
+        else yaml.safe_load(args.config.read_text())
+    )
+    partition = cfg["partition"]
+    if partition not in TRAIN:
+        from env.tool_server import verify_public_receipt
+
+        verify_public_receipt(cfg["public_freeze_receipt"], cfg["frozen_config_hash"])
+    if cfg["hardware_profile"] != hardware_inventory():
+        raise ValueError("hardware/runtime differs from frozen measurement profile")
+    root, output = Path(cfg["data_root"]).resolve(), Path(cfg["output"]).resolve()
+    if root not in output.parents:
+        raise ValueError("timing output must be on data_root")
+    templates = measurement_templates(cfg, partition)
+    artifacts = {
+        key: load_deployment(path)[0] for key, path in cfg["deployments"].items()
+    }
+    selected = {
+        key
+        for key, meta in templates.items()
+        if partition in meta.get("supported_partitions", [partition])
+    }
+    if set(artifacts) != selected or any(
+        a.get("production_data") is not True
+        or ("preparation_config" in cfg and a["seed"] != cfg["seed"])
+        for a in artifacts.values()
+    ):
+        raise ValueError(
+            "time every admitted real detector, without dropping slow ones"
+        )
+    dates = sorted(public_dataset(partition)["test_dates"])
+    bounds = [date_bounds(d) for d in dates]
+    windows = [
+        [s, s + WINDOW_NS]
+        for start, end in bounds
+        for s in range(start, end, WINDOW_NS)
+    ]
+    db = cfg["database"]
+    adapter = DatasetAdapter(
+        os.environ[db["dsn_env"]],
+        partition,
+        bounds,
+        db["relations"],
+        db["snapshot_id"],
+        db["dump_hash"],
+    )
+    try:
+        manager = FrozenDetectorRegistry(
+            partition,
+            artifacts,
+            templates,
+            profile="cold_integrated",
+            hardware_profile=cfg["hardware_profile"],
+            concurrency_profile=cfg["concurrency_profile"],
+            qualification_mode=True,
+            backends=load_backends(
+                {k: v["runtime_backend"] for k, v in artifacts.items()}, adapter
+            ),
+        )
+        result = collect(
+            manager, adapter, windows, output, **cfg.get("measurement", {})
+        )
+        print(json.dumps(result))
+        if not result["execution_checks_passed"]:
+            raise SystemExit(2)
+    finally:
+        adapter.close()
+
+
 if __name__ == "__main__":
 
     if sys.argv[1:2] in (["serve"], ["client"]):
         worker_main()
+    elif sys.argv[1:2] == ["measure"]:
+        measure_main(sys.argv[2:])
     elif sys.argv[1:2] == ["report"]:
         report_main(sys.argv[2:])
     else:

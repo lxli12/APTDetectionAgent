@@ -164,7 +164,9 @@ def coverage_report(
 
 # 解析私有来源参数并生成标签覆盖报告。
 def preflight_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Prepare and inspect private evaluation labels"
+    )
     parser.add_argument("--upstream", type=Path, required=True)
     parser.add_argument("--expected-manifest", type=Path, required=True)
     parser.add_argument(
@@ -324,7 +326,9 @@ def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
 
 # 读取私有审计参数并保存快照覆盖结果。
 def snapshot_audit_main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Prepare and inspect private evaluation labels"
+    )
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--credentials", type=Path, required=True)
     parser.add_argument("--upstream", type=Path, required=True)

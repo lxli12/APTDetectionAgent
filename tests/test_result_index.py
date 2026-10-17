@@ -1,7 +1,6 @@
 """结果实体路径、共享特征与索引回归；不运行模型。"""
 
 import json
-from pathlib import Path
 import pytest
 from storage import ResultStore, detector_result_root, refresh_result_index, update_run
 
@@ -47,7 +46,7 @@ def test_index_uses_complete_runs(tmp_path):
 
 
 def test_effectiveness_writes_only_one_metric_format(tmp_path):
-    from ops.autodl.evaluate_prepared import write_effectiveness
+    from evaluation.detection_metrics import write_effectiveness
 
     result = {
         "node_metrics": {"TP": 1},
@@ -80,3 +79,28 @@ def test_failed_builder_can_retry_without_partial_model(tmp_path):
         lambda p: (p / "weights.pt").write_bytes(b"complete"),
     )
     assert (model / "weights.pt").read_bytes() == b"complete"
+
+
+# 两个线程同时发布同一路径时，最终文件必须是完整版本且互不删除临时文件。
+def test_atomic_json_concurrent_threads_publish_complete_files(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import storage
+
+    target = tmp_path / "index.json"
+    barrier = threading.Barrier(2)
+    replace = storage.os.replace
+    temporaries = []
+
+    def publish(source, destination):
+        temporaries.append(source)
+        barrier.wait(timeout=5)
+        replace(source, destination)
+
+    monkeypatch.setattr(storage.os, "replace", publish)
+    values = [{"writer": i, "rows": list(range(200))} for i in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda value: storage.atomic_json(target, value), values))
+    assert len(set(temporaries)) == 2
+    assert json.loads(target.read_text()) in values
+    assert list(tmp_path.iterdir()) == [target]

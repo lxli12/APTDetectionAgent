@@ -15,6 +15,7 @@ from common import config
 # 限定源码发布允许收集的根目录。
 ROOTS = [
     "ops",
+    "baseline",
     "src",
     "configs",
     "scripts",

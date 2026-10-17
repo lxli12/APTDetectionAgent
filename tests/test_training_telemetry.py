@@ -51,4 +51,4 @@ def test_invocation_metadata_preserves_config_without_credentials(tmp_path):
     assert "src/runtime_metrics.py" in data["source_hashes"]
     assert "src/learning/trajectory_generation/generate.py" in data["source_hashes"]
     assert "src/learning/sft.py" in data["source_hashes"]
-    assert "scripts/run_agent.py" in data["source_hashes"]
+    assert "src/config.py" in data["source_hashes"]

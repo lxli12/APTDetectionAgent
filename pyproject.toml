@@ -23,6 +23,7 @@ runtime = [
   "transformers>=5.2,<5.3",
 ]
 sft = ["apt-detection-agent[runtime]"]
+api = ["transformers>=5.2,<5.3", "tiktoken>=0.8,<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -56,5 +57,3 @@ package-dir = {"" = "src"}
 "share/apt_agent/docs" = ["docs/detector-source-manifest.json"]
 
 "share/apt_agent/prompts" = ["prompts/*.txt"]
-
-"share/apt_agent/configs/detectors" = ["configs/detectors/queue.yaml"]

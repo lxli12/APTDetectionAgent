@@ -82,6 +82,7 @@ def deployed_node_predictions(
 class StatisticalProfile:
     """Deterministic partition-local auxiliary; no maliciousness inference."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, partition, interval_ns):
         self.partition, self.interval_ns = partition, interval_ns
 

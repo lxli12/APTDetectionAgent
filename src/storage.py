@@ -13,6 +13,9 @@ import pickle
 import shutil
 import tempfile
 import types
+import uuid
+
+import yaml
 
 # 提供确定性序列化、内容哈希和原子 JSON 写入工具。
 
@@ -48,9 +51,10 @@ def file_hash(path):
 def atomic_json(path, value, *, indent=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp-" + str(os.getpid()))
+    # 同一进程的并行线程也必须使用不同临时文件，避免互相替换或删除。
+    tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:
-        with open(tmp, "w") as f:
+        with open(tmp, "x") as f:
             f.write(
                 canonical(value)
                 if indent is None
@@ -109,6 +113,7 @@ def update_run(root, **fields):
     return body
 
 
+# 根据实际结果目录刷新总索引。
 def refresh_result_index(data_root, *, result_root=None):
     root = Path(result_root) if result_root is not None else Path(data_root) / "result"
     results = []
@@ -193,24 +198,29 @@ class ResultStore:
     index.json 记录完整性与复用关系；每个实验的 run.json 提供直接路径。
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, root, run, dataset):
         self.root, self.run = Path(root).resolve(), Path(run).resolve()
         self.dataset = path_component(dataset)
         self.root.mkdir(parents=True, exist_ok=True)
 
+    # 由阶段参数与依赖生成产物身份。
     def key(self, kind, config, upstream):
         return digest({"kind": kind, "config": config, "upstream": upstream})
 
+    # 读取职责目录中的产物索引。
     def _index(self):
         path = self.root / "index.json"
         return json.loads(path.read_text()) if path.exists() else {}
 
+    # 定位指定阶段产物目录。
     def path(self, key):
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
         return Path(item["path"])
 
+    # 读取已经发布的有效产物。
     def read(self, key):
         item = self._index().get(key)
         if not item:
@@ -225,6 +235,7 @@ class ResultStore:
             raise ValueError("artifact payload inventory or checksum mismatch")
         return path, item
 
+    # 确定阶段产物的可读保存路径。
     def _destination(self, kind, key):
         destinations = {
             "fit": "model/weights",
@@ -328,6 +339,7 @@ class ResultStore:
 class ArtifactStore:
     """Immutable content-addressed DAG nodes, process locks, and atomic publication."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -753,7 +765,9 @@ def load_tensor_artifact(*args, **kwargs):
     if kwargs.get("weights_only", True) or "pickle_module" in kwargs:
         return torch.load(*args, **kwargs)
 
+    # 受控解析历史模型对象的类路径。
     class ArtifactUnpickler(pickle.Unpickler):
+        # 将允许的历史类名映射到当前实现。
         def find_class(self, module, name):
             if (
                 module
@@ -794,6 +808,7 @@ def load_tensor_artifact(*args, **kwargs):
     return torch.load(*args, pickle_module=reader, **kwargs)
 
 
+# 枚举输入资源文件身份。
 def resource_inventory(path):
     path = Path(path)
     if not path.is_absolute() or path.is_symlink():
@@ -817,6 +832,7 @@ def resource_inventory(path):
     return {"path": str(path), "files": files}
 
 
+# 核验输入清单引用的资源仍一致。
 def verify_resources(resources):
     for name, expected in resources.items():
         actual = resource_inventory(expected["path"])
@@ -846,3 +862,16 @@ def require_test_inputs(path, expected_hash=None):
     if expected_hash is not None and actual != expected_hash:
         raise ValueError("requested test input identity differs from manifest")
     return actual
+
+
+def save_settings(settings, output):
+    """结果目录保存解析后的参数；不覆盖另一组实验的配置。"""
+    path = output / "config.yaml"
+    if path.exists():
+        if yaml.safe_load(path.read_text()) != settings:
+            raise ValueError(
+                "output already contains a different experiment configuration"
+            )
+        return
+    output.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(settings, allow_unicode=True, sort_keys=False))

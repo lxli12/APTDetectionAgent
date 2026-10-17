@@ -47,15 +47,16 @@ from runtime_metrics import log
 
 # Derived from https://github.com/ubc-provenance/PIDSMaker
 # Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
-# License: Apache-2.0; see LICENSE and SOURCE_MANIFEST.json.
+# License: Apache-2.0; see THIRD_PARTY_NOTICES.md and licenses/.
 # Original paths:
 #   pidsmaker/encoders/custom_mlp.py
 #   pidsmaker/encoders/linear_encoder.py
 #   pidsmaker/decoders/custom_edge_mlp_decoder.py
 # Project modifications: Consolidated selected project components; see per-source
-# modification records in SOURCE_MANIFEST.json. Original algorithms retained.
+# modification records in THIRD_PARTY_NOTICES.md. Original algorithms retained.
 
 
+# 按类别频数计算平衡权重，缺失类别保持零权重。
 def compute_class_weights(labels, num_classes):
     """
     Compute balanced class weights for a given set of labels using PyTorch,
@@ -88,32 +89,41 @@ def compute_class_weights(labels, num_classes):
     return class_weights
 
 
+# 保存可配置多层感知机及输入输出维度。
 class CustomMLPBase(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, in_dim, out_dim, architecture, dropout):
         super().__init__()
         self.mlp = build_mlp_from_string(architecture, in_dim, out_dim, dropout)
 
+    # 返回网络输入维度。
     @property
     def in_dim(self):
         return self.mlp.in_dim
 
+    # 返回网络输出维度。
     @property
     def out_dim(self):
         return self.mlp.out_dim
 
 
+# 包装网络和维度信息。
 class CustomModel(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, in_dim, out_dim, mlp):
         super().__init__()
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.mlp = mlp
 
+    # 执行该计算层的前向变换。
     def forward(self, *args, **kwargs):
         return self.mlp(*args, **kwargs)
 
 
+# 将层结构字符串解析为多层感知机。
 def build_mlp_from_string(arch_str, in_dim, out_dim, dropout):
+    # 解析单组线性层、激活和随机失活定义。
     def parse_layer(layer_str, in_dim):
         layers = []
         parts = layer_str.lower().split(",")
@@ -162,12 +172,15 @@ def build_mlp_from_string(arch_str, in_dim, out_dim, dropout):
     return model
 
 
+# 以线性映射编码事件端点特征。
 class LinearEncoder(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, in_dim, out_dim, dropout=0.0):
         super().__init__()
         self.lin1 = nn.Linear(in_dim, out_dim)
         self.dropout = nn.Dropout(dropout)
 
+    # 执行该计算层的前向变换。
     def forward(self, x, *args, **kwargs):
         # Handle both tuples and lists (PyG batching may convert tuples to lists)
         if isinstance(x, (tuple, list)):
@@ -177,7 +190,9 @@ class LinearEncoder(nn.Module):
         return {"h": h}
 
 
+# 分别投影源与目标节点后预测边特征。
 class CustomEdgeMLP(CustomMLPBase):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, in_dim, out_dim, architecture, dropout, src_dst_projection_coef):
         super().__init__(
             in_dim * 2 * src_dst_projection_coef, out_dim, architecture, dropout
@@ -186,6 +201,7 @@ class CustomEdgeMLP(CustomMLPBase):
         self.lin_src = nn.Linear(in_dim, in_dim * src_dst_projection_coef)
         self.lin_dst = nn.Linear(in_dim, in_dim * src_dst_projection_coef)
 
+    # 执行该计算层的前向变换。
     def forward(self, h_src, h_dst):
         h = torch.cat([self.lin_src(h_src), self.lin_dst(h_dst)], dim=-1)
         h = self.mlp(h)
@@ -194,21 +210,24 @@ class CustomEdgeMLP(CustomMLPBase):
 
 # Derived from https://github.com/ubc-provenance/PIDSMaker
 # Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
-# License: Apache-2.0; see LICENSE and SOURCE_MANIFEST.json.
+# License: Apache-2.0; see THIRD_PARTY_NOTICES.md and licenses/.
 # Original paths:
 #   pidsmaker/losses.py
 #   pidsmaker/objectives/predict_edge_type.py
 #   pidsmaker/objectives/validation_wrapper.py
 # Project modifications: Consolidated selected project components; see per-source
-# modification records in SOURCE_MANIFEST.json. Original algorithms retained.
+# modification records in THIRD_PARTY_NOTICES.md. Original algorithms retained.
 
 
+# 计算分类交叉熵目标。
 def cross_entropy(x, y, inference=False, weight=None, **kwargs):
     reduction = "none" if inference else "mean"
     return F.cross_entropy(x, y, reduction=reduction, weight=weight)
 
 
+# 以边关系类型作为自监督预测目标。
 class EdgeTypePrediction(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, decoder, loss_fn, balanced_loss, edge_type_dim):
         super(EdgeTypePrediction, self).__init__()
         self.decoder = decoder
@@ -216,6 +235,7 @@ class EdgeTypePrediction(nn.Module):
         self.balanced_loss = balanced_loss
         self.edge_type_dim = edge_type_dim
 
+    # 执行该计算层的前向变换。
     def forward(self, h_src, h_dst, edge_type, inference, **kwargs):
         h = self.decoder(h_src=h_src, h_dst=h_dst)
 
@@ -232,11 +252,13 @@ class EdgeTypePrediction(nn.Module):
         return {"loss": loss}
 
 
+# 封装验证模式及验证指标计算。
 class ValidationWrapper(nn.Module):
     """
     Binded to a an objective object to store the scores seen in the validation set.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self, objective, graph_reindexer, is_edge_type_prediction, use_few_shot
     ):
@@ -249,6 +271,7 @@ class ValidationWrapper(nn.Module):
         self.losses = []
         self.ys = []
 
+    # 计算验证阶段的评分。
     def get_val_score(self) -> float:
         if self.use_few_shot:
             self.losses = torch.tensor(self.losses)
@@ -266,6 +289,7 @@ class ValidationWrapper(nn.Module):
         self.ys = []
         return score
 
+    # 执行该计算层的前向变换。
     def forward(self, edge_type, y_edge, validation, inference, *args, **kwargs):
         results = self.objective(
             *args, edge_type=edge_type, y_edge=y_edge, inference=inference, **kwargs
@@ -293,6 +317,7 @@ class ValidationWrapper(nn.Module):
 TGNMessageStoreType = Dict[int, Tuple[Tensor, Tensor, Tensor, Tensor]]
 
 
+# 维护节点的时序记忆与待聚合消息。
 class TGNMemory(torch.nn.Module):
     r"""The Temporal Graph Network (TGN) memory model from the
     `"Temporal Graph Networks for Deep Learning on Dynamic Graphs"
@@ -317,6 +342,7 @@ class TGNMemory(torch.nn.Module):
             representation.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         num_nodes: int,
@@ -351,6 +377,7 @@ class TGNMemory(torch.nn.Module):
 
         self.reset_parameters()
 
+    # 重新初始化可学习参数。
     def reset_parameters(self):
         r"""Resets all learnable parameters of the module."""
         if hasattr(self.msg_s_module, "reset_parameters"):
@@ -363,16 +390,19 @@ class TGNMemory(torch.nn.Module):
         self.gru.reset_parameters()
         self.reset_state()
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         """Resets the memory to its initial state."""
         zeros(self.memory)
         zeros(self.last_update)
         self._reset_message_store()
 
+    # 分离历史状态的自动求导图。
     def detach(self):
         """Detaches the memory from gradient computation."""
         self.memory.detach_()
 
+    # 执行该计算层的前向变换。
     def forward(self, n_id: Tensor) -> Tuple[Tensor, Tensor]:
         """Returns, for all nodes :obj:`n_id`, their current memory and their
         last updated timestamp.
@@ -384,6 +414,7 @@ class TGNMemory(torch.nn.Module):
 
         return memory, last_update
 
+    # 将当前事件写入后续推理状态。
     def update_state(self, src: Tensor, dst: Tensor, t: Tensor, raw_msg: Tensor):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
@@ -399,6 +430,7 @@ class TGNMemory(torch.nn.Module):
             self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
             self._update_memory(n_id)
 
+    # 清空待处理消息缓冲。
     def _reset_message_store(self):
         i = self.memory.new_empty((0,), device=self.device, dtype=torch.long)
         msg = self.memory.new_empty((0, self.raw_msg_dim), device=self.device)
@@ -406,11 +438,13 @@ class TGNMemory(torch.nn.Module):
         self.msg_s_store = {j: (i, i, i, msg) for j in range(self.num_nodes)}
         self.msg_d_store = {j: (i, i, i, msg) for j in range(self.num_nodes)}
 
+    # 聚合待处理消息并更新节点记忆。
     def _update_memory(self, n_id: Tensor):
         memory, last_update = self._get_updated_memory(n_id)
         self.memory[n_id] = memory
         self.last_update[n_id] = last_update
 
+    # 计算待提交的新记忆与更新时间。
     def _get_updated_memory(self, n_id: Tensor) -> Tuple[Tensor, Tensor]:
         self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
 
@@ -439,6 +473,7 @@ class TGNMemory(torch.nn.Module):
 
         return memory, last_update
 
+    # 保存当前事件消息供后续聚合。
     def _update_msg_store(
         self,
         src: Tensor,
@@ -452,6 +487,7 @@ class TGNMemory(torch.nn.Module):
         for i, idx in zip(n_id.tolist(), perm.split(count.tolist())):
             msg_store[i] = (src[idx], dst[idx], t[idx], raw_msg[idx])
 
+    # 根据端点状态和时间构造消息。
     def _compute_msg(
         self, n_id: Tensor, msg_store: TGNMessageStoreType, msg_module: Callable
     ):
@@ -471,6 +507,7 @@ class TGNMemory(torch.nn.Module):
 
         return msg, t, src, dst
 
+    # 切换模型训练状态并处理关联缓冲。
     def train(self, mode: bool = True):
         """Sets the module in training mode."""
         if self.training and not mode:
@@ -485,9 +522,11 @@ class TGNMemory(torch.nn.Module):
         super().train(mode)
 
 
+# 维护事件时间信息用于时序编码。
 class TimeEncodingMemory(torch.nn.Module):
     """Custom lightweight class to only memorize past timestamps."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, num_nodes: int, time_dim: int, device):
         super().__init__()
 
@@ -505,16 +544,19 @@ class TimeEncodingMemory(torch.nn.Module):
 
         self.reset_parameters()
 
+    # 重新初始化可学习参数。
     def reset_parameters(self):
         r"""Resets all learnable parameters of the module."""
         self.time_enc.reset_parameters()
         self.reset_state()
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         """Resets the memory to its initial state."""
         zeros(self.last_update)
         self._reset_message_store()
 
+    # 将当前事件写入后续推理状态。
     def update_state(self, src: Tensor, dst: Tensor, t: Tensor, raw_msg: Tensor):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
@@ -530,16 +572,19 @@ class TimeEncodingMemory(torch.nn.Module):
             self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
             self._update_memory(n_id)
 
+    # 清空待处理消息缓冲。
     def _reset_message_store(self):
         i = torch.empty((0,), device=self.device, dtype=torch.long)
         # Message store format: (src, dst, t)
         self.msg_s_store = {j: (i, i, i) for j in range(self.num_nodes)}
         self.msg_d_store = {j: (i, i, i) for j in range(self.num_nodes)}
 
+    # 聚合待处理消息并更新节点记忆。
     def _update_memory(self, n_id: Tensor):
         last_update = self.get_last_update(n_id)
         self.last_update[n_id] = last_update
 
+    # 计算节点最近事件时间。
     def _compute_last_update(self, n_id: Tensor, msg_store: TGNMessageStoreType):
         data = [msg_store[i] for i in n_id.tolist()]
         src, dst, t = list(zip(*data))
@@ -549,6 +594,7 @@ class TimeEncodingMemory(torch.nn.Module):
 
         return t, src, dst
 
+    # 读取节点最近更新时间。
     def get_last_update(self, n_id: Tensor) -> Tensor:
         self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
 
@@ -562,6 +608,7 @@ class TimeEncodingMemory(torch.nn.Module):
         last_update = scatter(t, idx, 0, dim_size, reduce="max")[n_id]
         return last_update
 
+    # 保存当前事件消息供后续聚合。
     def _update_msg_store(
         self,
         src: Tensor,
@@ -575,6 +622,7 @@ class TimeEncodingMemory(torch.nn.Module):
         for i, idx in zip(n_id.tolist(), perm.split(count.tolist())):
             msg_store[i] = (src[idx], dst[idx], t[idx])
 
+    # 切换模型训练状态并处理关联缓冲。
     def train(self, mode: bool = True):
         """Sets the module in training mode."""
         if self.training and not mode:
@@ -589,16 +637,21 @@ class TimeEncodingMemory(torch.nn.Module):
         super().train(mode)
 
 
+# 构造源目标记忆与时间的消息表示。
 class IdentityMessage(torch.nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, raw_msg_dim: int, memory_dim: int, time_dim: int):
         super().__init__()
         self.out_channels = raw_msg_dim + 2 * memory_dim + time_dim
 
+    # 执行该计算层的前向变换。
     def forward(self, z_src: Tensor, z_dst: Tensor, raw_msg: Tensor, t_enc: Tensor):
         return torch.cat([z_src, z_dst, raw_msg, t_enc], dim=-1)
 
 
+# 按时间选择最后消息。
 class LastAggregator(torch.nn.Module):
+    # 执行该计算层的前向变换。
     def forward(self, msg: Tensor, index: Tensor, t: Tensor, dim_size: int):
         argmax = scatter_argmax(t, index, dim=0, dim_size=dim_size)
         out = msg.new_zeros((dim_size, msg.size(-1)))
@@ -607,20 +660,26 @@ class LastAggregator(torch.nn.Module):
         return out
 
 
+# 按节点求消息均值。
 class MeanAggregator(torch.nn.Module):
+    # 执行该计算层的前向变换。
     def forward(self, msg: Tensor, index: Tensor, t: Tensor, dim_size: int):
         return scatter(msg, index, dim=0, dim_size=dim_size, reduce="mean")
 
 
+# 将时间差编码为可学习表示。
 class TimeEncoder(torch.nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, out_channels: int):
         super().__init__()
         self.out_channels = out_channels
         self.lin = Linear(1, out_channels)
 
+    # 重新初始化可学习参数。
     def reset_parameters(self):
         self.lin.reset_parameters()
 
+    # 执行该计算层的前向变换。
     def forward(self, t: Tensor) -> Tensor:
         return self.lin(t.view(-1, 1)).cos()
 
@@ -632,7 +691,9 @@ class TimeEncoder(torch.nn.Module):
 # Project modifications: Local namespace; retain original algorithms. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 聚合时间邻居以生成图注意力表示。
 class GraphAttentionEmbedding(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         in_dim,
@@ -679,6 +740,7 @@ class GraphAttentionEmbedding(nn.Module):
             )
         )
 
+    # 执行该计算层的前向变换。
     def forward(self, x, edge_index, edge_feats=None, **kwargs):
         for conv in self.convs[:-1]:
             x = conv(x, edge_index, edge_feats)
@@ -696,7 +758,9 @@ class GraphAttentionEmbedding(nn.Module):
 # Project modifications: Local namespace; retain original algorithms. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 用门控循环单元更新节点状态。
 class GRU(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, x_dim, h_dim, device, hidden_units=1):
         super(GRU, self).__init__()
         self.rnn = nn.GRU(x_dim, h_dim, num_layers=hidden_units)
@@ -706,17 +770,21 @@ class GRU(nn.Module):
         self.device = device
         self.reset_state()
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         self.hidden = self._init_hidden()
 
+    # 分离历史隐藏状态的自动求导图。
     def detach_state(self):
         self.hidden = self.hidden.detach()
 
+    # 初始化循环层隐藏状态。
     def _init_hidden(self):
         return torch.zeros(self.hidden_units, self.h_dim, requires_grad=True).to(
             self.device
         )
 
+    # 执行该计算层的前向变换。
     def forward(self, xs, h0=None, include_h=False):
         xs, self.hidden = self.rnn(xs, self.hidden)
 
@@ -732,8 +800,10 @@ class GRU(nn.Module):
 # Project modifications: Local namespace; retain original algorithms. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 组合时序记忆、邻居采样与图注意力。
 class TGNEncoder(nn.Module):
     # Code adapted from https://github.com/pyg-team/pytorch_geometric/blob/master/examples/tgn.py
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         encoder,
@@ -780,6 +850,7 @@ class TGNEncoder(nn.Module):
         self.node_map = node_map
         self.edge_map = edge_map
 
+    # 执行该计算层的前向变换。
     def forward(self, batch, inference=False, **kwargs):
         n_id = (
             batch.n_id_tgn
@@ -864,10 +935,12 @@ class TGNEncoder(nn.Module):
 
         return {"h": h, "h_src": h_src, "h_dst": h_dst}
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         if self.use_memory or self.use_time_enc:  # if memory is used
             self.memory.reset_state()  # Flushes memory.
 
+    # 迁移参数及运行状态到指定设备。
     def to_device(self, device):
         self.device = device
         if hasattr(self, "gru"):
@@ -882,6 +955,7 @@ class TGNEncoder(nn.Module):
 # Project modifications: Local namespace; remove optional MC-dropout experiment dependency and reject activation; original core forward math unchanged. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 连接节点编码器和边预测目标。
 class EdgePredictionModel(nn.Module):
     """Main PIDS model combining graph encoder with training objectives.
 
@@ -893,6 +967,7 @@ class EdgePredictionModel(nn.Module):
         few_shot_mode: Whether currently in few-shot fine-tuning mode
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         encoder: nn.Module,
@@ -915,6 +990,7 @@ class EdgePredictionModel(nn.Module):
         self.few_shot_mode = False
         self.freeze_encoder = freeze_encoder
 
+    # 生成当前输入的编码表示。
     def embed(self, batch, inference=False, **kwargs):
         """Generate node embeddings for batch using encoder.
 
@@ -953,6 +1029,7 @@ class EdgePredictionModel(nn.Module):
         h, h_src, h_dst = self.gather_h(batch, res)
         return h, h_src, h_dst
 
+    # 构造节点编码输入与输出。
     def _embed_nodes(self, batch, inference):
         """Runs the encoder, optionally applying input masking for reconstruction objectives."""
         train_mode = not inference
@@ -992,6 +1069,7 @@ class EdgePredictionModel(nn.Module):
 
         return h, h_src, h_dst, mask_nodes
 
+    # 执行该计算层的前向变换。
     def forward(self, batch, inference=False, validation=False):
         """Forward pass: embed nodes and compute loss/scores across all objectives.
 
@@ -1047,6 +1125,7 @@ class EdgePredictionModel(nn.Module):
             results["loss"] = loss_or_scores
             return results
 
+    # 取得验证集平均精确率。
     def get_val_ap(self):
         """Get average validation score across all objectives.
 
@@ -1055,6 +1134,7 @@ class EdgePredictionModel(nn.Module):
         """
         return np.mean([d.get_val_score() for d in self.objectives])
 
+    # 迁移参数及运行状态到指定设备。
     def to_device(self, device):
         """Move model and associated components to specified device.
 
@@ -1078,6 +1158,7 @@ class EdgePredictionModel(nn.Module):
         self.device = device
         return self.to(device)
 
+    # 切换至模型评价模式。
     def eval(self):
         """Set model to evaluation mode.
 
@@ -1088,6 +1169,7 @@ class EdgePredictionModel(nn.Module):
         if self.is_running_mc_dropout:
             raise ValueError("MC dropout is outside the frozen core profile")
 
+    # 收集目标节点隐藏表示。
     def gather_h(self, batch, res):
         """Extract source and destination node embeddings from encoder output.
 
@@ -1119,6 +1201,7 @@ class EdgePredictionModel(nn.Module):
 
         return h, h_src, h_dst
 
+    # 为微调阶段调整模型状态。
     def to_fine_tuning(self, do: bool):
         """Switch between self-supervised pretraining and few-shot fine-tuning.
 
@@ -1158,6 +1241,7 @@ class EdgePredictionModel(nn.Module):
             self.objectives = self.ssl_objective
             self.few_shot_mode = False
 
+    # 清除当前模型运行状态。
     def reset_state(self):
         """Reset encoder state (e.g., TGN memory) between evaluation windows."""
         if hasattr(self.encoder, "reset_state"):
@@ -1174,6 +1258,7 @@ class EdgePredictionModel(nn.Module):
 class VeloxModel(EdgePredictionModel):
     """Velox：仅接受线性编码器，边类型预测及损失沿用共同实现。"""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, encoder, **kwargs):
         if not isinstance(encoder, LinearEncoder):
             raise ValueError("Velox requires LinearEncoder")
@@ -1183,12 +1268,14 @@ class VeloxModel(EdgePredictionModel):
 class ORTHRUSModel(EdgePredictionModel):
     """ORTHRUS：TGN包装的图注意力编码；是否启用记忆由冻结配置决定。"""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, encoder, **kwargs):
         if not isinstance(encoder, TGNEncoder):
             raise ValueError("ORTHRUS requires TGNEncoder")
         super().__init__(encoder=encoder, **kwargs)
 
 
+# 按配置构建编码器与目标模块。
 def build_model(data_sample, device, cfg, max_node_num):
     """
     Builds and loads the initial model into memory.
@@ -1322,6 +1409,7 @@ def encoder_factory(cfg, msg_dim, in_dim, device, max_node_num, graph_reindexer)
     return encoder
 
 
+# 选择配置对应的解码器。
 def decoder_factory(
     method, objective, cfg, in_dim, out_dim, device, objective_cfg=None
 ):
@@ -1357,6 +1445,7 @@ def decoder_factory(
             raise ValueError(f"Invalid decoder {method}")
 
 
+# 选择配置对应的训练目标。
 def objective_factory(cfg, in_dim, graph_reindexer, device, objective_cfg=None):
     """Build training objectives from configuration.
 
@@ -1426,12 +1515,14 @@ def objective_factory(cfg, in_dim, graph_reindexer, device, objective_cfg=None):
     return objectives
 
 
+# 构建少样本分类解码器。
 def few_shot_decoder_factory(cfg, graph_reindexer, device, objective_cfg=None):
     if cfg.training.decoder.use_few_shot:
         raise ValueError("few-shot is excluded")
     return None
 
 
+# 选择分类损失函数。
 def categorical_loss_fn_factory(loss: str):
     """Create categorical loss function (cross_entropy or BCE).
 
@@ -1449,6 +1540,7 @@ def categorical_loss_fn_factory(loss: str):
     raise ValueError(f"Invalid loss function {loss}")
 
 
+# 选择激活函数。
 def activation_fn_factory(activation: str):
     """Create activation function (sigmoid, relu, tanh, prelu, etc.).
 
@@ -1474,6 +1566,7 @@ def activation_fn_factory(activation: str):
     raise ValueError(f"Invalid activation function {activation}")
 
 
+# 根据配置创建优化器。
 def optimizer_factory(cfg, parameters):
     """Create Adam optimizer with configured learning rate and weight decay.
 
@@ -1489,6 +1582,7 @@ def optimizer_factory(cfg, parameters):
     return torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
 
 
+# 从样本推断节点与边特征维度。
 def get_dimensions_from_data_sample(data):
     """Extract dimensions from data sample for model initialization.
 
@@ -1504,6 +1598,7 @@ def get_dimensions_from_data_sample(data):
     return (msg_dim, edge_dim, in_dim)
 
 
+# 确定边特征维度。
 def get_edge_dim(cfg, msg_dim):
     """Calculate edge feature dimension based on configured edge features.
 
@@ -1548,6 +1643,7 @@ MAX_INT = np.iinfo(np.int32).max
 MIN_INT = np.iinfo(np.int32).min
 
 
+# 根据异常评分计算 ROC 曲线下面积。
 def eval_roc_auc(label, score):
     """
     ROC-AUC score for binary classification.
@@ -1570,6 +1666,7 @@ def eval_roc_auc(label, score):
     return roc_auc
 
 
+# 计算前若干高分样本的召回率。
 def eval_recall_at_k(label, score, k=None):
     """
     Recall score for top k instances with the highest outlier scores.
@@ -1597,6 +1694,7 @@ def eval_recall_at_k(label, score, k=None):
     return recall_at_k
 
 
+# 计算前若干高分样本的精确率。
 def eval_precision_at_k(label, score, k=None):
     """
     Precision score for top k instances with the highest outlier scores.
@@ -1624,6 +1722,7 @@ def eval_precision_at_k(label, score, k=None):
     return precision_at_k
 
 
+# 计算平均精确率。
 def eval_average_precision(label, score):
     """
     Average precision score for binary classification.
@@ -1646,6 +1745,7 @@ def eval_average_precision(label, score):
     return ap
 
 
+# 计算二分类 F1。
 def eval_f1(label, pred):
     """
     F1 score for binary classification.
@@ -1668,6 +1768,7 @@ def eval_f1(label, pred):
     return f1
 
 
+# 解析模型计算设备。
 def validate_device(gpu_id):
     """Validate the input GPU ID is valid on the given environment.
     If no GPU is presented, return 'cpu'.
@@ -1710,6 +1811,7 @@ def validate_device(gpu_id):
     return device
 
 
+# 验证参数范围及边界条件。
 def check_parameter(
     param,
     low=MIN_INT,
@@ -1797,6 +1899,7 @@ def check_parameter(
         return True
 
 
+# 打印方法训练和评价记录。
 def logger(
     epoch=0,
     loss=0,
@@ -1873,6 +1976,7 @@ def logger(
         print()
 
 
+# 格式化模型参数说明。
 def pprint(params, offset=0, printer=repr):
     """Pretty print the dictionary 'params'
 
@@ -1917,6 +2021,7 @@ def pprint(params, offset=0, printer=repr):
     return lines
 
 
+# 检查模型是否已经完成拟合。
 def is_fitted(detector, attributes=None):
     """
     Check if the detector is fitted.
@@ -1952,18 +2057,21 @@ def masked_edge_index(edge_index, edge_mask):
     pass
 
 
+# 依据掩码选择图边，保留张量与稀疏图签名。
 @torch.jit._overload
 def masked_edge_index(edge_index, edge_mask):
     # type: (SparseTensor, Tensor) -> SparseTensor
     pass
 
 
+# 依据掩码选择图边，保留张量与稀疏图签名。
 def masked_edge_index(edge_index, edge_mask):
     if isinstance(edge_index, Tensor):
         return edge_index[:, edge_mask]
     return torch_sparse.masked_select_nnz(edge_index, edge_mask, layout="coo")
 
 
+# 执行按关系类型分组的图卷积。
 class RGCNConv(MessagePassing):
     r"""The relational graph convolutional operator from the `"Modeling
     Relational Data with Graph Convolutional Networks"
@@ -2028,6 +2136,7 @@ class RGCNConv(MessagePassing):
             :class:`torch_geometric.nn.conv.MessagePassing`.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         in_channels: Union[int, Tuple[int, int]],
@@ -2098,6 +2207,7 @@ class RGCNConv(MessagePassing):
 
         self.reset_parameters()
 
+    # 重新初始化可学习参数。
     def reset_parameters(self):
         super().reset_parameters()
         glorot(self.weight)
@@ -2105,6 +2215,7 @@ class RGCNConv(MessagePassing):
         glorot(self.root)
         zeros(self.bias)
 
+    # 执行该计算层的前向变换。
     def forward(
         self,
         x: Union[OptTensor, Tuple[OptTensor, Tensor]],
@@ -2214,6 +2325,7 @@ class RGCNConv(MessagePassing):
 
         return out
 
+    # 构造邻居聚合消息。
     def message(self, x_j: Tensor, edge_type_ptr: OptTensor) -> Tensor:
         if torch_geometric.typing.WITH_PYG_LIB and edge_type_ptr is not None:
             # TODO Re-weight according to edge type degree for `aggr=mean`.
@@ -2221,10 +2333,12 @@ class RGCNConv(MessagePassing):
 
         return x_j
 
+    # 联合执行稀疏消息传递与聚合。
     def message_and_aggregate(self, adj_t: SparseTensor, x: Tensor) -> Tensor:
         adj_t = adj_t.set_value(None)
         return spmm(adj_t, x, reduce=self.aggr)
 
+    # 返回可读对象说明。
     def __repr__(self) -> str:
         return (
             f"{self.__class__.__name__}({self.in_channels}, "
@@ -2232,9 +2346,11 @@ class RGCNConv(MessagePassing):
         )
 
 
+# 以关系向量化方式执行图卷积。
 class FastRGCNConv(RGCNConv):
     r"""See :class:`RGCNConv`."""
 
+    # 执行该计算层的前向变换。
     def forward(
         self,
         x: Union[OptTensor, Tuple[OptTensor, Tensor]],
@@ -2275,6 +2391,7 @@ class FastRGCNConv(RGCNConv):
 
         return out
 
+    # 构造邻居聚合消息。
     def message(self, x_j: Tensor, edge_type: Tensor, edge_index_j: Tensor) -> Tensor:
         weight = self.weight
         if self.num_bases is not None:  # Basis-decomposition =================
@@ -2300,6 +2417,7 @@ class FastRGCNConv(RGCNConv):
 
             return torch.bmm(x_j.unsqueeze(-2), weight[edge_type]).squeeze(-2)
 
+    # 按目标节点聚合消息。
     def aggregate(
         self,
         inputs: Tensor,
@@ -2361,6 +2479,7 @@ class OCRGCNBase(nn.Module):
         Other parameters for the backbone model.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         in_dim,
@@ -2427,12 +2546,14 @@ class OCRGCNBase(nn.Module):
 
         self.emb = None
 
+    # 重新初始化各计算层参数。
     def reset_layer_parameters(self, gnn):
         for layer in gnn.children():
             if hasattr(layer, "reset_parameters"):
                 layer.reset_parameters()
         gnn.reset_parameters()
 
+    # 执行该计算层的前向变换。
     def forward(self, x, edge_index, edge_type):
         """
         Forward computation.
@@ -2459,6 +2580,7 @@ class OCRGCNBase(nn.Module):
 
         return self.emb
 
+    # 按方法原有验证指标更新停止状态。
     def early_stop_f1_auc_max(
         self, validation_auc, validation_f1_score, validation_TNR
     ):
@@ -2506,6 +2628,7 @@ class OCRGCNBase(nn.Module):
                         return 1
         return 0
 
+    # 由预测与标签统计混淆矩阵。
     def man_confusion_matrix(self, y_true, y_pred):
         TP, FP, TN, FN = 0, 0, 0, 0
         TP = len([i for i in range(len(y_pred)) if (y_true[i] == y_pred[i] == 1)])
@@ -2526,6 +2649,7 @@ class OCRGCNBase(nn.Module):
         )
         return (TP, FP, TN, FN)
 
+    # 计算模型验证目标。
     def loss_func_val(self, emb, label, threshold, fig_title=None, visualize=False):
         if self.first_epoch:
             self.malicious_percentage = sum(label) / len(label)
@@ -2573,6 +2697,7 @@ class OCRGCNBase(nn.Module):
         del validation_pred, validation_dist, validation_score
         return self.early_stop
 
+    # 按距离分布采样。
     def sample_per_dist(self, dist, emb2D, n_bins, n_sample):
         df_dist = pd.DataFrame(dist.detach().numpy(), columns=["dist"])
         df_dist["dist_cat"] = pd.cut(
@@ -2584,6 +2709,7 @@ class OCRGCNBase(nn.Module):
         sample_emb2D = emb2D[sampled_df_dist.index]
         return sample_emb2D
 
+    # 绘制当前方法的诊断表示。
     def visualize(self, emb, label=None, train=True, fig_title=None):
         dist = torch.sum(torch.pow(emb - self.c, 2), 1)
         transformTo2D = PCA(n_components=2)
@@ -2635,6 +2761,7 @@ class OCRGCNBase(nn.Module):
 
         return
 
+    # 计算当前方法的训练损失。
     def loss_func(self, emb, train=True, visualize=False, label=None, fig_title=None):
         """
         Loss function for OCGNN
@@ -2708,6 +2835,7 @@ class Detector(ABC):
         ``threshold_`` on ``decision_score_``.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, contamination=0.1, verbose=0):
 
         if not (0.0 < contamination <= 0.5):
@@ -2719,6 +2847,7 @@ class Detector(ABC):
         self.verbose = verbose
         self.decision_score_ = None
 
+    # 准备模型需要的图输入字段。
     @abstractmethod
     def process_graph(self, data):
         """
@@ -2729,6 +2858,7 @@ class Detector(ABC):
             The input graph.
         """
 
+    # 拟合模型并保存评分状态。
     @abstractmethod
     def fit(self, data, label=None, fig_title=None):
         """Fit detector with training data.
@@ -2748,6 +2878,7 @@ class Detector(ABC):
             Fitted detector.
         """
 
+    # 返回未阈值化的异常评分。
     @abstractmethod
     def decision_function(self, data, label=None, batch_size=None):
         """Predict raw outlier scores of testing data using the fitted
@@ -2767,6 +2898,7 @@ class Detector(ABC):
             The outlier scores of shape :math:`N`.
         """
 
+    # 根据已拟合模型生成预测。
     def predict(
         self,
         data=None,
@@ -2864,6 +2996,7 @@ class Detector(ABC):
         else:
             return output
 
+    # 将评分转换为概率表示。
     def _predict_prob(self, score, method="linear"):
         """Predict the probabilities of being outliers. Two approaches
         are possible:
@@ -2905,6 +3038,7 @@ class Detector(ABC):
             raise ValueError(method, "is not a valid probability conversion method")
         return prob
 
+    # 估计预测置信程度。
     def _predict_conf(self, score):
         """Predict the model's confidence in making the same prediction
         under slightly different training sets.
@@ -2936,6 +3070,7 @@ class Detector(ABC):
         conf = torch.where(pred == 0, 1 - conf, conf)
         return conf
 
+    # 根据拟合评分确定阈值与标签。
     def _process_decision_score(self):
         """Internal function to calculate key attributes:
         - threshold_: used to decide the binary label
@@ -2947,6 +3082,7 @@ class Detector(ABC):
         )
         self.label_ = (self.decision_score_ > self.threshold_).long()
 
+    # 返回可读对象说明。
     def __repr__(self):
 
         class_name = self.__class__.__name__
@@ -2962,6 +3098,7 @@ class Detector(ABC):
         return "%s(%s)" % (class_name, pprint(params, offset=len(class_name)))
 
 
+# 提供 OCR 图检测模型的拟合与预测流程。
 class OCRAPT_DeepDetector(Detector, ABC):
     """
     Abstract class for deep outlier detection algorithms.
@@ -3033,6 +3170,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         ``emb`` is a tuple of torch.Tensor.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         hid_dim=64,
@@ -3098,6 +3236,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         self.compile_model = compile_model
         self.con_delta = 0.005
 
+    # 拟合模型并保存评分状态。
     def fit(self, data, label=None, fig_title=None):
         self.num_nodes, self.in_dim = data.x.shape
         self.process_graph(data)
@@ -3198,6 +3337,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         self._process_decision_score()
         return self
 
+    # 返回未阈值化的异常评分。
     def decision_function(self, data, label=None, batch_size=None):
 
         self.process_graph(data)
@@ -3254,6 +3394,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         outlier_score = outlier_score[data.active_mask]
         return outlier_score
 
+    # 根据已拟合模型生成预测。
     def predict(
         self,
         data=None,
@@ -3346,6 +3487,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
 
         return output
 
+    # 初始化具体模型结构。
     @abstractmethod
     def init_model(self):
         """
@@ -3357,6 +3499,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
             The initialized neural network detector.
         """
 
+    # 执行模型并返回损失及评分。
     @abstractmethod
     def forward_model(
         self, data, train=True, visualize=False, label=None, fig_title=None
@@ -3378,6 +3521,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         early_stop : bool
         """
 
+    # 在验证输入上计算模型目标。
     @abstractmethod
     def validate_model(self, data, visualize=False, fig_title=None):
         """
@@ -3481,6 +3625,7 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         ``emb`` is a tuple of torch.Tensor.
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         num_relations=48,
@@ -3532,9 +3677,11 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         self.num_relations = num_relations
         self.visualize = visualize
 
+    # 准备模型需要的图输入字段。
     def process_graph(self, data):
         pass
 
+    # 初始化具体模型结构。
     def init_model(self, **kwargs):
         if self.save_emb:
             self.emb = torch.zeros(self.num_nodes, self.hid_dim)
@@ -3553,6 +3700,7 @@ class OCRAPTModel(OCRAPT_DeepDetector):
             **kwargs,
         ).to(self.device)
 
+    # 在验证输入上计算模型目标。
     def validate_model(self, data, visualize=False, fig_title=None):
         # validate at the end of each epoch, not after each batch
         early_stop = 0
@@ -3578,6 +3726,7 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         del emb, edge_type, edge_index, x, loss, score
         return early_stop
 
+    # 执行模型并返回损失及评分。
     def forward_model(
         self, data, train=True, visualize=False, label=None, fig_title=None
     ):
@@ -3602,6 +3751,7 @@ class OCRAPTModel(OCRAPT_DeepDetector):
 
 
 class NODLINKEncoder(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, latent_dims, device="cpu"):
         super(NODLINKEncoder, self).__init__()
         self.linear1 = nn.Linear(256, 128)
@@ -3614,6 +3764,7 @@ class NODLINKEncoder(nn.Module):
         self.N.scale = self.N.scale.to(device)
         self.kl = 0
 
+    # 执行该计算层的前向变换。
     def forward(self, x):
         x = F.relu(self.linear1(x))
         x = F.relu(self.linear2(x))
@@ -3624,13 +3775,16 @@ class NODLINKEncoder(nn.Module):
         return z
 
 
+# 以潜变量重构节点特征。
 class NODLINKDecoder(nn.Module):
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, latent_dims):
         super(NODLINKDecoder, self).__init__()
         self.linear1 = nn.Linear(latent_dims, 64)
         self.linear2 = nn.Linear(64, 128)
         self.linear3 = nn.Linear(128, 256)
 
+    # 执行该计算层的前向变换。
     def forward(self, z):
         z = F.relu(self.linear1(z))
         z = F.relu(self.linear2(z))
@@ -3646,6 +3800,7 @@ class NODLINKModel(nn.Module):
     训练用均值 MSE，推理用逐节点平方误差之和；不混入 Sysdig 的 KL/IDF。
     """
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, latent_dims=32, device="cpu"):
         super().__init__()
         self.lin1 = nn.Linear(256, 256)
@@ -3653,6 +3808,7 @@ class NODLINKModel(nn.Module):
         self.encoder = NODLINKEncoder(latent_dims, device)
         self.decoder = NODLINKDecoder(latent_dims)
 
+    # 执行该计算层的前向变换。
     def forward(self, data):
         neighbors = torch.zeros_like(data.x)
         neighbors.index_add_(0, data.edge_index[1], data.x[data.edge_index[0]])

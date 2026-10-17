@@ -294,7 +294,7 @@ class BundledCoreMath(unittest.TestCase):
         from config import build_config
         import preprocessing.graphs as official
         import preprocessing.features as features
-        from detectors.models import build_model, VeloxModel, ORTHRUSModel
+        from detectors.models import build_model
         from preprocessing.datasets import get_rel2id, get_node_map
         from preprocessing.features import gen_relation_onehot
         from preprocessing.graphs import (
@@ -311,7 +311,7 @@ class BundledCoreMath(unittest.TestCase):
             DetectorTrainer as BaseDetectorAdapter,
             SourceLineageResolver,
         )
-        from evaluation.detection_metrics import rows_equivalent
+        from evaluation.system_metrics import rows_equivalent
 
         day = "2018-04-06"
         lo, hi = date_bounds(day)

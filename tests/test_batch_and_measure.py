@@ -132,7 +132,7 @@ def test_version_inventory_keeps_changed_fingerprints_and_missing_records():
 def test_cold_measurement_checks_empty_windows_and_rejects_changed_cache(
     tmp_path, monkeypatch
 ):
-    from evaluation.detection_metrics import collect
+    from evaluation.system_metrics import collect
     from detectors.service import FrozenDetectorRegistry
     from config import STATISTICAL_METADATA
     from detectors.service import FrozenStatisticalBackend, measure_window
@@ -201,7 +201,7 @@ def test_cold_measurement_checks_empty_windows_and_rejects_changed_cache(
     assert failure["completed_windows"] == 1 and not failure["complete"]
 
     # A preceding numeric failure must not suppress later identity evidence.
-    import evaluation.detection_metrics as measure
+    import evaluation.system_metrics as measure
 
     original = measure.comparison_summary
     sequence = iter(["numeric_equal", "identity_equal"])
@@ -316,6 +316,13 @@ def test_attempt_rejects_fixture_and_closes_adapter(tmp_path, monkeypatch):
     from learning.trajectory_generation.generate import run_attempt
 
     closed = []
+    # 模型元数据/分词器预检在独立测试覆盖；此测试只验证拒绝fixture及资源关闭。
+    from apt_agent.context import ContextBuilder
+
+    monkeypatch.setattr(
+        "learning.trajectory_generation.generate.resolve_context",
+        lambda config, provider: (ContextBuilder(100000), provider["max_tokens"]),
+    )
     monkeypatch.setattr(
         "env.environment.create_environment",
         lambda *args: SimpleNamespace(
@@ -493,7 +500,7 @@ def test_measurement_checks_delayed_scores_when_they_become_available(
     tmp_path, monkeypatch
 ):
     from types import SimpleNamespace
-    from evaluation.detection_metrics import collect
+    from evaluation.system_metrics import collect
     from storage import score_release_end
     from tests.fixtures import FixtureDatasetAdapter
 
@@ -510,7 +517,7 @@ def test_measurement_checks_delayed_scores_when_they_become_available(
     assert score_release_end({**row, "available_ns": W}) == W
     assert score_release_end({**row, "event_time_max": W}) == 2 * W
     monkeypatch.setattr(
-        "evaluation.detection_metrics.verify_timing_evidence",
+        "evaluation.system_metrics.verify_timing_evidence",
         lambda *a, **k: {},
     )
     for missing in (False, True):
@@ -648,7 +655,7 @@ def test_warm_processing_counts_only_first_release(monkeypatch):
 
 # 验证数值比较保持阈值告警与结构身份要求。
 def test_numeric_comparison_preserves_alarm_and_identity():
-    from evaluation.detection_metrics import comparison_summary
+    from evaluation.system_metrics import comparison_summary
 
     reference = [{"node_id": "a", "score": 0.1, "percentile": 0.5}]
     actual = [{**reference[0], "score": 0.1000004}]
@@ -667,7 +674,7 @@ def test_numeric_comparison_preserves_alarm_and_identity():
 
 # 验证测量命令保留 JSON 科学计数数值。
 def test_measurement_cli_preserves_json_scientific_numbers(tmp_path, monkeypatch):
-    import evaluation.detection_metrics as measure
+    import evaluation.system_metrics as measure
 
     cfg = {
         "partition": "CLEARSCOPE_E3",
@@ -696,7 +703,7 @@ def test_measurement_cli_preserves_json_scientific_numbers(tmp_path, monkeypatch
 
 # 验证数值比较严格核对经验分布阶梯。
 def test_numeric_comparison_checks_ecdf_steps_without_extra_tolerance():
-    from evaluation.detection_metrics import comparison_summary
+    from evaluation.system_metrics import comparison_summary
 
     calibration = [0.1, 0.5, 0.9]
     a = [{"node": "a", "score": 0.4999999, "percentile": 1 / 3}]
@@ -718,7 +725,7 @@ def test_numeric_comparison_checks_ecdf_steps_without_extra_tolerance():
 # 验证紧凑评分保留源输入且共享列表只哈希一次。
 def test_compact_runtime_scores_preserve_inputs_and_hash_once(monkeypatch):
     import storage as score_store
-    from evaluation.detection_metrics import comparison_summary
+    from evaluation.system_metrics import comparison_summary
 
     required = ["edge:1", "edge:2"]
     rows = [
@@ -754,7 +761,7 @@ def test_compact_runtime_scores_preserve_inputs_and_hash_once(monkeypatch):
 # 验证节点最大分数的见证边可变化而节点集合不变。
 def test_node_max_score_can_change_witness_without_changing_node_set():
     from detectors.service import core_score_rows
-    from evaluation.detection_metrics import comparison_summary
+    from evaluation.system_metrics import comparison_summary
 
     edges = [
         Edge(

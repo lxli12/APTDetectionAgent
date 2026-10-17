@@ -1,70 +1,85 @@
-# 代码架构
+# Repository architecture
 
-本地 `/Users/llliiix/APTDetectionAgent` 是修改源；服务器只接收检查过的版本。源码位于系统盘，输入数据与实验产物位于数据盘。本文件描述 2026-10-12 用户确认的目录，不表示实验已经完成。
+This is the approved architecture. Source code lives on the system disk; datasets and experiment products live on the data disk. Architecture changes do not authorize experiments.
 
-```text
-src/
-  main.py                  命令入口
-  config.py                配置校验、检测器能力和模型参数
-  storage.py               可读产物路径、内容索引、原子发布与历史读取
-  runtime_metrics.py       loss、时间与资源原始记录
-  apt_agent/
-    loop.py                Agent 调查循环
-    policy.py              模型调用和动作解析
-    context.py             上下文组装
-    memory.py              调查记忆
-  env/
-    environment.py         时间推进和数据可见范围
-    schemas.py             交互数据结构
-    tools.py               工具执行
-    tool_server.py         工具通信、进程隔离
-    knowledge.py           知识访问
-    trace.py               交互轨迹
-  preprocessing/
-    datasets.py            数据来源、划分、关系与日期映射
-    graphs.py              图、时间批次和邻居
-    features.py            各方法的特征处理
-  detectors/
-    models.py              四种模型及其必要计算层
-    training.py            训练、验证、早停与准备
-    inference.py           模型评分和阈值处理
-    service.py             环境访问检测器的接口
-  learning/
-    trajectory_generation/
-      generate.py          教师轨迹生成及命令入口
-      filter.py            轨迹质量检查和筛选
-    sft_dataset.py         轨迹转 SFT 样本
-    sft.py                 SFT 训练
-    rl.py                  RL 采样、优化与检查点
-    dec_grpo.py             证据信用与决策优势计算
-  evaluation/
-    ground_truth.py        私有标签，禁止进入策略输入
-    detection_metrics.py   检测效果与统计
-    system_metrics.py      耗时、资源、实时性、Agent 与 TTD
-```
+## Source modules
 
-`configs/` 保存可调参数；没有 `configs/experiments/`。`configs/agent.yaml` 由 Agent 流水线读取，检测器声明、参考模型参数和资源调度分别在 `configs/detectors/`。`configs/learning/` 保存教师、SFT、RL 配置。`prompts/agent.txt` 为教师和 Agent 共用的工具协议提示词，避免两份内容漂移。
+Package `__init__.py` files only declare packages or explicit exports.
 
-`scripts/` 负责实验流水线，`ops/` 负责服务器安装、发布和维护。运行时不导入 scripts 或 ops。资源清单与内容校验放在 storage.py，轨迹筛选放在 learning/trajectory_generation/filter.py，进程隔离放在 env/tool_server.py；不设置阶段账本。测试在根目录 `tests/`，纳入版本控制。
+| File under `src/` | Responsibility |
+| --- | --- |
+| `main.py` | Command parsing and dispatch; no model algorithms. |
+| `config.py` | Configuration loading, validation, overrides and run planning. |
+| `storage.py` | Readable paths, effective configuration snapshots, indexes and atomic publication. |
+| `runtime_metrics.py` | Raw loss, duration and resource measurements. |
+| `apt_agent/loop.py` | Investigation loop, termination and checkpoint recovery. |
+| `apt_agent/policy.py` | Model clients, generation and action parsing. |
+| `apt_agent/context.py` | Context assembly, token budgets and evidence presentation. |
+| `apt_agent/memory.py` | Investigation memory, hypotheses and evidence references. |
+| `env/environment.py` | Time advancement, visible data and detector integration. |
+| `env/schemas.py` | Actions, cards, references and interaction structures. |
+| `env/tools.py` | Tool business logic. |
+| `env/tool_server.py` | Tool transport and process isolation. |
+| `env/knowledge.py` | Knowledge indexing and retrieval. |
+| `env/trace.py` | Interaction trace recording. |
+| `preprocessing/datasets.py` | Dataset access, splits, dates and relation mappings. |
+| `preprocessing/graphs.py` | Provenance graphs, event batches and neighbors. |
+| `preprocessing/features.py` | Method-specific feature transformations. |
+| `preprocessing/metadata/dataset_public.json` | Public dataset mappings; no private attack labels. |
+| `detectors/models.py` | Four detector models and their required mathematical layers. |
+| `detectors/training.py` | Preparation, training, validation, early stopping and reusable training products. |
+| `detectors/inference.py` | Scoring, thresholds and streaming inference state. |
+| `detectors/service.py` | Environment-facing detector interface. |
+| `learning/trajectory_generation/generate.py` | Teacher trajectories using the shared investigation loop. |
+| `learning/trajectory_generation/filter.py` | Trajectory validation and quality filtering. |
+| `learning/sft_dataset.py` | Trajectory-to-SFT conversion using the inference message format. |
+| `learning/sft.py` | SFT training, validation and checkpoints. |
+| `learning/rl.py` | RL rollout, optimization and checkpoints. |
+| `learning/dec_grpo.py` | Evidence credit and decision advantage computation. |
+| `evaluation/ground_truth.py` | Private labels for independent evaluation only. |
+| `evaluation/detection_metrics.py` | Detection statistics and reports from prepared scores. |
+| `evaluation/system_metrics.py` | System duration, resources, Agent outcomes and GT-based detection delays. |
 
-## 依赖与接口
+## Repository directories
 
-Agent 通过 environment/tools 与数据、检测器、知识交互；记忆属于 Agent 状态。工具服务只传输请求，不复制工具算法。轨迹由 env.trace 记录，评价模块读取轨迹计算指标。教师与 RL 使用同一 Agent/环境接口。DEC-GRPO 模块没有训练调度、模型加载和服务器操作。
+| Path | Responsibility |
+| --- | --- |
+| `README.md` | Introduction, installation, minimal example and reproduction commands. |
+| `pyproject.toml` | Python requirements, dependencies, packaging and CLI entry points. |
+| `configs/agent.yaml` | Reusable Agent/model/context/memory settings and comparison grid. |
+| `configs/baselines.yaml` | Full-system baseline settings. |
+| `configs/paths.example.yaml` | Deployment path examples, without credentials. |
+| `configs/detectors/` | Detector registry, method profiles. |
+| `configs/knowledge/` | Knowledge sources and observable mappings. |
+| `configs/learning/` | Teacher, SFT and RL configuration. |
+| `prompts/` | Concise English TXT prompts shared by inference and trajectory generation. |
+| `scripts/` | Reusable SH entry points only: detectors, Agent, baselines, SFT and RL. |
+| `baseline/` | Full comparison systems; OCR-APT includes graph features, typed models, subgraphs and LLM investigation. |
+| `ops/` | Environment installation, deployment, database maintenance and process isolation. |
+| `resources/` | Public static knowledge resources and their licenses. |
+| `docs/` | Current architecture, configuration, storage and method documentation. |
+| `tests/` | The sole automated test suite, including synthetic fixtures. |
+| `licenses/` | Required third-party license texts. |
+| `.github/workflows/` | Continuous source and test checks. |
 
-四种模型位于 models.py。Velox 与 ORTHRUS 显式检查不同的编码器类型，共享边类型预测目标；OCR-APT 和 NODLINK 保留各自的网络及损失。普通导入统一置顶，可选 GPU/训练库按需加载。模型方法来自固定参考实现，不因目录调整自行修改文本特征或评价口径。
+## Dependency boundaries
 
-## 配置规则
+`main` parses commands and calls existing modules. Configuration selection and pure planning belong to `config`; snapshot persistence belongs to `storage`. `detectors.training` owns single-run model preparation, not machine scheduling. `scripts/run_detectors.sh` invokes the public detector command. Machine-specific resource gates, credentials and monitoring do not belong to the research training library; the public CLI can run independent preparations using the configured worker count. The caller selects a count suitable for the machine. Operational process launching remains in `ops`.
 
-SFT/RL 的轮数、学习率、批量/采样组和 DEC 参数由配置传入实际调用，恢复训练仍核验完整配置身份。检测器正常验证早停由 fit.early_stopping 控制，现有协议值保持不变。NODLINK 的批大小、学习率和权重衰减可配置，默认仍为参考值。队列磁盘、显存、内存、采样间隔位于 configs/detectors/queue.yaml，不是模型算法常量。
+The investigation loop calls the tool transport, which delegates to tool implementations and the environment. The environment controls visibility and invokes the detector service. Knowledge access and trace recording have distinct responsibilities. Neither policy nor tools may receive private ground truth. Independent evaluation runs after investigation in a separate authorized process.
 
-原始记录由 runtime_metrics 采集，评价函数计算指标。跨 seed 统计使用现有评价入口，不增加 summarize.py。不通过放宽身份/数据隔离检查让测试通过。
+`runtime_metrics` records raw observations; evaluation computes derived metrics. Teacher generation, SFT message construction and policy inference share the same message contract. DEC-GRPO contains the research-specific credit calculation, not a second RL trainer.
 
-## 数据位置
+## Configuration and outputs
 
-SFT 输入：`/root/autodl-tmp/data/sft/<版本>/`；RL 任务输入：`/root/autodl-tmp/data/rl/<版本>/`。训练输出为 `/root/autodl-tmp/result/learning/{sft,rl}/<运行>/`。检测器结果沿用 `result/detectors/<数据集>/<方法>/seed-N/`，Agent 结果沿用 `result/test_env/<数据集>/<系统>/`。配置必须在使用前填入真实输入和身份信息，不因整理自动启动实验。
+Defaults are overridden by YAML and then explicit CLI arguments. Every run saves its effective configuration in its output directory. There are no per-run source configuration files and no `configs/experiments/` directory. Model context capacity may come from model metadata or an explicit override; output limits and tokenizer settings are separately configurable. Context trimming removes the oldest eligible history first and preserves current retrieved evidence. Evidence pages and source query cursors are distinct.
 
-## 验证边界
+SFT inputs use `/root/autodl-tmp/data/sft/`; RL inputs use `/root/autodl-tmp/data/rl/`. Detector results use `result/detectors/<dataset>/<method>/seed-N/<run>/`; Agent results use `result/test_env/<dataset>/<system>/`; full baselines use `result/baseline/<dataset>/<system>/`. Existing database, raw-dataset and LLM-weight locations are configured rather than moved by this architecture.
 
-当前 Agent 框架的设计对应、测试和服务器接入限制见 [实现检查](implementation-review.md)。本地合成环境测试不替代真实数据库/GPU或 Agent 效果实验。seed42 检测器结果作为下一轮调查输入，不因框架修改重新训练。
+## Review policy
 
-产物路径及复用关系见 [存储说明](storage-layout.md)。
+Code comments and implementation docstrings are Chinese. Public documentation, identifiers, prompts, CLI messages and configuration values are English. Ordinary imports are grouped at module scope; optional heavyweight dependencies and imports required to avoid genuine dependency cycles are explicitly documented.
+
+Tests and local synthetic checks establish implementation behavior, not scientific effectiveness. GPU, database, API and end-to-end experiments must be reported separately. No model is retrained solely because files were reorganized.
+
+Core files under `src/apt_agent/` and `src/learning/` require Chinese line-level implementation comments, maintained alongside every code change. Comments explain state transitions, data provenance and numerical operations; public strings remain English.

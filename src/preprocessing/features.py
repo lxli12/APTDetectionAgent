@@ -425,6 +425,7 @@ def nodlink_features(adapter, view, text_reference, output=None):
 # Project modifications: Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# 按参考方法切分路径文本。
 def tokenize_path(sentence: str):
     from nltk.tokenize import word_tokenize
 
@@ -432,12 +433,14 @@ def tokenize_path(sentence: str):
     return word_tokenize(new_sentence.replace("/", " / "))
 
 
+# 按参考方法切分网络端点文本。
 def tokenize_netflow(sentence: str):
     from nltk.tokenize import word_tokenize
 
     return word_tokenize(sentence.replace(":", " : ").replace(".", " . "))
 
 
+# 按节点类型选择文本分词方式。
 def tokenize_label(node_label, node_type):
     if node_label == "":
         return [""]
@@ -448,6 +451,7 @@ def tokenize_label(node_label, node_type):
     raise ValueError("Invalid node type")
 
 
+# 选择特征处理使用的计算设备。
 def get_device(cfg):
     import torch
 
@@ -460,6 +464,7 @@ def get_device(cfg):
     return device
 
 
+# 复制方法所需的目录内容。
 def copy_directory(src_path, dest_path):
     if not os.path.isdir(src_path):
         log(f"The source path '{src_path}' does not exist or is not a directory.")
@@ -478,6 +483,7 @@ def copy_directory(src_path, dest_path):
         log(f"An error occurred while copying the directory: {e}")
 
 
+# 生成关系类别的独热特征。
 def gen_relation_onehot(rel2id):
     import torch
 
@@ -492,7 +498,9 @@ def gen_relation_onehot(rel2id):
     return rel2vec
 
 
+# 读取索引编号到节点描述的映射。
 def get_indexid2msg(cfg, gather_multi_dataset=False):
+    # 读取指定方法的来源文件。
     def load_file(cfg):
         indexid2msg_file = os.path.join(cfg.construction._dicts_dir, "indexid2msg.pkl")
         indexid2msg = load_tensor_artifact(indexid2msg_file, weights_only=False)
@@ -521,7 +529,9 @@ def get_indexid2msg(cfg, gather_multi_dataset=False):
     return indexid2msg
 
 
+# 读取各划分包含的节点集合。
 def get_split2nodes(cfg, gather_multi_dataset=False):
+    # 读取指定方法的来源文件。
     def load_file(cfg):
         path = os.path.join(cfg.construction._dicts_dir, "split2nodes.pkl")
         split2nodes = load_tensor_artifact(path, weights_only=False)
@@ -551,6 +561,7 @@ def get_split2nodes(cfg, gather_multi_dataset=False):
     return load_file(cfg)
 
 
+# 初始化本次特征或模型处理的随机状态。
 def set_seed(cfg, seed=None):
     import numpy as np
     import torch
@@ -570,7 +581,7 @@ def set_seed(cfg, seed=None):
 
 # Derived from https://github.com/ubc-provenance/PIDSMaker
 # Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
-# License: Apache-2.0; see LICENSE and SOURCE_MANIFEST.json.
+# License: Apache-2.0; see THIRD_PARTY_NOTICES.md and licenses/.
 # Original paths:
 #   pidsmaker/tasks/construction.py
 #   pidsmaker/tasks/transformation.py
@@ -578,20 +589,23 @@ def set_seed(cfg, seed=None):
 #   pidsmaker/tasks/feat_inference.py
 #   pidsmaker/tasks/batching.py
 # Project modifications: Consolidated selected project components; see per-source
-# modification records in SOURCE_MANIFEST.json. Original algorithms retained.
+# modification records in THIRD_PARTY_NOTICES.md. Original algorithms retained.
 
 
+# 原样返回不需变换的特征。
 def no_transformation(base_dir, dst_dir):
     # If no transformation is used, we copy all original graphs to the transformation task path
     copy_directory(base_dir, dst_dir)
 
 
+# 将已拟合特征变换应用到图。
 def transform_graphs(cfg):
     if cfg.transformation.used_methods != "none":
         raise ValueError("core transform profile mismatch")
     no_transformation(cfg.construction._graphs_dir, cfg.transformation._graphs_dir)
 
 
+# 拟合训练图的特征变换。
 def fit_features(cfg):
     set_seed(cfg, seed=cfg.featurization.seed)
     if cfg.featurization.used_method != "word2vec":
@@ -599,6 +613,7 @@ def fit_features(cfg):
     fit(cfg)
 
 
+# 用已拟合变换生成节点特征。
 def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir, cfg):
     import torch
     from preprocessing.graphs import CollatableTemporalData
@@ -660,6 +675,7 @@ def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir, cfg):
         torch.save(data, os.path.join(out_dir, f"{file}.TemporalData.simple"))
 
 
+# 根据配置执行特征准备流程。
 def main_from_config(cfg):
     rel2id = get_rel2id(cfg)
     ntype2id = get_node_map()
@@ -684,16 +700,19 @@ def main_from_config(cfg):
         )
 
 
+# 读取节点索引到特征向量的映射。
 def get_indexid2vec(cfg):
     if cfg.featurization.used_method != "word2vec":
         raise ValueError("core feature profile mismatch")
     return embed_nodes(cfg)
 
 
+# 为指定图计算已冻结的特征表示。
 def infer_features(cfg):
     return main_from_config(cfg)
 
 
+# 加载方法需要的预处理图。
 def get_preprocessed_graphs(cfg):
     from preprocessing.graphs import load_all_datasets
 
@@ -713,6 +732,7 @@ def get_preprocessed_graphs(cfg):
     return train_data, val_data, test_data, max_node_num
 
 
+# 按配置将图组合为批次。
 def batch_graphs(cfg):
     import torch
     from preprocessing.graphs import load_all_datasets
@@ -745,15 +765,16 @@ __all__ = [
 
 # Derived from https://github.com/ubc-provenance/PIDSMaker
 # Commit: 32602734bc9f896be5fc0f03f0a185c967cd6624
-# License: Apache-2.0; see LICENSE and SOURCE_MANIFEST.json.
+# License: Apache-2.0; see THIRD_PARTY_NOTICES.md and licenses/.
 # Original paths:
 #   pidsmaker/featurization/featurization_utils.py
 #   pidsmaker/featurization/featurization_methods/featurization_word2vec.py
 #   pidsmaker/featurization/feat_inference_methods/feat_inference_word2vec.py
 # Project modifications: Consolidated selected project components; see per-source
-# modification records in SOURCE_MANIFEST.json. Original algorithms retained.
+# modification records in THIRD_PARTY_NOTICES.md. Original algorithms retained.
 
 
+# 确定可用于拟合特征的划分。
 def get_splits_to_train_featurization(cfg):
     """
     Returns the splits on which train the embedding method.
@@ -766,6 +787,7 @@ def get_splits_to_train_featurization(cfg):
     raise ValueError(f"Invalid training split {training_split}")
 
 
+# 从已允许节点构造文本语料。
 def get_corpus(cfg, doc2vec_format=False, gather_multi_dataset=False):
     """
     Returns the tokenized labels of all nodes within a specific split.
@@ -799,6 +821,7 @@ def get_corpus(cfg, doc2vec_format=False, gather_multi_dataset=False):
     return words
 
 
+# 拟合训练语料的文本向量模型。
 def train_word2vec(corpus, cfg, model_save_path):
     """Train Word2Vec model on graph corpus (random walks).
 
@@ -856,6 +879,7 @@ def train_word2vec(corpus, cfg, model_save_path):
     log(f"Save word2vec to {os.path.join(model_save_path, 'word2vec.model')}")
 
 
+# 拟合模型并保存评分状态。
 def fit(cfg):
     log_start(__file__)
     model_save_path = cfg.featurization._model_dir
@@ -870,6 +894,7 @@ def fit(cfg):
     train_word2vec(corpus=corpus, cfg=cfg, model_save_path=model_save_path)
 
 
+# 计算文本词项权重。
 def cal_word_weight(n, percentage):
     d = -1 / n * percentage / 100
     a_1 = 1 / n - 0.5 * (n - 1) * d
@@ -880,6 +905,7 @@ def cal_word_weight(n, percentage):
     return sequence
 
 
+# 把节点描述编码为向量。
 def embed_nodes(cfg):
     import numpy as np
     from gensim.models import Word2Vec
@@ -916,6 +942,7 @@ def embed_nodes(cfg):
     return indexid2vec
 
 
+# 按模型要求排列特征列。
 def order_x_features(host, edge_types):
     if host == "cadets":
         edge_types = [
@@ -1098,6 +1125,7 @@ def order_x_features(host, edge_types):
     return sorted_edge_types
 
 
+# 按 OCR 参考流程构造关系与度特征。
 def ocr_feature_engineering(args, graph_df, edge_types):
     import pandas as pd
     from sklearn.preprocessing import normalize
@@ -1247,6 +1275,7 @@ def ocr_feature_engineering(args, graph_df, edge_types):
     return x_list_df
 
 
+# 核验图索引的划分、时间和输入字段。
 def validate_index(path, partition, expected_hash=None, source=None):
 
     path = Path(path)
@@ -1314,6 +1343,7 @@ def validate_index(path, partition, expected_hash=None, source=None):
     return index, inputs
 
 
+# 记录准备阶段所依赖的输入身份。
 def input_identity(params, partition, source):
     if ("source_index" in params) == ("source_export" in params):
         raise ValueError("choose exactly one pinned source_index or source_export")
@@ -1343,6 +1373,7 @@ def input_identity(params, partition, source):
     }
 
 
+# 生成可复用的图和特征来源。
 def prepare_source(params, partition, source, config, work, implementation_version):
     identity = input_identity(params, partition, source)
     if "source_index" in params:

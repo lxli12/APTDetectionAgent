@@ -474,6 +474,7 @@ def bm25(index, query, candidates, k1, b):
 class LocalNeuralRetriever:
     """Only verified artifact-local model files; no network, fitting or fallback."""
 
+    # 初始化实例的参数、依赖和状态。
     def __init__(self, root):
         import numpy as np
         from sentence_transformers import CrossEncoder, SentenceTransformer

@@ -25,9 +25,9 @@ def test_rl_worker_grid_uses_configured_epochs_and_group_size():
 
 
 def test_dec_parameters_reach_credit_calculation(monkeypatch):
-    import env.trace
+    import learning.dec_grpo
 
-    monkeypatch.setattr(env.trace, "validate_trace", lambda spans: None)
+    monkeypatch.setattr(learning.dec_grpo, "validate_trace", lambda spans: None)
     run = {
         "spans": [
             {"kind": "decision_end", "payload": {"result": {}, "decision": {}}}
