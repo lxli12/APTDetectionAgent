@@ -620,3 +620,36 @@ def test_http_failure_records_status_without_request_or_response_secrets(tmp_pat
         task, resume=True
     )
     assert resumed["environment"]["counters"]["reason"] == "stream_exhausted"
+
+
+@pytest.mark.parametrize(
+    "phase", ["monitor", "triage", "investigate", "corroborate", "decide"]
+)
+def test_time_advance_registry_rejects_nonwait_phases(phase):
+    from env.tools import PHASE_TOOLS
+
+    env, _ = environment()
+    assert "advance_time" not in PHASE_TOOLS[phase.upper()]
+    assert env.registry.specs["advance_time"].allowed_phases == ["WAIT"]
+
+
+def test_time_advance_wait_contract_and_fixed_feedback():
+    from apt_agent.loop import ActionValidator
+    from apt_agent.memory import MemoryController
+    from env.tools import public_validation_error
+
+    env, task = environment()
+    memory = MemoryController(task.run_id, task.partition)
+    context = ContextBuilder(100000).build(env.observe(), memory, env.registry)
+    response = WaitPolicy().act(context, env.registry)
+    ActionValidator().validate(response, context, memory, env)
+    response["next_action"]["workflow_phase"] = "decide"
+    with pytest.raises(ValueError) as error:
+        ActionValidator().validate(response, context, memory, env)
+    assert public_validation_error(error.value).startswith("tool_phase_mismatch:")
+    message = public_validation_error(ValueError("time advance must declare WAIT"))
+    assert "workflow_phase=wait" in message
+    assert public_validation_error(ValueError(message)) == message
+    assert public_validation_error(ValueError("invalid cursor")).startswith(
+        "invalid_cursor:"
+    )

@@ -18,6 +18,8 @@ _VALIDATION_MESSAGES = {
     "target refs differ from retrieval IDs": "target_refs_mismatch: target_refs must equal the requested evidence_ids/anomaly_ids/knowledge_ids, or omit target_refs.",
     "argument basis differs from action basis": "basis_refs_mismatch: put basis_refs on next_action; if also supplied inside arguments, both lists must match exactly.",
     "reserved background monitoring slot is due": "background_monitoring_due: call sample_background before other investigation tools (fetch_case_digest is also allowed).",
+    "time advance must declare WAIT": "time_advance_phase_mismatch: use workflow_phase=wait for advance_time and select compatible memory_ops from context.L0.phase_memory_operations.wait.",
+    "invalid cursor": "invalid_cursor: copy the cursor exactly from the original query result; use fetch_evidence offset for card event pages.",
     "duplicate decision id": "duplicate_decision_id: use a new decision_id; do not reuse a prior decision ID.",
 }
 
@@ -68,7 +70,6 @@ PHASE_TOOLS = {
         "query_detector",
         "scan_statistical_anomalies",
         "sample_background",
-        "advance_time",
         "describe_detector",
         "fetch_case_digest",
         "fetch_anomalies",
@@ -85,7 +86,6 @@ PHASE_TOOLS = {
         "query_detector",
         "fetch_anomalies",
         "fetch_evidence",
-        "advance_time",
     },
     "INVESTIGATE": {
         "inspect_entity",
@@ -99,7 +99,6 @@ PHASE_TOOLS = {
         "fetch_evidence",
         "describe_detector",
         "sample_background",
-        "advance_time",
     },
     "CORROBORATE": {
         "inspect_entity",
@@ -110,7 +109,6 @@ PHASE_TOOLS = {
         "search_observed_entities",
         "fetch_evidence",
         "fetch_anomalies",
-        "advance_time",
     },
     "DECIDE": {
         "inspect_entity",
@@ -120,7 +118,6 @@ PHASE_TOOLS = {
         "query_detector",
         "fetch_evidence",
         "fetch_anomalies",
-        "advance_time",
     },
     "WAIT": {
         "advance_time",
@@ -407,7 +404,7 @@ def default_registry(limits=None):
         "fetch_anomalies": "Retrieve known immutable AnomalyCards by ID. Original producer and anomaly view are preserved. Retrieval creates no new anomaly credit.",
         "fetch_evidence": "Retrieve known EvidenceCards by ID, optionally with offset and limit for the event page. Use card.page.next_offset for the next page, not a graph-query cursor. Original producer, source-query coverage and event identities are preserved; no new evidence credit.",
         "fetch_case_digest": "Read the current version of a known case from the local memory controller. This read does not alter the case, hypothesis, alert or evidence.",
-        "advance_time": "Release the next complete UTC-aligned 15-minute window. Legal only when urgent current questions are settled or waiting for future evidence. One control attempt; does not declare the window benign.",
+        "advance_time": "Release the next complete UTC-aligned 15-minute window with workflow_phase=wait and compatible memory_ops. Legal only when urgent current questions are settled or waiting for future evidence. One control attempt; does not declare the window benign.",
     }
     processing = {
         "type": "object",
