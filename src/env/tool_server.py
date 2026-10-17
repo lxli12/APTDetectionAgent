@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import argparse
+import gzip
 import json
 import os
 import socket
 import stat
 import struct
 import sys
+import uuid
 
 from env.schemas import (
     AnomalyCard,
@@ -63,6 +65,83 @@ class ToolWorker:
                 )
         env.reset(task)
 
+    # 将不随调查动作变化的大块状态按内容单独保存；公开快照身份仍取完整状态。
+    def _save_state(self, state):
+        key = digest(state)
+        target = self.root / (key[7:] + ".json")
+        if target.exists():
+            return key
+        references = {}
+        for field in ("replay", "detector_runtime"):
+            value = state[field]
+            component = digest(value)
+            path = self.root / "components" / (component[7:] + ".json.gz")
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+                try:
+                    # 共享图与评分中的重复结构采用无损压缩，原始内容指纹保持不变。
+                    with gzip.open(
+                        temporary, "wt", encoding="utf-8", compresslevel=1
+                    ) as stream:
+                        json.dump(
+                            value,
+                            stream,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    with temporary.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            references[field] = component
+        atomic_json(
+            target,
+            {
+                "format": "shared_worker_state_v1",
+                "state": {k: v for k, v in state.items() if k not in references},
+                "components": references,
+            },
+        )
+        return key
+
+    # 重建并校验完整状态，同时继续读取旧版未拆分的 JSON 检查点。
+    def _load_state(self, key):
+        def valid(ref):
+            return (
+                isinstance(ref, str)
+                and ref.startswith("sha256:")
+                and len(ref) == 71
+                and all(c in "0123456789abcdef" for c in ref[7:])
+            )
+
+        if not valid(key):
+            raise ValueError("invalid state ref")
+        state = json.loads((self.root / (key[7:] + ".json")).read_text())
+        if state.get("format") == "shared_worker_state_v1":
+            refs = state["components"]
+            state = state["state"]
+            if set(refs) != {"replay", "detector_runtime"} or set(refs) & state.keys():
+                raise ValueError("worker checkpoint corrupt")
+            for field, ref in refs.items():
+                if not valid(ref):
+                    raise ValueError("invalid state ref")
+                with gzip.open(
+                    self.root / "components" / (ref[7:] + ".json.gz"),
+                    "rt",
+                    encoding="utf-8",
+                ) as stream:
+                    value = json.load(stream)
+                if digest(value) != ref:
+                    raise ValueError("worker checkpoint component corrupt")
+                state[field] = value
+        if digest(state) != key:
+            raise ValueError("worker checkpoint corrupt")
+        return state
+
     # 提取允许向策略发送的已释放环境状态。
     def public_state(self):
         e = self.env
@@ -107,7 +186,7 @@ class ToolWorker:
             ref = self.task.initial_environment_ref
             if args["state"]["worker_state_ref"] != ref:
                 raise ValueError("continuation state not approved")
-            state = json.loads((self.root / (ref[7:] + ".json")).read_text())
+            state = self._load_state(ref)
             result = e.start_from_snapshot(state, self.task)
         elif method == "observe":
             result = e.observe()
@@ -144,8 +223,7 @@ class ToolWorker:
             result = edge.model_dump() if edge else None
         elif method == "snapshot":
             state = e.snapshot()
-            key = digest(state)
-            atomic_json(self.root / (key[7:] + ".json"), state)
+            key = self._save_state(state)
             result = {
                 "worker_state_ref": key,
                 "task": self.task.model_dump(),
@@ -156,15 +234,7 @@ class ToolWorker:
             }
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
-            if (
-                not key.startswith("sha256:")
-                or len(key) != 71
-                or any(c not in "0123456789abcdef" for c in key[7:])
-            ):
-                raise ValueError("invalid state ref")
-            state = json.loads((self.root / (key[7:] + ".json")).read_text())
-            if digest(state) != key:
-                raise ValueError("worker checkpoint corrupt")
+            state = self._load_state(key)
             retry = args.get("retry_policy_error", False)
             if type(retry) is not bool:
                 raise ValueError("retry_policy_error must be boolean")

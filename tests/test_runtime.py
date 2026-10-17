@@ -471,3 +471,34 @@ def test_complete_windows_and_private_detector_checkpoint():
     other.restore(state)
     assert other.detectors.snapshot() == env.detectors.snapshot()
     assert len(state["detector_window_timings"]) == 2
+
+
+# 验证多次决策复用完整大块状态，恢复后行为与旧格式相同。
+def test_worker_snapshots_share_components_and_restore_legacy(tmp_path):
+    from env.tool_server import ToolWorker
+    from storage import atomic_json
+
+    env, task = environment()
+    worker = ToolWorker(env, task, tmp_path)
+    original = env.snapshot()
+    first = worker.dispatch("snapshot", {})["result"]
+    assert first["worker_state_ref"] == digest(original)
+    components = set((tmp_path / "components").iterdir())
+    worker.dispatch("invocation", {})
+    second = worker.dispatch("snapshot", {})["result"]
+    assert first["worker_state_ref"] != second["worker_state_ref"]
+    assert set((tmp_path / "components").iterdir()) == components
+    worker.dispatch("restore", {"state": first})
+    assert env.snapshot() == original
+    # 已落盘的原格式无需迁移即可继续恢复。
+    atomic_json(tmp_path / (first["worker_state_ref"][7:] + ".json"), original)
+    worker.dispatch("restore", {"state": first})
+    assert env.snapshot() == original
+    # 共享内容被修改时拒绝恢复，不静默接受不完整的检查点。
+    component = next(iter(components))
+    import gzip
+
+    with gzip.open(component, "wt") as stream:
+        stream.write("{}")
+    with pytest.raises(ValueError, match="component corrupt"):
+        worker.dispatch("restore", {"state": second})
