@@ -15,15 +15,26 @@ def completion_reason(job, output):
             for name in ("agent.exit", "evaluation.exit")
         ):
             return "execution_or_evaluation_failed"
-        manifest = json.loads((output / "manifest.json").read_text())
+        manifest = json.loads(
+            (
+                output
+                / ("run.json" if (output / "run.json").exists() else "manifest.json")
+            ).read_text()
+        )
         if manifest.get("termination_reason") != "stream_exhausted":
             return "stream_not_completed"
         if manifest.get("status") == "failed" or not manifest.get("done"):
             return "run_not_completed"
         metrics = json.loads((output / "metrics.json").read_text())
-        if not metrics:
+        if not metrics or (
+            (output / "run.json").exists()
+            and metrics.get("evaluation_status") != "complete"
+        ):
             return "evaluation_missing"
-        if not (output / "final_alerts.json").is_file():
+        if not any(
+            (output / name).is_file()
+            for name in ("investigation.json", "final_alerts.json")
+        ):
             return "alerts_missing"
     except (OSError, ValueError):
         return "results_not_ready"

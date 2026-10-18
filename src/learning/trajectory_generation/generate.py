@@ -436,7 +436,14 @@ def generate(
     # 一次完整调查始终使用同一教师客户端。
     policy = APIClient(**provider, seed=task.seed)
     # 将result设为AgentRunner(env, policy, output, context_builder).run 的返回值。
-    result = AgentRunner(env, policy, output, context_builder).run(
+    result = AgentRunner(
+        # 教师轨迹需导出历史状态，用于设计规定的分支训练。
+        env,
+        policy,
+        output,
+        context_builder,
+        retain_checkpoints=True,
+    ).run(
         # 参数 resume：使用 resume。
         task,
         # 沿用调用方指定的恢复模式。
@@ -498,14 +505,10 @@ def revise_and_reexecute(runner, task, checkpoint, corrected_action):
         raise ValueError("review reexecution needs a fresh output directory")
     # 建立所需输出目录；目标为 output。
     output.mkdir(parents=True, exist_ok=True)
-    # 在受控作用域中使用(output / 'spans.jsonl').open('w')。
-    with (output / "spans.jsonl").open("w") as f:
-        # 依次处理输入前缀长度或对话列表中的span。
-        for span in prefix:
-            # 写入当前产物；目标为 f。
-            f.write(canonical(span) + "\n")
-    # 调用 atomic_json。
-    atomic_json(output / "checkpoint.json", state)
+    # 审阅续跑采用同一份可读轨迹格式。
+    atomic_json(output / "trace.json", {"interrupted_attempts": [], "events": prefix})
+    # 最新检查点放入状态目录。
+    atomic_json(output / "state/checkpoint.json", state)
     # 将runner.策略模型.first_corrected_decision设为审阅后的替换动作。
     runner.policy.first_corrected_decision = corrected_action
     # 返回runner.run 的返回值。
@@ -1189,7 +1192,7 @@ def run_attempt(config, output, resume=False):
         # 调用 atomic_json。
         atomic_json(stamp, identity)
     # 满足以下条件时处理该分支：(root / 'manifest.json').exists 的返回值。
-    if (root / "manifest.json").exists():
+    if (root / "run.json").exists() or (root / "manifest.json").exists():
         # 将已执行调查设为read_completed_run 的返回值。
         run = read_completed_run(root)
         # 将manifest、完整执行轨迹设为已执行调查['manifest']、已执行调查['spans']。
@@ -1209,9 +1212,10 @@ def run_attempt(config, output, resume=False):
         if (
             # 取值：resume。
             resume
-            # 继续限定当前结果的迭代或筛选条件：and (root / "spans.jsonl").exists()。
-            and (root / "spans.jsonl").exists()
-            # 继续限定当前结果的迭代或筛选条件：and not (root / "checkpoint.json").exists()。
+            # 继续限定当前结果的迭代或筛选条件：and ((root / "trace.json").exists() or (root / "spans.jsonl").exists())。
+            and ((root / "trace.json").exists() or (root / "spans.jsonl").exists())
+            and not (root / "state/checkpoint.json").exists()
+            # 同时兼容旧检查点。
             and not (root / "checkpoint.json").exists()
         ):
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。

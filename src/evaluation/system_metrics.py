@@ -20,6 +20,7 @@ import time
 
 import yaml
 
+from env.trace import read_investigation, read_trace_document, run_metadata_path
 from evaluation.ground_truth import load_ground_truth
 from preprocessing.datasets import date_bounds, public_dataset, source_TRAIN as TRAIN
 from runtime_metrics import WINDOW_NS, verify_timing_evidence
@@ -676,19 +677,23 @@ def score_provisional_snapshots(
 def read_completed_run(path):
     root = Path(path)
     names = (
-        "manifest.json",
-        "spans.jsonl",
-        "final_alerts.json",
-        "alert_history.jsonl",
-        "provisional_snapshots.jsonl",
-        "knowledge_cards.jsonl",
+        ("run.json", "trace.json", "investigation.json")
+        if (root / "run.json").exists()
+        else (
+            "manifest.json",
+            "spans.jsonl",
+            "final_alerts.json",
+            "alert_history.jsonl",
+            "provisional_snapshots.jsonl",
+            "knowledge_cards.jsonl",
+        )
     )
     for name in names:
         source = root / name
         if source.is_symlink() or not source.is_file():
             raise ValueError("run requires regular completed artifacts")
     hashes = {name: file_hash(root / name) for name in names}
-    manifest = json.loads((root / "manifest.json").read_text())
+    manifest = json.loads(run_metadata_path(root).read_text())
     task = manifest["task"]
     if manifest.get("status") == "failed":
         raise ValueError("failed execution cannot be used as a completed rollout")
@@ -712,9 +717,12 @@ def read_completed_run(path):
     spans, previous, decisions, snapshots = [], None, [], []
     initial_incidents, initial_state = [], None
     pending = None
+    context = None
     # 顺序验证跨度链并重建实际执行的状态和卡片来源。
-    for line in (root / "spans.jsonl").read_text().splitlines():
-        row = json.loads(line)
+    trace_path = root / (
+        "trace.json" if (root / "trace.json").exists() else "spans.jsonl"
+    )
+    for row in read_trace_document(trace_path)["events"]:
         body = {key: value for key, value in row.items() if key != "span_hash"}
         if (
             row["sequence_id"] != len(spans) + 1
@@ -764,11 +772,17 @@ def read_completed_run(path):
             if pending is not None:
                 raise ValueError("incomplete decision boundary")
             pending = row["span_id"]
+            context = row["payload"].get("context")
             tool_result = None
         elif row["kind"] == "decision_end":
             if pending is None or row["parent_span_id"] != pending:
                 raise ValueError("decision end has no matching start")
-            decisions.append(row["payload"])
+            decision = dict(row["payload"])
+            if "context_ref" in decision:
+                if decision["context_ref"] != pending or context is None:
+                    raise ValueError("decision refers to a missing context")
+                decision["context"] = context
+            decisions.append(decision)
             pending = None
         elif row["kind"] == "tool":
             if (
@@ -825,31 +839,23 @@ def read_completed_run(path):
         raise ValueError("rollout has incomplete or empty decisions")
     if task.get("source_checkpoint_hash") and initial_state is None:
         raise ValueError("warm task lacks its pinned source memory")
-    written = [
-        json.loads(line)
-        for line in (root / "provisional_snapshots.jsonl").read_text().splitlines()
-        if line.strip()
-    ]
-    # A final duplicate snapshot is allowed only if it is explicitly traced.
-    if written != snapshots:
-        raise ValueError("provisional snapshots differ from executed trace")
-    written_knowledge = [
-        json.loads(line)
-        for line in (root / "knowledge_cards.jsonl").read_text().splitlines()
-        if line.strip()
-    ]
+    investigation = read_investigation(root)
+    # 旧产物存在重复摘要时仍验证一致性；新格式直接使用唯一轨迹重建卡片。
     if (
-        len(written_knowledge) != len(known_knowledge)
-        or {c["knowledge_id"]: c for c in written_knowledge} != known_knowledge
+        "provisional_snapshots" in investigation
+        and investigation["provisional_snapshots"] != snapshots
     ):
-        raise ValueError("knowledge artifact differs from executed trace")
-    history = [
-        json.loads(line)
-        for line in (root / "alert_history.jsonl").read_text().splitlines()
-        if line.strip()
-    ]
+        raise ValueError("provisional snapshots differ from executed trace")
+    if "knowledge" in investigation:
+        written_knowledge = investigation["knowledge"]
+        if (
+            len(written_knowledge) != len(known_knowledge)
+            or {c["knowledge_id"]: c for c in written_knowledge} != known_knowledge
+        ):
+            raise ValueError("knowledge artifact differs from executed trace")
+    history = investigation["alert_history"]
     grouped = _history_by_lineage(history)
-    alerts = json.loads((root / "final_alerts.json").read_text())
+    alerts = investigation["alerts"]
     expected = {
         key: rows[-1] for key, rows in grouped.items() if rows[-1]["status"] == "active"
     }
@@ -1559,15 +1565,24 @@ def evaluate_agent_output(settings, output):
         if file_hash(universe["path"]) != universe["hash"]:
             raise ValueError("evaluation universe changed")
         universe = json.loads(Path(universe["path"]).read_text())
-    alerts = json.loads((output / "final_alerts.json").read_text())
-    history = [
-        json.loads(line)
-        for line in (output / "alert_history.jsonl").read_text().splitlines()
-        if line.strip()
-    ]
-    usage = json.loads((output / "resource_usage.json").read_text())
-    result = evaluate_run(universe, attacks, alerts, history, starts, usage)
-    manifest = json.loads((output / "manifest.json").read_text())
+    investigation = read_investigation(output)
+    current = (
+        json.loads((output / "metrics.json").read_text())
+        if (output / "metrics.json").exists()
+        else {}
+    )
+    usage = current.get("runtime")
+    if usage is None:
+        usage = json.loads((output / "resource_usage.json").read_text())
+    result = evaluate_run(
+        universe,
+        attacks,
+        investigation["alerts"],
+        investigation["alert_history"],
+        starts,
+        usage,
+    )
+    manifest = json.loads(run_metadata_path(output).read_text())
     result["metadata"] = {
         "partition": settings["partition"],
         "seed": settings["seed"],
@@ -1576,6 +1591,14 @@ def evaluate_agent_output(settings, output):
         "purpose": "agent_train_diagnostic",
         "evaluation_period": "full_fixed_test_graph_population",
     }
+    result.update(
+        {
+            key: current[key]
+            for key in ("runtime", "tools", "api_cost_usd", "cost_note")
+            if key in current
+        }
+    )
+    result["evaluation_status"] = "complete"
     atomic_json(output / "metrics.json", result, indent=2)
     return result["node"]
 

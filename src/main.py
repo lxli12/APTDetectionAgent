@@ -41,6 +41,7 @@ from env.knowledge import (
     verify_artifact,
 )
 from env.schemas import EpisodeTask
+from env.trace import iter_artifact_records, run_metadata_path
 from preprocessing.datasets import source_TRAIN
 from storage import (
     atomic_json,
@@ -91,6 +92,9 @@ def cli_main():
             builder,
             ablations=config.get("ablations"),
             memory_lifecycle=config.get("memory_lifecycle"),
+            retain_checkpoints=config.get("artifacts", {}).get(
+                "retain_checkpoints", False
+            ),
         ).run(
             task, resume=args.resume, source_checkpoint=config.get("source_checkpoint")
         )
@@ -439,6 +443,19 @@ def agent_setup_main(argv=None):
 def agent_jobs_main(argv=None):
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    # 查看既有产物时只读取文件，保持逐条追加和续跑的数据格式。
+    if argv and argv[0] == "inspect":
+        parser = argparse.ArgumentParser(
+            description="Read an experiment JSON/JSONL artifact"
+        )
+        parser.add_argument("artifact", type=Path)
+        parser.add_argument(
+            "--record", type=int, help="One-based trace event or JSONL record number"
+        )
+        args = parser.parse_args(argv[1:])
+        for value in iter_artifact_records(args.artifact, args.record):
+            print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
+        return
     # 同一CLI提供Agent-Train准备/评价和既有正式Agent-Test矩阵。
     if argv and argv[0] in {"prepare", "evaluate"}:
         return agent_setup_main(argv)
@@ -502,7 +519,10 @@ def execute_plan(plan_body):
             saved = json.loads(receipt.read_text())
             if saved["plan_hash"] != plan_body["plan_hash"]:
                 raise ValueError("cannot reuse results from another plan")
-            if file_hash(root / "traces/manifest.json") != saved["run_manifest_hash"]:
+            if (
+                file_hash(run_metadata_path(root / "traces"))
+                != saved["run_manifest_hash"]
+            ):
                 raise ValueError("completed run changed")
             continue
 
@@ -524,7 +544,7 @@ def execute_plan(plan_body):
         atomic_json(root / "logs/launch.json", launch)
         # launcher requires root-owned non-writable config parents and actual isolated UIDs.
         subprocess.run(row["argv"], check=True)
-        manifest = root / "traces/manifest.json"
+        manifest = run_metadata_path(root / "traces")
         data = json.loads(manifest.read_text())
         if (
             data.get("policy_hash") != row["agent"]["policy"]["policy_hash"]

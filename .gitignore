@@ -100,3 +100,6 @@ dist/
 
 /docs/流式_APT_Detection_Agent_完整实现方案_v3*.md
 /docs/phase1-acceptance.md
+
+# Private stage verification and monitoring, excluded from public releases
+/tests/

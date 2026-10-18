@@ -48,9 +48,12 @@ def file_hash(path):
 
 
 # 先写临时文件再替换目标，发布完整的 JSON 内容。
-def atomic_json(path, value, *, indent=None):
+def atomic_json(path, value, *, indent=2):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 展示格式与内容哈希分离；规范化哈希仍由 canonical 负责。
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="json")
     # 同一进程的并行线程也必须使用不同临时文件，避免互相替换或删除。
     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:

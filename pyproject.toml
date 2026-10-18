@@ -30,11 +30,6 @@ where = ["src"]
 include = ["apt_agent*", "env*", "preprocessing*", "detectors*", "learning*", "evaluation*"]
 exclude = ["development*", "ops*"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "--strict-markers"
-pythonpath = ["src", "."]
-
 [tool.black]
 target-version = ["py310"]
 line-length = 88

@@ -39,8 +39,8 @@ from env.trace import TraceRecorder, load_checkpoint
 # 引入 ResourceMeter，供本模块下面的接口使用。
 from runtime_metrics import ResourceMeter
 
-# 引入 canonical, digest，供本模块下面的接口使用。
-from storage import canonical, digest
+# 引入内容指纹工具。
+from storage import digest
 
 # 推断调查动作对应的工作流阶段。
 
@@ -485,6 +485,8 @@ class AgentRunner:
         ablations=None,
         # 参数 memory_lifecycle：由调用方传入，供下面逻辑使用。
         memory_lifecycle=None,
+        # 显式保留历史状态以构造训练分支；默认仅保留最新状态。
+        retain_checkpoints=False,
     ):
         # 将self.交互环境、self.策略模型、self.策略调用返回值设为交互环境、策略模型、策略调用返回值。
         self.env, self.policy, self.output = env, policy, output
@@ -492,6 +494,12 @@ class AgentRunner:
         self.builder = context_builder or ContextBuilder()
         # None 保持已有调用接口；新运行可显式关闭自动降温或配置时长。
         self.memory_lifecycle = memory_lifecycle
+        # 校验存储选项，不改变调查动作和预算。
+        if type(retain_checkpoints) is not bool:
+            # 拒绝配置中的字符串等非布尔值。
+            raise ValueError("retain_checkpoints must be boolean")
+        # 保存检查点归档策略。
+        self.retain_checkpoints = retain_checkpoints
         # 满足以下条件时处理该分支：memory_lifecycle 不是 空值。
         if memory_lifecycle is not None:
             # 满足以下条件时处理该分支：memory_lifecycle的去重集合 不同于 'cold_after_ns'、'archive_after_ns'。
@@ -580,7 +588,11 @@ class AgentRunner:
     # 恢复或启动调查循环并保存执行结果。
     def _run(self, task, resume, source_checkpoint):
         # 将checkpoint设为Path 的返回值 除以 'checkpoint.json'。
-        checkpoint = Path(self.output) / "checkpoint.json"
+        checkpoint = Path(self.output) / "state/checkpoint.json"
+        # 旧实验只在续跑入口兼容历史检查点路径。
+        if resume and not checkpoint.exists():
+            # 定位历史检查点。
+            checkpoint = Path(self.output) / "checkpoint.json"
         # 满足以下条件时处理该分支：resume 且 不满足（checkpoint.is_file 的返回值）。
         if resume and not checkpoint.is_file():
             # 抛出 FileNotFoundError，具体失败原因保留在下面的英文消息中。
@@ -589,12 +601,14 @@ class AgentRunner:
         if resume and source_checkpoint:
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
             raise ValueError("choose resume or source_checkpoint, not both")
-        # 满足以下条件时处理该分支：不满足（resume） 且 (Path(self.output) / 'spans.jsonl').exists 的返回值。
-        if not resume and (Path(self.output) / "spans.jsonl").exists():
-            # 满足以下条件时处理该分支：(Path(self.output) / 'spans.jsonl').stat 的返回值.st_size。
-            if (Path(self.output) / "spans.jsonl").stat().st_size:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("run output exists; use resume")
+        # 新调查要求空轨迹，续跑通过检查点恢复。
+        if not resume and any(
+            (Path(self.output) / name).exists()
+            # 同时识别新旧轨迹文件。
+            for name in ("trace.json", "spans.jsonl")
+        ):
+            # 保留已有调查，避免覆盖。
+            raise ValueError("run output exists; use resume")
         # 将本次运行设置设为按字段组织的记录。
         settings = {
             # 字段 context_budget：记录 self.builder.输入令牌预算。
@@ -799,8 +813,6 @@ class AgentRunner:
                 break
             # 将上下文构建秒数设为time.perf_counter 的返回值 减去 计时起点。
             context_seconds = time.perf_counter() - started
-            # 追加轨迹记录；目标为 轨迹记录器。
-            recorder.append_file("context_packages.jsonl", context)
             # 满足以下条件时处理该分支：不满足（env.invocation 的返回值）。
             if not env.invocation():
                 # 结束当前循环，不再继续本轮迭代。
@@ -812,6 +824,8 @@ class AgentRunner:
                 {
                     # 字段 context_hash：记录 当前策略上下文['context_hash']。
                     "context_hash": context["context_hash"],
+                    # 保存调用前上下文，API 失败时仍可检查实际输入。
+                    "context": context,
                     # 字段 memory_version：记录 调查记忆.已提交状态版本。
                     "memory_version": memory.version,
                 },
@@ -871,8 +885,8 @@ class AgentRunner:
                     {
                         # 字段 response：记录 策略或服务响应。
                         "response": response,
-                        # 字段 context：记录 当前策略上下文。
-                        "context": context,
+                        # 引用本轮 decision_start 中唯一保存的完整输入。
+                        "context_ref": parent,
                         # 字段 usage：记录 策略调用用量。
                         "usage": policy_meta,
                         # 字段 provider_metadata：记录 条件成立时取 策略调用返回值中键'provider_metadata'的值或默认值，否则取 空值。
@@ -1149,8 +1163,8 @@ class AgentRunner:
             )
             # 将record设为按字段组织的记录。
             record = {
-                # 字段 context：记录 当前策略上下文。
-                "context": context,
+                # 引用本轮 decision_start 中唯一保存的完整输入。
+                "context_ref": parent,
                 # 字段 decision：记录 条件成立时取 结构化决策的结构化字段，否则取 策略或服务响应。
                 "decision": decision.model_dump() if decision else response,
                 # 字段 result：记录 条件成立时取 result的结构化字段，否则取 空值。
@@ -1191,8 +1205,6 @@ class AgentRunner:
                         meter.window_started = env.window_started_monotonic
             # 追加当前记录；目标为 轨迹记录器。
             recorder.append("decision_end", record, parent)
-            # 追加轨迹记录；目标为 轨迹记录器。
-            recorder.append_file("trajectory.jsonl", record)
             # 将state设为按字段组织的记录。
             state = {
                 # 字段 policy_hash：记录 self.策略模型.实际策略内容身份。
@@ -1221,56 +1233,32 @@ class AgentRunner:
                     else None
                 ),
             }
-            # 写入当前产物；目标为 轨迹记录器。
-            recorder.write("checkpoint.json", state)
-            # 将检查点内容指纹设为state的内容指纹。
-            state_hash = digest(state)
-            # 写入当前产物；目标为 轨迹记录器。
-            recorder.write("checkpoints/" + state_hash[7:] + ".json", state)
-            # 追加轨迹记录；目标为 轨迹记录器。
-            recorder.append_file(
-                # 取值：'checkpoint_index.jsonl'。
-                "checkpoint_index.jsonl",
-                {
-                    # 字段 state_hash：记录 检查点内容指纹。
-                    "state_hash": state_hash,
-                    # 字段 sequence_id：记录 轨迹记录器.sequence。
-                    "sequence_id": recorder.sequence,
-                    # 字段 visible_until_exclusive：记录 交互环境.replay.当前数据可见上界.event_ns。
-                    "visible_until_exclusive": env.replay.visible.event_ns,
-                },
-            )
-            # 将环境公开观测设为env.observe 的返回值。
+            # 测试调查只保存最新续跑点。
+            recorder.write("state/checkpoint.json", state)
+            # Agent-Train 的分支训练需要按状态身份访问历史检查点。
+            if self.retain_checkpoints:
+                # 历史训练状态集中放在 state 内，供反事实分支使用。
+                recorder.write(
+                    "state/checkpoints/" + digest(state)[7:] + ".json", state
+                )
+            # 获取下一轮环境观测。
             observation = env.observe()
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write("final_alerts.json", memory.active_alerts())
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write("cases.json", memory.cases)
-        # 按下面的完整表达式计算或检查该状态。
-        for name, rows in [
-            # 取值：'alert_history.jsonl'、调查记忆.告警生命周期历史。
-            ("alert_history.jsonl", memory.alert_history),
-            # 取值：'memory_deltas.jsonl'、调查记忆.记忆变更历史。
-            ("memory_deltas.jsonl", memory.history),
-            # 取值：'provisional_snapshots.jsonl'、调查记忆.临时攻击判断快照。
-            ("provisional_snapshots.jsonl", memory.provisional_snapshots),
-            # 取值：'anomaly_cards.jsonl'、调查记忆.异常卡的值集合的列表。
-            ("anomaly_cards.jsonl", list(memory.anomalies.values())),
-            # 取值：'evidence_cards.jsonl'、调查记忆.原始证据卡的值集合的列表。
-            ("evidence_cards.jsonl", list(memory.evidence.values())),
-            # 取值：'knowledge_cards.jsonl'、调查记忆.知识卡的值集合的列表。
-            ("knowledge_cards.jsonl", list(memory.knowledge.values())),
-        ]:
-            # 在受控作用域中使用(recorder.root / name).open('w')。
-            with (recorder.root / name).open("w") as f:
-                # 依次处理rows中的row。
-                for row in rows:
-                    # 写入当前产物；目标为 f。
-                    f.write(canonical(row) + "\n")
+        # 案件和最终告警集中为一份调查摘要；完整过程保存在 trace.json。
+        recorder.write(
+            "investigation.json",
+            {
+                # 案件状态和结论。
+                "cases": memory.cases,
+                # 当前有效告警。
+                "alerts": memory.active_alerts(),
+                # 告警版本历史用于独立 TTD 和撤回评价。
+                "alert_history": memory.alert_history,
+            },
+        )
         # 写入当前产物；目标为 轨迹记录器。
         recorder.write(
-            # 取值：'manifest.json'。
-            "manifest.json",
+            # 运行身份与终止原因。
+            "run.json",
             {
                 # 字段 task：记录 调查任务的结构化字段。
                 "task": task.model_dump(),
@@ -1315,46 +1303,23 @@ class AgentRunner:
                 ),
             },
         )
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write("tool_usage.json", env.snapshot()["counters"])
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write(
-            # 取值：'token_usage.json'。
-            "token_usage.json",
-            {
-                # 字段 input_tokens：记录 交互环境.input_tokens。
-                "input_tokens": env.input_tokens,
-                # 字段 output_tokens：记录 按以下迭代与筛选条件收集的结果的总和。
-                "output_tokens": sum(
-                    # 取值：r['payload']中键'usage'的值或默认值中键'output_tokens'的值或默认值。
-                    r["payload"].get("usage", {}).get("output_tokens", 0)
-                    # 继续限定当前结果的迭代或筛选条件：for r in recorder.read()。
-                    for r in recorder.read()
-                    # 继续限定当前结果的迭代或筛选条件：if r["kind"] == "llm"。
-                    if r["kind"] == "llm"
-                ),
-                # 字段 cached_input_tokens：记录 按以下迭代与筛选条件收集的结果的总和。
-                "cached_input_tokens": sum(
-                    # 取值：r['payload']中键'usage'的值或默认值中键'cached_input_tokens'的值或默认值。
-                    r["payload"].get("usage", {}).get("cached_input_tokens", 0)
-                    # 继续限定当前结果的迭代或筛选条件：for r in recorder.read()。
-                    for r in recorder.read()
-                    # 继续限定当前结果的迭代或筛选条件：if r["kind"] == "llm"。
-                    if r["kind"] == "llm"
-                ),
-            },
-        )
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write(
-            # 取值：'api_cost.json'。
-            "api_cost.json",
-            {
-                # 字段 api_cost_usd：记录 空值。
-                "api_cost_usd": None,
-                # 字段 reason：记录 'No provider billing rates configured; token usage retained.'。
-                "reason": "No provider billing rates configured; token usage retained.",
-            },
-        )
+        # API 实际用量集中进 metrics，不另写 token/cost/tool 文件。
+        token_usage = {
+            # 累计实际输入 token。
+            "input_tokens": env.input_tokens,
+            # 汇总已记录的 API 输出 token。
+            "output_tokens": sum(
+                r["payload"].get("usage", {}).get("output_tokens", 0)
+                for r in recorder.read()
+                if r["kind"] == "llm"
+            ),
+            # 汇总已记录的缓存命中 token。
+            "cached_input_tokens": sum(
+                r["payload"].get("usage", {}).get("cached_input_tokens", 0)
+                for r in recorder.read()
+                if r["kind"] == "llm"
+            ),
+        }
         # 调用 meter.close_window；目标为 资源计量器。
         meter.close_window()
         # 将原始时间与资源记录设为meter.report 的返回值。
@@ -1479,25 +1444,24 @@ class AgentRunner:
             # 参数 measurement_scope：使用 条件成立时取 'current_process_segment'，否则取 'full_run'。
             measurement_scope="current_process_segment" if resume else "full_run",
         )
-        # 将token_usage设为json.loads 的返回值。
-        token_usage = json.loads((recorder.root / "token_usage.json").read_text())
         # 合并当前状态；目标为 原始时间与资源记录。
         telemetry.update(token_usage)
-        # 写入当前产物；目标为 轨迹记录器。
-        recorder.write("resource_usage.json", telemetry)
-        # 依次处理调查记忆.临时攻击判断快照中的模型快照版本。
-        for snapshot in memory.provisional_snapshots:
-            # 追加轨迹记录；目标为 轨迹记录器。
-            recorder.append_file(
-                # 取值：'state_hashes.jsonl'。
-                "state_hashes.jsonl",
-                {
-                    # 字段 decision_index：记录 模型快照版本['decision_index']。
-                    "decision_index": snapshot["decision_index"],
-                    # 字段 state_hash：记录 模型快照版本['state_hash']。
-                    "state_hash": snapshot["state_hash"],
-                },
-            )
+        # 原始运行计量独立于 GT，评价命令随后补充同一份 metrics。
+        recorder.write(
+            "metrics.json",
+            {
+                # 保存时间、资源和实际 token 用量。
+                "runtime": telemetry,
+                # 保存工具分类计数。
+                "tools": counters,
+                # 未配置计价时保留未知值。
+                "api_cost_usd": None,
+                # 标明费用不可计算的原因。
+                "cost_note": "Provider billing rates are not configured.",
+                # 独立 GT 评价尚未执行。
+                "evaluation_status": "pending",
+            },
+        )
         # 将self.调查记忆、self.轨迹记录器设为调查记忆、轨迹记录器。
         self.memory, self.recorder = memory, recorder
         # 返回按字段组织的记录。

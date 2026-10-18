@@ -24,14 +24,23 @@ def trace_to_decisions(trajectory):
     decisions = [s for s in trajectory["spans"] if s["kind"] == "decision_end"]
     # 将真实上下文对话前缀设为空列表。
     prefix = []
+    # 完整上下文在单轨迹中只保存一次，按决策起点定位。
+    contexts = {
+        # 用起点跨度标识关联一次调用的输入。
+        s["span_id"]: s["payload"]["context"]
+        # 遍历原始轨迹，不追加历史对话副本。
+        for s in trajectory["spans"]
+        # 旧格式直接在决策中提供上下文，新格式从起点读取。
+        if s["kind"] == "decision_start" and "context" in s["payload"]
+    }
     # 将待导出的监督样本设为空列表。
     targets = []
     # 依次恢复每个执行决策的上下文并生成监督目标。
     for index, span in enumerate(decisions):
         # 将row设为span['payload']。
         row = span["payload"]
-        # 将当前策略上下文设为row['context']。
-        context = row["context"]
+        # 兼容旧内联输入与新同文件引用。
+        context = row["context"] if "context" in row else contexts[row["context_ref"]]
         # 将结构化决策设为row['decision']。
         decision = row["decision"]
         # 将result设为row['result']。

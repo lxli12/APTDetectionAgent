@@ -20,6 +20,8 @@ defaults:
     limits:
       recent_actions: 12  # 先淘汰最早动作，至少保留最新动作和错误。
       card_page_size: 20  # 每页证据边数；fetch_evidence 用 offset/limit 继续取回。
+  # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。
+  artifacts: {retain_checkpoints: false}
   memory_lifecycle: {cold_after_ns: null, archive_after_ns: null}
   # 全时段调查的明确上限；触及预算则报告部分运行，不能声称全流完成。
   budgets:

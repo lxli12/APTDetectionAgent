@@ -27,10 +27,10 @@ See [architecture](docs/architecture.md), [configuration](docs/configuration.md)
 
 Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.3 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.
 
-Install the minimal development environment:
+Install the public command-line interfaces:
 
 ```bash
-python -m pip install -e '.[dev]'
+python -m pip install -e .
 ```
 
 For real detector/Agent training, install the required extras in the selected runtime:
@@ -43,11 +43,13 @@ PyTorch extension wheels must match the installed PyTorch/CUDA build. Full-syste
 
 ## Quick Start
 
-The minimal example uses synthetic data and makes no model API or database calls:
+Verify installation by reading the bundled source inventory through the public CLI. This command makes no model API or database calls:
 
 ```bash
-PYTHONPATH=src:. python -m tests.demo
+bash scripts/run_agent.sh inspect docs/detector-source-manifest.json
 ```
+
+A real investigation requires prepared graphs, detector weights and model credentials; the commands below use those inputs. Debugging fixtures are not an experiment dependency.
 
 Inspect reusable experiment commands:
 
@@ -123,12 +125,8 @@ bash scripts/train_rl.sh --config configs/learning/rl.yaml
 
 Teacher generation uses the shared Agent loop; filtering precedes SFT conversion. SFT data lives under `/root/autodl-tmp/data/sft/`, RL task data under `/root/autodl-tmp/data/rl/`. Ground truth is evaluated by an independent process and is not supplied to policy or tool inputs.
 
-## Development
+## Source conventions
 
-```bash
-python -m black --check src baseline ops tests
-python -m pytest
-for script in scripts/*.sh; do bash -n "$script"; done
-```
+Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
-`tests/` is the only maintained test suite. Public text is English; implementation comments are Chinese. Optional dependency and live-service skips must be reported separately from passed tests. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [the source manifest](docs/detector-source-manifest.json).
+Public text is English; implementation comments are Chinese. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [the source manifest](docs/detector-source-manifest.json). See [artifact layout](docs/storage-layout.md) for the single execution trace, result summaries and recovery state.

@@ -536,6 +536,21 @@ class APTStreamEnv:
             "catalog": self.detectors.catalog(),
             "schema": {
                 "node_types": ["subject", "file", "netflow"],
+                # 公开适配器实际返回的字段及其证据含义，供策略确定查询范围。
+                "node_attributes": {
+                    "subject": ["path", "cmd"],
+                    "file": ["path"],
+                    "netflow": ["src_addr", "src_port", "dst_addr", "dst_port"],
+                },
+                "event_fields": {
+                    "edge_id": "Stable event identifier",
+                    "src_uuid": "Source entity identifier",
+                    "dst_uuid": "Destination entity identifier",
+                    "relation": "Recorded audit operation",
+                    "event_ns": "Event timestamp in nanoseconds",
+                    "source_row_key": "Source database row identifier",
+                },
+                "evidence_scope": "Entity attributes and timestamped audit operations within the released time prefix",
                 "relations": list(getattr(self.adapter, "relations", ())),
                 "os": [self.task.platform] if self.task.platform else [],
             },
@@ -1165,6 +1180,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
                 "context_budget",
                 "context_limits",
                 "memory_lifecycle",
+                "artifacts",
             )
             if k in settings
         },
