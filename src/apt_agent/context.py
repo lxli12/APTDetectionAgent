@@ -1,4 +1,4 @@
-"""从当前证据与记忆构建策略上下文。"""
+"""模型输入：案件调度、卡片选择与查询摘要、消息呈现、预算裁剪和模型容量解析。"""
 
 # 延迟解析类型标注，避免类型声明造成运行时循环依赖。
 from __future__ import annotations
@@ -15,8 +15,8 @@ import os
 # 发送模型 API 请求。
 import urllib.request
 
-# 引入 PHASE_MEMORY_OPS, DecisionEnvelope, card_view，供本模块下面的接口使用。
-from env.schemas import PHASE_MEMORY_OPS, DecisionEnvelope, card_view
+# 引入记忆操作合同、决策格式与卡片展示函数。
+from env.schemas import OP_ARGS, DecisionEnvelope, card_view, TERMINAL_CASE_STATUSES
 
 # 引入 resource_root，供本模块下面的接口使用。
 from config import resource_root
@@ -45,8 +45,8 @@ class Scheduler:
             c
             # 继续限定当前结果的迭代或筛选条件：for c in memory.cases.values()。
             for c in memory.cases.values()
-            # 继续限定当前结果的迭代或筛选条件：if c["status"] not in ("closed_benign", "merged")。
-            if c["status"] not in ("closed_benign", "merged")
+            # 继续限定当前结果的迭代或筛选条件：if c["status"] not in TERMINAL_CASE_STATUSES。
+            if c["status"] not in TERMINAL_CASE_STATUSES
         ]
 
         # 计算案件排序依据以稳定选择调查焦点。
@@ -181,8 +181,36 @@ class ContextBuilder:
         # 仅兼容离线 fixture；正式入口必须通过 resolve_context 提供消息计数器。
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
-    # 在输入预算内构建包含工具和调查状态的消息。
+    # ── 构建入口：记忆视图 → 卡片选择 → 消息组装 → 预算裁剪 → 身份封装 ──
     def build(self, observation, memory, registry):
+        # 消融只作用于本轮视图，不修改持久记忆。
+        memory = self._memory_view(observation, memory)
+        # 使用同一焦点选择后续卡片、假设与案件状态。
+        focus = (
+            Scheduler().select(memory, observation["visible_until_exclusive"])
+            or memory.focus
+        )
+        # 案件正文允许在本轮预算裁剪时压缩，因此先复制。
+        case = copy.deepcopy(memory.cases.get(focus))
+        # 保留卡片来源及必须呈现的本轮取回记录。
+        cards, refs, fresh_refs, case_refs, required_refs = self._select_cards(
+            observation, memory, case
+        )
+        # 组装模型可见状态，不在这里执行工具或更新记忆。
+        body, hypotheses, gaps = self._assemble_body(
+            observation, memory, focus, case, cards, fresh_refs
+        )
+        # 裁剪只作用于该上下文视图，返回实际送入策略的消息。
+        actual, messages = self._fit_budget(
+            body, registry, fresh_refs, case_refs, required_refs
+        )
+        # 依据最终呈现内容计算引用集合和上下文身份。
+        return self._package_context(
+            observation, memory, focus, body, refs, hypotheses, gaps, actual, messages
+        )
+
+    # 记忆视图：只筛选当前消融配置需要的状态。
+    def _memory_view(self, observation, memory):
         # 为禁用记忆的消融配置构造不依赖案件状态的上下文。
         if getattr(self, "disable_memory", False):
             # 将调查记忆设为调查记忆的独立副本。
@@ -234,15 +262,11 @@ class ContextBuilder:
             }
             # 将调查记忆.近期查询记录设为空列表。
             memory.queries = []
-        # 将当前焦点案件设为Scheduler().select 的返回值 或 调查记忆.当前焦点案件。
-        focus = (
-            # 取值：Scheduler().select 的返回值。
-            Scheduler().select(memory, observation["visible_until_exclusive"])
-            # 继续限定当前结果的迭代或筛选条件：or memory.focus。
-            or memory.focus
-        )
-        # 将当前案件设为调查记忆.案件集合中键当前焦点案件的值或默认值的独立副本。
-        case = copy.deepcopy(memory.cases.get(focus))
+        # 共享原记忆或返回隔离的消融视图。
+        return memory
+
+    # 卡片选择：焦点案件引用、本轮返回卡与指定分页。
+    def _select_cards(self, observation, memory, case):
         # 将最近工具结果设为环境公开观测中键'last_result'的值或默认值 或 按字段组织的记录。
         fresh = observation.get("last_result") or {}
         # fetch 返回既有卡片，不生成新卡 ID；按实际返回的卡片恢复本轮可见内容。
@@ -364,6 +388,11 @@ class ContextBuilder:
             # 继续限定当前结果的迭代或筛选条件：for key, value in cards.items()。
             for key, value in cards.items()
         }
+        # 选择结果同时携带裁剪所需的来源集合。
+        return cards, refs, fresh_refs, case_refs, required_retrieval_refs
+
+    # 上下文正文：固定能力说明、工作记忆与历史记录索引。
+    def _assemble_body(self, observation, memory, focus, case, cards, fresh_refs):
         # 将调查假设设为按以下迭代与筛选条件收集的结果。
         hypotheses = [
             # 取值：h的独立副本。
@@ -439,6 +468,12 @@ class ContextBuilder:
             "active_alerts": memory.active_alerts(),
             # 字段 recent_actions：记录 调查记忆.近期查询记录[-self.limits['recent_actions']:]。
             "recent_actions": memory.queries[-self.limits["recent_actions"] :],
+            # 摘要保留本案件当前时间前缀内重复查询的计数和结果引用。
+            "query_summary": memory.query_summary(
+                focus,
+                observation["visible_until_exclusive"],
+                self.limits["recent_actions"],
+            ),
         }
         # 静态目录/规则只保留在 L0；observation 仅提供动态窗口和最近结果。
         for key in (
@@ -460,21 +495,16 @@ class ContextBuilder:
         # 工具结果中的卡片正文只在 cards 出现一次；错误和非卡片查询结果仍保留。
         last = working["observation"].get("last_result")
         # 满足以下条件时处理该分支：last 且 本轮新返回卡片标识 或 显式取回的卡片标识。
-        if last and (fresh_refs or fetched_refs):
+        if last and fresh_refs:
             # 将last['payload']设为按字段组织的记录。
             last["payload"] = {"retrievable_by_id": True}
         # 将待序列化内容设为按字段组织的记录。
         body = {
             # 字段 L0：记录 按字段组织的记录。
             "L0": {
-                # 字段 phase_memory_operations：记录 按以下迭代与筛选条件收集的结果。
-                "phase_memory_operations": {
-                    # 取值：k.lower 的返回值。
-                    k.lower(): sorted(v)
-                    # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                    for k, v in PHASE_MEMORY_OPS.items()
-                },
-                # 字段 short_horizon_ns：记录 环境公开观测中键'short_horizon_ns'的值或默认值。
+                # 列出可用记忆操作；每类操作独立校验其证据和状态前置条件。
+                "memory_operations": sorted(OP_ARGS),
+                # 工作流阶段由执行层按工具推导，记忆操作使用各自领域前置条件。
                 "short_horizon_ns": observation.get("short_horizon_ns"),
                 # 字段 schema：记录 环境公开观测中键'schema'的值或默认值。
                 "schema": observation.get("schema", {}),
@@ -492,6 +522,17 @@ class ContextBuilder:
             # 字段 L2：记录 受容量限制的记忆索引。
             "L2": index,
         }
+        # 返回正文与完整候选集合，以便统计省略数量。
+        return body, hypotheses, gaps
+
+    # 预算控制：先裁旧操作，再压缩历史正文，保留本轮必需取证。
+    def _fit_budget(
+        self, body, registry, fresh_refs, case_refs, required_retrieval_refs
+    ):
+        # 这些引用均指向本轮正文，裁剪不会写回持久记忆。
+        working, index = body["L1"], body["L2"]
+        # 卡片与案件按同一顺序接受预算压缩。
+        cards, case = working["cards"], working["focus_case"]
         # 将系统提示与决策格式设为load_policy_prompt 的返回值 加上 '\nDecision schema: ' 加上 canonical 的返回值。
         system = (
             # 取值：load_policy_prompt 的返回值。
@@ -614,6 +655,17 @@ class ContextBuilder:
                 # 取值：'context structural minimum exceeds token budget'。
                 "context structural minimum exceeds token budget"
             )
+        # 再次渲染最终正文，与实际计数保持一致。
+        return actual, messages()
+
+    # 上下文身份：引用可见性、预算记录与消息内容一致。
+    def _package_context(
+        self, observation, memory, focus, body, refs, hypotheses, gaps, actual, messages
+    ):
+        # 这些引用均指向本轮正文，裁剪不会写回持久记忆。
+        working, index = body["L1"], body["L2"]
+        # 卡片与案件按同一顺序接受预算压缩。
+        cards, case = working["cards"], working["focus_case"]
         # 将本轮可引用记录设为上下文卡片正文的去重集合。
         included = set(cards)
         # 满足以下条件时处理该分支：当前案件。
@@ -685,7 +737,7 @@ class ContextBuilder:
             # 字段 body：记录 待序列化内容。
             "body": body,
             # 字段 messages：记录 messages 的返回值。
-            "messages": messages(),
+            "messages": messages,
         }
         # 将当前策略上下文['context_hash']设为当前策略上下文的内容指纹。
         context["context_hash"] = digest(context)

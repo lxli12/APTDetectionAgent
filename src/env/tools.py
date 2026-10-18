@@ -1,31 +1,39 @@
-"""调查工具的业务逻辑及受限参数处理。"""
+"""工具执行：固定错误反馈、能力合同、注册校验、查询分派和证据生成。"""
 
 from __future__ import annotations
 
 import jsonschema
 from pydantic import ValidationError
 
+from detectors.inference import BASELINE_FEATURES
 from env.schemas import EvidenceCard, ToolSpec, card_view, default_tool_limits
 from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _VALIDATION_MESSAGES = {
-    "memory operation unavailable in requested phase": "memory_phase_mismatch: select memory_ops from context.L0.phase_memory_operations for next_action.workflow_phase; tool allowed_phases and memory operation permissions must both match; use separate decisions when necessary.",
-    "tool unavailable in current phase": "tool_phase_mismatch: select workflow_phase from the chosen tool allowed_phases and use compatible memory_ops.",
-    "phase requires a focus case": "focus_case_required: investigate/explain/corroborate/decide require an existing focus case or open_case in a permitted phase first; an initial window query can use an allowed monitor/triage phase with compatible memory_ops.",
+    "unsupported baseline feature": "baseline_feature_unsupported: choose event_count, fanout, rarity or destination_novelty.",
+    "incomplete comparison cannot establish conclusion": "comparison_incomplete: record this comparison as unresolved; use complete observations for supporting or refuting claims.",
+    "benign closure requires supported explanation": "benign_closure_requires_support: establish an evidence-backed supported benign hypothesis, or select outcome=inconclusive with its evidence boundary.",
+    "inconclusive closure requires evidence boundary": "closure_boundary_required: describe the unresolved evidence boundary for outcome=inconclusive.",
+    "closure requires resolved active alerts": "active_alert_requires_review: resolve the active alert through the alert lifecycle before closing its case.",
+    "closure has conflicting supported attack": "closure_conflicting_hypotheses: reconcile the supported attack hypothesis before a benign closure.",
+    "one focus case per decision": "focus_case_mismatch: use the same case for this decision and its memory updates.",
+    "tool unavailable in current phase": "tool_phase_mismatch: omit workflow_phase for runtime routing, or select a phase from the chosen tool allowed_phases.",
+    "phase requires a focus case": "focus_case_required: investigate/explain/corroborate/decide require an existing focus case or open_case; omit workflow_phase to let runtime route an initial window query.",
     "non-knowledge action must use knowledge_level none": "knowledge_level_mismatch: raw provenance and memory tools require knowledge_level=none; observable/tactic/technique levels are for knowledge lookup only.",
     "target refs must be unique and nonempty": "invalid_target_refs: omit optional target_refs, or supply a nonempty unique list matching the tool targets.",
     "target refs differ from retrieval IDs": "target_refs_mismatch: target_refs must equal the requested evidence_ids/anomaly_ids/knowledge_ids, or omit target_refs.",
     "argument basis differs from action basis": "basis_refs_mismatch: put basis_refs on next_action; if also supplied inside arguments, both lists must match exactly.",
     "reserved background monitoring slot is due": "background_monitoring_due: call sample_background before other investigation tools (fetch_case_digest is also allowed).",
-    "time advance must declare WAIT": "time_advance_phase_mismatch: use workflow_phase=wait for advance_time and select compatible memory_ops from context.L0.phase_memory_operations.wait.",
+    "time advance must declare WAIT": "time_advance_phase_mismatch: advance_time uses workflow_phase=wait; omit workflow_phase to let the runtime derive it.",
     "invalid cursor": "invalid_cursor: copy the cursor exactly from the original query result; use fetch_evidence offset for card event pages.",
-    "close requires benign check or insufficiency boundary": "case_closure_requires_assessment: record an evidence-backed supported/rejected/weakened assessment of the case benign hypothesis with revise_hypothesis before close_case, or state the actual evidence limitation in close_case.arguments.insufficient_evidence_boundary.",
+    "close requires benign check or insufficiency boundary": "case_closure_requires_assessment: choose outcome=benign with a supported benign explanation, or outcome=inconclusive with the actual evidence boundary.",
     "memory reference absent from current context": "memory_reference_outside_context: use record IDs included in the current context; retrieve the needed evidence, anomaly, knowledge, or case records before submitting memory_ops that cite them.",
     "duplicate decision id": "duplicate_decision_id: use a new decision_id; do not reuse a prior decision ID.",
 }
 
 
+# ── 策略可见的固定纠错反馈 ──
 # 把内部校验失败映射为可向策略公开的固定说明。
 def public_validation_error(exc):
     # Pydantic 包装的错误只提取已知合同提示，不回传输入值或原始异常正文。
@@ -173,6 +181,7 @@ def temporal_scopes(name):
     return ["current_window", "short_horizon", "case_lifetime"]
 
 
+# ── 能力合同与参数校验 ──
 # 注册工具规格并提供统一参数校验。
 class ToolRegistry:
     def __init__(self, specs):
@@ -197,6 +206,12 @@ class ToolRegistry:
     def validate(self, call):
         if call.tool_name not in self.specs:
             raise ValueError("unknown tool")
+        if call.tool_name == "compare_baseline":
+            requested = call.arguments.get("feature_set")
+            if isinstance(requested, list) and any(
+                x not in BASELINE_FEATURES for x in requested
+            ):
+                raise ValueError("unsupported baseline feature")
         jsonschema.validate(call.arguments, self.specs[call.tool_name].input_schema)
 
     # 生成当前注册工具的公开说明列表。
@@ -204,6 +219,7 @@ class ToolRegistry:
         return [s.descriptor() for s in self.specs.values()]
 
 
+# ── 公共工具能力目录 ──
 # 构建调查环境默认工具集合及其参数合同。
 def default_registry(limits=None):
     limits = default_tool_limits() if limits is None else limits
@@ -293,7 +309,16 @@ def default_registry(limits=None):
         ),
         "compare_baseline": (
             "provenance",
-            {"node_uuid": string, "feature_set": strings, "reference_scope": string},
+            {
+                "node_uuid": string,
+                "feature_set": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "enum": list(BASELINE_FEATURES)},
+                },
+                "reference_scope": string,
+            },
             ["node_uuid", "feature_set", "reference_scope"],
         ),
         "search_observed_entities": (
@@ -401,7 +426,7 @@ def default_registry(limits=None):
         "inspect_entity": "Read an observed entity's attributes and bounded adjacent events using the fields in context.L0.schema. Returns an EvidenceCard with event references and query coverage.",
         "get_entity_timeline": "Read an entity's audit events in ascending event time, filtered by relation and visible time range. limit <= 100. The bound cursor continues the query; an empty page describes that query scope.",
         "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",
-        "compare_baseline": "Compare an observed entity with the partition's normal-training reference. Returns reference sample counts and insufficient_reference when the reference is absent.",
+        "compare_baseline": "Compare outgoing event_count, fanout, rarity and destination_novelty with normal-training distributions. Interpret each feature using comparison_complete, sample_size and coverage; incomplete comparisons remain unresolved.",
         "search_observed_entities": "Find observed entities on this host by one stored attribute and a visible activity range; limit <= 100.",
         "fetch_anomalies": "Read saved AnomalyCards by ID, retaining the original producer and anomaly view. Retrieval revisits existing leads.",
         "fetch_evidence": "Read a saved EvidenceCard event page by evidence_ids, offset and limit. Use card.page.next_offset to continue. The card retains its recorded facts, producer and source-query coverage; retrieval revisits existing evidence.",
@@ -507,6 +532,7 @@ def default_registry(limits=None):
     return ToolRegistry(specs)
 
 
+# ── 工具执行与证据卡生成 ──
 # 执行工具业务；环境负责权限、预算、事务回滚和时间前沿。
 def execute_tool(env, call, call_id):
     a = call.arguments
@@ -830,6 +856,13 @@ def execute_tool(env, call, call_id):
         observation=payload,
         raw_refs=payload["node_uuids"] + payload["edge_ids"],
         coverage=page,
-        data_quality="truncated" if page["truncated"] else "complete",
+        data_quality=(
+            "comparison_incomplete"
+            if name == "compare_baseline"
+            and any(
+                not row["comparison_complete"] for row in payload["reference"].values()
+            )
+            else "truncated" if page["truncated"] else "complete"
+        ),
     )
     return {"evidence": [card.model_dump()]}, page, [card], []

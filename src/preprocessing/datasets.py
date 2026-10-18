@@ -30,6 +30,7 @@ from storage import ArtifactStore, atomic_json, digest, file_hash
 # 对原始 PostgreSQL 图表提供只读查询、时间门控与稳定分页。
 
 
+# ── 可见范围与数据访问 ──
 # 封装完整已释放窗口的右开事件时间边界。
 @dataclass(frozen=True)
 class Visibility:
@@ -272,6 +273,7 @@ source_TRAIN = {
 source_TEST = {"CADETS_E5": 2, "THEIA_E5": 1, "CLEARSCOPE_E5": 2, "optc_h051": 1}
 
 
+# ── 固定公开元数据与日期划分 ──
 # 读取固定来源配置，并以字面量方式提取数据声明。
 def upstream_config(root):
     root = Path(root)
@@ -628,6 +630,7 @@ def decrement_dict(d):
     }
 
 
+# ── 关系和节点类型映射 ──
 # 读取数据集关系到类型编号的映射。
 def get_rel2id(cfg, from_zero=False):
     dataset_name = cfg.dataset.name.lower()
@@ -666,6 +669,7 @@ def get_possible_events(cfg):
 # 下载并校验固定版本的私有评估元数据。
 
 
+# ── 原始来源准备与导出 ──
 # 在新的私有目录发布通过指纹校验的官方配置和标签文件。
 def prepare(output, fetch=None):
     output = Path(output).absolute()
@@ -872,6 +876,7 @@ def universe_main():
     print(json.dumps(result), flush=True)
 
 
+# ── 原方法标识、时间和文件映射 ──
 # 生成源字符串的稳定索引摘要。
 def stringtomd5(originstr):
     """Convert string to MD5 hash (using SHA256).
@@ -989,6 +994,7 @@ def get_multi_datasets(cfg):
     return [cfg.dataset.name] + [d for d in multi_datasets if d != cfg.dataset.name]
 
 
+# ── 原生流式闭图边界 ──
 # 与批量图构造相同的边融合/原生边界，可供离线导出和在线窗口共用。
 class NativeGraphBuffer:
     """Causal form of pinned PIDSMaker's 1024-row graph closure and fusion.

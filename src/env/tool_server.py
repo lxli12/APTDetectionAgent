@@ -43,6 +43,7 @@ def _read(stream):
     return json.loads(line)
 
 
+# ── 工具进程与共享状态快照 ──
 # 持有真实环境并处理白名单工具请求。
 class ToolWorker:
     def __init__(self, env, task, state_root, allowed_tasks=None):
@@ -367,6 +368,7 @@ class _RemoteAdapter:
         pass
 
 
+# ── 策略侧远程环境接口 ──
 # 以远程调用实现调查循环所需的环境接口。
 class RemoteEnvironment:
     def __init__(self, socket_path, task, expected_uid=None, timeout_seconds=300):
@@ -525,25 +527,7 @@ class RemoteEnvironment:
         return self.snapshot()
 
 
-# 读取任务与环境配置并启动隔离工具服务。
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--config", required=True)
-    p.add_argument("--socket", required=True)
-    p.add_argument("--state-root", required=True)
-    p.add_argument("--allowed-uid", type=int, required=True)
-    a = p.parse_args()
-    from env.environment import build_environment
-
-    cfg = json.loads(Path(a.config).read_text())
-    env, task = build_environment(cfg)
-    permitted = [
-        EpisodeTask.model_validate(t)
-        for t in cfg.get("allowed_tasks", [task.model_dump()])
-    ]
-    ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
-
-
+# ── 隔离角色的公开资源凭证 ──
 # 产生仅含公开资源身份的环境回执。
 def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
     """Privileged coordinator verifies private resources before dropping UID.
@@ -643,6 +627,26 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
     }:
         raise ValueError("unexpected metadata in public receipt")
     return receipt
+
+
+# ── 命令入口：解析参数后调用上述公开流程 ──
+# 读取任务与环境配置并启动隔离工具服务。
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", required=True)
+    p.add_argument("--socket", required=True)
+    p.add_argument("--state-root", required=True)
+    p.add_argument("--allowed-uid", type=int, required=True)
+    a = p.parse_args()
+    from env.environment import build_environment
+
+    cfg = json.loads(Path(a.config).read_text())
+    env, task = build_environment(cfg)
+    permitted = [
+        EpisodeTask.model_validate(t)
+        for t in cfg.get("allowed_tasks", [task.model_dump()])
+    ]
+    ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
 
 
 if __name__ == "__main__":

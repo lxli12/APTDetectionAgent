@@ -73,6 +73,7 @@ STAGES = {
 }
 
 
+# ── 轨迹语义签名 ──
 # 归一化可变标识并计算轨迹动作的语义去重签名。
 def semantic_signature(calls):
     # 将生成标识的归一化映射设为按字段组织的记录。
@@ -191,6 +192,7 @@ def semantic_signature(calls):
     )
 
 
+# ── 质量检查与有效决策掩码 ──
 # 检查轨迹合法性、证据使用和调查类型等质量指标。
 def assess(records):
     # 将调用轨迹设为validate_trace 的返回值。
@@ -428,6 +430,7 @@ def assess(records):
     }
 
 
+# ── 候选来源核验 ──
 # 核对候选轨迹与真实完成运行、教师身份和评估结果。
 def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
     # 引入 read_completed_run，供本模块下面的接口使用。
@@ -511,6 +514,7 @@ def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
     return run
 
 
+# ── 语料选择和去重 ──
 # 按阶段配额、任务族上限及教师比例选择合格轨迹。
 def select_corpus(
     # 参数 candidates：候选线索。
@@ -715,6 +719,7 @@ def select_corpus(
 # 生成绑定轨迹身份的审阅样本与待填写回执。
 
 
+# ── 语料审阅与版本记录 ──
 # 按类别和教师分组确定性选取审阅轨迹。
 def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"):
     # 满足以下条件时处理该分支：数量或有效决策数的类型 不是 int 或 数量或有效决策数 小于 1 或 随机种子的类型 不是 int。

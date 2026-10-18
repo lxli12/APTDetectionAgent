@@ -63,6 +63,7 @@ def _row_digest_factory():
     return row_digest
 
 
+# ── 评分覆盖与调查成本 ──
 # 按窗口和校准排名累计异常卡覆盖及调查成本。
 def summarize_ranked_scores(artifacts, universe, attacks, *, include_curve=False):
     """Chronological windows, descending calibrated rank within each window.
@@ -197,6 +198,7 @@ def compare_results(candidate, core, seeds):
     }
 
 
+# ── Agent-Train 检测器资格评价 ──
 # 执行候选评分覆盖与成本评估并汇总证据。
 def run_qualification(config):
     if "budget" in config or set(config["protocol"]) != {"seeds"}:
@@ -310,6 +312,7 @@ def qualification_main(argv=None):
 # 解析测量参数并保存真实窗口执行证据。
 
 
+# ── 独立效果评价与发布 ──
 def write_effectiveness(out, result):
     """小型指标与逐点明细分开保存；单事件阶跃图无额外信息，不再绘制。"""
     out = Path(out)

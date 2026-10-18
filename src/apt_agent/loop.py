@@ -1,7 +1,10 @@
-"""执行调查决策循环并验证阶段允许的操作。"""
+"""调查执行：ActionValidator 解析与校验动作；AgentRunner 编排调用、记录和检查点。"""
 
 # 延迟解析类型标注，避免类型声明造成运行时循环依赖。
 from __future__ import annotations
+
+# 将运行依赖集中为类型化状态，供初始化、单步执行和收尾共享。
+from dataclasses import dataclass
 
 # 以路径对象处理资源和产物位置。
 from pathlib import Path
@@ -27,8 +30,8 @@ from apt_agent.context import ContextBuilder, ContextBudgetExceeded
 # 引入 MemoryController，供本模块下面的接口使用。
 from apt_agent.memory import MemoryController
 
-# 引入 DecisionEnvelope, PHASE_MEMORY_OPS，供本模块下面的接口使用。
-from env.schemas import DecisionEnvelope, PHASE_MEMORY_OPS
+# 交互数据合同与具体执行逻辑分离。
+from env.schemas import DecisionEnvelope, TERMINAL_CASE_STATUSES
 
 # 引入 PHASE_TOOLS, ToolRegistry, public_validation_error，供本模块下面的接口使用。
 from env.tools import PHASE_TOOLS, ToolRegistry, public_validation_error
@@ -55,7 +58,7 @@ def phase(memory, env):
     # 满足以下条件时处理该分支：当前案件。
     if case:
         # 满足以下条件时处理该分支：当前案件['status'] 属于 'deferred'、'closed_benign'、'merged'。
-        if case["status"] in ("deferred", "closed_benign", "merged"):
+        if case["status"] in TERMINAL_CASE_STATUSES | {"deferred"}:
             # 返回'WAIT'。
             return "WAIT"
         # 满足以下条件时处理该分支：当前案件['provisional_incident_status'] 等于 'ready_to_alert'。
@@ -86,10 +89,92 @@ def phase(memory, env):
 
 # 集中检查结构化动作的合法性。
 class ActionValidator:
+    """解析可推导的调用元数据，并校验可见性、证据和状态转换。"""
+
+    # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
+    def resolve(self, response, context, memory, env):
+        # 先执行结构校验，拼错字段不会被自动吞掉。
+        decision = DecisionEnvelope.model_validate(response).model_copy(deep=True)
+        # 决策编号是执行层元数据，模型可省略。
+        if not decision.decision_id:
+            decision.decision_id = f"DECISION-{env.decisions:06}"
+        # 单一案件可以由记忆操作确定；多个案件仍由后续校验拒绝。
+        cases = {
+            getattr(op.arguments, "case_id", None) for op in decision.memory_ops
+        } - {None}
+        # 焦点仅从本轮操作或已呈现的案件中补齐。
+        if decision.focus_case_id is None:
+            decision.focus_case_id = (
+                next(iter(cases)) if len(cases) == 1 else context.get("focus_case_id")
+            )
+        # 注册表决定工具能力，未知工具不能进入默认分派。
+        action = decision.next_action
+        if action.tool_name not in env.registry.specs:
+            raise ValueError("unknown tool")
+        spec = env.registry.specs[action.tool_name]
+        # 根据工具用途选阶段，显式阶段仍必须属于工具允许的阶段。
+        if action.workflow_phase is None:
+            if action.tool_name == "advance_time":
+                selected = "WAIT"
+            elif spec.category == "knowledge" or action.tool_name == "fetch_knowledge":
+                selected = "EXPLAIN"
+            elif action.tool_name == "describe_detector":
+                selected = "BOOTSTRAP"
+            elif (
+                decision.focus_case_id
+                and "INVESTIGATE" in PHASE_TOOLS
+                and action.tool_name in PHASE_TOOLS["INVESTIGATE"]
+            ):
+                selected = "INVESTIGATE"
+            else:
+                selected = "MONITOR"
+            # 无默认阶段的工具优先采用注册表允许的阶段。
+            if action.tool_name not in PHASE_TOOLS.get(selected, set()):
+                selected = next(
+                    k for k, names in PHASE_TOOLS.items() if action.tool_name in names
+                )
+            action.workflow_phase = selected.lower()
+        # 目标层级从明确的实体参数或查询目标数推导。
+        if action.target_level is None:
+            targets = action.arguments.get("target_refs", [])
+            if "node_uuid" in action.arguments and "entity" in spec.target_levels:
+                action.target_level = "entity"
+            elif targets and "candidate_set" in spec.target_levels:
+                action.target_level = "entity" if len(targets) == 1 else "candidate_set"
+            elif (
+                spec.target_levels[0] == "case"
+                and not decision.focus_case_id
+                and "entity" in spec.target_levels
+            ):
+                action.target_level = "entity"
+            else:
+                action.target_level = spec.target_levels[0]
+        # 时间范围由实际请求区间推导，之后继续验证窗口和案件边界。
+        if action.temporal_scope is None:
+            tr = action.arguments.get("time_range")
+            window = context["body"]["L1"]["observation"].get("window") or {}
+            if action.tool_name == "compare_baseline":
+                action.temporal_scope = "normal_baseline"
+            elif not tr or tr["start"] >= window.get("window_start", env.task.start_ns):
+                action.temporal_scope = "current_window"
+            elif (
+                context["visible_until_exclusive"] - tr["start"]
+                <= env.task.short_horizon_ns
+            ):
+                action.temporal_scope = "short_horizon"
+            else:
+                action.temporal_scope = "case_lifetime"
+        # 普通图工具没有知识层级；知识查询的具体层级由调用者指定。
+        if action.knowledge_level is None:
+            action.knowledge_level = "none"
+        # 返回独立副本，原始模型输出留在轨迹中用于审查。
+        return decision
+
+    # ── 执行前校验：引用、领域事务、工具边界 ──
     # 核验动作范围、阶段与证据条件后交由环境验证。
     def validate(self, response, context, memory, env):
         # 将结构化决策设为DecisionEnvelope.model_validate 的返回值。
-        decision = DecisionEnvelope.model_validate(response)
+        decision = self.resolve(response, context, memory, env)
         # 将本轮上下文包含的记录标识设为当前策略上下文['included_record_ids']的去重集合。
         ids = set(context["included_record_ids"])
         # 满足以下条件时处理该分支：以下条件至少一项成立。
@@ -155,10 +240,7 @@ class ActionValidator:
         action = decision.next_action
         # 将动作声明的工作流阶段设为action.workflow_phase.upper 的返回值。
         selected = action.workflow_phase.upper()
-        # 满足以下条件时处理该分支：以下条件至少一项成立。
-        if any(op.op not in PHASE_MEMORY_OPS[selected] for op in decision.memory_ops):
-            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-            raise ValueError("memory operation unavailable in requested phase")
+        # 工作流阶段描述工具动作；记忆更新单独由其类型与领域前置条件校验。
         # 满足以下条件时处理该分支：拟执行工具动作.tool_name 不属于 PHASE_TOOLS[动作声明的工作流阶段]。
         if action.tool_name not in PHASE_TOOLS[selected]:
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
@@ -184,6 +266,16 @@ class ActionValidator:
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
             raise ValueError("phase requires a focus case")
         # 将工具契约设为交互环境.工具注册表.specs[拟执行工具动作.tool_name]。
+        # 分别检查查询范围、知识依据和时间推进条件。
+        self._validate_scope(action, context, env, case)
+        self._validate_knowledge(action, selected, cid, ids, memory, env)
+        self._validate_transition(
+            decision, action, selected, cid, ids, projected, memory, env
+        )
+        return decision
+
+    # ── 工具范围：实体、时间前缀及结果粒度 ──
+    def _validate_scope(self, action, context, env, case):
         spec = env.registry.specs[action.tool_name]
         # 满足以下条件时处理该分支：拟执行工具动作.target_level 不属于 工具契约.target_levels。
         if action.target_level not in spec.target_levels:
@@ -275,6 +367,9 @@ class ActionValidator:
                 # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
                 raise ValueError("case_lifetime query precedes case evidence")
         # 将知识检索工具标记设为交互环境.工具注册表.specs[拟执行工具动作.tool_name].category 等于 'knowledge'。
+
+    # ── 知识访问：已有观察与显式调查缺口 ──
+    def _validate_knowledge(self, action, selected, cid, ids, memory, env):
         knowledge_tool = env.registry.specs[action.tool_name].category == "knowledge"
         # 满足以下条件时处理该分支：知识检索工具标记 且 动作声明的工作流阶段 不同于 'EXPLAIN' 或 拟执行工具动作.knowledge_level 等于 'none'。
         if knowledge_tool and (
@@ -353,6 +448,11 @@ class ActionValidator:
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
             raise ValueError("knowledge expansion requires an observed ATT&CK object")
         # 满足以下条件时处理该分支：动作声明的工作流阶段 等于 'CORROBORATE' 且 不满足（以下条件至少一项成立）。
+
+    # ── 生命周期：调查前置条件及数据时间推进 ──
+    def _validate_transition(
+        self, decision, action, selected, cid, ids, projected, memory, env
+    ):
         if selected == "CORROBORATE" and not any(
             # 取值：h['case_id'] 等于 案件标识。
             h["case_id"] == cid
@@ -375,16 +475,6 @@ class ActionValidator:
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
             raise ValueError("baseline comparison must declare normal_baseline scope")
         # 满足以下条件时处理该分支：以下条件至少一项成立 且 动作声明的工作流阶段 不属于 'DECIDE'、'WAIT'。
-        if any(
-            # 取值：o.记忆操作 属于 'emit_alert'、'update_alert'、'retract_alert'。
-            o.op in ("emit_alert", "update_alert", "retract_alert")
-            # 继续限定当前结果的迭代或筛选条件：for o in decision.memory_ops。
-            for o in decision.memory_ops
-            # 取值：动作声明的工作流阶段 不属于 'DECIDE'、'WAIT'。
-        ) and selected not in ("DECIDE", "WAIT"):
-            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-            raise ValueError("alert mutation requires DECIDE or transition to WAIT")
-        # 满足以下条件时处理该分支：结构化决策.next_action.tool_name 等于 'trace_provenance' 且 不满足（结构化决策.focus_case_id 或 调查记忆.当前焦点案件）。
         if decision.next_action.tool_name == "trace_provenance" and not (
             # 取值：结构化决策.focus_case_id 或 调查记忆.当前焦点案件。
             decision.focus_case_id
@@ -459,13 +549,35 @@ class ActionValidator:
                     # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
                     raise ValueError("urgent actionable gap before time advance")
         # 返回结构化决策。
-        return decision
 
 
 # 实现教师生成、策略评测和在线强化学习共用的调查执行循环。
 
 
 # 协调上下文构建、策略决策、记忆事务和工具执行。
+@dataclass
+class RunState:
+    """一次运行的依赖引用与最新观察；领域状态仍由 MemoryController 管理。"""
+
+    # 环境负责数据可见范围与工具执行。
+    env: object
+    # 调查记忆是案件和证据的唯一状态源。
+    memory: MemoryController
+    # 轨迹写入器仅持久化本次执行。
+    recorder: TraceRecorder
+    # 记录本次运行的实际时间与资源。
+    meter: ResourceMeter
+    # 冻结的上下文和记忆选项。
+    settings: dict
+    # 续跑时已有的策略决策计数。
+    initial_decisions: int
+    # 最近一次工具执行产生的公开观察。
+    observation: dict
+    # 标识当前进程是否从检查点恢复，供耗时口径说明使用。
+    resumed: bool
+
+
+# 调查循环的具体实现，数据合同和运行依赖在前面分别声明。
 class AgentRunner:
     """教师生成、策略测试和同策略强化学习共用的调查执行循环。"""
 
@@ -587,7 +699,16 @@ class AgentRunner:
 
     # 恢复或启动调查循环并保存执行结果。
     def _run(self, task, resume, source_checkpoint):
-        # 将checkpoint设为Path 的返回值 除以 'checkpoint.json'。
+        # 初始化或恢复一次运行所需的依赖与状态。
+        state = self._initialize_run(task, resume, source_checkpoint)
+        # 每步完成一次上下文、模型调用、执行与检查点提交。
+        while not state.env.done:
+            self._step(task, state)
+        # 独立生成运行摘要；GT 评价仍由另一个命令执行。
+        return self._finish_run(task, state)
+
+    # ── 初始化与恢复：公开任务、工具状态、调查记忆和运行身份 ──
+    def _initialize_run(self, task, resume, source_checkpoint):
         checkpoint = Path(self.output) / "state/checkpoint.json"
         # 旧实验只在续跑入口兼容历史检查点路径。
         if resume and not checkpoint.exists():
@@ -611,6 +732,8 @@ class AgentRunner:
             raise ValueError("run output exists; use resume")
         # 将本次运行设置设为按字段组织的记录。
         settings = {
+            # 决策语义升级后不把历史检查点当作相同合同直接续接。
+            "decision_schema_version": "3",
             # 字段 context_budget：记录 self.builder.输入令牌预算。
             "context_budget": self.builder.token_budget,
             # 字段 context_limits：记录 self.builder.各类记录呈现上限。
@@ -766,8 +889,8 @@ class AgentRunner:
                         for c in memory.cases.values()
                         # 继续限定当前结果的迭代或筛选条件：if c["provisional_malicious_nodes"]。
                         if c["provisional_malicious_nodes"]
-                        # 继续限定当前结果的迭代或筛选条件：and c["status"] not in ("closed_benign", "merged")。
-                        and c["status"] not in ("closed_benign", "merged")
+                        # 继续限定当前结果的迭代或筛选条件：and c["status"] not in TERMINAL_CASE_STATUSES。
+                        and c["status"] not in TERMINAL_CASE_STATUSES
                     ],
                 },
             )
@@ -796,453 +919,458 @@ class AgentRunner:
             # 恢复已保存状态；目标为 self.策略模型。
             self.policy.restore(state["policy_state"], recorder.read())
         # 重复构建上下文、调用策略、应用记忆事务并执行工具直到结束。
-        while not env.done:
-            # 将计时起点设为time.perf_counter 的返回值。
-            started = time.perf_counter()
-            # 将推进前的数据窗口设为环境公开观测中键'window'的值或默认值。
-            prior_window = observation.get("window")
-            # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
-            try:
-                # 将当前策略上下文设为self.builder.build 的返回值。
-                context = self.builder.build(observation, memory, env.registry)
-            # 捕获此类失败，按下面规则恢复或拒绝继续。
-            except ContextBudgetExceeded:
-                # 调用 env.stop；目标为 交互环境。
-                env.stop("context_budget", "token")
-                # 结束当前循环，不再继续本轮迭代。
-                break
-            # 将上下文构建秒数设为time.perf_counter 的返回值 减去 计时起点。
-            context_seconds = time.perf_counter() - started
-            # 满足以下条件时处理该分支：不满足（env.invocation 的返回值）。
-            if not env.invocation():
-                # 结束当前循环，不再继续本轮迭代。
-                break
-            # 将当前决策的父轨迹标识设为recorder.append 的返回值。
-            parent = recorder.append(
-                # 取值：'decision_start'。
-                "decision_start",
-                {
-                    # 字段 context_hash：记录 当前策略上下文['context_hash']。
-                    "context_hash": context["context_hash"],
-                    # 保存调用前上下文，API 失败时仍可检查实际输入。
-                    "context": context,
-                    # 字段 memory_version：记录 调查记忆.已提交状态版本。
-                    "memory_version": memory.version,
-                },
-            )
-            # 将策略或服务响应设为空值。
-            response = None
-            # 将结构化决策设为空值。
-            decision = None
-            # 将策略调用用量设为按字段组织的记录。
-            policy_meta = {}
-            # 将result设为空值。
-            result = None
-            # 将执行阶段设为'policy'。
-            stage = "policy"
-            # 将策略调用计时起点设为time.perf_counter 的返回值。
-            policy_started = time.perf_counter()
-            # 将策略调用秒数设为空值。
-            policy_seconds = None
-            # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
-            try:
-                # 满足以下条件时处理该分支：hasattr 的返回值。
-                if hasattr(self.policy, "first_corrected_decision"):
-                    # 将策略调用返回值设为self.策略模型.first_corrected_decision。
-                    output = self.policy.first_corrected_decision
-                    # 删除本实例的临时状态：self.policy.first_corrected_decision。
-                    del self.policy.first_corrected_decision
-                # 其余情况使用下面的替代路径。
-                else:
-                    # 将策略调用返回值设为self.policy.act 的返回值。
-                    output = self.policy.act(context, env.registry.descriptors())
-                # 将策略调用秒数设为time.perf_counter 的返回值 减去 策略调用计时起点。
-                policy_seconds = time.perf_counter() - policy_started
-                # 将策略或服务响应设为条件成立时取 策略调用返回值['decision']，否则取 策略调用返回值。
-                response = (
-                    # 取值：策略调用返回值['decision']。
-                    output["decision"]
-                    # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict) and "decision" in output。
-                    if isinstance(output, dict) and "decision" in output
-                    # 取值：策略调用返回值。
-                    else output
-                )
-                # 将策略调用用量设为条件成立时取 策略调用返回值中键'usage'的值或默认值，否则取 按字段组织的记录。
-                policy_meta = (
-                    # 取值：条件成立时取 策略调用返回值中键'usage'的值或默认值，否则取 按字段组织的记录。
-                    output.get("usage", {})
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    if isinstance(output, dict)
-                    # 未提供结构化记录时使用空映射。
-                    else {}
-                )
-                # 把 策略调用用量中键'input_tokens'的值或默认值 累计到 交互环境.input_tokens。
-                env.input_tokens += policy_meta.get("input_tokens", 0)
-                # 追加当前记录；目标为 轨迹记录器。
-                recorder.append(
-                    # 取值：'llm'。
-                    "llm",
-                    {
-                        # 字段 response：记录 策略或服务响应。
-                        "response": response,
-                        # 引用本轮 decision_start 中唯一保存的完整输入。
-                        "context_ref": parent,
-                        # 字段 usage：记录 策略调用用量。
-                        "usage": policy_meta,
-                        # 字段 provider_metadata：记录 条件成立时取 策略调用返回值中键'provider_metadata'的值或默认值，否则取 空值。
-                        "provider_metadata": (
-                            # 取值：策略调用返回值中键'provider_metadata'的值或默认值。
-                            output.get("provider_metadata")
-                            # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict)。
-                            if isinstance(output, dict)
-                            # 取值：空值。
-                            else None
-                        ),
-                        # 字段 token_trace：记录 条件成立时取 策略调用返回值中键'token_trace'的值或默认值，否则取 空值。
-                        "token_trace": (
-                            # 取值：策略调用返回值中键'token_trace'的值或默认值。
-                            output.get("token_trace")
-                            # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict)。
-                            if isinstance(output, dict)
-                            # 取值：空值。
-                            else None
-                        ),
-                    },
-                    # 取值：当前决策的父轨迹标识。
-                    parent,
-                )
-                # 满足以下条件时处理该分支：交互环境.input_tokens 不小于 调查任务.budgets.max_input_tokens。
-                if env.input_tokens >= task.budgets.max_input_tokens:
-                    # 调用 env.stop；目标为 交互环境。
-                    env.stop("token_budget", "token")
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("input token budget exceeded")
-                # 将执行阶段设为'validation'。
-                stage = "validation"
-                # 将结构化决策设为ActionValidator().validate 的返回值。
-                decision = ActionValidator().validate(response, context, memory, env)
-                # 将执行阶段设为'memory'。
-                stage = "memory"
-                # 将上一状态设为调查记忆.已提交状态版本。
-                prior = memory.version
-                # 提交本次记忆事务；目标为 调查记忆。
-                memory.transaction(
-                    # 取值：结构化决策.memory_ops。
-                    decision.memory_ops,
-                    # 取值：交互环境。
-                    env,
-                    # 取值：当前策略上下文['included_record_ids']的去重集合。
-                    set(context["included_record_ids"]),
-                    # 取值：结构化决策.决策标识。
-                    decision.decision_id,
-                    # 取值：交互环境.决策记录 减去 续跑继承的决策数 减去 1。
-                    env.decisions - initial_decisions - 1,
-                )
-                # 追加当前记录；目标为 轨迹记录器。
-                recorder.append(
-                    # 取值：'memory_transaction'。
-                    "memory_transaction",
-                    {
-                        # 字段 before：记录 上一状态。
-                        "before": prior,
-                        # 字段 after：记录 调查记忆.已提交状态版本。
-                        "after": memory.version,
-                        # 字段 operations：记录 按以下迭代与筛选条件收集的结果。
-                        "operations": [o.model_dump() for o in decision.memory_ops],
-                        # 字段 provisional：记录 条件成立时取 调查记忆.临时攻击判断快照[-1]，否则取 空值。
-                        "provisional": (
-                            # 取值：调查记忆.临时攻击判断快照[-1]。
-                            memory.provisional_snapshots[-1]
-                            # 继续限定当前结果的迭代或筛选条件：if decision.memory_ops。
-                            if decision.memory_ops
-                            # 取值：空值。
-                            else None
-                        ),
-                    },
-                    # 取值：当前决策的父轨迹标识。
-                    parent,
-                )
-                # 将执行阶段设为'tool'。
-                stage = "tool"
-                # 将环境公开观测设为env.step 的返回值。
-                observation = env.step(decision.next_action)
-                # 将result设为交互环境.last_result。
-                result = env.last_result
-                # 满足以下条件时处理该分支：result.status 等于 'tool_error'。
-                if result.status == "tool_error":
-                    # 调用 env.stop；目标为 交互环境。
-                    env.stop("tool_error")
-                # 满足以下条件时处理该分支：结构化决策.focus_case_id 且 调查记忆.当前焦点案件 不同于 结构化决策.focus_case_id。
-                if decision.focus_case_id and memory.focus != decision.focus_case_id:
-                    # 将调查记忆.当前焦点案件设为结构化决策.focus_case_id。
-                    memory.focus = decision.focus_case_id
-                    # 把 1 累计到 调查记忆.已提交状态版本。
-                    memory.version += 1
-            # 捕获此类失败，按下面规则恢复或拒绝继续。
-            except Exception as exc:
-                # 只把决策合同错误交回策略纠正。服务/代码故障立即停止，
-                # 不反复消耗 API，也不把上一轮工具结果记成新观察。
-                if stage == "validation" and isinstance(
-                    # 取值：exc。
-                    exc,
-                    # 只有动作契约错误才交回策略尝试纠正。
-                    (ValueError, ToolValidationError),
-                ):
-                    # 将校验失败的原始动作设为条件成立时取 策略或服务响应中键'next_action'的值或默认值，否则取 空值。
-                    intended = (
-                        # 取值：策略或服务响应中键'next_action'的值或默认值。
-                        response.get("next_action")
-                        # 继续限定当前结果的迭代或筛选条件：if isinstance(response, dict)。
-                        if isinstance(response, dict)
-                        # 取值：空值。
-                        else None
-                    )
-                    # 将环境公开观测设为env.reject 的返回值。
-                    observation = env.reject(intended, public_validation_error(exc))
-                    # 将result设为交互环境.last_result。
-                    result = env.last_result
-                    # 追加当前记录；目标为 轨迹记录器。
-                    recorder.append(
-                        # 取值：'validation_error'。
-                        "validation_error",
-                        {
-                            # 字段 error_type：记录 exc的类型.__name__。
-                            "error_type": type(exc).__name__,
-                            # 字段 error：记录 public_validation_error 的返回值。
-                            "error": public_validation_error(exc),
-                        },
-                        # 取值：当前决策的父轨迹标识。
-                        parent,
-                    )
-                # 其余情况使用下面的替代路径。
-                else:
-                    # 满足以下条件时处理该分支：不满足（交互环境.done）。
-                    if not env.done:
-                        # 调用 env.stop；目标为 交互环境。
-                        env.stop(
-                            # 取值：条件成立时取 'policy_error'，否则取 'runtime_error'。
-                            "policy_error"
-                            # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                            if stage == "policy"
-                            # 其他执行阶段的故障归为运行时失败。
-                            else "runtime_error"
-                        )
-                    # 将环境公开观测设为env.observe 的返回值。
-                    observation = env.observe()
-                    # 错误文本可能包含 URL/凭据/SQL；轨迹只记录阶段和类型。
-                    recorder.append(
-                        # 取值：'execution_error'。
-                        "execution_error",
-                        {
-                            # 字段 stage：记录 执行阶段。
-                            "stage": stage,
-                            # 字段 error_type：记录 exc的类型.__name__。
-                            "error_type": type(exc).__name__,
-                            # HTTP 状态码可区分鉴权、限流和服务故障；其他异常不添加此字段。
-                            **(
-                                # 仅保留标准 HTTP 错误的数值状态，不复制任意异常属性。
-                                {"http_status": exc.code}
-                                # 通过类型和范围限制，避免异常载荷进入公开轨迹。
-                                if isinstance(exc, HTTPError)
-                                # 状态码必须是整数，不能携带自由文本。
-                                and isinstance(exc.code, int)
-                                # 仅接受 HTTP 标准状态码范围。
-                                and 100 <= exc.code <= 599
-                                # 非 HTTP 异常沿用原有阶段和类型记录。
-                                else {}
-                            ),
-                        },
-                        # 取值：当前决策的父轨迹标识。
-                        parent,
-                    )
-            # 满足以下条件时处理该分支：策略调用秒数 是 空值。
-            if policy_seconds is None:
-                # 将策略调用秒数设为time.perf_counter 的返回值 减去 策略调用计时起点。
-                policy_seconds = time.perf_counter() - policy_started
-            # 满足以下条件时处理该分支：result。
-            if result:
-                # 追加当前记录；目标为 轨迹记录器。
-                recorder.append("tool", result.model_dump(), parent)
-                # 接收本轮公开卡片；目标为 调查记忆。
-                memory.ingest(env)
-                # 满足以下条件时处理该分支：result.tool_name 等于 'advance_time' 且 result.status 等于 'ok'。
-                if result.tool_name == "advance_time" and result.status == "ok":
-                    # 将被唤醒的案件设为条件成立时取 按字段组织的记录，否则取 memory.wake 的返回值。
-                    wake = {} if self.ablations["disable_memory"] else memory.wake(env)
-                    # 满足以下条件时处理该分支：self.memory_lifecycle 是 空值。
-                    if self.memory_lifecycle is None:
-                        # 调用 memory.maintain_lifecycle；目标为 调查记忆。
-                        memory.maintain_lifecycle(env.replay.visible.event_ns)
-                    # 满足以下条件时处理该分支：self.memory_lifecycle['cold_after_ns'] 不是 空值。
-                    elif self.memory_lifecycle["cold_after_ns"] is not None:
-                        # 调用 memory.maintain_lifecycle；目标为 调查记忆。
-                        memory.maintain_lifecycle(
-                            # 参数 None：使用 self.memory_lifecycle。
-                            env.replay.visible.event_ns,
-                            # 展开本次运行已经确定的记忆驻留时长。
-                            **self.memory_lifecycle,
-                        )
-                    # 满足以下条件时处理该分支：被唤醒的案件。
-                    if wake:
-                        # 追加当前记录；目标为 轨迹记录器。
-                        recorder.append("wake", wake, parent)
-                # 追加当前记录；目标为 轨迹记录器。
-                recorder.append(
-                    # 取值：'cards'。
-                    "cards",
-                    {
-                        # 字段 knowledge：记录 按以下迭代与筛选条件收集的结果。
-                        "knowledge": [
-                            # 取值：交互环境.知识卡[x]的结构化字段。
-                            env.knowledge[x].model_dump()
-                            # 继续限定当前结果的迭代或筛选条件：for x in result.knowledge_card_ids。
-                            for x in result.knowledge_card_ids
-                        ],
-                        # 字段 evidence：记录 按以下迭代与筛选条件收集的结果。
-                        "evidence": [
-                            # 取值：交互环境.原始证据卡[x]的结构化字段。
-                            env.evidence[x].model_dump()
-                            # 继续限定当前结果的迭代或筛选条件：for x in result.evidence_card_ids。
-                            for x in result.evidence_card_ids
-                        ],
-                        # 字段 anomalies：记录 按以下迭代与筛选条件收集的结果。
-                        "anomalies": [
-                            # 取值：交互环境.异常卡[x]的结构化字段。
-                            env.anomalies[x].model_dump()
-                            # 继续限定当前结果的迭代或筛选条件：for x in result.anomaly_card_ids。
-                            for x in result.anomaly_card_ids
-                        ],
-                    },
-                    # 取值：当前决策的父轨迹标识。
-                    parent,
-                )
-            # 把 1 累计到 调查记忆.已提交状态版本。
-            memory.version += 1
-            # 追加当前记录；目标为 调查记忆.近期查询记录。
-            memory.queries.append(
-                {
-                    # 字段 decision_id：记录 条件成立时取 结构化决策.决策标识，否则取 空值。
-                    "decision_id": decision.decision_id if decision else None,
-                    # 字段 tool：记录 条件成立时取 result.tool_name，否则取 空值。
-                    "tool": result.tool_name if result else None,
-                    # 字段 status：记录 条件成立时取 result.status，否则取 空值。
-                    "status": result.status if result else None,
-                    # 字段 arguments：记录 条件成立时取 结构化决策.next_action.arguments，否则取 按字段组织的记录。
-                    "arguments": decision.next_action.arguments if decision else {},
-                    # 字段 error：记录 条件成立时取 result.error，否则取 空值。
-                    "error": result.error if result else None,
-                    # 按下面的完整表达式计算或检查该状态。
-                    "card_refs": (
-                        (
-                            # 取值：result.evidence_card_ids。
-                            result.evidence_card_ids
-                            # 取值：result.anomaly_card_ids。
-                            + result.anomaly_card_ids
-                            # 取值：result.knowledge_card_ids。
-                            + result.knowledge_card_ids
-                        )
-                        # 继续限定当前结果的迭代或筛选条件：if result。
-                        if result
-                        # 取值：空列表。
-                        else []
-                    ),
-                    # 字段 page：记录 条件成立时取 result.page，否则取 空值。
-                    "page": result.page if result else None,
-                    # 字段 visible_until_exclusive：记录 env.observe 的返回值['visible_until_exclusive']。
-                    "visible_until_exclusive": env.observe()["visible_until_exclusive"],
-                    # 字段 workflow_phase：记录 条件成立时取 结构化决策.next_action.workflow_phase，否则取 空值。
-                    "workflow_phase": (
-                        # 取值：条件成立时取 结构化决策.next_action.workflow_phase，否则取 空值。
-                        decision.next_action.workflow_phase
-                        # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                        if decision
-                        # 未满足条件时明确记录缺失值。
-                        else None
-                    ),
-                }
-            )
-            # 将record设为按字段组织的记录。
-            record = {
-                # 引用本轮 decision_start 中唯一保存的完整输入。
-                "context_ref": parent,
-                # 字段 decision：记录 条件成立时取 结构化决策的结构化字段，否则取 策略或服务响应。
-                "decision": decision.model_dump() if decision else response,
-                # 字段 result：记录 条件成立时取 result的结构化字段，否则取 空值。
-                "result": result.model_dump() if result else None,
+        # 只保存运行依赖，不另建第二份调查记忆。
+        return RunState(
+            env,
+            memory,
+            recorder,
+            meter,
+            settings,
+            initial_decisions,
+            observation,
+            resume,
+        )
+
+    # ── 单步执行：观察 → 模型提议 → 校验 → 执行 → 记录 ──
+    def _step(self, task, run):
+        # 明确本轮依赖；环境和记忆对象由整个运行共享。
+        env, memory, recorder, meter = run.env, run.memory, run.recorder, run.meter
+        # 续跑计数和配置保持冻结；观察由上一轮实际工具结果给出。
+        initial_decisions, observation = (
+            run.initial_decisions,
+            run.observation,
+        )
+        started = time.perf_counter()
+        # 将推进前的数据窗口设为环境公开观测中键'window'的值或默认值。
+        prior_window = observation.get("window")
+        # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
+        try:
+            # 将当前策略上下文设为self.builder.build 的返回值。
+            context = self.builder.build(observation, memory, env.registry)
+        # 捕获此类失败，按下面规则恢复或拒绝继续。
+        except ContextBudgetExceeded:
+            # 调用 env.stop；目标为 交互环境。
+            env.stop("context_budget", "token")
+            # 结束当前循环，不再继续本轮迭代。
+            return
+        # 将上下文构建秒数设为time.perf_counter 的返回值 减去 计时起点。
+        context_seconds = time.perf_counter() - started
+        # 满足以下条件时处理该分支：不满足（env.invocation 的返回值）。
+        if not env.invocation():
+            # 结束当前循环，不再继续本轮迭代。
+            return
+        # 将当前决策的父轨迹标识设为recorder.append 的返回值。
+        parent = recorder.append(
+            # 取值：'decision_start'。
+            "decision_start",
+            {
+                # 字段 context_hash：记录 当前策略上下文['context_hash']。
+                "context_hash": context["context_hash"],
+                # 保存调用前上下文，API 失败时仍可检查实际输入。
+                "context": context,
                 # 字段 memory_version：记录 调查记忆.已提交状态版本。
                 "memory_version": memory.version,
-                # 字段 memory_hash：记录 memory.snapshot 的返回值的内容指纹。
-                "memory_hash": digest(memory.snapshot()),
-                # 字段 usage：记录 策略调用用量。
-                "usage": policy_meta,
-                # 字段 elapsed_seconds：记录 time.perf_counter 的返回值 减去 计时起点。
-                "elapsed_seconds": time.perf_counter() - started,
-                # 字段 context_seconds：记录 上下文构建秒数。
-                "context_seconds": context_seconds,
-                # 字段 policy_seconds：记录 策略调用秒数。
-                "policy_seconds": policy_seconds,
-            }
-            # 调用 meter.decision；目标为 资源计量器。
-            meter.decision(record["elapsed_seconds"], policy_meta)
-            # 满足以下条件时处理该分支：result 且 result.tool_name 等于 'advance_time' 且 result.status 等于 'ok'。
-            if result and result.tool_name == "advance_time" and result.status == "ok":
-                # 将推进后的数据窗口设为环境公开观测中键'window'的值或默认值。
-                next_window = observation.get("window")
-                # 满足以下条件时处理该分支：推进后的数据窗口 是 空值 或 推进前的数据窗口 是 空值 或 推进后的数据窗口['window_start'] 不同于 推进前的数据窗口['window_start']。
-                if (
-                    # 取值：推进后的数据窗口 是 空值。
-                    next_window is None
-                    # 继续限定当前结果的迭代或筛选条件：or prior_window is None。
-                    or prior_window is None
-                    # 继续限定当前结果的迭代或筛选条件：or next_window["window_start"] != prior_window["window_start"]。
-                    or next_window["window_start"] != prior_window["window_start"]
-                ):
-                    # 调用 meter.close_window；目标为 资源计量器。
-                    meter.close_window(env.previous_window_finished_monotonic)
-                    # 满足以下条件时处理该分支：推进后的数据窗口 不是 空值。
-                    if next_window is not None:
-                        # 将资源计量器.window_started设为交互环境.window_started_monotonic。
-                        meter.window_started = env.window_started_monotonic
+            },
+        )
+        # 将策略或服务响应设为空值。
+        response = None
+        # 将结构化决策设为空值。
+        decision = None
+        # 将策略调用用量设为按字段组织的记录。
+        policy_meta = {}
+        # 将result设为空值。
+        result = None
+        # 将执行阶段设为'policy'。
+        stage = "policy"
+        # 将策略调用计时起点设为time.perf_counter 的返回值。
+        policy_started = time.perf_counter()
+        # 将策略调用秒数设为空值。
+        policy_seconds = None
+        # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
+        try:
+            # 满足以下条件时处理该分支：hasattr 的返回值。
+            if hasattr(self.policy, "first_corrected_decision"):
+                # 将策略调用返回值设为self.策略模型.first_corrected_decision。
+                output = self.policy.first_corrected_decision
+                # 删除本实例的临时状态：self.policy.first_corrected_decision。
+                del self.policy.first_corrected_decision
+            # 其余情况使用下面的替代路径。
+            else:
+                # 将策略调用返回值设为self.policy.act 的返回值。
+                output = self.policy.act(context, env.registry.descriptors())
+            # 将策略调用秒数设为time.perf_counter 的返回值 减去 策略调用计时起点。
+            policy_seconds = time.perf_counter() - policy_started
+            # 将策略或服务响应设为条件成立时取 策略调用返回值['decision']，否则取 策略调用返回值。
+            response = (
+                # 取值：策略调用返回值['decision']。
+                output["decision"]
+                # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict) and "decision" in output。
+                if isinstance(output, dict) and "decision" in output
+                # 取值：策略调用返回值。
+                else output
+            )
+            # 将策略调用用量设为条件成立时取 策略调用返回值中键'usage'的值或默认值，否则取 按字段组织的记录。
+            policy_meta = (
+                # 取值：条件成立时取 策略调用返回值中键'usage'的值或默认值，否则取 按字段组织的记录。
+                output.get("usage", {})
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                if isinstance(output, dict)
+                # 未提供结构化记录时使用空映射。
+                else {}
+            )
+            # 把 策略调用用量中键'input_tokens'的值或默认值 累计到 交互环境.input_tokens。
+            env.input_tokens += policy_meta.get("input_tokens", 0)
             # 追加当前记录；目标为 轨迹记录器。
-            recorder.append("decision_end", record, parent)
-            # 将state设为按字段组织的记录。
-            state = {
-                # 字段 policy_hash：记录 self.策略模型.实际策略内容身份。
-                "policy_hash": self.policy.policy_hash,
-                # 字段 runner_settings：记录 本次运行设置。
-                "runner_settings": settings,
-                # 字段 ablations：记录 self.ablations。
-                "ablations": self.ablations,
-                # 字段 trace_sequence：记录 轨迹记录器.sequence。
-                "trace_sequence": recorder.sequence,
-                # 字段 environment：记录 env.snapshot 的返回值。
-                "environment": env.snapshot(),
-                # 字段 memory：记录 memory.snapshot 的返回值。
-                "memory": memory.snapshot(),
-                # 字段 visible_until_exclusive：记录 交互环境.replay.当前数据可见上界.event_ns。
-                "visible_until_exclusive": env.replay.visible.event_ns,
-                # 字段 initial_decisions：记录 续跑继承的决策数。
-                "initial_decisions": initial_decisions,
-                # 字段 policy_state：记录 条件成立时取 self.policy.snapshot 的返回值，否则取 空值。
-                "policy_state": (
-                    # 取值：条件成立时取 self.policy.snapshot 的返回值，否则取 空值。
-                    self.policy.snapshot()
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    if hasattr(self.policy, "snapshot")
-                    # 未满足条件时明确记录缺失值。
+            recorder.append(
+                # 取值：'llm'。
+                "llm",
+                {
+                    # 字段 response：记录 策略或服务响应。
+                    "response": response,
+                    # 引用本轮 decision_start 中唯一保存的完整输入。
+                    "context_ref": parent,
+                    # 字段 usage：记录 策略调用用量。
+                    "usage": policy_meta,
+                    # 字段 provider_metadata：记录 条件成立时取 策略调用返回值中键'provider_metadata'的值或默认值，否则取 空值。
+                    "provider_metadata": (
+                        # 取值：策略调用返回值中键'provider_metadata'的值或默认值。
+                        output.get("provider_metadata")
+                        # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict)。
+                        if isinstance(output, dict)
+                        # 取值：空值。
+                        else None
+                    ),
+                    # 字段 token_trace：记录 条件成立时取 策略调用返回值中键'token_trace'的值或默认值，否则取 空值。
+                    "token_trace": (
+                        # 取值：策略调用返回值中键'token_trace'的值或默认值。
+                        output.get("token_trace")
+                        # 继续限定当前结果的迭代或筛选条件：if isinstance(output, dict)。
+                        if isinstance(output, dict)
+                        # 取值：空值。
+                        else None
+                    ),
+                },
+                # 取值：当前决策的父轨迹标识。
+                parent,
+            )
+            # 满足以下条件时处理该分支：交互环境.input_tokens 不小于 调查任务.budgets.max_input_tokens。
+            if env.input_tokens >= task.budgets.max_input_tokens:
+                # 调用 env.stop；目标为 交互环境。
+                env.stop("token_budget", "token")
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("input token budget exceeded")
+            # 将执行阶段设为'validation'。
+            stage = "validation"
+            # 将结构化决策设为ActionValidator().validate 的返回值。
+            decision = ActionValidator().validate(response, context, memory, env)
+            # 将执行阶段设为'memory'。
+            stage = "memory"
+            # 将上一状态设为调查记忆.已提交状态版本。
+            prior = memory.version
+            # 提交本次记忆事务；目标为 调查记忆。
+            memory.transaction(
+                # 取值：结构化决策.memory_ops。
+                decision.memory_ops,
+                # 取值：交互环境。
+                env,
+                # 取值：当前策略上下文['included_record_ids']的去重集合。
+                set(context["included_record_ids"]),
+                # 取值：结构化决策.决策标识。
+                decision.decision_id,
+                # 取值：交互环境.决策记录 减去 续跑继承的决策数 减去 1。
+                env.decisions - initial_decisions - 1,
+            )
+            # 追加当前记录；目标为 轨迹记录器。
+            recorder.append(
+                # 取值：'memory_transaction'。
+                "memory_transaction",
+                {
+                    # 字段 before：记录 上一状态。
+                    "before": prior,
+                    # 字段 after：记录 调查记忆.已提交状态版本。
+                    "after": memory.version,
+                    # 字段 operations：记录 按以下迭代与筛选条件收集的结果。
+                    "operations": [o.model_dump() for o in decision.memory_ops],
+                    # 字段 provisional：记录 条件成立时取 调查记忆.临时攻击判断快照[-1]，否则取 空值。
+                    "provisional": (
+                        # 取值：调查记忆.临时攻击判断快照[-1]。
+                        memory.provisional_snapshots[-1]
+                        # 继续限定当前结果的迭代或筛选条件：if decision.memory_ops。
+                        if decision.memory_ops
+                        # 取值：空值。
+                        else None
+                    ),
+                },
+                # 取值：当前决策的父轨迹标识。
+                parent,
+            )
+            # 将执行阶段设为'tool'。
+            stage = "tool"
+            # 将环境公开观测设为env.step 的返回值。
+            observation = env.step(decision.next_action)
+            # 将result设为交互环境.last_result。
+            result = env.last_result
+            # 满足以下条件时处理该分支：result.status 等于 'tool_error'。
+            if result.status == "tool_error":
+                # 调用 env.stop；目标为 交互环境。
+                env.stop("tool_error")
+            # 满足以下条件时处理该分支：结构化决策.focus_case_id 且 调查记忆.当前焦点案件 不同于 结构化决策.focus_case_id。
+            if decision.focus_case_id and memory.focus != decision.focus_case_id:
+                # 将调查记忆.当前焦点案件设为结构化决策.focus_case_id。
+                memory.focus = decision.focus_case_id
+                # 把 1 累计到 调查记忆.已提交状态版本。
+                memory.version += 1
+        # 捕获此类失败，按下面规则恢复或拒绝继续。
+        except Exception as exc:
+            # 只把决策合同错误交回策略纠正。服务/代码故障立即停止，
+            # 不反复消耗 API，也不把上一轮工具结果记成新观察。
+            if stage == "validation" and isinstance(
+                # 取值：exc。
+                exc,
+                # 只有动作契约错误才交回策略尝试纠正。
+                (ValueError, ToolValidationError),
+            ):
+                # 将校验失败的原始动作设为条件成立时取 策略或服务响应中键'next_action'的值或默认值，否则取 空值。
+                intended = (
+                    # 取值：策略或服务响应中键'next_action'的值或默认值。
+                    response.get("next_action")
+                    # 继续限定当前结果的迭代或筛选条件：if isinstance(response, dict)。
+                    if isinstance(response, dict)
+                    # 取值：空值。
                     else None
-                ),
-            }
-            # 测试调查只保存最新续跑点。
-            recorder.write("state/checkpoint.json", state)
-            # Agent-Train 的分支训练需要按状态身份访问历史检查点。
-            if self.retain_checkpoints:
-                # 历史训练状态集中放在 state 内，供反事实分支使用。
-                recorder.write(
-                    "state/checkpoints/" + digest(state)[7:] + ".json", state
                 )
-            # 获取下一轮环境观测。
-            observation = env.observe()
+                # 将环境公开观测设为env.reject 的返回值。
+                observation = env.reject(intended, public_validation_error(exc))
+                # 将result设为交互环境.last_result。
+                result = env.last_result
+                # 追加当前记录；目标为 轨迹记录器。
+                recorder.append(
+                    # 取值：'validation_error'。
+                    "validation_error",
+                    {
+                        # 字段 error_type：记录 exc的类型.__name__。
+                        "error_type": type(exc).__name__,
+                        # 字段 error：记录 public_validation_error 的返回值。
+                        "error": public_validation_error(exc),
+                    },
+                    # 取值：当前决策的父轨迹标识。
+                    parent,
+                )
+            # 其余情况使用下面的替代路径。
+            else:
+                # 满足以下条件时处理该分支：不满足（交互环境.done）。
+                if not env.done:
+                    # 调用 env.stop；目标为 交互环境。
+                    env.stop(
+                        # 取值：条件成立时取 'policy_error'，否则取 'runtime_error'。
+                        "policy_error"
+                        # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                        if stage == "policy"
+                        # 其他执行阶段的故障归为运行时失败。
+                        else "runtime_error"
+                    )
+                # 将环境公开观测设为env.observe 的返回值。
+                observation = env.observe()
+                # 错误文本可能包含 URL/凭据/SQL；轨迹只记录阶段和类型。
+                recorder.append(
+                    # 取值：'execution_error'。
+                    "execution_error",
+                    {
+                        # 字段 stage：记录 执行阶段。
+                        "stage": stage,
+                        # 字段 error_type：记录 exc的类型.__name__。
+                        "error_type": type(exc).__name__,
+                        # HTTP 状态码可区分鉴权、限流和服务故障；其他异常不添加此字段。
+                        **(
+                            # 仅保留标准 HTTP 错误的数值状态，不复制任意异常属性。
+                            {"http_status": exc.code}
+                            # 通过类型和范围限制，避免异常载荷进入公开轨迹。
+                            if isinstance(exc, HTTPError)
+                            # 状态码必须是整数，不能携带自由文本。
+                            and isinstance(exc.code, int)
+                            # 仅接受 HTTP 标准状态码范围。
+                            and 100 <= exc.code <= 599
+                            # 非 HTTP 异常沿用原有阶段和类型记录。
+                            else {}
+                        ),
+                    },
+                    # 取值：当前决策的父轨迹标识。
+                    parent,
+                )
+        # 满足以下条件时处理该分支：策略调用秒数 是 空值。
+        if policy_seconds is None:
+            # 将策略调用秒数设为time.perf_counter 的返回值 减去 策略调用计时起点。
+            policy_seconds = time.perf_counter() - policy_started
+        # 满足以下条件时处理该分支：result。
+        # 工具观测只通过统一入口进入调查记忆。
+        self._ingest_result(run, result, parent)
+        # 查询历史由记忆模块保存，供下一轮上下文检索。
+        memory.record_query(
+            decision, result, context, env.observe()["visible_until_exclusive"]
+        )
+        # 将record设为按字段组织的记录。
+        record = {
+            # 引用本轮 decision_start 中唯一保存的完整输入。
+            "context_ref": parent,
+            # 字段 decision：记录 条件成立时取 结构化决策的结构化字段，否则取 策略或服务响应。
+            "decision": decision.model_dump() if decision else response,
+            # 字段 result：记录 条件成立时取 result的结构化字段，否则取 空值。
+            "result": result.model_dump() if result else None,
+            # 字段 memory_version：记录 调查记忆.已提交状态版本。
+            "memory_version": memory.version,
+            # 字段 memory_hash：记录 memory.snapshot 的返回值的内容指纹。
+            "memory_hash": digest(memory.snapshot()),
+            # 字段 usage：记录 策略调用用量。
+            "usage": policy_meta,
+            # 字段 elapsed_seconds：记录 time.perf_counter 的返回值 减去 计时起点。
+            "elapsed_seconds": time.perf_counter() - started,
+            # 字段 context_seconds：记录 上下文构建秒数。
+            "context_seconds": context_seconds,
+            # 字段 policy_seconds：记录 策略调用秒数。
+            "policy_seconds": policy_seconds,
+        }
+        # 调用 meter.decision；目标为 资源计量器。
+        meter.decision(record["elapsed_seconds"], policy_meta)
+        # 满足以下条件时处理该分支：result 且 result.tool_name 等于 'advance_time' 且 result.status 等于 'ok'。
+        if result and result.tool_name == "advance_time" and result.status == "ok":
+            # 将推进后的数据窗口设为环境公开观测中键'window'的值或默认值。
+            next_window = observation.get("window")
+            # 满足以下条件时处理该分支：推进后的数据窗口 是 空值 或 推进前的数据窗口 是 空值 或 推进后的数据窗口['window_start'] 不同于 推进前的数据窗口['window_start']。
+            if (
+                # 取值：推进后的数据窗口 是 空值。
+                next_window is None
+                # 继续限定当前结果的迭代或筛选条件：or prior_window is None。
+                or prior_window is None
+                # 继续限定当前结果的迭代或筛选条件：or next_window["window_start"] != prior_window["window_start"]。
+                or next_window["window_start"] != prior_window["window_start"]
+            ):
+                # 调用 meter.close_window；目标为 资源计量器。
+                meter.close_window(env.previous_window_finished_monotonic)
+                # 满足以下条件时处理该分支：推进后的数据窗口 不是 空值。
+                if next_window is not None:
+                    # 将资源计量器.window_started设为交互环境.window_started_monotonic。
+                    meter.window_started = env.window_started_monotonic
+        # 追加当前记录；目标为 轨迹记录器。
+        recorder.append("decision_end", record, parent)
+        # 完整决策落盘后才发布可恢复检查点。
+        self._save_checkpoint(run)
+        # 获取下一轮环境观测。
+        observation = env.observe()
+        # 下一次上下文使用本轮返回的真实观察。
+        run.observation = observation
+
+    # 观测接收：取证入库、时间推进唤醒和生命周期维护。
+    def _ingest_result(self, run, result, parent):
+        # 仅从当前运行接收环境、记忆与记录器。
+        env, memory, recorder = run.env, run.memory, run.recorder
+        if result:
+            # 追加当前记录；目标为 轨迹记录器。
+            recorder.append("tool", result.model_dump(), parent)
+            # 接收本轮公开卡片；目标为 调查记忆。
+            memory.ingest(env)
+            # 满足以下条件时处理该分支：result.tool_name 等于 'advance_time' 且 result.status 等于 'ok'。
+            if result.tool_name == "advance_time" and result.status == "ok":
+                # 将被唤醒的案件设为条件成立时取 按字段组织的记录，否则取 memory.wake 的返回值。
+                wake = {} if self.ablations["disable_memory"] else memory.wake(env)
+                # 满足以下条件时处理该分支：self.memory_lifecycle 是 空值。
+                if self.memory_lifecycle is None:
+                    # 调用 memory.maintain_lifecycle；目标为 调查记忆。
+                    memory.maintain_lifecycle(env.replay.visible.event_ns)
+                # 满足以下条件时处理该分支：self.memory_lifecycle['cold_after_ns'] 不是 空值。
+                elif self.memory_lifecycle["cold_after_ns"] is not None:
+                    # 调用 memory.maintain_lifecycle；目标为 调查记忆。
+                    memory.maintain_lifecycle(
+                        # 参数 None：使用 self.memory_lifecycle。
+                        env.replay.visible.event_ns,
+                        # 展开本次运行已经确定的记忆驻留时长。
+                        **self.memory_lifecycle,
+                    )
+                # 满足以下条件时处理该分支：被唤醒的案件。
+                if wake:
+                    # 追加当前记录；目标为 轨迹记录器。
+                    recorder.append("wake", wake, parent)
+            # 追加当前记录；目标为 轨迹记录器。
+            recorder.append(
+                # 取值：'cards'。
+                "cards",
+                {
+                    # 字段 knowledge：记录 按以下迭代与筛选条件收集的结果。
+                    "knowledge": [
+                        # 取值：交互环境.知识卡[x]的结构化字段。
+                        env.knowledge[x].model_dump()
+                        # 继续限定当前结果的迭代或筛选条件：for x in result.knowledge_card_ids。
+                        for x in result.knowledge_card_ids
+                    ],
+                    # 字段 evidence：记录 按以下迭代与筛选条件收集的结果。
+                    "evidence": [
+                        # 取值：交互环境.原始证据卡[x]的结构化字段。
+                        env.evidence[x].model_dump()
+                        # 继续限定当前结果的迭代或筛选条件：for x in result.evidence_card_ids。
+                        for x in result.evidence_card_ids
+                    ],
+                    # 字段 anomalies：记录 按以下迭代与筛选条件收集的结果。
+                    "anomalies": [
+                        # 取值：交互环境.异常卡[x]的结构化字段。
+                        env.anomalies[x].model_dump()
+                        # 继续限定当前结果的迭代或筛选条件：for x in result.anomaly_card_ids。
+                        for x in result.anomaly_card_ids
+                    ],
+                },
+                # 取值：当前决策的父轨迹标识。
+                parent,
+            )
+
+    # 持久化边界：当前检查点与可选历史检查点共用同一状态。
+    def _save_checkpoint(self, run):
+        # 检查点保存同一决策提交后的工具、记忆与策略状态。
+        env, memory, recorder = run.env, run.memory, run.recorder
+        # 运行身份与起始计数由初始化固定。
+        settings, initial_decisions = run.settings, run.initial_decisions
+        # 将state设为按字段组织的记录。
+        state = {
+            # 字段 policy_hash：记录 self.策略模型.实际策略内容身份。
+            "policy_hash": self.policy.policy_hash,
+            # 字段 runner_settings：记录 本次运行设置。
+            "runner_settings": settings,
+            # 字段 ablations：记录 self.ablations。
+            "ablations": self.ablations,
+            # 字段 trace_sequence：记录 轨迹记录器.sequence。
+            "trace_sequence": recorder.sequence,
+            # 字段 environment：记录 env.snapshot 的返回值。
+            "environment": env.snapshot(),
+            # 字段 memory：记录 memory.snapshot 的返回值。
+            "memory": memory.snapshot(),
+            # 字段 visible_until_exclusive：记录 交互环境.replay.当前数据可见上界.event_ns。
+            "visible_until_exclusive": env.replay.visible.event_ns,
+            # 字段 initial_decisions：记录 续跑继承的决策数。
+            "initial_decisions": initial_decisions,
+            # 字段 policy_state：记录 条件成立时取 self.policy.snapshot 的返回值，否则取 空值。
+            "policy_state": (
+                # 取值：条件成立时取 self.policy.snapshot 的返回值，否则取 空值。
+                self.policy.snapshot()
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                if hasattr(self.policy, "snapshot")
+                # 未满足条件时明确记录缺失值。
+                else None
+            ),
+        }
+        # 测试调查只保存最新续跑点。
+        recorder.write("state/checkpoint.json", state)
+        # Agent-Train 的分支训练需要按状态身份访问历史检查点。
+        if self.retain_checkpoints:
+            # 历史训练状态集中放在 state 内，供反事实分支使用。
+            recorder.write("state/checkpoints/" + digest(state)[7:] + ".json", state)
+
+    # ── 收尾：结果摘要、时间资源与停止原因 ──
+    def _finish_run(self, task, run):
+        # 汇总使用同一份状态，避免重新执行工具或模型。
+        env, memory, recorder, meter, settings = (
+            run.env,
+            run.memory,
+            run.recorder,
+            run.meter,
+            run.settings,
+        )
         # 案件和最终告警集中为一份调查摘要；完整过程保存在 trace.json。
         recorder.write(
             "investigation.json",
@@ -1442,7 +1570,7 @@ class AgentRunner:
                 if s["kind"] == "tool" and "latency_ms" in s["payload"]["usage"]
             ],
             # 参数 measurement_scope：使用 条件成立时取 'current_process_segment'，否则取 'full_run'。
-            measurement_scope="current_process_segment" if resume else "full_run",
+            measurement_scope="current_process_segment" if run.resumed else "full_run",
         )
         # 合并当前状态；目标为 原始时间与资源记录。
         telemetry.update(token_usage)

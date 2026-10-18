@@ -14,6 +14,12 @@ from pathlib import Path
 import pwd
 import stat
 import sys
+import subprocess
+
+import yaml
+
+from env.trace import investigation_completed, run_metadata_path
+from storage import atomic_json, digest, file_hash, require_test_inputs
 
 ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
@@ -312,11 +318,85 @@ def launch(c, role):
     return os.waitstatus_to_exitcode(status)
 
 
+# 批计划部署：只在管理员启动器内处理角色权限和完成回执。
+def execute_plan(plan_body):
+    if (
+        digest({k: v for k, v in plan_body.items() if k != "plan_hash"})
+        != plan_body["plan_hash"]
+    ):
+        raise ValueError("plan content changed")
+    for path, sha in plan_body["inputs"].items():
+        if file_hash(path) != sha:
+            raise ValueError("reviewed input changed")
+
+    # 逐运行核验配置与冻结身份，再交给指定角色启动器。
+    for row in plan_body["runs"]:
+        launch = row["launch"]
+        require_test_inputs(launch["freeze_inventory"], launch["expected_freeze_hash"])
+        root = Path(row["root"])
+        receipt = root / "completed.json"
+        if receipt.exists():
+            saved = json.loads(receipt.read_text())
+            if saved["plan_hash"] != plan_body["plan_hash"]:
+                raise ValueError("cannot reuse results from another plan")
+            if (
+                file_hash(run_metadata_path(root / "traces"))
+                != saved["run_manifest_hash"]
+            ):
+                raise ValueError("completed run changed")
+            if not investigation_completed(
+                json.loads(run_metadata_path(root / "traces").read_text())
+            ):
+                raise ValueError("saved run did not exhaust the data stream")
+            continue
+
+        if os.geteuid() != 0:
+            raise PermissionError("formal runs require the administrator UID launcher")
+        identity = pwd.getpwnam(launch["roles"]["agent"]["user"])
+        if identity.pw_uid == 0:
+            raise ValueError("agent must use a separate non-root UID")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "logs").mkdir(exist_ok=True)
+        run_root = root / "traces"
+        if run_root.exists():
+            raise ValueError(
+                "incomplete run exists; inspect and explicitly resume its harness before grid recovery"
+            )
+        run_root.mkdir(mode=0o700)
+        os.chown(run_root, identity.pw_uid, identity.pw_gid)
+        (root / "config.yaml").write_text(yaml.safe_dump(row["agent"]))
+        atomic_json(root / "logs/launch.json", launch)
+        # launcher requires root-owned non-writable config parents and actual isolated UIDs.
+        subprocess.run(row["argv"], check=True)
+        manifest = run_metadata_path(root / "traces")
+        data = json.loads(manifest.read_text())
+        if (
+            data.get("policy_hash") != row["agent"]["policy"]["policy_hash"]
+            or data.get("ablations") != row["agent"]["ablations"]
+            or any(
+                data.get("task", {}).get(k) != v
+                for k, v in row["agent"]["task"].items()
+            )
+        ):
+            raise ValueError("completed run differs from planned policy/task/ablation")
+        if not investigation_completed(data):
+            raise ValueError("run did not exhaust the data stream")
+        atomic_json(
+            receipt,
+            {
+                "plan_hash": plan_body["plan_hash"],
+                "run_manifest_hash": file_hash(manifest),
+            },
+        )
+
+
 # 验证隔离解释器启动条件并执行角色启动命令。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--role", required=True, choices=sorted(ROLES))
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config")
+    source.add_argument("--plan-stdin", action="store_true")
+    parser.add_argument("--role", choices=sorted(ROLES))
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:
         parser.error("Linux administrator coordinator required; no changes made")
@@ -326,6 +406,13 @@ def main():
         )
     trusted_path(Path(__file__).absolute())
     trusted_path(Path(sys.executable).resolve())
+    if args.plan_stdin:
+        if args.role:
+            parser.error("--role is selected by the plan")
+        execute_plan(json.load(sys.stdin))
+        return 0
+    if not args.role:
+        parser.error("--role is required with --config")
     path = trusted_path(args.config)
     return launch(json.loads(path.read_text()), args.role)
 

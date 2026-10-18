@@ -1,4 +1,4 @@
-"""节点、事件、调查任务、工具调用、证据与告警的数据合同。"""
+"""交互合同：图实体、任务、工具、三类卡片、记忆操作和决策；不执行调查逻辑。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ import copy
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
+# 案件终态用于调度、恢复和生命周期判断；告警状态另行维护。
+CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive"})
+TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
 
+
+# ── 基础类型与任务预算 ──
 # 定义不可变交互契约的基础类型。
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
@@ -147,6 +152,7 @@ class EpisodeTask(Contract):
         return self
 
 
+# ── 工具调用与能力描述 ──
 # 封装工具名称与调用参数。
 class ToolCall(Contract):
     tool_name: str
@@ -189,6 +195,7 @@ class ToolSpec(Contract):
         }
 
 
+# ── 观测、异常和知识卡片 ──
 # 保存可追溯到原始节点与事件的调查证据。
 class EvidenceCard(Contract):
     evidence_id: str
@@ -316,6 +323,7 @@ class ToolResult(Contract):
 # 定义结构化决策、案件记忆操作与调查动作的参数模型。
 
 
+# ── 记忆操作参数 ──
 # 声明创建案件所需的种子实体与调查问题。
 class CaseArgs(Contract):
     case_id: str
@@ -374,40 +382,68 @@ class AttachKnowledgeArgs(Contract):
 
 # 约束工具调用及其工作流、时间和知识范围。
 class StructuredAction(ToolCall):
-    workflow_phase: Literal[
-        "bootstrap",
-        "monitor",
-        "triage",
-        "investigate",
-        "explain",
-        "corroborate",
-        "decide",
-        "wait",
-    ]
-    target_level: Literal[
-        "window",
-        "candidate_set",
-        "entity",
-        "event",
-        "local_subgraph",
-        "causal_path",
-        "case",
-    ]
-    temporal_scope: Literal[
-        "current_window", "short_horizon", "case_lifetime", "normal_baseline"
-    ]
-    knowledge_level: Literal[
-        "none", "tactic", "technique", "sub_technique", "data_component", "observable"
-    ]
+    workflow_phase: (
+        Literal[
+            "bootstrap",
+            "monitor",
+            "triage",
+            "investigate",
+            "explain",
+            "corroborate",
+            "decide",
+            "wait",
+        ]
+        | None
+    ) = None
+    target_level: (
+        Literal[
+            "window",
+            "candidate_set",
+            "entity",
+            "event",
+            "local_subgraph",
+            "causal_path",
+            "case",
+        ]
+        | None
+    ) = None
+    temporal_scope: (
+        Literal["current_window", "short_horizon", "case_lifetime", "normal_baseline"]
+        | None
+    ) = None
+    knowledge_level: (
+        Literal[
+            "none",
+            "tactic",
+            "technique",
+            "sub_technique",
+            "data_component",
+            "observable",
+        ]
+        | None
+    ) = None
 
 
 # 声明案件生命周期变更及其原因。
 class LifecycleArgs(Contract):
     case_id: str
-    reason: str
+    reason: str = Field(min_length=1)
     review_at: int | None = None
     wake_triggers: list[Trigger] = Field(default_factory=list)
-    insufficient_evidence_boundary: str | None = None
+    insufficient_evidence_boundary: str | None = Field(default=None, min_length=1)
+
+
+# 区分有支持的正常结论与因证据不足停止当前调查。
+class CloseCaseArgs(LifecycleArgs):
+    outcome: Literal["benign", "inconclusive"]
+
+    @model_validator(mode="after")
+    def closure_boundary(self):
+        if self.outcome == "inconclusive" and not self.insufficient_evidence_boundary:
+            raise ValueError("inconclusive closure requires evidence boundary")
+        if self.outcome == "benign" and self.insufficient_evidence_boundary:
+            raise ValueError("benign closure requires supported explanation")
+        return self
 
 
 # 描述候选实体的调查判断与证据引用。
@@ -507,7 +543,7 @@ OP_ARGS = {
     "resolve_causal_gap": GapArgs,
     "add_or_resolve_causal_gap": GapArgs,
     "defer_case": LifecycleArgs,
-    "close_case": LifecycleArgs,
+    "close_case": CloseCaseArgs,
     "reopen_case": LifecycleArgs,
     "resume_case": LifecycleArgs,
     "set_wake_trigger": LifecycleArgs,
@@ -539,83 +575,21 @@ for name, args in OP_ARGS.items():
 MemoryOp = Annotated[Union[tuple(models)], Field(discriminator="op")]
 
 
+# ── 模型决策合同 ──
 # 封装一次决策的摘要、记忆操作和下一步动作。
 class DecisionEnvelope(Contract):
-    schema_version: Literal["2"] = "2"
-    decision_id: str
+    schema_version: Literal["2", "3"] = "3"
+    decision_id: str = ""
     focus_case_id: str | None = None
     decision_summary: str
     memory_ops: list[MemoryOp] = Field(default_factory=list)
     next_action: StructuredAction
 
 
-PHASE_MEMORY_OPS = {
-    "BOOTSTRAP": {"record_detector_choice"},
-    "MONITOR": {"resume_case", "create_candidate", "set_focus_case"},
-    "TRIAGE": {
-        "create_candidate",
-        "ignore_candidate",
-        "defer_candidate",
-        "open_case",
-        "attach_candidate",
-        "set_focus_case",
-        "close_case",
-    },
-    "INVESTIGATE": {
-        "set_focus_case",
-        "create_hypothesis",
-        "revise_hypothesis",
-        "add_benign_alternative",
-        "add_causal_gap",
-        "add_or_resolve_causal_gap",
-        "record_anomaly_assessment",
-        "record_detector_choice",
-    },
-    "EXPLAIN": {
-        "attach_knowledge",
-        "create_hypothesis",
-        "revise_hypothesis",
-        "add_benign_alternative",
-        "add_causal_gap",
-        "set_focus_case",
-    },
-    "CORROBORATE": {
-        "record_evidence_assessment",
-        "revise_hypothesis",
-        "resolve_causal_gap",
-        "add_or_resolve_causal_gap",
-        "append_story_edge",
-        "resolve_conflict",
-        "update_case_assessment",
-        "add_or_remove_provisional_node",
-        "set_focus_case",
-    },
-    "DECIDE": {
-        "defer_case",
-        "close_case",
-        "merge_cases",
-        "split_case",
-        "emit_alert",
-        "update_alert",
-        "retract_alert",
-        "update_case_assessment",
-        "add_or_remove_provisional_node",
-        "set_focus_case",
-    },
-    "WAIT": {
-        "set_wake_trigger",
-        "set_review_at",
-        "defer_case",
-        "close_case",
-        "ignore_candidate",
-        "defer_candidate",
-        "emit_alert",
-        "update_alert",
-        "retract_alert",
-    },
-}
+# ── 展示层：不可变卡片的分页视图 ──
 
 
+# ── 卡片分页展示 ──
 def card_view(card, offset=0, limit=20):
     """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
     view = copy.deepcopy(card)
@@ -637,8 +611,13 @@ def card_view(card, offset=0, limit=20):
         nodes = observation.get("nodes", [])
         # 无边的实体查询仍保留节点属性，不把无边误认为无证据。
         nodes = [n for n in nodes if not edges or n["node_uuid"] in endpoints]
-        view["observation"] = {"nodes": nodes, "edges": selected}
-        view["node_uuids"] = [n["node_uuid"] for n in nodes]
+        view["observation"] = {**observation, "nodes": nodes, "edges": selected}
+        view["node_uuids"] = (
+            [n["node_uuid"] for n in nodes]
+            or sorted(set(card["node_uuids"]) & endpoints)
+            if edges
+            else list(card["node_uuids"])
+        )
         view["edge_ids"] = [e["edge_id"] for e in selected]
         view["page"] = {
             "offset": offset,

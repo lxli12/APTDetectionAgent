@@ -12,9 +12,46 @@ import math
 from config import CANDIDATE_METADATA, CORE
 from storage import digest, iter_visible_rows
 
+
+# ── 原生批次评分转换 ──
+# 离线评分与流式推理共用同一原生批次到评分行的转换。
+def core_score_rows(
+    edges, scores, calibration, template_id, required, event_max, boundary, batch_index
+):
+    """One shared representation for independent offline and online inference."""
+    rows = []
+    for edge, score in zip(edges, scores):
+        row = {
+            "event_ns": edge.event_ns,
+            "score_event_time": edge.event_ns,
+            "event_time_max": event_max,
+            "available_ns": boundary,
+            "available_until_exclusive": boundary,
+            "batch_index": batch_index,
+            "score": float(score),
+            "percentile": bisect_right(calibration, score) / len(calibration),
+            "node_uuids": [edge.src_uuid, edge.dst_uuid],
+            "edge_ids": [edge.edge_id],
+            "required_edge_ids": required,
+        }
+        if template_id == "orthrus_ano_temporal_node":
+            rows.extend({**row, "node_uuids": [node]} for node in row["node_uuids"])
+        else:
+            rows.append(row)
+    if template_id == "orthrus_ano_temporal_node":
+        grouped = {}
+        for row in rows:
+            key = row["node_uuids"][0]
+            if key not in grouped or row["score"] > grouped[key]["score"]:
+                grouped[key] = row
+        rows = list(grouped.values())
+    return rows
+
+
 # 将冻结检测器超阈值评分转换为资格评估用节点预测。
 
 
+# ── 已发布评分的节点归约 ──
 # 读取部署评分并汇总严格超过阈值的原始节点 UUID。
 def deployed_node_predictions(
     artifact, visible_until_exclusive, released_edge_ids=None
@@ -78,6 +115,7 @@ def deployed_node_predictions(
 # 提供分区内的确定性活动统计、参考比较与异常校准。
 
 
+# ── 统计参考拟合与评分 ──
 # 管理正常训练活动分布与辅助异常评分。
 class StatisticalProfile:
     """Deterministic partition-local auxiliary; no maliciousness inference."""
@@ -293,6 +331,7 @@ PROFILE_SCHEMA_VERSION = 1
 FEATURE_ALIASES = {"burst": "event_count"}
 
 
+# ── 统计基线对比 ──
 # 构建可供查询工具使用的冻结统计参考。
 def reference_profile(profile, source, seed, feature_distributions):
     body = {
@@ -355,6 +394,10 @@ def validate_reference(body, partition):
     return body
 
 
+# 工具合同与计算共用同一组特征；别名只用于读取历史调用。
+BASELINE_FEATURES = ("event_count", "fanout", "rarity", "destination_novelty")
+
+
 # 提取当前可见事件中的节点出边活动特征。
 def current_features(edges, profile):
     """Raw outgoing activity measures; reference probabilities are train-only."""
@@ -381,6 +424,10 @@ def current_features(edges, profile):
 
 # 比较当前活动与冻结正常参考分布。
 def compare_reference(edges, reference, requested, coverage):
+    if not requested or any(
+        FEATURE_ALIASES.get(x, x) not in BASELINE_FEATURES for x in requested
+    ):
+        raise ValueError("unsupported baseline feature")
     valid = bool(
         reference and reference.get("schema_version") == PROFILE_SCHEMA_VERSION
     )
@@ -431,6 +478,7 @@ def compare_reference(edges, reference, requested, coverage):
     }
 
 
+# ── 重构模型评分与权重加载 ──
 def reconstruction_scores(template, model, features):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
     import torch

@@ -71,6 +71,7 @@ from learning.sft import (
 # 根据独立评估信号计算证据信用、组内优势和裁剪优化目标。
 
 
+# ── 常规策略优化目标 ──
 # 计算带令牌掩码、概率比裁剪及参考策略约束的损失。
 def clipped_objective(
     # 参数 logprobs：当前策略对数概率。
@@ -144,6 +145,7 @@ def token_logprobs(model, call):
     )
 
 
+# ── 采样任务计划 ──
 # 预先展开固定轮次和采样组的精确任务白名单。
 def planned_worker_tasks(config, episodes):
     """训练前展开协调器允许的完整任务集合，执行时不动态改写任务。"""
@@ -176,6 +178,40 @@ def planned_worker_tasks(config, episodes):
 
 
 # 校验冻结训练输入后执行采样、奖励计算和策略更新。
+# 读取 RL 任务并核对 SFT 与采样任务的知识身份。
+def _load_training_episodes(config):
+    # 任务清单与 SFT 训练使用相同知识来源。
+    episodes = json.loads(Path(config["episode_manifest"]).read_text())
+    # 将冻结知识快照指纹设为有效实验配置中键'knowledge_manifest_hash'的值或默认值。
+    knowledge_hash = config.get("knowledge_manifest_hash")
+    # 满足以下条件时处理该分支：不满足（冻结知识快照指纹） 或 以下条件至少一项成立。
+    if not knowledge_hash or any(
+        # 取值：e['task']['resource_hashes']中键'knowledge_manifest_hash'的值或默认值 不同于 冻结知识快照指纹。
+        e["task"]["resource_hashes"].get("knowledge_manifest_hash") != knowledge_hash
+        # 继续限定当前结果的迭代或筛选条件：for e in episodes。
+        for e in episodes
+    ):
+        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+        raise ValueError("RL episodes must use the frozen training knowledge manifest")
+    # 将SFT 训练来源记录设为Path 的返回值 除以 'training_manifest.json'。
+    sft_manifest = Path(config["sft_checkpoint"]) / "training_manifest.json"
+    # 满足以下条件时处理该分支：不满足（sft_manifest.is_file 的返回值） 或 json.loads 的返回值中键'knowledge_manifest_hash'的值或默认值 不同于 冻结知识快照指纹。
+    if (
+        # 取值：不满足（sft_manifest.is_file 的返回值）。
+        not sft_manifest.is_file()
+        # 继续限定当前结果的迭代或筛选条件：or json.loads(sft_manifest.read_text()).get("knowledge_manifest_hash")。
+        or json.loads(sft_manifest.read_text()).get("knowledge_manifest_hash")
+        # 取值：冻结知识快照指纹。
+        != knowledge_hash
+    ):
+        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+        raise ValueError("RL knowledge manifest differs from SFT")
+    # 返回已校验的数据和跨训练阶段共享的知识身份。
+    return episodes, knowledge_hash
+
+
+# ── RL 采样、DEC 优势与优化更新 ──
+# 数据完成校验后装配模型、恢复检查点并执行训练。
 def train(config):
     # 按需加载 torch，未使用该后端时无需初始化重依赖。
     import torch
@@ -217,31 +253,8 @@ def train(config):
         trees=("base_model_path", "sft_checkpoint"),
     )
     # 将公开训练任务清单设为json.loads 的返回值。
-    episodes = json.loads(Path(config["episode_manifest"]).read_text())
-    # 将冻结知识快照指纹设为有效实验配置中键'knowledge_manifest_hash'的值或默认值。
-    knowledge_hash = config.get("knowledge_manifest_hash")
-    # 满足以下条件时处理该分支：不满足（冻结知识快照指纹） 或 以下条件至少一项成立。
-    if not knowledge_hash or any(
-        # 取值：e['task']['resource_hashes']中键'knowledge_manifest_hash'的值或默认值 不同于 冻结知识快照指纹。
-        e["task"]["resource_hashes"].get("knowledge_manifest_hash") != knowledge_hash
-        # 继续限定当前结果的迭代或筛选条件：for e in episodes。
-        for e in episodes
-    ):
-        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-        raise ValueError("RL episodes must use the frozen training knowledge manifest")
-    # 将SFT 训练来源记录设为Path 的返回值 除以 'training_manifest.json'。
-    sft_manifest = Path(config["sft_checkpoint"]) / "training_manifest.json"
-    # 满足以下条件时处理该分支：不满足（sft_manifest.is_file 的返回值） 或 json.loads 的返回值中键'knowledge_manifest_hash'的值或默认值 不同于 冻结知识快照指纹。
-    if (
-        # 取值：不满足（sft_manifest.is_file 的返回值）。
-        not sft_manifest.is_file()
-        # 继续限定当前结果的迭代或筛选条件：or json.loads(sft_manifest.read_text()).get("knowledge_manifest_hash")。
-        or json.loads(sft_manifest.read_text()).get("knowledge_manifest_hash")
-        # 取值：冻结知识快照指纹。
-        != knowledge_hash
-    ):
-        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-        raise ValueError("RL knowledge manifest differs from SFT")
+    # 在创建模型之前验证全部输入身份与训练数据。
+    episodes, knowledge_hash = _load_training_episodes(config)
     # 将identity['knowledge_manifest_hash']设为冻结知识快照指纹。
     identity["knowledge_manifest_hash"] = knowledge_hash
     # 将identity['source_checkpoints']设为按以下迭代与筛选条件收集的结果。

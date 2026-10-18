@@ -7,7 +7,6 @@ from importlib.metadata import PackageNotFoundError, version
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import mean
-import argparse
 import json
 import math
 import os
@@ -18,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from storage import digest
+from storage import atomic_json, digest, file_hash
 
 # 来源：pidsmaker/utils/utils.py
 
@@ -26,6 +25,7 @@ from storage import digest
 # 持久化优化步诊断、运行来源与未平滑的训练曲线。
 
 
+# ── 训练原始记录与曲线 ──
 # 拒绝非有限测量值并持久化一次优化步指标。
 def append_metrics(output, metrics):
     """Append one completed update, rejecting non-finite reported measurements."""
@@ -57,7 +57,6 @@ def finite_loss(loss):
 # 为每次训练启动保存独立的配置与环境来源快照。
 def record_run(output, config, *, stage, identity, resolved=None):
     """Save a per-invocation snapshot; never overwrite prior resume provenance."""
-    from storage import atomic_json, file_hash
 
     # 递归去除运行配置中的凭据与敏感连接字段。
     def public(value):
@@ -205,45 +204,10 @@ def plot_metrics(output):
     return saved
 
 
-# 依据已有检测器训练证据补建遥测图表。
-def main():
-    """Backfill a detector plot from saved evidence, without training or moving data."""
-    from storage import atomic_json, file_hash
-
-    parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("--fit", type=Path, required=True)
-    parser.add_argument("--configuration", type=Path, required=True)
-    parser.add_argument("--provenance", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    fit = json.loads(args.fit.read_text())
-    config = json.loads(args.configuration.read_text())
-    provenance = json.loads(args.provenance.read_text())
-    args.output.mkdir(parents=True, exist_ok=False)
-    record_run(
-        args.output,
-        {**config, "seed": fit["seed"]},
-        stage="retrospective-detector-report",
-        identity={
-            "original_provenance": provenance,
-            "evidence": {
-                str(p): file_hash(p)
-                for p in (args.fit, args.configuration, args.provenance)
-            },
-            "note": "Environment/source recorded here belong to report generation, not original training.",
-        },
-    )
-    atomic_json(args.output / "fit.json", fit)
-    for row in fit["epochs"]:
-        append_metrics(
-            args.output, {"algorithm": "detector", "step": row["epoch"] + 1, **row}
-        )
-    plot_metrics(args.output)
-
-
 # 记录策略调用与窗口执行的时间、令牌和资源消耗。
 
 
+# ── Agent 决策与窗口计时 ──
 # 累积调查过程中的实测资源计数。
 class ResourceMeter:
     def __init__(self):
@@ -320,6 +284,7 @@ WINDOW_NS = 900_000_000_000
 PHASES = ("feature_update_ms", "inference_ms", "state_update_ms", "materialization_ms")
 
 
+# ── 计时证据身份与校验 ──
 # 计算硬件与并发配置的联合身份。
 def profile_identity(hardware, concurrency):
     if (
@@ -462,6 +427,7 @@ def verify_timing_evidence(
 DISABLE_TQDM = True
 
 
+# ── 公共进度日志 ──
 # 记录处理阶段起点。
 def log_start(_file_: str):
     log(f"======= START SUBTASK {os.path.basename(_file_)} =======")
@@ -491,6 +457,7 @@ def log_tqdm(iterator, desc="", logging=True, **kwargs):
     return tqdm(iterator, desc=f"{timestamp} - {desc}", disable=DISABLE_TQDM, **kwargs)
 
 
+# ── 进程和设备资源采样 ──
 # 采集子进程和容器的原始资源记录；不把这些采样当作推理耗时。
 def sample_process_resources(path, process, data_root):
     value = {
@@ -515,3 +482,15 @@ def sample_process_resources(path, process, data_root):
     value["gpu_device_sample"] = gpu.stdout.strip()
     with path.open("a") as handle:
         handle.write(json.dumps(value) + "\n")
+
+
+# 采样指定设备的峰值显存；CPU 路径保持无 GPU 依赖。
+def gpu_memory_usage(device):
+    if str(device).startswith("cuda"):
+        import torch
+
+        return {
+            "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device),
+        }
+    return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}

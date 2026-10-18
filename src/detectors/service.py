@@ -16,48 +16,16 @@ import resource
 import time
 
 from config import CANDIDATE_METADATA, CORE, STATISTICAL_METADATA
+from detectors.inference import core_score_rows
 from env.schemas import AnomalyCard
 from preprocessing.datasets import NativeGraphBuffer
+from runtime_metrics import gpu_memory_usage
 from storage import digest, file_hash, load_tensor_artifact
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
 
 
-# 按原始批处理与融合规则累积可因果释放的图事件。
-# 将原生模型分数转换为离线与在线共用的评分行。
-def core_score_rows(
-    edges, scores, calibration, template_id, required, event_max, boundary, batch_index
-):
-    """One shared representation for independent offline and online inference."""
-    rows = []
-    for edge, score in zip(edges, scores):
-        row = {
-            "event_ns": edge.event_ns,
-            "score_event_time": edge.event_ns,
-            "event_time_max": event_max,
-            "available_ns": boundary,
-            "available_until_exclusive": boundary,
-            "batch_index": batch_index,
-            "score": float(score),
-            "percentile": bisect_right(calibration, score) / len(calibration),
-            "node_uuids": [edge.src_uuid, edge.dst_uuid],
-            "edge_ids": [edge.edge_id],
-            "required_edge_ids": required,
-        }
-        if template_id == "orthrus_ano_temporal_node":
-            rows.extend({**row, "node_uuids": [node]} for node in row["node_uuids"])
-        else:
-            rows.append(row)
-    if template_id == "orthrus_ano_temporal_node":
-        grouped = {}
-        for row in rows:
-            key = row["node_uuids"][0]
-            if key not in grouped or row["score"] > grouped[key]["score"]:
-                grouped[key] = row
-        rows = list(grouped.values())
-    return rows
-
-
+# ── 原生节点映射 ──
 # 将可见节点 UUID 解析为核心模型所需的原始索引与属性。
 class CoreNodeResolver:
     def __init__(self, dataset):
@@ -75,6 +43,7 @@ class CoreNodeResolver:
         return int(index), kind, attrs
 
 
+# ── Velox 与 ORTHRUS 流式后端 ──
 # 管理冻结核心模型、原生图状态及流式推理阶段。
 class FrozenCoreBackend:
     uses_precomputed_scores = False
@@ -159,16 +128,7 @@ class FrozenCoreBackend:
 
     # 读取后端当前的设备内存使用量。
     def memory_usage(self):
-        if str(self.device).startswith("cuda"):
-            import torch
-
-            return {
-                "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(
-                    self.device
-                ),
-                "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
-            }
-        return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
+        return gpu_memory_usage(self.device)
 
     # 导出可恢复的后端缓冲与模型状态。
     def snapshot(self):
@@ -396,6 +356,7 @@ class FrozenCoreBackend:
 # 声明内置核心检测器的公开粒度、异常视角与上游配置。
 
 
+# ── 检测器注册与窗口调用 ──
 # 管理检测器产物、执行配置与已释放评分。
 class FrozenDetectorRegistry:
     """Background frozen detector clock; Agent queries never execute a model."""
@@ -792,6 +753,7 @@ class FrozenDetectorRegistry:
 # 声明候选检测器的公开能力描述。
 
 
+# ── 公开能力注册表 ──
 # 只读取不含标签的冻结准入注册表。
 def load_public_registry(path, expected_hash):
     """Read only a frozen, GT-free admission projection, never its private report."""
@@ -848,6 +810,7 @@ def load_public_registry(path, expected_hash):
 # 调度冻结后端的窗口推理，并分别记录各执行阶段耗时。
 
 
+# ── 单窗口执行与原始计时 ──
 # 测量窗口内特征更新、推理、状态更新和评分生成耗时。
 def measure_window(backend, detector_id, start, end, edges):
     if getattr(backend, "uses_precomputed_scores", True):
@@ -907,6 +870,7 @@ def measure_window(backend, detector_id, start, end, edges):
     return rows, telemetry
 
 
+# ── 统计流式后端 ──
 # 按原生统计间隔运行冻结统计模型。
 class FrozenStatisticalBackend:
     """Real frozen statistical inference, at its own native interval, without fitting."""
@@ -1016,6 +980,7 @@ class FrozenStatisticalBackend:
 _RECONSTRUCTION_RNG_LOCK = Lock()
 
 
+# ── OCR-APT 与 NODLINK 流式后端 ──
 class FrozenReconstructionBackend:
     """从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。"""
 
@@ -1155,16 +1120,7 @@ class FrozenReconstructionBackend:
 
     # 报告模型状态的内存用量。
     def memory_usage(self):
-        if str(self.device).startswith("cuda"):
-            import torch
-
-            return {
-                "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(
-                    self.device
-                ),
-                "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
-            }
-        return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
+        return gpu_memory_usage(self.device)
 
     # 按照原生模型边界读取事件批次。
     def native_batches(self, start, end, edges):
@@ -1263,6 +1219,7 @@ class FrozenReconstructionBackend:
         return reconstruction_rows(scores, features[1], self.calibration)
 
 
+# ── 后端装配 ──
 # 仅从部署资源加载冻结后端，不执行拟合流程。
 def load_backends(descriptors, dataset):
     """Tool-process loader: frozen resources only, never imports offline fit paths."""

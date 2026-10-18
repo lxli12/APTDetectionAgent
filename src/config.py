@@ -28,6 +28,7 @@ from storage import digest, file_hash, path_component
 # 禁止配置中出现未声明字段。
 
 
+# ── 检测器配置合同 ──
 # 声明异常阈值的校准规则。
 class Calibration(Strict):
     method: Literal["max_val_loss", "empirical_quantile", "original"] = "max_val_loss"
@@ -166,6 +167,7 @@ class DetectorConfig(Strict):
         return digest([x.model_dump(mode="json") for x in self.detectors if x.enabled])
 
 
+# ── 配置读取与递归合并 ──
 # 读取配置文件并执行严格模型校验。
 def load_config(path):
 
@@ -228,6 +230,7 @@ def resource_root():
     )
 
 
+# ── 原方法配置与工作路径 ──
 # 加载指定方法的 YAML 参数。
 def load_profile(name):
     if name not in {"default", "orthrus", "orthrus_non_snooped", "velox"}:
@@ -284,8 +287,6 @@ def build_config(profile, partition, work_root, db, seed=0, use_cpu=False):
             "password": db.get("password"),
             "port": int(db.get("port", 5432)),
         },
-        _test_mode=False,
-        _debug=False,
         _use_cpu=use_cpu,
         _is_running_mc_dropout=False,
     )
@@ -403,6 +404,7 @@ STATISTICAL_METADATA = {
 }
 
 
+# ── Agent 配置解析 ──
 def resolve_settings(config, args):
     """CLI选择本次实验，允许覆盖已有参数；不为每次运行另建源码配置。"""
     if args.model not in config["models"]:
@@ -445,6 +447,7 @@ def resolve_settings(config, args):
     return settings
 
 
+# ── 实验组合与计划展开 ──
 # 表示一个模型与消融条件组合。
 class Variant(BaseModel):
     model_config = ConfigDict(extra="forbid")

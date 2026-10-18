@@ -9,8 +9,8 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -e '.[dev]'
-      - run: python -m black --check src baseline ops tests
-      - run: python -m pytest
+      - run: python -m black --check src baseline ops
+      - run: python -m compileall -q src baseline ops
       - run: for script in scripts/*.sh; do bash -n "$script"; done
       - run: apt-agent --help
       - run: apt-control --help

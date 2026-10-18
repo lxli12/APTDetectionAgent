@@ -8,8 +8,6 @@ import multiprocessing
 from pathlib import Path
 import argparse
 import json
-import os
-import pwd
 import subprocess
 import sys
 
@@ -41,15 +39,15 @@ from env.knowledge import (
     verify_artifact,
 )
 from env.schemas import EpisodeTask
-from env.trace import iter_artifact_records, run_metadata_path
+from env.trace import iter_artifact_records
 from preprocessing.datasets import source_TRAIN
 from storage import (
     atomic_json,
     canonical,
     digest,
-    file_hash,
     require_test_inputs,
     save_settings,
+    read_json,
 )
 
 
@@ -166,8 +164,6 @@ def build_knowledge_main():
 
 
 # 读取指定路径的 JSON 配置或清单。
-def read_json(path):
-    return json.loads(Path(path).read_text())
 
 
 # 分派数据准备、资源检查与输入检查子命令。
@@ -450,7 +446,9 @@ def agent_jobs_main(argv=None):
         )
         parser.add_argument("artifact", type=Path)
         parser.add_argument(
-            "--record", type=int, help="One-based trace event or JSONL record number"
+            "--record",
+            type=int,
+            help="One-based decision step (legacy trace event or JSONL record)",
         )
         args = parser.parse_args(argv[1:])
         for value in iter_artifact_records(args.artifact, args.record):
@@ -470,11 +468,48 @@ def agent_jobs_main(argv=None):
     cfg = ExperimentConfig.model_validate(raw.get("test_grid", raw))
     result = plan(cfg, args.ablation)
     if args.execute:
-        execute_plan(result)
+        dispatch_plan(result)
     else:
         print(json.dumps(result, indent=2))
 
 
+# 调用公开命令执行已经展开的配置计划。
+def dispatch_plan(plan_body):
+    # 公开入口仅分派到计划指定的部署启动器，不在库内改变系统身份或权限。
+    runs = plan_body["runs"]
+    if not runs:
+        raise ValueError("no planned runs")
+    # 同一个计划必须由同一个隔离启动器执行。
+    command = runs[0]["argv"][:3]
+    if any(row["argv"][:3] != command for row in runs):
+        raise ValueError("one deployment launcher is required per plan")
+    # 通过标准输入传递已展开计划，不生成额外的阶段配置文件。
+    subprocess.run(
+        [*command, "--plan-stdin"], input=canonical(plan_body), text=True, check=True
+    )
+
+
+# 解析已保存检测器评分的评价命令。
+def detector_evaluation_main(argv=None):
+    # 评价进程独立加载私有标签，不与策略进程共享输入。
+    from evaluation.detection_metrics import evaluate_prepared
+
+    parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--runs", type=Path, nargs="+", required=True)
+    args = parser.parse_args(argv)
+    return evaluate_prepared(args.base, args.runs)
+
+
+# 解析检测器实际推理测量命令。
+def detector_measurement_main(argv=None):
+    # 计时与效果评价分开，测量不会由训练恢复命令隐式启动。
+    from evaluation.system_metrics import measure_main
+
+    return measure_main(argv)
+
+
+# ── 命令入口：解析参数后调用上述公开流程 ──
 def main():
     """统一入口；Bash只负责环境和启动，YAML保存实验参数。"""
 
@@ -496,94 +531,6 @@ def main():
     if action not in actions:
         raise SystemExit("unknown command: " + action)
     return actions[action]()
-
-
-# 调用公开命令执行已经展开的配置计划。
-def execute_plan(plan_body):
-    if (
-        digest({k: v for k, v in plan_body.items() if k != "plan_hash"})
-        != plan_body["plan_hash"]
-    ):
-        raise ValueError("plan content changed")
-    for path, sha in plan_body["inputs"].items():
-        if file_hash(path) != sha:
-            raise ValueError("reviewed input changed")
-
-    # 逐运行核验配置与冻结身份，再交给指定角色启动器。
-    for row in plan_body["runs"]:
-        launch = row["launch"]
-        require_test_inputs(launch["freeze_inventory"], launch["expected_freeze_hash"])
-        root = Path(row["root"])
-        receipt = root / "completed.json"
-        if receipt.exists():
-            saved = json.loads(receipt.read_text())
-            if saved["plan_hash"] != plan_body["plan_hash"]:
-                raise ValueError("cannot reuse results from another plan")
-            if (
-                file_hash(run_metadata_path(root / "traces"))
-                != saved["run_manifest_hash"]
-            ):
-                raise ValueError("completed run changed")
-            continue
-
-        if os.geteuid() != 0:
-            raise PermissionError("formal runs require the administrator UID launcher")
-        identity = pwd.getpwnam(launch["roles"]["agent"]["user"])
-        if identity.pw_uid == 0:
-            raise ValueError("agent must use a separate non-root UID")
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "logs").mkdir(exist_ok=True)
-        run_root = root / "traces"
-        if run_root.exists():
-            raise ValueError(
-                "incomplete run exists; inspect and explicitly resume its harness before grid recovery"
-            )
-        run_root.mkdir(mode=0o700)
-        os.chown(run_root, identity.pw_uid, identity.pw_gid)
-        (root / "config.yaml").write_text(yaml.safe_dump(row["agent"]))
-        atomic_json(root / "logs/launch.json", launch)
-        # launcher requires root-owned non-writable config parents and actual isolated UIDs.
-        subprocess.run(row["argv"], check=True)
-        manifest = run_metadata_path(root / "traces")
-        data = json.loads(manifest.read_text())
-        if (
-            data.get("policy_hash") != row["agent"]["policy"]["policy_hash"]
-            or data.get("ablations") != row["agent"]["ablations"]
-            or any(
-                data.get("task", {}).get(k) != v
-                for k, v in row["agent"]["task"].items()
-            )
-        ):
-            raise ValueError("completed run differs from planned policy/task/ablation")
-        if data.get("done") is not True:
-            raise ValueError("run did not publish a completed manifest")
-        atomic_json(
-            receipt,
-            {
-                "plan_hash": plan_body["plan_hash"],
-                "run_manifest_hash": file_hash(manifest),
-            },
-        )
-
-
-# 解析已保存检测器评分的评价命令。
-def detector_evaluation_main(argv=None):
-    # 评价进程独立加载私有标签，不与策略进程共享输入。
-    from evaluation.detection_metrics import evaluate_prepared
-
-    parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
-    parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--runs", type=Path, nargs="+", required=True)
-    args = parser.parse_args(argv)
-    return evaluate_prepared(args.base, args.runs)
-
-
-# 解析检测器实际推理测量命令。
-def detector_measurement_main(argv=None):
-    # 计时与效果评价分开，测量不会由训练恢复命令隐式启动。
-    from evaluation.system_metrics import measure_main
-
-    return measure_main(argv)
 
 
 if __name__ == "__main__":

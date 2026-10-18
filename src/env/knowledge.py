@@ -25,6 +25,7 @@ from storage import atomic_json, canonical, digest, file_hash
 # 定义知识来源、模型版本与检索上限的严格配置。
 
 
+# ── 知识来源与检索配置 ──
 # 拒绝知识配置中的未知字段。
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -134,6 +135,7 @@ def _alive(obj):
     return not obj.get("revoked", False) and not obj.get("x_mitre_deprecated", False)
 
 
+# ── 公开知识规范化 ──
 # 读取并校验固定官方知识来源。
 def load_sources(config):
     raw = {}
@@ -415,6 +417,7 @@ def normalize(config):
 # 提供确定性词法检索与固定本地神经检索实现。
 
 
+# ── 词法检索 ──
 # 将文本切分为用于词法匹配的规范化词项。
 def tokens(text):
     return re.findall(r"[a-z]+[0-9]+(?:\.[0-9]+)?|[a-z0-9_]+", text.lower())
@@ -470,6 +473,7 @@ def bm25(index, query, candidates, k1, b):
     return result
 
 
+# ── 语义检索与重排 ──
 # 仅从已校验的产物内加载编码器和重排模型。
 class LocalNeuralRetriever:
     """Only verified artifact-local model files; no network, fitting or fallback."""
@@ -519,6 +523,7 @@ class LocalNeuralRetriever:
 # 离线规范化 ATT&CK 数据并构建、封装与校验冻结检索索引。
 
 
+# ── 索引身份和离线构建 ──
 # 计算知识构建相关实现的内容指纹。
 def implementation_hash():
     return digest(
@@ -773,6 +778,7 @@ def verify_artifact(path, expected_manifest_hash=None):
 # 提供只读、限量且可追溯的冻结 ATT&CK 知识查询工具。
 
 
+# ── 运行时知识访问 ──
 # 校验冻结知识产物并提供查询与关联浏览。
 class FrozenAttackKnowledgeService:
     def __init__(self, artifact_dir, expected_manifest_hash=None):

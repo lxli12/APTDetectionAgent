@@ -35,16 +35,12 @@ from preprocessing.datasets import (
     source_TRAIN,
     source_relations,
 )
-from storage import atomic_json, canonical, digest
+from storage import atomic_json, canonical, digest, read_json
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
 
 
-# 读取指定路径的 JSON 配置。
-def read_json(path):
-    return json.loads(Path(path).read_text())
-
-
+# ── 环境装配与资源预检 ──
 # 校验公开配置并装配数据适配器、检测器和知识服务。
 def build_environment(config, task=None):
     """Build the real environment from explicit public, partition-local config.
@@ -52,7 +48,6 @@ def build_environment(config, task=None):
     A DSN is resolved from an environment variable and is never serialized into
     a task, trace or manifest. Complete upstream checkout/GT is not required.
     """
-    from env.schemas import EpisodeTask
     from preprocessing.datasets import DatasetAdapter
     from detectors.service import FrozenDetectorRegistry
     from env.tool_server import verify_public_receipt
@@ -129,8 +124,6 @@ def build_environment(config, task=None):
 # 在建立数据库连接前验证部署资源身份。
 def execution_resources(config, task):
     """Validate all pinned deployment inputs before opening a database connection."""
-    from storage import digest
-    from env.schemas import AGENT_WINDOW_NS
     from detectors.service import load_public_registry
     from runtime_metrics import verify_timing_evidence
 
@@ -299,6 +292,7 @@ def data_preflight(env, task, universe_output=None):
 # 按 UTC 十五分钟窗口原子释放事件，维持严格右开可见边界。
 
 
+# ── 数据时间与可见前缀 ──
 # 管理事件游标、完整窗口释放和公共回放时钟。
 class TimeGatedReplayEngine:
     def __init__(self, adapter, task, page_size=10000):
@@ -411,6 +405,7 @@ class TimeGatedReplayEngine:
 # 实现时间门控的 APT 调查环境、工具执行、预算扣减与快照恢复。
 
 
+# ── 交互状态、预算与工具执行事务 ──
 # 协调事件回放、检测器、证据检索和调查预算。
 class APTStreamEnv:
     def __init__(
@@ -1050,6 +1045,7 @@ class APTStreamEnv:
         return result
 
 
+# ── 本地或远程环境入口 ──
 # 根据配置创建本地或隔离工具环境。
 def create_environment(config, task):
     if config.get("worker_socket"):
@@ -1066,6 +1062,7 @@ def create_environment(config, task):
     return env
 
 
+# ── 正式运行配置准备 ──
 # 为公开命令准备数据、检测器和环境配置。
 def prepare_agent_environment(settings, job, knowledge, tool_uid):
     partition = settings["partition"]

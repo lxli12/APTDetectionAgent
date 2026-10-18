@@ -1,4 +1,4 @@
-"""调查记忆的读取、更新与容量约束。"""
+"""调查状态：不可变知识存储、记忆查询、证据规则、原子事务、领域更新和生命周期。"""
 
 # 延迟解析类型标注，避免类型声明造成运行时循环依赖。
 from __future__ import annotations
@@ -7,7 +7,12 @@ from __future__ import annotations
 import copy
 
 # 引入 IncidentAlert, KnowledgeCard，供本模块下面的接口使用。
-from env.schemas import IncidentAlert, KnowledgeCard
+from env.schemas import (
+    IncidentAlert,
+    KnowledgeCard,
+    TERMINAL_CASE_STATUSES,
+    CLOSED_CASE_STATUSES,
+)
 
 # 引入 digest，供本模块下面的接口使用。
 from storage import digest
@@ -188,6 +193,100 @@ class MemoryController:
             # 纳入当前集合；目标为 self.知识卡。
             self.knowledge.add(card)
 
+    # 记录已完成的查询；查询摘要、持久化与版本都由记忆模块管理。
+    def record_query(self, decision, result, context, visible_until):
+        # 查询历史仅保存实际动作、反馈和当时的数据可见上界。
+        # 把 1 累计到 调查记忆.已提交状态版本。
+        self.version += 1
+        # 追加当前记录；目标为 调查记忆.近期查询记录。
+        self.queries.append(
+            {
+                # 字段 decision_id：记录 条件成立时取 结构化决策.决策标识，否则取 空值。
+                "decision_id": decision.decision_id if decision else None,
+                # 查询历史按案件归属，跨窗口不会误当同一查询。
+                "case_id": (
+                    decision.focus_case_id if decision else context.get("focus_case_id")
+                ),
+                # 字段 tool：记录 条件成立时取 result.tool_name，否则取 空值。
+                "tool": result.tool_name if result else None,
+                # 字段 status：记录 条件成立时取 result.status，否则取 空值。
+                "status": result.status if result else None,
+                # 字段 arguments：记录 条件成立时取 结构化决策.next_action.arguments，否则取 按字段组织的记录。
+                "arguments": decision.next_action.arguments if decision else {},
+                # 字段 error：记录 条件成立时取 result.error，否则取 空值。
+                "error": result.error if result else None,
+                # 按下面的完整表达式计算或检查该状态。
+                "card_refs": (
+                    (
+                        # 取值：result.evidence_card_ids。
+                        result.evidence_card_ids
+                        # 取值：result.anomaly_card_ids。
+                        + result.anomaly_card_ids
+                        # 取值：result.knowledge_card_ids。
+                        + result.knowledge_card_ids
+                        + [
+                            c[k]
+                            for c in result.payload.get("cards", [])
+                            for k in ("evidence_id", "anomaly_id", "knowledge_id")
+                            if k in c
+                        ]
+                    )
+                    # 继续限定当前结果的迭代或筛选条件：if result。
+                    if result
+                    # 取值：空列表。
+                    else []
+                ),
+                # 字段 page：记录 条件成立时取 result.page，否则取 空值。
+                "page": result.page if result else None,
+                # 字段 visible_until_exclusive：记录 env.observe 的返回值['visible_until_exclusive']。
+                "visible_until_exclusive": visible_until,
+                # 字段 workflow_phase：记录 条件成立时取 结构化决策.next_action.workflow_phase，否则取 空值。
+                "workflow_phase": (
+                    # 取值：条件成立时取 结构化决策.next_action.workflow_phase，否则取 空值。
+                    decision.next_action.workflow_phase
+                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                    if decision
+                    # 未满足条件时明确记录缺失值。
+                    else None
+                ),
+            }
+        )
+
+    # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
+    def query_summary(self, case_id, visible_until, limit=12):
+        # 同参数、同数据前缀的查询合并计数，卡片正文仍只保存在证据存储。
+        groups = {}
+        for row in self.queries:
+            if (
+                row.get("case_id") != case_id
+                or row.get("visible_until_exclusive") != visible_until
+            ):
+                continue
+            # 不合并不同页、不同工具或不同时间范围。
+            key = digest({"tool": row.get("tool"), "arguments": row.get("arguments")})
+            item = groups.setdefault(
+                key,
+                {
+                    "tool": row.get("tool"),
+                    "arguments": row.get("arguments", {}),
+                    "attempts": 0,
+                    "successful_calls": 0,
+                    "card_refs": [],
+                },
+            )
+            # 成功计数与返回记录表示查询进度，不表示攻击判断成立。
+            item["attempts"] += 1
+            item["successful_calls"] += row.get("status") == "ok"
+            item["last_status"] = row.get("status")
+            item["last_error"] = row.get("error")
+            item["card_refs"] = sorted(
+                set(item["card_refs"]) | set(row.get("card_refs", []))
+            )
+        # 反复执行的查询优先展示，避免其在近期操作截断后完全消失。
+        return sorted(groups.values(), key=lambda item: item["attempts"], reverse=True)[
+            :limit
+        ]
+
     # 汇总可被调查操作引用的记录标识。
     def record_ids(self):
         # 按下面的完整表达式计算或检查该状态。
@@ -365,18 +464,73 @@ class MemoryController:
         # 返回self.案件集合[case_id]。
         return self.cases[case_id]
 
-    # 检查案件是否已评估主要正常解释。
-    def _benign_checked(self, case):
-        # 返回以下条件至少一项成立。
+    # ── 证据与结论：卡片是观察，假设状态是模型解释 ──
+    def _require_conclusive_evidence(self, refs):
+        # 比较卡的确定性可用性必须先满足，语义真假仍由证据审阅与独立评价判定。
+        for ref in refs:
+            # 原始图证据和统计比较采用各自的可用性条件。
+            observation = self.evidence[ref]["observation"]
+            # 统计比较必须拥有完整的参考结果；空字典也表示未完成。
+            if "reference" in observation and (
+                not observation["reference"]
+                or any(
+                    not item.get("comparison_complete", False)
+                    for item in observation["reference"].values()
+                )
+            ):
+                # 允许将这类卡记录为 unresolved，但不能据此提交支持或反驳结论。
+                raise ValueError("incomplete comparison cannot establish conclusion")
+
+    def _benign_reviewed(self, case):
+        # 告警前检查正常解释；被反驳的正常假设满足审阅条件，但不满足正常结案。
         return any(
-            # 取值：h['case_id'] 等于 当前案件['case_id']。
             h["case_id"] == case["case_id"]
-            # 继续限定当前结果的迭代或筛选条件：and h["kind"] == "benign"。
             and h["kind"] == "benign"
-            # 继续限定当前结果的迭代或筛选条件：and (h["supporting_evidence"] or h["refuting_evidence"])。
+            and h["status"] in ("supported", "weakened", "rejected")
             and (h["supporting_evidence"] or h["refuting_evidence"])
-            # 继续限定当前结果的迭代或筛选条件：for h in self.hypotheses.values()。
             for h in self.hypotheses.values()
+        )
+
+    def _benign_supported(self, case):
+        # 仅受支持且有原始证据的正常假设满足正常结案条件。
+        return any(
+            h["case_id"] == case["case_id"]
+            and h["kind"] == "benign"
+            and h["status"] == "supported"
+            and h["supporting_evidence"]
+            for h in self.hypotheses.values()
+        )
+
+    def _close_case(self, case, arguments):
+        # 先验证结案条件，再一次性写入状态，避免出现半完成的结案。
+        outcome = arguments["outcome"]
+        # 活跃告警必须通过告警操作处理，结案不能暗中清除告警语义。
+        if any(
+            a["case_id"] == case["case_id"] and a["status"] == "active"
+            for a in self.alerts.values()
+        ):
+            raise ValueError("closure requires resolved active alerts")
+        # 正常结案需要支持的正常解释，且不能留下受支持的攻击解释。
+        if outcome == "benign":
+            if not self._benign_supported(case):
+                raise ValueError("benign closure requires supported explanation")
+            # 对已有结论也复核卡片，避免把历史不完整比较继续用于结案。
+            for hypothesis in self.hypotheses.values():
+                if hypothesis["case_id"] != case["case_id"]:
+                    continue
+                if hypothesis["status"] == "supported":
+                    if hypothesis["kind"] == "attack":
+                        raise ValueError("closure has conflicting supported attack")
+                    self._require_conclusive_evidence(hypothesis["supporting_evidence"])
+        # 保存解释来源与证据边界，独立评价不会把停止调查等同于 GT 正常。
+        case.update(
+            status="closed_benign" if outcome == "benign" else "closed_inconclusive",
+            temperature="cold",
+            provisional_malicious_nodes=[],
+            provisional_incident_status=(
+                "likely_benign" if outcome == "benign" else "unresolved"
+            ),
+            closure={**arguments, "source": "model"},
         )
 
     # 核验告警所需证据、节点与调查条件。
@@ -518,8 +672,8 @@ class MemoryController:
                             sorted(c["provisional_malicious_nodes"])
                             # 继续限定当前结果的迭代或筛选条件：for c in self.cases.values()。
                             for c in self.cases.values()
-                            # 继续限定当前结果的迭代或筛选条件：if c["status"] not in ("closed_benign", "merged")。
-                            if c["status"] not in ("closed_benign", "merged")
+                            # 继续限定当前结果的迭代或筛选条件：if c["status"] not in TERMINAL_CASE_STATUSES。
+                            if c["status"] not in TERMINAL_CASE_STATUSES
                             # 继续限定当前结果的迭代或筛选条件：and c["provisional_malicious_nodes"]。
                             and c["provisional_malicious_nodes"]
                         ],
@@ -578,10 +732,8 @@ class MemoryController:
             "add_or_resolve_causal_gap",
         ):
             # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-            raise ValueError(
-                # 取值：'knowledge can only explain or generate investigation questions'。
-                "knowledge can only explain or generate investigation questions"
-            )
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            raise ValueError("knowledge cannot establish raw fact")
         # 满足以下条件时处理该分支：name 等于 'record_detector_choice'。
         if name == "record_detector_choice":
             # 追加当前记录；目标为 self.检测器选择记录。
@@ -600,137 +752,15 @@ class MemoryController:
             "attach_candidate",
         ):
             # 将案件标识设为当前记忆操作参数['candidate_id']。
-            cid = a["candidate_id"]
-            # 满足以下条件时处理该分支：name 等于 'create_candidate'。
-            if name == "create_candidate":
-                # 满足以下条件时处理该分支：案件标识 属于 self.候选线索 或 不满足（当前记忆操作参数['node_uuids']） 或 不满足（原始证据卡 或 异常卡）。
-                if (
-                    # 取值：案件标识 属于 self.候选线索。
-                    cid in self.candidates
-                    # 继续限定当前结果的迭代或筛选条件：or not a["node_uuids"]。
-                    or not a["node_uuids"]
-                    # 继续限定当前结果的迭代或筛选条件：or not (evidence or anomalies)。
-                    or not (evidence or anomalies)
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("candidate requires observed source")
-                # 满足以下条件时处理该分支：不满足（当前记忆操作参数['node_uuids']的去重集合 不大于 交互环境.observed_nodes）。
-                if not set(a["node_uuids"]) <= env.observed_nodes:
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("unobserved candidate node")
-                # 将self.候选线索[案件标识]设为按字段组织的记录。
-                self.candidates[cid] = {
-                    # 取值：当前记忆操作参数。
-                    **a,
-                    # 字段 evidence_refs：记录 原始证据卡的列表。
-                    "evidence_refs": list(evidence),
-                    # 字段 anomaly_refs：记录 异常卡的列表。
-                    "anomaly_refs": list(anomalies),
-                    # 字段 status：记录 'candidate'。
-                    "status": "candidate",
-                }
-            # 其余情况使用下面的替代路径。
-            else:
-                # 满足以下条件时处理该分支：案件标识 不属于 self.候选线索。
-                if cid not in self.candidates:
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("unknown candidate")
-                # 满足以下条件时处理该分支：name 等于 'defer_candidate' 且 当前记忆操作参数['review_at'] 是 空值 或 当前记忆操作参数['review_at'] 不大于 当前已释放事件时间。
-                if name == "defer_candidate" and (
-                    # 取值：当前记忆操作参数['review_at'] 是 空值 或 当前记忆操作参数['review_at'] 不大于 当前已释放事件时间。
-                    a["review_at"] is None
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    or a["review_at"] <= now
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("defer requires future review")
-                # 满足以下条件时处理该分支：name 等于 'attach_candidate'。
-                if name == "attach_candidate":
-                    # 追加当前记录；目标为 self._case 的返回值['candidate_ids']。
-                    self._case(a["case_id"])["candidate_ids"].append(cid)
-                # 合并当前状态；目标为 self.候选线索[案件标识]。
-                self.candidates[cid].update(a, status=name.removesuffix("_candidate"))
-            # 返回空值。
-            return
+            # 将该领域操作交给专用方法。
+            return self._apply_candidate(env, name, a, now, evidence, anomalies)
         # 将案件标识设为当前记忆操作参数['case_id']。
         cid = a["case_id"]
         # 建立新案件并初始化证据、假设与生命周期字段。
         if name == "open_case":
             # 按下面的完整表达式计算或检查该状态。
-            if (
-                # 取值：案件标识 属于 self.案件集合。
-                cid in self.cases
-                # 继续限定当前结果的迭代或筛选条件：or not a["seed_entities"]。
-                or not a["seed_entities"]
-                # 继续限定当前结果的迭代或筛选条件：or not set(a["seed_entities"]) <= env.observed_nodes。
-                or not set(a["seed_entities"]) <= env.observed_nodes
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("invalid case seeds")
-            # 满足以下条件时处理该分支：不满足（原始证据卡 或 异常卡 或 当前记忆操作参数['candidate_id'] 属于 self.候选线索）。
-            if not (evidence or anomalies or a["candidate_id"] in self.candidates):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("case requires source")
-            # 将self.案件集合[案件标识]设为按字段组织的记录。
-            self.cases[cid] = {
-                # 取值：当前记忆操作参数。
-                **a,
-                # 字段 status：记录 'open'。
-                "status": "open",
-                # 字段 temperature：记录 'hot'。
-                "temperature": "hot",
-                # 字段 version：记录 1。
-                "version": 1,
-                # 字段 frontier：记录 当前记忆操作参数['seed_entities']。
-                "frontier": a["seed_entities"],
-                # 字段 candidate_ids：记录 条件成立时取 当前记忆操作参数['candidate_id']，否则取 空列表。
-                "candidate_ids": [a["candidate_id"]] if a["candidate_id"] else [],
-                # 字段 anomaly_refs：记录 异常卡的有序结果。
-                "anomaly_refs": sorted(anomalies),
-                # 字段 supporting_evidence：记录 空列表。
-                "supporting_evidence": [],
-                # 字段 refuting_evidence：记录 空列表。
-                "refuting_evidence": [],
-                # 字段 conflicting_evidence：记录 空列表。
-                "conflicting_evidence": [],
-                # 字段 provisional_malicious_nodes：记录 空列表。
-                "provisional_malicious_nodes": [],
-                # 字段 provisional_incident_status：记录 'unresolved'。
-                "provisional_incident_status": "unresolved",
-                # 字段 wake_triggers：记录 空列表。
-                "wake_triggers": [],
-                # 字段 review_at：记录 空值。
-                "review_at": None,
-                # 字段 opened_at：记录 当前已释放事件时间。
-                "opened_at": now,
-                # 字段 event_time_start：记录 按以下迭代与筛选条件收集的结果 加上 按以下迭代与筛选条件收集的结果 或 当前已释放事件时间的最小值。
-                "event_time_start": min(
-                    [
-                        # 取值：self.原始证据卡[r]['event_time_min']。
-                        self.evidence[r]["event_time_min"]
-                        # 继续限定当前结果的迭代或筛选条件：for r in evidence。
-                        for r in evidence
-                        # 继续限定当前结果的迭代或筛选条件：if self.evidence[r]["event_time_min"] is not None。
-                        if self.evidence[r]["event_time_min"] is not None
-                    ]
-                    # 取值：按以下迭代与筛选条件收集的结果。
-                    + [self.anomalies[r]["event_time_min"] for r in anomalies]
-                    # 继续限定当前结果的迭代或筛选条件：or [now]。
-                    or [now]
-                ),
-                # 字段 last_review：记录 当前已释放事件时间。
-                "last_review": now,
-                # 字段 wake_reasons：记录 空列表。
-                "wake_reasons": [],
-                # 字段 storyline：记录 空列表。
-                "storyline": [],
-                # 字段 knowledge_refs：记录 空列表。
-                "knowledge_refs": [],
-            }
-            # 将self.当前焦点案件设为案件标识。
-            self.focus = cid
-            # 返回空值。
-            return
+            # 将该领域操作交给专用方法。
+            return self._open_case(env, a, now, evidence, anomalies, cid)
         # 将当前案件设为self._case 的返回值。
         case = self._case(cid)
         # 将当前案件['event_time_start']设为当前案件['event_time_start'] 加上 按以下迭代与筛选条件收集的结果 加上 按以下迭代与筛选条件收集的结果的最小值。
@@ -765,81 +795,8 @@ class MemoryController:
         # 校验叙事关系的真实端点、方向或显式推断依据。
         if name == "append_story_edge":
             # 满足以下条件时处理该分支：不满足（原始证据卡）。
-            if not evidence:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("story edge requires original evidence")
-            # 将known设为self.record_ids 的返回值 与之取并集 交互环境.observed_edges。
-            known = self.record_ids() | env.observed_edges
-            # 把 self.知识卡的去重集合 累计到 known。
-            known -= set(self.knowledge)
-            # 满足以下条件时处理该分支：当前记忆操作参数['source_ref'] 不属于 known 或 当前记忆操作参数['target_ref'] 不属于 known。
-            if a["source_ref"] not in known or a["target_ref"] not in known:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("unobserved storyline endpoint")
-            # 满足以下条件时处理该分支：当前记忆操作参数['inferred']。
-            if a["inferred"]:
-                # 将gap设为self.待解缺口中键当前记忆操作参数['unresolved_gap_id']的值或默认值。
-                gap = self.gaps.get(a["unresolved_gap_id"])
-                # 满足以下条件时处理该分支：gap 是 空值 或 gap['case_id'] 不同于 案件标识 或 gap['status'] 不同于 'open'。
-                if gap is None or gap["case_id"] != cid or gap["status"] != "open":
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("inference requires unresolved causal gap")
-            # 满足以下条件时处理该分支：当前记忆操作参数['edge_id']。
-            elif a["edge_id"]:
-                # 满足以下条件时处理该分支：不满足（以下条件至少一项成立）。
-                if not any(
-                    # 取值：当前记忆操作参数['edge_id'] 属于 self.原始证据卡[r]['edge_ids']。
-                    a["edge_id"] in self.evidence[r]["edge_ids"]
-                    # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                    for r in evidence
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("story edge not grounded")
-                # 将edge设为env.adapter.edge 的返回值。
-                edge = env.adapter.edge(a["edge_id"], env.replay.visible)
-                # 满足以下条件时处理该分支：edge 是 空值 或 edge.src_uuid、edge.dst_uuid 不同于 当前记忆操作参数['source_ref']、当前记忆操作参数['target_ref']。
-                if edge is None or (edge.src_uuid, edge.dst_uuid) != (
-                    # 取值：当前记忆操作参数['source_ref']。
-                    a["source_ref"],
-                    # 取值：当前记忆操作参数['target_ref']。
-                    a["target_ref"],
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("story direction differs from raw edge")
-                # 将损失目标与屏蔽标记设为按字段组织的记录。
-                labels = {
-                    # 字段 executed：记录 'execute'、'exec'、'start'。
-                    "executed": {"execute", "exec", "start"},
-                    # 字段 read：记录 'read'、'recvfrom'、'recvmsg'。
-                    "read": {"read", "recvfrom", "recvmsg"},
-                    # 字段 wrote：记录 'write'、'sendto'、'sendmsg'、'modify'。
-                    "wrote": {"write", "sendto", "sendmsg", "modify"},
-                    # 字段 connected：记录 'connect'、'message'。
-                    "connected": {"connect", "message"},
-                }
-                # 将raw_relation设为edge.relation.lower().removeprefix 的返回值。
-                raw_relation = edge.relation.lower().removeprefix("event_")
-                # 满足以下条件时处理该分支：当前记忆操作参数['relation'] 属于 损失目标与屏蔽标记 且 raw_relation 不属于 损失目标与屏蔽标记[当前记忆操作参数['relation']]。
-                if (
-                    # 取值：当前记忆操作参数['relation'] 属于 损失目标与屏蔽标记。
-                    a["relation"] in labels
-                    # 继续限定当前结果的迭代或筛选条件：and raw_relation not in labels[a["relation"]]。
-                    and raw_relation not in labels[a["relation"]]
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("story relation contradicts raw edge")
-            # 满足以下条件时处理该分支：当前记忆操作参数['relation'] 不同于 'supports'。
-            elif a["relation"] != "supports":
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("observed story relation requires raw edge")
-            # 满足以下条件时处理该分支：以下条件至少一项成立。
-            if any(x["story_edge_id"] == a["story_edge_id"] for x in case["storyline"]):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("duplicate story edge")
-            # 追加当前记录；目标为 当前案件['storyline']。
-            case["storyline"].append({**a, "evidence_refs": sorted(evidence)})
-            # 返回空值。
-            return
+            # 将该领域操作交给专用方法。
+            return self._append_story_edge(env, a, evidence, cid, case)
         # 满足以下条件时处理该分支：name 等于 'resolve_conflict'。
         if name == "resolve_conflict":
             # 满足以下条件时处理该分支：不满足（原始证据卡） 或 当前记忆操作参数['conflict_index'] 不小于 self.属性冲突的数量。
@@ -866,65 +823,10 @@ class MemoryController:
         # 创建或修订攻击假设及正常解释。
         if name in ("create_hypothesis", "revise_hypothesis", "add_benign_alternative"):
             # 将假设标识设为当前记忆操作参数['hypothesis_id']。
-            hid = a["hypothesis_id"]
-            # 将上一状态设为self.调查假设中键假设标识的值或默认值。
-            prior = self.hypotheses.get(hid)
-            # 满足以下条件时处理该分支：name 等于 'revise_hypothesis' 且 上一状态 是 空值 或 上一状态['case_id'] 不同于 案件标识。
-            if name == "revise_hypothesis" and (
-                # 取值：上一状态 是 空值 或 上一状态['case_id'] 不同于 案件标识。
-                prior is None
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                or prior["case_id"] != cid
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("unknown hypothesis")
-            # 满足以下条件时处理该分支：name 不同于 'revise_hypothesis' 且 上一状态。
-            if name != "revise_hypothesis" and prior:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("duplicate hypothesis")
-            # 满足以下条件时处理该分支：name 等于 'add_benign_alternative' 且 当前记忆操作参数['kind'] 不同于 'benign'。
-            if name == "add_benign_alternative" and a["kind"] != "benign":
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("normal alternative must be benign")
-            # 满足以下条件时处理该分支：当前记忆操作参数['status'] 属于 'supported'、'rejected'、'weakened' 且 不满足（原始证据卡）。
-            if a["status"] in ("supported", "rejected", "weakened") and not evidence:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("hypothesis verdict requires raw evidence")
-            # 将self.调查假设[假设标识]设为按字段组织的记录。
-            self.hypotheses[hid] = {
-                # 取值：当前记忆操作参数。
-                **a,
-                # 字段 version：记录 条件成立时取 上一状态['version'] 加上 1，否则取 1。
-                "version": (prior["version"] + 1 if prior else 1),
-                # 字段 supporting_evidence：记录 条件成立时取 原始证据卡的有序结果，否则取 空列表。
-                "supporting_evidence": (
-                    # 取值：条件成立时取 原始证据卡的有序结果，否则取 空列表。
-                    sorted(evidence)
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    if a["status"] == "supported"
-                    # 条件不成立时不关联此类记录。
-                    else []
-                ),
-                # 字段 refuting_evidence：记录 条件成立时取 原始证据卡的有序结果，否则取 空列表。
-                "refuting_evidence": (
-                    # 取值：条件成立时取 原始证据卡的有序结果，否则取 空列表。
-                    sorted(evidence)
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    if a["status"] in ("rejected", "weakened")
-                    # 条件不成立时不关联此类记录。
-                    else []
-                ),
-                # 字段 anomaly_refs：记录 异常卡的有序结果。
-                "anomaly_refs": sorted(anomalies),
-                # 字段 knowledge_refs：记录 知识卡的有序结果。
-                "knowledge_refs": sorted(knowledge),
-                # 字段 supersedes：记录 上一状态。
-                "supersedes": prior,
-            }
-            # 将当前案件['status']设为'investigating'。
-            case["status"] = "investigating"
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._apply_hypothesis(
+                name, a, evidence, anomalies, knowledge, cid, case
+            )
         # 记录信息缺口、待查实体和唤醒条件。
         if name in (
             # 取值：'add_causal_gap'。
@@ -935,406 +837,33 @@ class MemoryController:
             "add_or_resolve_causal_gap",
         ):
             # 满足以下条件时处理该分支：不满足（当前记忆操作参数['frontier_entities']的去重集合 不大于 交互环境.observed_nodes）。
-            if not set(a["frontier_entities"]) <= env.observed_nodes:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("unobserved frontier")
-            # 满足以下条件时处理该分支：name 等于 'resolve_causal_gap'。
-            if name == "resolve_causal_gap":
-                # 按下面的完整表达式计算或检查该状态。
-                if (
-                    # 取值：当前记忆操作参数['gap_id'] 不属于 self.待解缺口。
-                    a["gap_id"] not in self.gaps
-                    # 继续限定当前结果的迭代或筛选条件：or self.gaps[a["gap_id"]]["case_id"] != cid。
-                    or self.gaps[a["gap_id"]]["case_id"] != cid
-                    # 继续限定当前结果的迭代或筛选条件：or not evidence。
-                    or not evidence
-                ):
-                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                    raise ValueError("gap resolution requires evidence")
-                # 将当前记忆操作参数设为按字段组织的记录。
-                a = {**self.gaps[a["gap_id"]], **a, "status": "resolved"}
-            # 满足以下条件时处理该分支：不满足（当前记忆操作参数['question']）。
-            elif not a["question"]:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("gap requires question")
-            # 满足以下条件时处理该分支：当前记忆操作参数['gap_id'] 属于 self.待解缺口 且 self.待解缺口[当前记忆操作参数['gap_id']]['case_id'] 不同于 案件标识。
-            if a["gap_id"] in self.gaps and self.gaps[a["gap_id"]]["case_id"] != cid:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("cross-case gap mutation")
-            # 满足以下条件时处理该分支：当前记忆操作参数['status'] 等于 'resolved' 且 不满足（原始证据卡）。
-            if a["status"] == "resolved" and not evidence:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("gap resolution requires raw evidence")
-            # 将self.待解缺口[当前记忆操作参数['gap_id']]设为按字段组织的记录。
-            self.gaps[a["gap_id"]] = {
-                # 取值：当前记忆操作参数。
-                **a,
-                # 字段 evidence_refs：记录 原始证据卡的有序结果。
-                "evidence_refs": sorted(evidence),
-                # 字段 knowledge_refs：记录 知识卡的有序结果。
-                "knowledge_refs": sorted(knowledge),
-            }
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._apply_gap(env, name, a, evidence, knowledge, cid)
         # 把异常与原始证据评估关联到案件判断。
         if name in ("record_anomaly_assessment", "record_evidence_assessment"):
             # 按下面的完整表达式计算或检查该状态。
-            if name == "record_anomaly_assessment" and (
-                # 取值：不满足（异常卡）。
-                not anomalies
-                # 继续限定当前结果的迭代或筛选条件：or a["relation"]。
-                or a["relation"]
-                # 取值：'relevant'、'irrelevant'、'needs_corroboration'。
-                not in ("relevant", "irrelevant", "needs_corroboration")
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("anomaly cannot establish fact")
-            # 满足以下条件时处理该分支：name 等于 'record_evidence_assessment' 且 不满足（原始证据卡）。
-            if name == "record_evidence_assessment" and not evidence:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("assessment requires raw evidence")
-            # 追加当前记录；目标为 self.证据判断。
-            self.assessments.append(
-                {
-                    # 取值：当前记忆操作参数。
-                    **a,
-                    # 字段 evidence_refs：记录 原始证据卡的有序结果。
-                    "evidence_refs": sorted(evidence),
-                    # 字段 anomaly_refs：记录 异常卡的有序结果。
-                    "anomaly_refs": sorted(anomalies),
-                    # 字段 version：记录 self.已提交状态版本 加上 1。
-                    "version": self.version + 1,
-                }
-            )
-            # 将field设为当前记忆操作参数['relation'] 加上 '_evidence'。
-            field = a["relation"] + "_evidence"
-            # 满足以下条件时处理该分支：field 属于 当前案件。
-            if field in case:
-                # 将当前案件[field]设为当前案件[field]的去重集合 与之取并集 原始证据卡的有序结果。
-                case[field] = sorted(set(case[field]) | evidence)
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._apply_assessment(name, a, evidence, anomalies, case)
         # 满足以下条件时处理该分支：name 属于 'update_case_assessment'、'add_or_remove_provisional_node'。
         if name in ("update_case_assessment", "add_or_remove_provisional_node"):
             # 将节点集合设为当前记忆操作参数['provisional_malicious_nodes']的去重集合。
-            nodes = set(a["provisional_malicious_nodes"])
-            # 满足以下条件时处理该分支：不满足（节点集合 不大于 交互环境.observed_nodes）。
-            if not nodes <= env.observed_nodes:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("unobserved provisional node")
-            # 将原始证据支撑节点设为按以下迭代与筛选条件收集的结果。
-            support = {n for ref in evidence for n in self.evidence[ref]["node_uuids"]}
-            # 按下面的完整表达式计算或检查该状态。
-            if a["provisional_incident_status"] == "ready_to_alert" and (
-                # 取值：不满足（原始证据卡）。
-                not evidence
-                # 继续限定当前结果的迭代或筛选条件：or not nodes。
-                or not nodes
-                # 继续限定当前结果的迭代或筛选条件：or not nodes <= support。
-                or not nodes <= support
-                # 继续限定当前结果的迭代或筛选条件：or not self._benign_checked(case)。
-                or not self._benign_checked(case)
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("every ready node requires raw evidence")
-            # 合并当前状态；目标为 当前案件。
-            case.update(a)
-            # 将当前案件['supporting_evidence']设为原始证据卡的有序结果。
-            case["supporting_evidence"] = sorted(evidence)
-            # 将当前案件['anomaly_refs']设为异常卡的有序结果。
-            case["anomaly_refs"] = sorted(anomalies)
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._apply_case_assessment(env, name, a, evidence, anomalies, case)
         # 校验支撑证据后发布、更新或撤回告警并保留历史。
         if name in ("emit_alert", "update_alert", "retract_alert"):
             # 将告警标识设为当前记忆操作参数['alert_id']。
-            aid = a["alert_id"]
-            # 将上一状态设为self.告警集合中键告警标识的值或默认值。
-            prior = self.alerts.get(aid)
-            # 按下面的完整表达式计算或检查该状态。
-            if (name == "emit_alert" and prior) or (
-                # 取值：name 不同于 'emit_alert'。
-                name != "emit_alert"
-                # 继续限定当前结果的迭代或筛选条件：and (。
-                and (
-                    # 取值：不满足（上一状态） 或 上一状态['case_id'] 不同于 案件标识 或 上一状态['status'] 不同于 'active'。
-                    not prior
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    or prior["case_id"] != cid
-                    # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                    or prior["status"] != "active"
-                )
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("invalid alert transition")
-            # 满足以下条件时处理该分支：不满足（原始证据卡） 或 name 不同于 'retract_alert' 且 不满足（self._alert_ready 的返回值）。
-            if not evidence or (
-                # 取值：name 不同于 'retract_alert' 且 不满足（self._alert_ready 的返回值）。
-                name != "retract_alert"
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                and not self._alert_ready(case)
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError(
-                    # 取值：'alert requires supported attack and checked competing benign explanation'。
-                    "alert requires supported attack and checked competing benign explanation"
-                )
-            # 将节点集合设为当前记忆操作参数['predicted_malicious_nodes']的去重集合。
-            nodes = set(a["predicted_malicious_nodes"])
-            # 将证据覆盖节点设为按以下迭代与筛选条件收集的结果。
-            supported = {
-                # 取值：n。
-                n
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for ref in evidence
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for n in self.evidence[ref]["node_uuids"]
-            }
-            # 满足以下条件时处理该分支：name 不同于 'retract_alert' 且 不满足（节点集合） 或 不满足（节点集合 不大于 交互环境.observed_nodes） 或 不满足（节点集合 不大于 证据覆盖节点）。
-            if name != "retract_alert" and (
-                # 取值：不满足（节点集合） 或 不满足（节点集合 不大于 交互环境.observed_nodes） 或 不满足（节点集合 不大于 证据覆盖节点）。
-                not nodes
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                or not nodes <= env.observed_nodes
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                or not nodes <= supported
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("alert node lacks observed evidence")
-            # 将原始事件边标识设为当前记忆操作参数['evidence_edge_ids']的去重集合。
-            edge_ids = set(a["evidence_edge_ids"])
-            # 满足以下条件时处理该分支：不满足（原始事件边标识 不大于 按以下迭代与筛选条件收集的结果）。
-            if not edge_ids <= {
-                # 取值：e。
-                e
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for ref in evidence
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for e in self.evidence[ref]["edge_ids"]
-            }:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("alert edge not in evidence")
-            # 将原始事件边设为按以下迭代与筛选条件收集的结果。
-            edges = [
-                # 取值：env.adapter.edge 的返回值。
-                env.adapter.edge(e, env.replay.visible)
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for e in a["evidence_edge_ids"]
-            ]
-            # 满足以下条件时处理该分支：以下条件至少一项成立。
-            if any(e is None for e in edges):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("invalid or future alert edge")
-            # 满足以下条件时处理该分支：不满足（当前记忆操作参数['anchor_nodes']的去重集合 不大于 节点集合）。
-            if not set(a["anchor_nodes"]) <= nodes:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("anchor outside alert")
-            # 将alert设为IncidentAlert 的返回值的结构化字段。
-            alert = IncidentAlert(
-                # 参数 alert_id：使用 告警标识。
-                alert_id=aid,
-                # 参数 case_id：使用 案件标识。
-                case_id=cid,
-                # 参数 status：使用 条件成立时取 'retracted'，否则取 'active'。
-                status="retracted" if name == "retract_alert" else "active",
-                # 参数 dataset：使用 self.数据分区。
-                dataset=self.partition,
-                # 参数 emitted_at：使用 条件成立时取 上一状态['emitted_at']，否则取 当前已释放事件时间。
-                emitted_at=prior["emitted_at"] if prior else now,
-                # 参数 updated_at：使用 当前已释放事件时间。
-                updated_at=now,
-                # 参数 predicted_malicious_nodes：使用 当前记忆操作参数['predicted_malicious_nodes']。
-                predicted_malicious_nodes=a["predicted_malicious_nodes"],
-                # 参数 evidence_edges：使用 原始事件边。
-                evidence_edges=edges,
-                # 参数 anchor_nodes：使用 当前记忆操作参数['anchor_nodes']。
-                anchor_nodes=a["anchor_nodes"],
-                # 参数 evidence_refs：证据引用。
-                evidence_refs=sorted(evidence),
-                # 参数 affected_host：使用 交互环境.调查任务.host。
-                affected_host=env.task.host,
-                # 参数 summary：使用 当前记忆操作参数['summary']。
-                summary=a["summary"],
-                # 参数 techniques：使用 当前记忆操作参数['techniques']。
-                techniques=a["techniques"],
-                # 参数 version：已提交状态版本。
-                version=prior["version"] + 1 if prior else 1,
-                # 按下面的完整表达式计算或检查该状态。
-            ).model_dump()
-            # 将self.告警集合[告警标识]设为alert。
-            self.alerts[aid] = alert
-            # 追加当前记录；目标为 self.告警生命周期历史。
-            self.alert_history.append(alert)
-            # 将当前案件['status']设为条件成立时取 'alerted'，否则取 'investigating'。
-            case["status"] = (
-                # 取值：条件成立时取 'alerted'，否则取 'investigating'。
-                "alerted"
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                if alert["status"] == "active"
-                # 告警撤回后案件回到调查状态。
-                else "investigating"
-            )
-            # 将当前案件['provisional_malicious_nodes']设为条件成立时取 当前记忆操作参数['predicted_malicious_nodes']，否则取 空列表。
-            case["provisional_malicious_nodes"] = (
-                # 取值：条件成立时取 当前记忆操作参数['predicted_malicious_nodes']，否则取 空列表。
-                a["predicted_malicious_nodes"]
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                if alert["status"] == "active"
-                # 条件不成立时不关联此类记录。
-                else []
-            )
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._apply_alert(env, name, a, now, evidence, cid, case)
         # 合并案件状态、引用与继承关系。
         if name == "merge_cases":
             # 将other设为self._case 的返回值。
-            other = self._case(a["other_case_id"])
-            # 将shared设为当前案件['frontier']的去重集合 与之取交集 other['frontier']的去重集合。
-            shared = set(case["frontier"]) & set(other["frontier"])
-            # 将bridge设为以下条件至少一项成立。
-            bridge = any(
-                # 取值：self.原始证据卡[r]['node_uuids']的去重集合 与之取交集 当前案件['frontier']的去重集合。
-                set(self.evidence[r]["node_uuids"]) & set(case["frontier"])
-                # 继续限定当前结果的迭代或筛选条件：and set(self.evidence[r]["node_uuids"]) & set(other["frontier"])。
-                and set(self.evidence[r]["node_uuids"]) & set(other["frontier"])
-                # 继续限定当前结果的迭代或筛选条件：for r in evidence。
-                for r in evidence
-            )
-            # 满足以下条件时处理该分支：不满足（shared） 且 不满足（bridge）。
-            if not shared and not bridge:
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("merge requires observed relation")
-            # 依次处理'frontier'、'supporting_evidence'、'anomaly_refs'、'knowledge_refs'、'provisional_malicious_nodes'中的field。
-            for field in (
-                # 取值：'frontier'。
-                "frontier",
-                # 取值：'supporting_evidence'。
-                "supporting_evidence",
-                # 取值：'anomaly_refs'。
-                "anomaly_refs",
-                # 取值：'knowledge_refs'。
-                "knowledge_refs",
-                # 取值：'provisional_malicious_nodes'。
-                "provisional_malicious_nodes",
-            ):
-                # 将当前案件[field]设为当前案件[field]的去重集合 与之取并集 other[field]的去重集合的有序结果。
-                case[field] = sorted(set(case[field]) | set(other[field]))
-            # 将当前案件['event_time_start']设为当前案件['event_time_start']的最小值。
-            case["event_time_start"] = min(
-                # 取值：当前案件['event_time_start']。
-                case["event_time_start"],
-                # 将另一案件的最早证据时间纳入合并边界。
-                other["event_time_start"],
-            )
-            # 将other['status']设为'merged'。
-            other["status"] = "merged"
-            # 将other['merged_into']设为案件标识。
-            other["merged_into"] = cid
-            # 把 1 累计到 other['version']。
-            other["version"] += 1
-            # 追加当前记录；目标为 case.setdefault 的返回值。
-            case.setdefault("related_case_ids", []).append(other["case_id"])
-            # 依次处理self.调查假设的值集合的列表 加上 self.待解缺口的值集合的列表中的record。
-            for record in list(self.hypotheses.values()) + list(self.gaps.values()):
-                # 满足以下条件时处理该分支：record['case_id'] 等于 other['case_id']。
-                if record["case_id"] == other["case_id"]:
-                    # 将record['previous_case_id']设为other['case_id']。
-                    record["previous_case_id"] = other["case_id"]
-                    # 将record['case_id']设为案件标识。
-                    record["case_id"] = cid
-            # 把 other['storyline']的独立副本 累计到 当前案件['storyline']。
-            case["storyline"] += copy.deepcopy(other["storyline"])
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._merge_cases(name, a, evidence, cid, case)
         # 拆分案件实体归属并维护原有事实关联。
         if name == "split_case":
             # 将分离的节点集合设为当前记忆操作参数['node_uuids']的去重集合。
-            subset = set(a["node_uuids"])
-            # 将保留的节点集合设为当前案件['frontier']的去重集合 减去 分离的节点集合。
-            rest = set(case["frontier"]) - subset
-            # 按下面的完整表达式计算或检查该状态。
-            if (
-                # 取值：不满足（分离的节点集合）。
-                not subset
-                # 继续限定当前结果的迭代或筛选条件：or not rest。
-                or not rest
-                # 继续限定当前结果的迭代或筛选条件：or not subset <= set(case["frontier"])。
-                or not subset <= set(case["frontier"])
-                # 继续限定当前结果的迭代或筛选条件：or a["new_case_id"] in self.cases。
-                or a["new_case_id"] in self.cases
-                # 继续限定当前结果的迭代或筛选条件：or not evidence。
-                or not evidence
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError("invalid split")
-            # 依次处理原始证据卡中的ref。
-            for ref in evidence:
-                # 依次处理self.原始证据卡[ref]['observation']中键'edges'的值或默认值中的edge。
-                for edge in self.evidence[ref]["observation"].get("edges", []):
-                    # 按下面的完整表达式计算或检查该状态。
-                    if {edge["src_uuid"], edge["dst_uuid"]} & subset and {
-                        # 取值：edge['src_uuid']。
-                        edge["src_uuid"],
-                        # 取值：edge['dst_uuid']。
-                        edge["dst_uuid"],
-                        # 取值：保留的节点集合。
-                    } & rest:
-                        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                        raise ValueError("split evidence connects components")
-            # 将拆分出的新案件设为当前案件的独立副本。
-            new = copy.deepcopy(case)
-            # 合并当前状态；目标为 拆分出的新案件。
-            new.update(case_id=a["new_case_id"], frontier=sorted(subset), version=1)
-            # 将拆分出的新案件['provisional_malicious_nodes']设为当前案件['provisional_malicious_nodes']的去重集合 与之取交集 分离的节点集合的有序结果。
-            new["provisional_malicious_nodes"] = sorted(
-                # 取值：当前案件['provisional_malicious_nodes']的去重集合 与之取交集 分离的节点集合。
-                set(case["provisional_malicious_nodes"])
-                # 仅保留属于拆分节点集合的成员。
-                & subset
-            )
-            # 将当前案件['frontier']设为保留的节点集合的有序结果。
-            case["frontier"] = sorted(rest)
-            # 将当前案件['provisional_malicious_nodes']设为当前案件['provisional_malicious_nodes']的去重集合 减去 分离的节点集合的有序结果。
-            case["provisional_malicious_nodes"] = sorted(
-                # 取值：当前案件['provisional_malicious_nodes']的去重集合 减去 分离的节点集合。
-                set(case["provisional_malicious_nodes"])
-                # 从原案件移除已经划给新案件的节点。
-                - subset
-            )
-            # 将拆分出的新案件['related_case_ids']设为案件标识。
-            new["related_case_ids"] = [cid]
-            # 追加当前记录；目标为 case.setdefault 的返回值。
-            case.setdefault("related_case_ids", []).append(a["new_case_id"])
-            # 将拆分出的新案件['storyline']设为按以下迭代与筛选条件收集的结果。
-            new["storyline"] = [
-                # 取值：s。
-                s
-                # 继续限定当前结果的迭代或筛选条件：for s in new["storyline"]。
-                for s in new["storyline"]
-                # 继续限定当前结果的迭代或筛选条件：if s["source_ref"] in subset or s["target_ref"] in subset。
-                if s["source_ref"] in subset or s["target_ref"] in subset
-            ]
-            # 将当前案件['storyline']设为按以下迭代与筛选条件收集的结果。
-            case["storyline"] = [
-                # 取值：s。
-                s
-                # 逐项遍历下面的集合，保持结果与来源记录对齐。
-                for s in case["storyline"]
-                # 继续限定当前分支或筛选项，条件以本行表达式为准。
-                if s not in new["storyline"]
-            ]
-            # 依次处理self.待解缺口的值集合中的gap。
-            for gap in self.gaps.values():
-                # 满足以下条件时处理该分支：gap['case_id'] 等于 案件标识 且 gap['frontier_entities']的去重集合 不大于 分离的节点集合。
-                if gap["case_id"] == cid and set(gap["frontier_entities"]) <= subset:
-                    # 将gap['previous_case_id']设为案件标识。
-                    gap["previous_case_id"] = cid
-                    # 将gap['case_id']设为当前记忆操作参数['new_case_id']。
-                    gap["case_id"] = a["new_case_id"]
-            # 将self.案件集合[当前记忆操作参数['new_case_id']]设为拆分出的新案件。
-            self.cases[a["new_case_id"]] = new
-            # 返回空值。
-            return
+            # 交由独立的领域方法执行，并沿用外层事务回滚。
+            return self._split_case(name, a, evidence, cid, case)
         # 满足以下条件时处理该分支：name 属于 'defer_case'、'set_wake_trigger'、'set_review_at'。
         if name in ("defer_case", "set_wake_trigger", "set_review_at"):
             # 按下面的完整表达式计算或检查该状态。
@@ -1354,30 +883,10 @@ class MemoryController:
                 case.update(status="deferred", temperature="warm")
             # 返回空值。
             return
-        # 满足以下条件时处理该分支：name 等于 'close_case'。
+        # 生命周期转换使用独立规则，避免与其他记忆分支混在一起。
         if name == "close_case":
-            # 满足以下条件时处理该分支：不满足（self._benign_checked 的返回值） 且 不满足（当前记忆操作参数['insufficient_evidence_boundary']）。
-            if (
-                # 取值：不满足（self._benign_checked 的返回值）。
-                not self._benign_checked(case)
-                # 继续限定当前结果的迭代或筛选条件：and not a["insufficient_evidence_boundary"]。
-                and not a["insufficient_evidence_boundary"]
-            ):
-                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-                raise ValueError(
-                    # 取值：'close requires benign check or insufficiency boundary'。
-                    "close requires benign check or insufficiency boundary"
-                )
-            # 合并当前状态；目标为 当前案件。
-            case.update(
-                # 参数 status：使用 'closed_benign'。
-                status="closed_benign",
-                # 参数 temperature：使用 'cold'。
-                temperature="cold",
-                # 参数 provisional_malicious_nodes：临时判恶节点。
-                provisional_malicious_nodes=[],
-            )
-            # 返回空值。
+            # 结案只使用已提交或本事务前序操作建立的证据与假设。
+            self._close_case(case, a)
             return
         # 满足以下条件时处理该分支：name 属于 'resume_case'、'reopen_case'。
         if name in ("resume_case", "reopen_case"):
@@ -1388,7 +897,7 @@ class MemoryController:
                 # 继续限定当前结果的迭代或筛选条件：if name == "resume_case"。
                 if name == "resume_case"
                 # 取值：'closed_benign'。
-                else ("closed_benign",)
+                else CLOSED_CASE_STATUSES
             )
             # 满足以下条件时处理该分支：当前案件['status'] 不属于 允许的取值或字段。
             if case["status"] not in allowed:
@@ -1400,6 +909,691 @@ class MemoryController:
             return
         # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
         raise ValueError("unsupported memory operation")
+
+    # 候选线索：创建、忽略、延后与挂接案件。
+    def _apply_candidate(self, env, name, a, now, evidence, anomalies):
+        cid = a["candidate_id"]
+        # 满足以下条件时处理该分支：name 等于 'create_candidate'。
+        if name == "create_candidate":
+            # 满足以下条件时处理该分支：案件标识 属于 self.候选线索 或 不满足（当前记忆操作参数['node_uuids']） 或 不满足（原始证据卡 或 异常卡）。
+            if (
+                # 取值：案件标识 属于 self.候选线索。
+                cid in self.candidates
+                # 继续限定当前结果的迭代或筛选条件：or not a["node_uuids"]。
+                or not a["node_uuids"]
+                # 继续限定当前结果的迭代或筛选条件：or not (evidence or anomalies)。
+                or not (evidence or anomalies)
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("candidate requires observed source")
+            # 满足以下条件时处理该分支：不满足（当前记忆操作参数['node_uuids']的去重集合 不大于 交互环境.observed_nodes）。
+            if not set(a["node_uuids"]) <= env.observed_nodes:
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("unobserved candidate node")
+            # 将self.候选线索[案件标识]设为按字段组织的记录。
+            self.candidates[cid] = {
+                # 取值：当前记忆操作参数。
+                **a,
+                # 字段 evidence_refs：记录 原始证据卡的列表。
+                "evidence_refs": list(evidence),
+                # 字段 anomaly_refs：记录 异常卡的列表。
+                "anomaly_refs": list(anomalies),
+                # 字段 status：记录 'candidate'。
+                "status": "candidate",
+            }
+        # 其余情况使用下面的替代路径。
+        else:
+            # 满足以下条件时处理该分支：案件标识 不属于 self.候选线索。
+            if cid not in self.candidates:
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("unknown candidate")
+            # 满足以下条件时处理该分支：name 等于 'defer_candidate' 且 当前记忆操作参数['review_at'] 是 空值 或 当前记忆操作参数['review_at'] 不大于 当前已释放事件时间。
+            if name == "defer_candidate" and (
+                # 取值：当前记忆操作参数['review_at'] 是 空值 或 当前记忆操作参数['review_at'] 不大于 当前已释放事件时间。
+                a["review_at"] is None
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                or a["review_at"] <= now
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("defer requires future review")
+            # 满足以下条件时处理该分支：name 等于 'attach_candidate'。
+            if name == "attach_candidate":
+                # 追加当前记录；目标为 self._case 的返回值['candidate_ids']。
+                self._case(a["case_id"])["candidate_ids"].append(cid)
+            # 合并当前状态；目标为 self.候选线索[案件标识]。
+            self.candidates[cid].update(a, status=name.removesuffix("_candidate"))
+        # 返回空值。
+        return
+
+    # 案件创建：从可观察线索建立初始调查状态。
+    def _open_case(self, env, a, now, evidence, anomalies, cid):
+        if (
+            # 取值：案件标识 属于 self.案件集合。
+            cid in self.cases
+            # 继续限定当前结果的迭代或筛选条件：or not a["seed_entities"]。
+            or not a["seed_entities"]
+            # 继续限定当前结果的迭代或筛选条件：or not set(a["seed_entities"]) <= env.observed_nodes。
+            or not set(a["seed_entities"]) <= env.observed_nodes
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("invalid case seeds")
+        # 满足以下条件时处理该分支：不满足（原始证据卡 或 异常卡 或 当前记忆操作参数['candidate_id'] 属于 self.候选线索）。
+        if not (evidence or anomalies or a["candidate_id"] in self.candidates):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("case requires source")
+        # 将self.案件集合[案件标识]设为按字段组织的记录。
+        self.cases[cid] = {
+            # 取值：当前记忆操作参数。
+            **a,
+            # 字段 status：记录 'open'。
+            "status": "open",
+            # 字段 temperature：记录 'hot'。
+            "temperature": "hot",
+            # 字段 version：记录 1。
+            "version": 1,
+            # 字段 frontier：记录 当前记忆操作参数['seed_entities']。
+            "frontier": a["seed_entities"],
+            # 字段 candidate_ids：记录 条件成立时取 当前记忆操作参数['candidate_id']，否则取 空列表。
+            "candidate_ids": [a["candidate_id"]] if a["candidate_id"] else [],
+            # 字段 anomaly_refs：记录 异常卡的有序结果。
+            "anomaly_refs": sorted(anomalies),
+            # 字段 supporting_evidence：记录 空列表。
+            "supporting_evidence": [],
+            # 字段 refuting_evidence：记录 空列表。
+            "refuting_evidence": [],
+            # 字段 conflicting_evidence：记录 空列表。
+            "conflicting_evidence": [],
+            # 字段 provisional_malicious_nodes：记录 空列表。
+            "provisional_malicious_nodes": [],
+            # 字段 provisional_incident_status：记录 'unresolved'。
+            "provisional_incident_status": "unresolved",
+            # 字段 wake_triggers：记录 空列表。
+            "wake_triggers": [],
+            # 字段 review_at：记录 空值。
+            "review_at": None,
+            # 字段 opened_at：记录 当前已释放事件时间。
+            "opened_at": now,
+            # 字段 event_time_start：记录 按以下迭代与筛选条件收集的结果 加上 按以下迭代与筛选条件收集的结果 或 当前已释放事件时间的最小值。
+            "event_time_start": min(
+                [
+                    # 取值：self.原始证据卡[r]['event_time_min']。
+                    self.evidence[r]["event_time_min"]
+                    # 继续限定当前结果的迭代或筛选条件：for r in evidence。
+                    for r in evidence
+                    # 继续限定当前结果的迭代或筛选条件：if self.evidence[r]["event_time_min"] is not None。
+                    if self.evidence[r]["event_time_min"] is not None
+                ]
+                # 取值：按以下迭代与筛选条件收集的结果。
+                + [self.anomalies[r]["event_time_min"] for r in anomalies]
+                # 继续限定当前结果的迭代或筛选条件：or [now]。
+                or [now]
+            ),
+            # 字段 last_review：记录 当前已释放事件时间。
+            "last_review": now,
+            # 字段 wake_reasons：记录 空列表。
+            "wake_reasons": [],
+            # 字段 storyline：记录 空列表。
+            "storyline": [],
+            # 字段 knowledge_refs：记录 空列表。
+            "knowledge_refs": [],
+        }
+        # 将self.当前焦点案件设为案件标识。
+        self.focus = cid
+        # 返回空值。
+        return
+
+    # 故事边：区分原始因果边与仍待验证的推断。
+    def _append_story_edge(self, env, a, evidence, cid, case):
+        if not evidence:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("story edge requires original evidence")
+        # 将known设为self.record_ids 的返回值 与之取并集 交互环境.observed_edges。
+        known = self.record_ids() | env.observed_edges
+        # 把 self.知识卡的去重集合 累计到 known。
+        known -= set(self.knowledge)
+        # 满足以下条件时处理该分支：当前记忆操作参数['source_ref'] 不属于 known 或 当前记忆操作参数['target_ref'] 不属于 known。
+        if a["source_ref"] not in known or a["target_ref"] not in known:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("unobserved storyline endpoint")
+        # 满足以下条件时处理该分支：当前记忆操作参数['inferred']。
+        if a["inferred"]:
+            # 将gap设为self.待解缺口中键当前记忆操作参数['unresolved_gap_id']的值或默认值。
+            gap = self.gaps.get(a["unresolved_gap_id"])
+            # 满足以下条件时处理该分支：gap 是 空值 或 gap['case_id'] 不同于 案件标识 或 gap['status'] 不同于 'open'。
+            if gap is None or gap["case_id"] != cid or gap["status"] != "open":
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("inference requires unresolved causal gap")
+        # 满足以下条件时处理该分支：当前记忆操作参数['edge_id']。
+        elif a["edge_id"]:
+            # 满足以下条件时处理该分支：不满足（以下条件至少一项成立）。
+            if not any(
+                # 取值：当前记忆操作参数['edge_id'] 属于 self.原始证据卡[r]['edge_ids']。
+                a["edge_id"] in self.evidence[r]["edge_ids"]
+                # 逐项遍历下面的集合，保持结果与来源记录对齐。
+                for r in evidence
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("story edge not grounded")
+            # 将edge设为env.adapter.edge 的返回值。
+            edge = env.adapter.edge(a["edge_id"], env.replay.visible)
+            # 满足以下条件时处理该分支：edge 是 空值 或 edge.src_uuid、edge.dst_uuid 不同于 当前记忆操作参数['source_ref']、当前记忆操作参数['target_ref']。
+            if edge is None or (edge.src_uuid, edge.dst_uuid) != (
+                # 取值：当前记忆操作参数['source_ref']。
+                a["source_ref"],
+                # 取值：当前记忆操作参数['target_ref']。
+                a["target_ref"],
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("story direction differs from raw edge")
+            # 将损失目标与屏蔽标记设为按字段组织的记录。
+            labels = {
+                # 字段 executed：记录 'execute'、'exec'、'start'。
+                "executed": {"execute", "exec", "start"},
+                # 字段 read：记录 'read'、'recvfrom'、'recvmsg'。
+                "read": {"read", "recvfrom", "recvmsg"},
+                # 字段 wrote：记录 'write'、'sendto'、'sendmsg'、'modify'。
+                "wrote": {"write", "sendto", "sendmsg", "modify"},
+                # 字段 connected：记录 'connect'、'message'。
+                "connected": {"connect", "message"},
+            }
+            # 将raw_relation设为edge.relation.lower().removeprefix 的返回值。
+            raw_relation = edge.relation.lower().removeprefix("event_")
+            # 满足以下条件时处理该分支：当前记忆操作参数['relation'] 属于 损失目标与屏蔽标记 且 raw_relation 不属于 损失目标与屏蔽标记[当前记忆操作参数['relation']]。
+            if (
+                # 取值：当前记忆操作参数['relation'] 属于 损失目标与屏蔽标记。
+                a["relation"] in labels
+                # 继续限定当前结果的迭代或筛选条件：and raw_relation not in labels[a["relation"]]。
+                and raw_relation not in labels[a["relation"]]
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("story relation contradicts raw edge")
+        # 满足以下条件时处理该分支：当前记忆操作参数['relation'] 不同于 'supports'。
+        elif a["relation"] != "supports":
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("observed story relation requires raw edge")
+        # 满足以下条件时处理该分支：以下条件至少一项成立。
+        if any(x["story_edge_id"] == a["story_edge_id"] for x in case["storyline"]):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("duplicate story edge")
+        # 追加当前记录；目标为 当前案件['storyline']。
+        case["storyline"].append({**a, "evidence_refs": sorted(evidence)})
+        # 返回空值。
+        return
+
+    # ── 假设创建与修订 ──
+    def _apply_hypothesis(self, name, a, evidence, anomalies, knowledge, cid, case):
+        hid = a["hypothesis_id"]
+        # 将上一状态设为self.调查假设中键假设标识的值或默认值。
+        prior = self.hypotheses.get(hid)
+        # 满足以下条件时处理该分支：name 等于 'revise_hypothesis' 且 上一状态 是 空值 或 上一状态['case_id'] 不同于 案件标识。
+        if name == "revise_hypothesis" and (
+            # 取值：上一状态 是 空值 或 上一状态['case_id'] 不同于 案件标识。
+            prior is None
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            or prior["case_id"] != cid
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("unknown hypothesis")
+        # 满足以下条件时处理该分支：name 不同于 'revise_hypothesis' 且 上一状态。
+        if name != "revise_hypothesis" and prior:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("duplicate hypothesis")
+        # 满足以下条件时处理该分支：name 等于 'add_benign_alternative' 且 当前记忆操作参数['kind'] 不同于 'benign'。
+        if name == "add_benign_alternative" and a["kind"] != "benign":
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("normal alternative must be benign")
+        # 满足以下条件时处理该分支：当前记忆操作参数['status'] 属于 'supported'、'rejected'、'weakened' 且 不满足（原始证据卡）。
+        if a["status"] in ("supported", "rejected", "weakened") and not evidence:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("hypothesis verdict requires raw evidence")
+        # 将self.调查假设[假设标识]设为按字段组织的记录。
+        # 提交确定性结论前核验统计证据的可用性。
+        if a["status"] in ("supported", "rejected", "weakened"):
+            self._require_conclusive_evidence(evidence)
+        self.hypotheses[hid] = {
+            # 取值：当前记忆操作参数。
+            **a,
+            # 字段 version：记录 条件成立时取 上一状态['version'] 加上 1，否则取 1。
+            # 假设是模型解释，和不可变的原始观察分开保存。
+            "source": "model",
+            "version": (prior["version"] + 1 if prior else 1),
+            # 字段 supporting_evidence：记录 条件成立时取 原始证据卡的有序结果，否则取 空列表。
+            "supporting_evidence": (
+                # 取值：条件成立时取 原始证据卡的有序结果，否则取 空列表。
+                sorted(evidence)
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                if a["status"] == "supported"
+                # 条件不成立时不关联此类记录。
+                else []
+            ),
+            # 字段 refuting_evidence：记录 条件成立时取 原始证据卡的有序结果，否则取 空列表。
+            "refuting_evidence": (
+                # 取值：条件成立时取 原始证据卡的有序结果，否则取 空列表。
+                sorted(evidence)
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                if a["status"] in ("rejected", "weakened")
+                # 条件不成立时不关联此类记录。
+                else []
+            ),
+            # 字段 anomaly_refs：记录 异常卡的有序结果。
+            "anomaly_refs": sorted(anomalies),
+            # 字段 knowledge_refs：记录 知识卡的有序结果。
+            "knowledge_refs": sorted(knowledge),
+            # 字段 supersedes：记录 上一状态。
+            "supersedes": prior,
+        }
+        # 将当前案件['status']设为'investigating'。
+        case["status"] = "investigating"
+        # 返回空值。
+        return
+
+    # ── 信息缺口与后续唤醒条件 ──
+    def _apply_gap(self, env, name, a, evidence, knowledge, cid):
+        if not set(a["frontier_entities"]) <= env.observed_nodes:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("unobserved frontier")
+        # 满足以下条件时处理该分支：name 等于 'resolve_causal_gap'。
+        if name == "resolve_causal_gap":
+            # 按下面的完整表达式计算或检查该状态。
+            if (
+                # 取值：当前记忆操作参数['gap_id'] 不属于 self.待解缺口。
+                a["gap_id"] not in self.gaps
+                # 继续限定当前结果的迭代或筛选条件：or self.gaps[a["gap_id"]]["case_id"] != cid。
+                or self.gaps[a["gap_id"]]["case_id"] != cid
+                # 继续限定当前结果的迭代或筛选条件：or not evidence。
+                or not evidence
+            ):
+                # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                raise ValueError("gap resolution requires evidence")
+            # 将当前记忆操作参数设为按字段组织的记录。
+            a = {**self.gaps[a["gap_id"]], **a, "status": "resolved"}
+        # 满足以下条件时处理该分支：不满足（当前记忆操作参数['question']）。
+        elif not a["question"]:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("gap requires question")
+        # 满足以下条件时处理该分支：当前记忆操作参数['gap_id'] 属于 self.待解缺口 且 self.待解缺口[当前记忆操作参数['gap_id']]['case_id'] 不同于 案件标识。
+        if a["gap_id"] in self.gaps and self.gaps[a["gap_id"]]["case_id"] != cid:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("cross-case gap mutation")
+        # 满足以下条件时处理该分支：当前记忆操作参数['status'] 等于 'resolved' 且 不满足（原始证据卡）。
+        if a["status"] == "resolved" and not evidence:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("gap resolution requires raw evidence")
+        # 将self.待解缺口[当前记忆操作参数['gap_id']]设为按字段组织的记录。
+        self.gaps[a["gap_id"]] = {
+            # 取值：当前记忆操作参数。
+            **a,
+            # 字段 evidence_refs：记录 原始证据卡的有序结果。
+            "evidence_refs": sorted(evidence),
+            # 字段 knowledge_refs：记录 知识卡的有序结果。
+            "knowledge_refs": sorted(knowledge),
+        }
+        # 返回空值。
+        return
+
+    # ── 证据解释与异常线索评价 ──
+    def _apply_assessment(self, name, a, evidence, anomalies, case):
+        if name == "record_anomaly_assessment" and (
+            # 取值：不满足（异常卡）。
+            not anomalies
+            # 继续限定当前结果的迭代或筛选条件：or a["relation"]。
+            or a["relation"]
+            # 取值：'relevant'、'irrelevant'、'needs_corroboration'。
+            not in ("relevant", "irrelevant", "needs_corroboration")
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("anomaly cannot establish fact")
+        # 满足以下条件时处理该分支：name 等于 'record_evidence_assessment' 且 不满足（原始证据卡）。
+        if name == "record_evidence_assessment" and not evidence:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("assessment requires raw evidence")
+        # 追加当前记录；目标为 self.证据判断。
+
+        # 支持、反驳和冲突判断只接收可用于结论的证据。
+        if a["relation"] in ("supporting", "refuting", "conflicting"):
+            self._require_conclusive_evidence(evidence)
+        self.assessments.append(
+            {
+                # 取值：当前记忆操作参数。
+                **a,
+                # 字段 evidence_refs：记录 原始证据卡的有序结果。
+                "source": "model",
+                "evidence_refs": sorted(evidence),
+                # 字段 anomaly_refs：记录 异常卡的有序结果。
+                "anomaly_refs": sorted(anomalies),
+                # 字段 version：记录 self.已提交状态版本 加上 1。
+                "version": self.version + 1,
+            }
+        )
+        # 将field设为当前记忆操作参数['relation'] 加上 '_evidence'。
+        field = a["relation"] + "_evidence"
+        # 满足以下条件时处理该分支：field 属于 当前案件。
+        if field in case:
+            # 将当前案件[field]设为当前案件[field]的去重集合 与之取并集 原始证据卡的有序结果。
+            case[field] = sorted(set(case[field]) | evidence)
+        # 返回空值。
+        return
+
+    # ── 案件临时判断 ──
+    def _apply_case_assessment(self, env, name, a, evidence, anomalies, case):
+        nodes = set(a["provisional_malicious_nodes"])
+        # 满足以下条件时处理该分支：不满足（节点集合 不大于 交互环境.observed_nodes）。
+        if not nodes <= env.observed_nodes:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("unobserved provisional node")
+        # 将原始证据支撑节点设为按以下迭代与筛选条件收集的结果。
+        support = {n for ref in evidence for n in self.evidence[ref]["node_uuids"]}
+        # 按下面的完整表达式计算或检查该状态。
+        if a["provisional_incident_status"] == "ready_to_alert" and (
+            # 取值：不满足（原始证据卡）。
+            not evidence
+            # 继续限定当前结果的迭代或筛选条件：or not nodes。
+            or not nodes
+            # 继续限定当前结果的迭代或筛选条件：or not nodes <= support。
+            or not nodes <= support
+            # 继续限定当前结果的迭代或筛选条件：or not self._benign_reviewed(case)。
+            or not self._benign_reviewed(case)
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("every ready node requires raw evidence")
+        # 合并当前状态；目标为 当前案件。
+        case.update(a)
+        # 将当前案件['supporting_evidence']设为原始证据卡的有序结果。
+        case["supporting_evidence"] = sorted(evidence)
+        # 将当前案件['anomaly_refs']设为异常卡的有序结果。
+        case["anomaly_refs"] = sorted(anomalies)
+        # 返回空值。
+        return
+
+    # ── 告警发布与更新 ──
+    def _apply_alert(self, env, name, a, now, evidence, cid, case):
+        aid = a["alert_id"]
+        # 将上一状态设为self.告警集合中键告警标识的值或默认值。
+        prior = self.alerts.get(aid)
+        # 按下面的完整表达式计算或检查该状态。
+        if (name == "emit_alert" and prior) or (
+            # 取值：name 不同于 'emit_alert'。
+            name != "emit_alert"
+            # 继续限定当前结果的迭代或筛选条件：and (。
+            and (
+                # 取值：不满足（上一状态） 或 上一状态['case_id'] 不同于 案件标识 或 上一状态['status'] 不同于 'active'。
+                not prior
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                or prior["case_id"] != cid
+                # 继续限定当前分支或筛选项，条件以本行表达式为准。
+                or prior["status"] != "active"
+            )
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("invalid alert transition")
+        # 满足以下条件时处理该分支：不满足（原始证据卡） 或 name 不同于 'retract_alert' 且 不满足（self._alert_ready 的返回值）。
+        if not evidence or (
+            # 取值：name 不同于 'retract_alert' 且 不满足（self._alert_ready 的返回值）。
+            name != "retract_alert"
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            and not self._alert_ready(case)
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError(
+                # 取值：'alert requires supported attack and checked competing benign explanation'。
+                "alert requires supported attack and checked competing benign explanation"
+            )
+        # 将节点集合设为当前记忆操作参数['predicted_malicious_nodes']的去重集合。
+        nodes = set(a["predicted_malicious_nodes"])
+        # 将证据覆盖节点设为按以下迭代与筛选条件收集的结果。
+        supported = {
+            # 取值：n。
+            n
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for ref in evidence
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for n in self.evidence[ref]["node_uuids"]
+        }
+        # 满足以下条件时处理该分支：name 不同于 'retract_alert' 且 不满足（节点集合） 或 不满足（节点集合 不大于 交互环境.observed_nodes） 或 不满足（节点集合 不大于 证据覆盖节点）。
+        if name != "retract_alert" and (
+            # 取值：不满足（节点集合） 或 不满足（节点集合 不大于 交互环境.observed_nodes） 或 不满足（节点集合 不大于 证据覆盖节点）。
+            not nodes
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            or not nodes <= env.observed_nodes
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            or not nodes <= supported
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("alert node lacks observed evidence")
+        # 将原始事件边标识设为当前记忆操作参数['evidence_edge_ids']的去重集合。
+        edge_ids = set(a["evidence_edge_ids"])
+        # 满足以下条件时处理该分支：不满足（原始事件边标识 不大于 按以下迭代与筛选条件收集的结果）。
+        if not edge_ids <= {
+            # 取值：e。
+            e
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for ref in evidence
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for e in self.evidence[ref]["edge_ids"]
+        }:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("alert edge not in evidence")
+        # 将原始事件边设为按以下迭代与筛选条件收集的结果。
+        edges = [
+            # 取值：env.adapter.edge 的返回值。
+            env.adapter.edge(e, env.replay.visible)
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for e in a["evidence_edge_ids"]
+        ]
+        # 满足以下条件时处理该分支：以下条件至少一项成立。
+        if any(e is None for e in edges):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("invalid or future alert edge")
+        # 满足以下条件时处理该分支：不满足（当前记忆操作参数['anchor_nodes']的去重集合 不大于 节点集合）。
+        if not set(a["anchor_nodes"]) <= nodes:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("anchor outside alert")
+        # 将alert设为IncidentAlert 的返回值的结构化字段。
+        alert = IncidentAlert(
+            # 参数 alert_id：使用 告警标识。
+            alert_id=aid,
+            # 参数 case_id：使用 案件标识。
+            case_id=cid,
+            # 参数 status：使用 条件成立时取 'retracted'，否则取 'active'。
+            status="retracted" if name == "retract_alert" else "active",
+            # 参数 dataset：使用 self.数据分区。
+            dataset=self.partition,
+            # 参数 emitted_at：使用 条件成立时取 上一状态['emitted_at']，否则取 当前已释放事件时间。
+            emitted_at=prior["emitted_at"] if prior else now,
+            # 参数 updated_at：使用 当前已释放事件时间。
+            updated_at=now,
+            # 参数 predicted_malicious_nodes：使用 当前记忆操作参数['predicted_malicious_nodes']。
+            predicted_malicious_nodes=a["predicted_malicious_nodes"],
+            # 参数 evidence_edges：使用 原始事件边。
+            evidence_edges=edges,
+            # 参数 anchor_nodes：使用 当前记忆操作参数['anchor_nodes']。
+            anchor_nodes=a["anchor_nodes"],
+            # 参数 evidence_refs：证据引用。
+            evidence_refs=sorted(evidence),
+            # 参数 affected_host：使用 交互环境.调查任务.host。
+            affected_host=env.task.host,
+            # 参数 summary：使用 当前记忆操作参数['summary']。
+            summary=a["summary"],
+            # 参数 techniques：使用 当前记忆操作参数['techniques']。
+            techniques=a["techniques"],
+            # 参数 version：已提交状态版本。
+            version=prior["version"] + 1 if prior else 1,
+            # 按下面的完整表达式计算或检查该状态。
+        ).model_dump()
+        # 将self.告警集合[告警标识]设为alert。
+        self.alerts[aid] = alert
+        # 追加当前记录；目标为 self.告警生命周期历史。
+        self.alert_history.append(alert)
+        # 将当前案件['status']设为条件成立时取 'alerted'，否则取 'investigating'。
+        case["status"] = (
+            # 取值：条件成立时取 'alerted'，否则取 'investigating'。
+            "alerted"
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            if alert["status"] == "active"
+            # 告警撤回后案件回到调查状态。
+            else "investigating"
+        )
+        # 将当前案件['provisional_malicious_nodes']设为条件成立时取 当前记忆操作参数['predicted_malicious_nodes']，否则取 空列表。
+        case["provisional_malicious_nodes"] = (
+            # 取值：条件成立时取 当前记忆操作参数['predicted_malicious_nodes']，否则取 空列表。
+            a["predicted_malicious_nodes"]
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            if alert["status"] == "active"
+            # 条件不成立时不关联此类记录。
+            else []
+        )
+        # 返回空值。
+        return
+
+    # ── 关联案件合并 ──
+    def _merge_cases(self, name, a, evidence, cid, case):
+        other = self._case(a["other_case_id"])
+        # 将shared设为当前案件['frontier']的去重集合 与之取交集 other['frontier']的去重集合。
+        shared = set(case["frontier"]) & set(other["frontier"])
+        # 将bridge设为以下条件至少一项成立。
+        bridge = any(
+            # 取值：self.原始证据卡[r]['node_uuids']的去重集合 与之取交集 当前案件['frontier']的去重集合。
+            set(self.evidence[r]["node_uuids"]) & set(case["frontier"])
+            # 继续限定当前结果的迭代或筛选条件：and set(self.evidence[r]["node_uuids"]) & set(other["frontier"])。
+            and set(self.evidence[r]["node_uuids"]) & set(other["frontier"])
+            # 继续限定当前结果的迭代或筛选条件：for r in evidence。
+            for r in evidence
+        )
+        # 满足以下条件时处理该分支：不满足（shared） 且 不满足（bridge）。
+        if not shared and not bridge:
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("merge requires observed relation")
+        # 依次处理'frontier'、'supporting_evidence'、'anomaly_refs'、'knowledge_refs'、'provisional_malicious_nodes'中的field。
+        for field in (
+            # 取值：'frontier'。
+            "frontier",
+            # 取值：'supporting_evidence'。
+            "supporting_evidence",
+            # 取值：'anomaly_refs'。
+            "anomaly_refs",
+            # 取值：'knowledge_refs'。
+            "knowledge_refs",
+            # 取值：'provisional_malicious_nodes'。
+            "provisional_malicious_nodes",
+        ):
+            # 将当前案件[field]设为当前案件[field]的去重集合 与之取并集 other[field]的去重集合的有序结果。
+            case[field] = sorted(set(case[field]) | set(other[field]))
+        # 将当前案件['event_time_start']设为当前案件['event_time_start']的最小值。
+        case["event_time_start"] = min(
+            # 取值：当前案件['event_time_start']。
+            case["event_time_start"],
+            # 将另一案件的最早证据时间纳入合并边界。
+            other["event_time_start"],
+        )
+        # 将other['status']设为'merged'。
+        other["status"] = "merged"
+        # 将other['merged_into']设为案件标识。
+        other["merged_into"] = cid
+        # 把 1 累计到 other['version']。
+        other["version"] += 1
+        # 追加当前记录；目标为 case.setdefault 的返回值。
+        case.setdefault("related_case_ids", []).append(other["case_id"])
+        # 依次处理self.调查假设的值集合的列表 加上 self.待解缺口的值集合的列表中的record。
+        for record in list(self.hypotheses.values()) + list(self.gaps.values()):
+            # 满足以下条件时处理该分支：record['case_id'] 等于 other['case_id']。
+            if record["case_id"] == other["case_id"]:
+                # 将record['previous_case_id']设为other['case_id']。
+                record["previous_case_id"] = other["case_id"]
+                # 将record['case_id']设为案件标识。
+                record["case_id"] = cid
+        # 把 other['storyline']的独立副本 累计到 当前案件['storyline']。
+        case["storyline"] += copy.deepcopy(other["storyline"])
+        # 返回空值。
+        return
+
+    # ── 案件拆分与记录归属 ──
+    def _split_case(self, name, a, evidence, cid, case):
+        subset = set(a["node_uuids"])
+        # 将保留的节点集合设为当前案件['frontier']的去重集合 减去 分离的节点集合。
+        rest = set(case["frontier"]) - subset
+        # 按下面的完整表达式计算或检查该状态。
+        if (
+            # 取值：不满足（分离的节点集合）。
+            not subset
+            # 继续限定当前结果的迭代或筛选条件：or not rest。
+            or not rest
+            # 继续限定当前结果的迭代或筛选条件：or not subset <= set(case["frontier"])。
+            or not subset <= set(case["frontier"])
+            # 继续限定当前结果的迭代或筛选条件：or a["new_case_id"] in self.cases。
+            or a["new_case_id"] in self.cases
+            # 继续限定当前结果的迭代或筛选条件：or not evidence。
+            or not evidence
+        ):
+            # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+            raise ValueError("invalid split")
+        # 依次处理原始证据卡中的ref。
+        for ref in evidence:
+            # 依次处理self.原始证据卡[ref]['observation']中键'edges'的值或默认值中的edge。
+            for edge in self.evidence[ref]["observation"].get("edges", []):
+                # 按下面的完整表达式计算或检查该状态。
+                if {edge["src_uuid"], edge["dst_uuid"]} & subset and {
+                    # 取值：edge['src_uuid']。
+                    edge["src_uuid"],
+                    # 取值：edge['dst_uuid']。
+                    edge["dst_uuid"],
+                    # 取值：保留的节点集合。
+                } & rest:
+                    # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+                    raise ValueError("split evidence connects components")
+        # 将拆分出的新案件设为当前案件的独立副本。
+        new = copy.deepcopy(case)
+        # 合并当前状态；目标为 拆分出的新案件。
+        new.update(case_id=a["new_case_id"], frontier=sorted(subset), version=1)
+        # 将拆分出的新案件['provisional_malicious_nodes']设为当前案件['provisional_malicious_nodes']的去重集合 与之取交集 分离的节点集合的有序结果。
+        new["provisional_malicious_nodes"] = sorted(
+            # 取值：当前案件['provisional_malicious_nodes']的去重集合 与之取交集 分离的节点集合。
+            set(case["provisional_malicious_nodes"])
+            # 仅保留属于拆分节点集合的成员。
+            & subset
+        )
+        # 将当前案件['frontier']设为保留的节点集合的有序结果。
+        case["frontier"] = sorted(rest)
+        # 将当前案件['provisional_malicious_nodes']设为当前案件['provisional_malicious_nodes']的去重集合 减去 分离的节点集合的有序结果。
+        case["provisional_malicious_nodes"] = sorted(
+            # 取值：当前案件['provisional_malicious_nodes']的去重集合 减去 分离的节点集合。
+            set(case["provisional_malicious_nodes"])
+            # 从原案件移除已经划给新案件的节点。
+            - subset
+        )
+        # 将拆分出的新案件['related_case_ids']设为案件标识。
+        new["related_case_ids"] = [cid]
+        # 追加当前记录；目标为 case.setdefault 的返回值。
+        case.setdefault("related_case_ids", []).append(a["new_case_id"])
+        # 将拆分出的新案件['storyline']设为按以下迭代与筛选条件收集的结果。
+        new["storyline"] = [
+            # 取值：s。
+            s
+            # 继续限定当前结果的迭代或筛选条件：for s in new["storyline"]。
+            for s in new["storyline"]
+            # 继续限定当前结果的迭代或筛选条件：if s["source_ref"] in subset or s["target_ref"] in subset。
+            if s["source_ref"] in subset or s["target_ref"] in subset
+        ]
+        # 将当前案件['storyline']设为按以下迭代与筛选条件收集的结果。
+        case["storyline"] = [
+            # 取值：s。
+            s
+            # 逐项遍历下面的集合，保持结果与来源记录对齐。
+            for s in case["storyline"]
+            # 继续限定当前分支或筛选项，条件以本行表达式为准。
+            if s not in new["storyline"]
+        ]
+        # 依次处理self.待解缺口的值集合中的gap。
+        for gap in self.gaps.values():
+            # 满足以下条件时处理该分支：gap['case_id'] 等于 案件标识 且 gap['frontier_entities']的去重集合 不大于 分离的节点集合。
+            if gap["case_id"] == cid and set(gap["frontier_entities"]) <= subset:
+                # 将gap['previous_case_id']设为案件标识。
+                gap["previous_case_id"] = cid
+                # 将gap['case_id']设为当前记忆操作参数['new_case_id']。
+                gap["case_id"] = a["new_case_id"]
+        # 将self.案件集合[当前记忆操作参数['new_case_id']]设为拆分出的新案件。
+        self.cases[a["new_case_id"]] = new
+        # 返回空值。
+        return
 
     # 根据新事件与复查时间唤醒等待中的案件。
     def wake(self, env):
@@ -1569,7 +1763,7 @@ class MemoryController:
                 # 跳过当前项，继续处理下一项。
                 continue
             # 满足以下条件时处理该分支：当前案件['status'] 属于 'closed_benign'、'merged'。
-            if case["status"] in ("closed_benign", "merged"):
+            if case["status"] in TERMINAL_CASE_STATUSES:
                 # 将当前案件['temperature']设为条件成立时取 'archived'，否则取 'cold'。
                 case["temperature"] = "archived" if age >= archive_after_ns else "cold"
             # 满足以下条件时处理该分支：当前案件['status'] 等于 'deferred'。

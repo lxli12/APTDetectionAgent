@@ -86,6 +86,7 @@ def tree_identity(root):
     return digest(files)
 
 
+# ── 训练身份与输出目录 ──
 # 计算排除输出与恢复路径后的训练输入身份。
 def training_identity(config, files=(), trees=()):
     # 将排除恢复输出路径的配置设为按以下迭代与筛选条件收集的结果。
@@ -133,6 +134,7 @@ def bind_output(output, identity, resuming):
     return root
 
 
+# ── 检查点校验与发布 ──
 # 校验恢复指针、完整代际清单及训练身份。
 def verify_checkpoint(path, identity):
     # 将path设为Path 的返回值。
@@ -355,6 +357,7 @@ def require_latest_generation(output, entry, identity):
 # 按配置轮数协议执行仅监督决策输出的 LoRA SFT。
 
 
+# ── 样本排序 ──
 # 按调查类型、任务族和轨迹分层生成平衡采样顺序。
 def balanced_order(samples, seed):
     # 将本次局部随机数生成器设为random.Random 的返回值。
@@ -386,39 +389,9 @@ def balanced_order(samples, seed):
 
 
 # 校验语料和冻结配置，执行 SFT 并发布最后检查点。
-def train(config):
-    # 按需加载 torch，未使用该后端时无需初始化重依赖。
-    import torch
-
-    # 引入 AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup，供本模块下面的接口使用。
-    from transformers import (
-        # 加载用于生成决策的因果语言模型。
-        AutoModelForCausalLM,
-        # 加载与模型对应的分词器。
-        AutoTokenizer,
-        # 创建线性预热学习率调度器。
-        get_linear_schedule_with_warmup,
-    )
-
-    # 按需加载 LoraConfig, get_peft_model, PeftModel，未使用该后端时无需初始化重依赖。
-    from peft import LoraConfig, get_peft_model, PeftModel
-
-    # 满足以下条件时处理该分支：有效实验配置['epochs'] 小于 1 或 有效实验配置['learning_rate'] 不大于 0。
-    if config["epochs"] < 1 or config["learning_rate"] <= 0:
-        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-        raise ValueError("epochs and learning_rate must be positive")
-    # 满足以下条件时处理该分支：有效实验配置中键'eval_dataset'的值或默认值 不是 空值。
-    if config.get("eval_dataset") is not None:
-        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
-        raise ValueError(
-            # 取值：'this SFT trainer does not implement validation dataset evaluation'。
-            "this SFT trainer does not implement validation dataset evaluation"
-        )
-    # 初始化随机数状态；目标为 random。
-    random.seed(config["seed"])
-    # 设置张量采样种子；目标为 torch。
-    torch.manual_seed(config["seed"])
-    # 将已放行训练语料设为json.loads 的返回值。
+# 读取已发布 SFT 样本并核对语料、划分与知识身份。
+def _load_training_samples(config):
+    # 语料清单决定哪些样本允许进入训练。
     corpus = json.loads(Path(config["corpus_manifest"]).read_text())
 
     # 调用 verify_corpus_review。
@@ -472,6 +445,47 @@ def train(config):
     if not samples or not all(s.get("verified") for s in samples):
         # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
         raise ValueError("SFT requires accepted verified decision samples")
+    # 返回已校验的数据和跨训练阶段共享的知识身份。
+    return samples, knowledge_hash
+
+
+# ── SFT 模型装配与优化 ──
+# 数据完成校验后装配模型、恢复检查点并执行训练。
+def train(config):
+    # 按需加载 torch，未使用该后端时无需初始化重依赖。
+    import torch
+
+    # 引入 AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup，供本模块下面的接口使用。
+    from transformers import (
+        # 加载用于生成决策的因果语言模型。
+        AutoModelForCausalLM,
+        # 加载与模型对应的分词器。
+        AutoTokenizer,
+        # 创建线性预热学习率调度器。
+        get_linear_schedule_with_warmup,
+    )
+
+    # 按需加载 LoraConfig, get_peft_model, PeftModel，未使用该后端时无需初始化重依赖。
+    from peft import LoraConfig, get_peft_model, PeftModel
+
+    # 满足以下条件时处理该分支：有效实验配置['epochs'] 小于 1 或 有效实验配置['learning_rate'] 不大于 0。
+    if config["epochs"] < 1 or config["learning_rate"] <= 0:
+        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+        raise ValueError("epochs and learning_rate must be positive")
+    # 满足以下条件时处理该分支：有效实验配置中键'eval_dataset'的值或默认值 不是 空值。
+    if config.get("eval_dataset") is not None:
+        # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
+        raise ValueError(
+            # 取值：'this SFT trainer does not implement validation dataset evaluation'。
+            "this SFT trainer does not implement validation dataset evaluation"
+        )
+    # 初始化随机数状态；目标为 random。
+    random.seed(config["seed"])
+    # 设置张量采样种子；目标为 torch。
+    torch.manual_seed(config["seed"])
+    # 将已放行训练语料设为json.loads 的返回值。
+    # 在创建模型之前验证全部输入身份与训练数据。
+    samples, knowledge_hash = _load_training_samples(config)
 
     # 将identity设为training_identity 的返回值。
     identity = training_identity(

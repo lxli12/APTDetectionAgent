@@ -56,6 +56,7 @@ from runtime_metrics import log
 # modification records in THIRD_PARTY_NOTICES.md. Original algorithms retained.
 
 
+# ── 共同感知机、分类目标与损失 ──
 # 按类别频数计算平衡权重，缺失类别保持零权重。
 def compute_class_weights(labels, num_classes):
     """
@@ -317,6 +318,7 @@ class ValidationWrapper(nn.Module):
 TGNMessageStoreType = Dict[int, Tuple[Tensor, Tensor, Tensor, Tensor]]
 
 
+# ── 时序记忆和消息聚合 ──
 # 维护节点的时序记忆与待聚合消息。
 class TGNMemory(torch.nn.Module):
     r"""The Temporal Graph Network (TGN) memory model from the
@@ -691,6 +693,7 @@ class TimeEncoder(torch.nn.Module):
 # Project modifications: Local namespace; retain original algorithms. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# ── 图注意力与时序编码 ──
 # 聚合时间邻居以生成图注意力表示。
 class GraphAttentionEmbedding(nn.Module):
     # 初始化实例的参数、依赖和状态。
@@ -955,6 +958,7 @@ class TGNEncoder(nn.Module):
 # Project modifications: Local namespace; remove optional MC-dropout experiment dependency and reject activation; original core forward math unchanged. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# ── Velox 与 ORTHRUS 模型 ──
 # 连接节点编码器和边预测目标。
 class EdgePredictionModel(nn.Module):
     """Main PIDS model combining graph encoder with training objectives.
@@ -1275,6 +1279,7 @@ class ORTHRUSModel(EdgePredictionModel):
         super().__init__(encoder=encoder, **kwargs)
 
 
+# ── 模型组件装配 ──
 # 按配置构建编码器与目标模块。
 def build_model(data_sample, device, cfg, max_node_num):
     """
@@ -1643,6 +1648,7 @@ MAX_INT = np.iinfo(np.int32).max
 MIN_INT = np.iinfo(np.int32).min
 
 
+# ── OCR-APT 原实现的训练评价辅助 ──
 # 根据异常评分计算 ROC 曲线下面积。
 def eval_roc_auc(label, score):
     """
@@ -2050,6 +2056,7 @@ def is_fitted(detector, attributes=None):
 # 参考 OCR-APT 固定版本：nn/rgcn_conv.py；本地组织，保留原计算。
 
 
+# ── OCR-APT 关系图卷积 ──
 # TorchScript 按 Tensor / SparseTensor 分派，以下两个声明不是重复实现。
 @torch.jit._overload
 def masked_edge_index(edge_index, edge_mask):
@@ -2440,6 +2447,7 @@ class FastRGCNConv(RGCNConv):
 # 参考 OCR-APT 固定版本：nn/ocrgcn.py；本地组织，保留原计算。
 
 
+# ── OCR-APT 网络与原训练封装 ──
 class OCRGCNBase(nn.Module):
     """
     cite: OCR-APT: Reconstructing APT Stories through Subgraph Anomaly Detection and LLMs
@@ -3750,6 +3758,7 @@ class OCRAPTModel(OCRAPT_DeepDetector):
 # PIDSMaker NODLINK 的 VAE 结构；由调用方指定设备，保留随机隐变量计算。
 
 
+# ── NODLINK 编码器、解码器与模型 ──
 class NODLINKEncoder(nn.Module):
     # 初始化实例的参数、依赖和状态。
     def __init__(self, latent_dims, device="cpu"):

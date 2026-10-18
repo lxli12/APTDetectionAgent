@@ -50,6 +50,7 @@ from storage import load_tensor_artifact
 # Project modifications: Remove all mimicry/GT-time branches; guard empty whitelisted days; preserve official graph fusion and time-window math. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# ── 图节点与划分元数据 ──
 # 构造节点编号到原始属性描述的映射。
 def compute_indexid2msg(cfg):
     """Compute mapping from node index IDs to node types and feature labels.
@@ -208,6 +209,7 @@ def compute_and_save_split2nodes(cfg):
     return split2nodes
 
 
+# ── 按原方法构建时间图 ──
 # 按原生边融合与窗口规则构造图。
 def gen_edge_fused_tw(indexid2msg, cfg):
     """Generate time-windowed provenance graphs from database events.
@@ -324,8 +326,6 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                             + ns_time_to_datetime_US(batch_edges[-1][-2])
                         )
 
-                        # log(f"Start create edge fused time window graph for {time_interval}")
-
                         node_info = {}
                         edge_list = []
                         if cfg.construction.fuse_edge:
@@ -430,7 +430,6 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                                     }
                                 )
 
-                        # log(f"Start creating graph for {time_interval}")
                         graph = nx.MultiDiGraph()
 
                         for node, info in node_info.items():
@@ -438,7 +437,7 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                                 node, node_type=info["node_type"], label=info["label"]
                             )
 
-                        for i, edge in enumerate(edge_list):
+                        for edge in edge_list:
                             graph.add_edge(
                                 edge["src"],
                                 edge["dst"],
@@ -448,16 +447,10 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                                 y=0,
                             )
 
-                            # For unit tests, we only want few edges
-                            NUM_TEST_EDGES = 2000
-                            if cfg._test_mode and i >= NUM_TEST_EDGES:
-                                break
-
                         date_dir = f"{cfg.construction._graphs_dir}/graph_{date}/"
                         os.makedirs(date_dir, exist_ok=True)
                         graph_name = f"{date_dir}/{time_interval}"
 
-                        # log(f"Saving graph for {time_interval}")
                         # Causal release metadata: last-batch knowledge is usable
                         # at day end only, unless the normal full-batch time rule
                         # already closes this graph. Graph contents are unchanged.
@@ -511,15 +504,9 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                         }
                         torch.save(graph, graph_name)
 
-                        # log(f"[{time_interval}] Num of edges: {len(edge_list)}")
-                        # log(f"[{time_interval}] Num of events: {len(temp_list)}")
-                        # log(f"[{time_interval}] Num of nodes: {len(node_info.keys())}")
                         start_time = batch_edges[-1][-2]
                         temp_list.clear()
 
-                        # For unit tests, we only edges from the first graph
-                        if cfg._test_mode:
-                            break
     finally:
         connect.close()
 
@@ -554,6 +541,7 @@ def main(cfg):
 # Project modifications: Local namespace; retain original algorithms. Remove upstream debug test dependency; defer torch_scatter import to feature reshaping (math unchanged). Trusted graph cache loads explicitly allow object deserialization.
 
 
+# ── 时间图容器 ──
 # 表示支持拼接的时序事件数据。
 class CollatableTemporalData(TemporalData):
     """
@@ -641,6 +629,7 @@ class CollatableTemporalData(TemporalData):
         return self.node_type_dst.max(dim=1).indices
 
 
+# ── 图读取与特征拼接 ──
 # 加载配置中选定的数据集。
 def load_all_datasets(cfg, device, only_keep=None):
     multi_dataset = cfg.batching.multi_dataset_training
@@ -943,6 +932,7 @@ def custom_temporal_data_loader(
         yield batch
 
 
+# ── 时间批次组织 ──
 # 拼接时序数据并保持索引语义。
 def collate_temporal_data(
     data_list: list[CollatableTemporalData],
@@ -1352,6 +1342,7 @@ class _Cache:
         return self
 
 
+# ── 图索引与邻居状态 ──
 # 维护原节点编号与批内编号的映射。
 class GraphReindexer:
     """

@@ -28,6 +28,7 @@ from storage import atomic_json, file_hash
 # 仅为评估或准备进程加载固定版本的真实攻击标签。
 
 
+# ── 独立加载私有标签 ──
 # 按官方配置和指纹读取有效标签及攻击起始时间。
 def load_ground_truth(implementation_root, partition, expected_manifest=None):
     """Load exactly the effective labels pinned by official source configuration.
@@ -65,6 +66,7 @@ def load_ground_truth(implementation_root, partition, expected_manifest=None):
 # 私有核验攻击 UUID 映射及其在固定图总体中的覆盖情况。
 
 
+# ── 标签覆盖范围 ──
 # 比较真实标签、原始节点映射与图事件总体。
 def coverage_report(
     upstream,
@@ -211,6 +213,7 @@ def preflight_main(argv=None):
 # 核验训练快照中真实攻击节点的原表映射与混合图覆盖。
 
 
+# ── 来源和快照审计 ──
 # 逐项检查标签 UUID 在原始节点和白名单事件中的出现情况。
 def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
     if type(statement_timeout_ms) is not int or statement_timeout_ms <= 0:

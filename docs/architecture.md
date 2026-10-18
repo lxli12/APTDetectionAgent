@@ -58,13 +58,13 @@ Package `__init__.py` files only declare packages or explicit exports.
 | `ops/` | Environment installation, deployment, database maintenance and process isolation. |
 | `resources/` | Public static knowledge resources and their licenses. |
 | `docs/` | Current architecture, configuration, storage and method documentation. |
-| `tests/` | The sole automated test suite, including synthetic fixtures. |
+| `tests/` | Private, Git-ignored stage checks and fixtures; public reproduction does not import this directory. |
 | `licenses/` | Required third-party license texts. |
-| `.github/workflows/` | Continuous source and test checks. |
+| `.github/workflows/` | Published-source formatting, syntax and command checks; private stage tests are run locally. |
 
 ## Dependency boundaries
 
-`main` parses commands and calls existing modules. Configuration selection and pure planning belong to `config`; snapshot persistence belongs to `storage`. `detectors.training` owns single-run model preparation, not machine scheduling. `scripts/run_detectors.sh` invokes the public detector command. Machine-specific resource gates, credentials and monitoring do not belong to the research training library; the public CLI can run independent preparations using the configured worker count. The caller selects a count suitable for the machine. Operational process launching remains in `ops`.
+`main` parses commands and calls existing modules. Configuration selection and pure planning belong to `config`; snapshot persistence belongs to `storage`. `detectors.training` owns single-run model preparation, not machine scheduling. `scripts/run_detectors.sh` invokes the public detector command. Machine-specific resource gates, credentials and monitoring do not belong to the research training library; the public CLI can run independent preparations using the configured worker count. The caller selects a count suitable for the machine. Operational process launching remains in `ops`: `main.dispatch_plan` forwards the expanded plan to `ops/autodl/launch.py --plan-stdin`; only the deployment launcher handles administrator identities, directory permissions and completion receipts.
 
 The investigation loop calls the tool transport, which delegates to tool implementations and the environment. The environment controls visibility and invokes the detector service. Knowledge access and trace recording have distinct responsibilities. Neither policy nor tools may receive private ground truth. Independent evaluation runs after investigation in a separate authorized process.
 
@@ -83,3 +83,72 @@ Code comments and implementation docstrings are Chinese. Public documentation, i
 Tests and local synthetic checks establish implementation behavior, not scientific effectiveness. GPU, database, API and end-to-end experiments must be reported separately. No model is retrained solely because files were reorganized.
 
 Core files under `src/apt_agent/` and `src/learning/` require Chinese line-level implementation comments, maintained alongside every code change. Comments explain state transitions, data provenance and numerical operations; public strings remain English.
+
+## Agent implementation map
+
+Keep data contracts in `env/schemas.py` and behavior in the owning module. Python
+classes define their methods in the same file; a separate interface or abstract
+base class is useful only for interchangeable implementations. A class-per-file
+hierarchy is not required here.
+
+- `loop.ActionValidator`: `resolve` fills omitted execution metadata;
+  `validate` checks references and a projected memory transaction;
+  `_validate_scope`, `_validate_knowledge`, and `_validate_transition` check
+  independent domain boundaries. `RunState` holds runtime dependencies, while
+  `AgentRunner._run` orchestrates `_initialize_run`, `_step` and `_finish_run`.
+  Initialization/recovery, one decision and final reporting are separate methods.
+  `_ingest_result` and `_save_checkpoint` separate observation acceptance and
+  durable state from the single-step coordinator; `memory.record_query` owns
+  query-history updates.
+- `memory.MemoryController`: `snapshot`/`restore` persist state, `record_query` stores completed
+  attempts, `query_summary`
+  reads prior attempts, `ingest` receives immutable observations, and
+  `transaction` commits or rolls back updates. `_apply` dispatches to hypothesis,
+  gap, evidence assessment, case assessment, alert and case lifecycle methods.
+- `context.ContextBuilder`: selects case records and evidence pages, includes
+  query progress, renders messages and applies the configured input budget.
+  `build` follows `_memory_view` → `_select_cards` → `_assemble_body` →
+  `_fit_budget` → `_package_context`; selection and trimming operate on a view.
+- `policy.APIClient` and `policy.LocalPolicy`: interchangeable `act` clients;
+  transport/generation stays separate from investigation-state transitions.
+  API calls use `_build_request` and `_parse_response`; both clients use
+  `parse_decision` for JSON decoding. Semantic action validation stays in the loop.
+- `trace.TraceRecorder`: writes one decision step per array entry. Legacy event
+  traces are adapted for existing evaluation and learning readers in memory.
+  No second trace artifact is written.
+
+The relationship is **stored memory → selected context → model proposal →
+validated execution → memory update and trace**. A context is a view of stored
+state, not a second memory database. Workflow phase describes the tool action;
+each memory operation has its own typed arguments and evidence/state
+preconditions, rather than requiring a model to match two permission matrices.
+
+Implementation references: [SWE-agent history and trajectory](https://github.com/SWE-agent/SWE-agent/blob/v0.7.0/sweagent/agent/agents.py)
+and [smolagents ActionStep and AgentMemory](https://github.com/huggingface/smolagents/blob/main/src/smolagents/memory.py).
+These inform responsibility boundaries; APT evidence and lifecycle semantics
+remain project-specific.
+
+## Shared implementations and development boundaries
+
+- `env.schemas` owns closed/terminal case statuses. Scheduling, recovery and
+  memory lifecycle use these definitions.
+- `detectors.inference.core_score_rows` serves both training-time scoring and
+  live inference; training does not import the streaming service for conversion.
+- `storage.read_json` owns basic JSON reading. `runtime_metrics.gpu_memory_usage`
+  owns backend GPU sampling; detector services retain inference ordering.
+- `env.trace.investigation_completed` distinguishes an exhausted stream from
+  an interrupted run. Deployment reuse and shutdown use the same rule; shutdown
+  additionally requires successful independent evaluation.
+- SFT and RL load and validate training inputs before model setup through
+  `_load_training_samples` and `_load_training_episodes`, respectively.
+
+Large modules have Chinese section headings in execution or dependency order.
+Model-derived components retain their source attribution and required typed
+TorchScript overload declarations. Shared-looking mathematical methods are not
+merged merely because their current bodies match.
+
+Private connectivity probes, retrospective plot repair and review receipts are
+kept under Git-ignored `tests/`. Graph construction has no test-only truncation
+branch. Public CI checks the published sources and commands, with no dependency
+on the private test directory. Model training, GPU execution, database integration
+and API experiment outcomes require separate runtime validation.

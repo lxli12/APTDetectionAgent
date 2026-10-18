@@ -41,6 +41,7 @@ from storage import (
 # 从公开溯源事件构建 OCR-APT 与 NODLINK 候选特征视图。
 
 
+# ── 特征视图合同与发布 ──
 # 校验特征视图的公开来源、结构与节点关联。
 def validate_view(view):
     from env.schemas import Node, Edge
@@ -255,6 +256,7 @@ def view_manifest(view, node_ids, extractor_hash):
     }
 
 
+# ── OCR-APT 和 NODLINK 视图 ──
 # 按固定关系词表构造归一化的入边和出边度数特征。
 def ocr_features(root, view):
     """Original incoming/outgoing relation-degree features with fixed columns.
@@ -425,6 +427,7 @@ def nodlink_features(adapter, view, text_reference, output=None):
 # Project modifications: Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Trusted graph cache loads explicitly allow object deserialization.
 
 
+# ── 原方法文本分词与基础转换 ──
 # 按参考方法切分路径文本。
 def tokenize_path(sentence: str):
     from nltk.tokenize import word_tokenize
@@ -675,6 +678,7 @@ def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir, cfg):
         torch.save(data, os.path.join(out_dir, f"{file}.TemporalData.simple"))
 
 
+# ── 特征准备编排 ──
 # 根据配置执行特征准备流程。
 def main_from_config(cfg):
     rel2id = get_rel2id(cfg)
@@ -821,6 +825,7 @@ def get_corpus(cfg, doc2vec_format=False, gather_multi_dataset=False):
     return words
 
 
+# ── 词向量训练与节点嵌入 ──
 # 拟合训练语料的文本向量模型。
 def train_word2vec(corpus, cfg, model_save_path):
     """Train Word2Vec model on graph corpus (random walks).
@@ -1125,6 +1130,7 @@ def order_x_features(host, edge_types):
     return sorted_edge_types
 
 
+# ── OCR-APT 原特征计算 ──
 # 按 OCR 参考流程构造关系与度特征。
 def ocr_feature_engineering(args, graph_df, edge_types):
     import pandas as pd
@@ -1275,6 +1281,7 @@ def ocr_feature_engineering(args, graph_df, edge_types):
     return x_list_df
 
 
+# ── 来源索引与准备缓存 ──
 # 核验图索引的划分、时间和输入字段。
 def validate_index(path, partition, expected_hash=None, source=None):
 

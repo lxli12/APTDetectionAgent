@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from env.trace import investigation_completed
+
 
 def completion_reason(job, output):
     """退出码0也可能是预算停止，必须检查语义完成状态。"""
@@ -23,7 +25,7 @@ def completion_reason(job, output):
         )
         if manifest.get("termination_reason") != "stream_exhausted":
             return "stream_not_completed"
-        if manifest.get("status") == "failed" or not manifest.get("done"):
+        if not investigation_completed(manifest):
             return "run_not_completed"
         metrics = json.loads((output / "metrics.json").read_text())
         if not metrics or (

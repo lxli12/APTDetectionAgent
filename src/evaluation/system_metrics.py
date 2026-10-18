@@ -29,6 +29,7 @@ from storage import atomic_json, canonical, compact_score_rows, digest, file_has
 # 提供确定性矩形匹配、告警图匹配与训练用事件奖励。
 
 
+# ── 告警图匹配和事件奖励 ──
 # 使用匈牙利算法求取总权重最大的行列匹配。
 def maximum_weight_matching(weights):
     """Return (row, column) assignments maximizing total weight.
@@ -120,6 +121,7 @@ def incident_reward(predicted_incidents, attack_node_sets):
 # 校验预注册实验网格并汇总配置、分区与种子指标。
 
 
+# ── 实验汇总报告 ──
 # 检查运行网格完整性后生成按配置与种子聚合的报告。
 def build_report(config):
     partitions, seeds = config["partitions"], config["seeds"]
@@ -280,6 +282,7 @@ def distribution(values):
     }
 
 
+# ── 节点检测指标 ──
 # 从混淆矩阵计数计算分类指标。
 def confusion_metrics(tp, fp, tn, fn):
     if any(not isinstance(n, int) or n < 0 for n in (tp, fp, tn, fn)):
@@ -372,6 +375,7 @@ def _history_by_lineage(history):
     return grouped
 
 
+# ── 告警历史与检测时延 ──
 # 寻找最终命中持续成立的最早时间并计算检测延迟。
 def time_to_detection(attacks, active_alerts, history, attack_starts):
     """Earliest start of a continuously valid final hit, not stale past hits."""
@@ -487,6 +491,7 @@ def evaluation_scope(universe, attacks):
     }
 
 
+# ── 完整调查评价 ──
 # 评估单分区单种子的告警结果与完整历史。
 def evaluate_run(
     universe, attacks, final_alerts, alert_history, attack_starts, usage=None
@@ -673,6 +678,7 @@ def score_provisional_snapshots(
 # 独立读取已完成调查及完整图总体，并提取评估与训练信号。
 
 
+# ── 轨迹读取与训练信号 ──
 # 校验运行清单、完成状态和轨迹后读取调查产物。
 def read_completed_run(path):
     root = Path(path)
@@ -755,7 +761,8 @@ def read_completed_run(path):
                 case["provisional_malicious_nodes"]
                 for case in memory["cases"].values()
                 if case["provisional_malicious_nodes"]
-                and case["status"] not in ("closed_benign", "merged")
+                and case["status"]
+                not in ("closed_benign", "closed_inconclusive", "merged")
             ]
             if state["initial_incidents"] != initial_incidents:
                 raise ValueError("initial incidents differ from public warm memory")
@@ -918,6 +925,7 @@ def training_signals(run, partition_attacks, universe):
 # 从实测遥测汇总调查耗时、令牌、内存与效率指标。
 
 
+# ── 时间、令牌和资源统计 ──
 # 根据原始计数和延迟样本生成资源使用摘要。
 def summarize_usage(usage):
     """Consume runner counters and raw latency samples, without inventing data.
@@ -1292,6 +1300,7 @@ def _confined_path(path, root):
     return resolved
 
 
+# ── 独立 GT 奖励服务 ──
 # 持有私有评估配置并处理受限奖励请求。
 class RewardService:
     def __init__(self, config):
@@ -1471,6 +1480,7 @@ def mean_std(values):
     }
 
 
+# ── 跨环境和种子汇总 ──
 # 跨数据分区汇总评价结果。
 def aggregate_partitions(results):
     """Combine one seed only; caller must never concatenate different seeds."""
@@ -1553,6 +1563,7 @@ def aggregate_seeds(results_by_seed):
     }
 
 
+# ── 单次实验评价入口 ──
 # 独立评价已保存的 Agent 调查结果。
 def evaluate_agent_output(settings, output):
     # GT 仅在独立的完成后评价命令中加载，不进入准备配置、工具或策略。
@@ -1603,6 +1614,7 @@ def evaluate_agent_output(settings, output):
     return result["node"]
 
 
+# ── 硬件环境和实测比较 ──
 # 检测器真实执行、缓存读取和窗口耗时的系统评价。
 def hardware_inventory():
     result = {
@@ -1728,6 +1740,7 @@ def rows_equivalent(actual, expected, atol, rtol):
     return comparison_summary(actual, expected, atol, rtol)["passed"]
 
 
+# ── 检测器实时性测量 ──
 # 收集指定窗口的评分行。
 def collect(
     manager,

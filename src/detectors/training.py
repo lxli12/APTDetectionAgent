@@ -68,6 +68,7 @@ from storage import (
 # 通过可插拔适配器调度离线检测器产物构建与部署。
 
 
+# ── 运行身份与准备入口 ──
 # 收集检测器依赖的运行时版本信息。
 def runtime_versions():
     result = {"python": platform.python_version()}
@@ -384,6 +385,7 @@ def _parameters(spec, partition, source):
     }
 
 
+# ── 准备接口适配 ──
 # 将核心模型准备流程接入统一离线调度接口。
 class CoreAdapter:
     # 调用核心检测器缓存流水线构建部署产物。
@@ -558,6 +560,7 @@ class ReconstructionPreparation:
 # 根据官方公开日期准备统计检测器训练、校准与评分产物。
 
 
+# ── 统计数据来源与窗口 ──
 # 提取统计准备所需的公开分区数据来源。
 def public_source(config):
     partition = config["partition"]
@@ -619,6 +622,7 @@ def iter_windows(adapter, dates, interval_ns, page_size=10000):
             cursor = end
 
 
+# ── 统计方法准备流程 ──
 # 构建或复用统计检测器的阶段产物。
 def prepare_statistical_detector(config, adapter=None):
     source = public_source(config)
@@ -853,6 +857,7 @@ def prepare_statistical_detector(config, adapter=None):
 # 调用内置上游组件完成核心模型离线特征、训练、校准与评分。
 
 
+# ── 时间图模型训练与评分 ──
 # 封装固定核心模型准备步骤及数据资源。
 class DetectorTrainer:
     def __init__(
@@ -1176,7 +1181,7 @@ class DetectorTrainer:
     def score_stream(self, lineage_resolver):
         if not hasattr(self, "calibration"):
             self.calibrate()
-        from detectors.service import core_score_rows
+        from detectors.inference import core_score_rows
 
         scores = self.calibration["sorted_benign_scores"]
         rows = []
@@ -1219,6 +1224,7 @@ class DetectorTrainer:
         return artifact
 
 
+# ── 原始事件来源映射 ──
 # 将离线图批次中的模型输入映射回原始事件。
 class SourceLineageResolver:
     """Offline provenance mapping for original graph minibatch score rows."""
@@ -1313,6 +1319,7 @@ class SourceLineageResolver:
         self.connection.close()
 
 
+# ── 验证集早停与最佳状态恢复 ──
 # 将早停参数解析为正常验证损失选择规则。
 def early_stopping_config(value):
     if value is None:
@@ -1462,6 +1469,7 @@ def check_features(manifest, partition, split):
         raise ValueError("missing raw UUID lineage")
 
 
+# ── 重构方法训练接口 ──
 # 提供候选检测器共享的校准和评分输出接口。
 class ReconstructionTrainer:
     def __init__(
@@ -1547,6 +1555,7 @@ class ReconstructionTrainer:
         }
 
 
+# ── OCR-APT 训练 ──
 # 适配 OCR-APT 局部子图检测模型。
 class OCRAPTTrainer(ReconstructionTrainer):
     def __init__(self, root, partition, profile, seed, **freeze):
@@ -1677,6 +1686,7 @@ class OCRAPTTrainer(ReconstructionTrainer):
         return reconstruction_scores(self.template, self.model, features)
 
 
+# ── NODLINK 训练 ──
 # 适配 NODLINK 进程重构检测模型。
 class NODLINKTrainer(ReconstructionTrainer):
     """PIDSMaker 的图级前向与均值 MSE，保留批准的正常验证早停。"""
@@ -1788,6 +1798,7 @@ def prepare(config):
 # 按内容依赖缓存核心检测器的特征、模型、运行资源与评分。
 
 
+# ── 时间图方法完整准备流程 ──
 # 构建或复用核心检测器产物依赖图。
 def prepare_temporal_detector(adapter, store_root, source_manifest):
     import torch
@@ -2021,6 +2032,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
 # 编排候选检测器的来源、特征、训练、校准与评分缓存。
 
 
+# ── 来源图顺序校验 ──
 # 按依赖身份复用或构建候选检测器产物。
 def validate_source_view_order(views, graph_mode):
     """原生闭图可在同一时间戳处分割事件；固定时间窗仍须互斥。"""
@@ -2039,6 +2051,7 @@ def validate_source_view_order(views, graph_mode):
             raise ValueError("source FeatureView windows overlap")
 
 
+# ── 重构方法完整准备流程 ──
 # 准备 OCR 或 NODLINK 的特征、模型、标定与评分。
 def prepare_reconstruction_detector(config):
     import torch

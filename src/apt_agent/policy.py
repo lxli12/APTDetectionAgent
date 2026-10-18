@@ -1,4 +1,4 @@
-"""远程 API 与本地策略模型的统一调用。"""
+"""模型适配：APIClient 请求与响应解析；LocalPolicy 本地生成；参数与身份校验。"""
 
 # 延迟解析类型标注，避免类型声明造成运行时循环依赖。
 from __future__ import annotations
@@ -25,6 +25,19 @@ from env.schemas import DecisionEnvelope
 from storage import canonical, digest, file_hash
 
 # 通过配置的兼容 API 调用策略，记录响应来源与用量。
+
+
+# ── 远程模型：配置、传输与响应解析 ──
+# 两类策略共用 JSON 解码；非法输出保留为可记录的拒绝依据。
+def parse_decision(text):
+    # 动作合同由循环统一校验，策略仅负责还原模型输出。
+    try:
+        # 保留原模型字段，不在策略层修改动作语义。
+        return json.loads(text)
+    # 解码失败仍进入统一的无效动作反馈路径。
+    except (json.JSONDecodeError, TypeError):
+        # 原始输出只写入该实验的策略轨迹。
+        return {"invalid_raw_response": text}
 
 
 # 封装策略服务配置、工具合同和调用遥测。
@@ -231,9 +244,28 @@ class APIClient:
         # 将self.最近响应元数据设为空值。
         self.last_response = None
 
-    # 发送当前上下文并解析结构化决策及调用元数据。
+    # 远程调用按请求构造、HTTP 传输和响应解析顺序执行。
     def act(self, context, tools):
-        # 将请求或轨迹载荷设为按字段组织的记录。
+        # 构造消息和生成参数；凭据仅存在于发送请求头。
+        payload, request = self._build_request(context)
+        # 将请求发起时间设为datetime.now(timezone.utc).isoformat 的返回值。
+        request_started_at_utc = datetime.now(timezone.utc).isoformat()
+        # 在受控作用域中使用urllib.request.urlopen(request, timeout=self.request_timeout_seconds)。
+        with urllib.request.urlopen(
+            # 参数 timeout：使用 self.API 超时秒数。
+            request,
+            # 采用实例配置的请求超时时间。
+            timeout=self.request_timeout_seconds,
+            # 取值：策略或服务响应。
+        ) as response:
+            # 将待序列化内容设为json.load 的返回值。
+            body = json.load(response)
+        # 服务端身份、结束原因与用量统一进入响应记录。
+        return self._parse_response(body, payload, request_started_at_utc)
+
+    # 将实验配置与本轮上下文转换为 API 请求。
+    def _build_request(self, context):
+        # 每轮只使用本次上下文与已解析的生成设置。
         payload = {
             # 字段 model：记录 self.请求模型标识。
             "model": self.wire_model,
@@ -281,19 +313,12 @@ class APIClient:
                 "Content-Type": "application/json",
             },
         )
-        # 将请求发起时间设为datetime.now(timezone.utc).isoformat 的返回值。
-        request_started_at_utc = datetime.now(timezone.utc).isoformat()
-        # 在受控作用域中使用urllib.request.urlopen(request, timeout=self.request_timeout_seconds)。
-        with urllib.request.urlopen(
-            # 参数 timeout：使用 self.API 超时秒数。
-            request,
-            # 采用实例配置的请求超时时间。
-            timeout=self.request_timeout_seconds,
-            # 取值：策略或服务响应。
-        ) as response:
-            # 将待序列化内容设为json.load 的返回值。
-            body = json.load(response)
-        # 将调用用量设为待序列化内容中键'usage'的值或默认值。
+        # 返回请求身份所需的参数及实际网络请求。
+        return payload, request
+
+    # 保留供应商元数据并将有效结束的文本转换为动作提议。
+    def _parse_response(self, body, payload, request_started_at_utc):
+        # 实际 token 消耗采用服务端回执。
         usage = body.get("usage", {})
         # 将返回的决策文本设为待序列化内容['choices'][0]['message']['content']。
         text = body["choices"][0]["message"]["content"]
@@ -340,13 +365,8 @@ class APIClient:
             "generation_options": self.generation_options,
         }
         # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
-        try:
-            # 将结构化决策设为json.loads 的返回值。
-            decision = json.loads(text)
-        # 捕获此类失败，按下面规则恢复或拒绝继续。
-        except (json.JSONDecodeError, TypeError):
-            # 将结构化决策设为按字段组织的记录。
-            decision = {"invalid_raw_response": text}
+        # 使用统一 JSON 解码路径保留原模型动作。
+        decision = parse_decision(text)
         # 满足以下条件时处理该分支：待序列化内容中键'model'的值或默认值 不同于 self.预期响应模型标识。
         if body.get("model") != self.reported_model:
             # 将结构化决策设为按字段组织的记录。
@@ -393,6 +413,7 @@ class APIClient:
 # 加载冻结本地策略权重并生成可追溯的结构化决策。
 
 
+# ── 本地模型：随机状态、生成与输出解析 ──
 # 封装本地语言模型推理与可恢复随机状态。
 class LocalPolicy:
     # 初始化实例持有的配置和状态。
@@ -608,13 +629,8 @@ class LocalPolicy:
         # 追加当前记录；目标为 self.调用轨迹。
         self.calls.append(record)
         # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
-        try:
-            # 将结构化决策设为json.loads 的返回值。
-            decision = json.loads(text)
-        # 捕获此类失败，按下面规则恢复或拒绝继续。
-        except json.JSONDecodeError:
-            # 将结构化决策设为按字段组织的记录。
-            decision = {"invalid_raw_response": text}
+        # 使用统一 JSON 解码路径保留原模型动作。
+        decision = parse_decision(text)
         # 返回按字段组织的记录。
         return {
             # 字段 decision：记录 结构化决策。
@@ -635,6 +651,7 @@ class LocalPolicy:
         }
 
 
+# ── 本地权重和分词器装配 ──
 # 校验本地模型与适配器指纹后创建推理策略。
 def load_local_policy(config):
     """只加载本地模型资源，并记录基础权重与适配器的内容身份。"""

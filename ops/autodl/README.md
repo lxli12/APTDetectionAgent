@@ -13,7 +13,6 @@ These tools manage deployment and isolation; model and evaluation algorithms liv
 | `prepare_roles.py`, `launch.py`, `verify_isolation.py` | Separate runtime identities, launch processes and check access boundaries. |
 | `sync.py`, `asset_plan.py` | Optional source staging and static-resource transfer planning. |
 | `deduplicate_cache.py` | Verify identical immutable files before sharing their storage. |
-| `probe_teacher_models.py`, `verify_teacher_protocol.py` | Explicit service checks, not dataset experiments. |
 | `shutdown_after_agent.py` | Check full completion and optionally perform authorized shutdown. |
 | `*.example.json` | Deployment, role-launch and reward-service templates. |
 
@@ -26,3 +25,13 @@ Prepared detector evaluation is `python -m main evaluate-detectors --base DATA_R
 The normal synchronization route is the reviewed Git commit. `sync.py` remains an explicit staging alternative, defaults to dry-run and does not activate or delete existing code. It excludes credentials, datasets and generated outputs. A stage-only check neither connects to a server nor trains a model.
 
 Source/test checks are not GPU, PostgreSQL or end-to-end experiment evidence. See [deployment](../../docs/autodl.md) and [storage layout](../../docs/storage-layout.md).
+
+For an expanded Agent comparison plan, the public CLI invokes the configured
+launcher with `--plan-stdin`. The launcher checks the plan and frozen inputs,
+creates role-owned output directories, and records completed runs only after the
+data stream is exhausted. `--config PATH --role ROLE` remains the single-role
+entry. Privilege changes belong to this deployment layer, not `src/main.py`.
+
+Private model-connectivity probes and retrospective maintenance helpers live in
+the local, ignored `tests/diagnostics/` directory and are not required to reproduce
+experiments.

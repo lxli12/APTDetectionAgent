@@ -33,6 +33,12 @@ def trace_to_decisions(trajectory):
         # 旧格式直接在决策中提供上下文，新格式从起点读取。
         if s["kind"] == "decision_start" and "context" in s["payload"]
     }
+    # 监督目标沿用模型实际输出，执行层补齐的路由字段不要求模型学习复写。
+    responses = {
+        row["parent_span_id"]: row["payload"]["response"]
+        for row in trajectory["spans"]
+        if row["kind"] == "llm"
+    }
     # 将待导出的监督样本设为空列表。
     targets = []
     # 依次恢复每个执行决策的上下文并生成监督目标。
@@ -81,7 +87,7 @@ def trace_to_decisions(trajectory):
                     # 字段 messages：记录 真实上下文对话前缀[:]。
                     "messages": prefix[:],
                     # 字段 target：记录 结构化决策。
-                    "target": decision,
+                    "target": responses.get(span.get("parent_span_id"), decision),
                     # 字段 source_span_ids：记录 按以下迭代与筛选条件收集的结果。
                     "source_span_ids": [s["span_id"] for s in decisions[: index + 1]],
                     # 字段 task_family_id：记录 执行轨迹['task_family_id']。

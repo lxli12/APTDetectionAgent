@@ -20,6 +20,12 @@ import yaml
 # 提供确定性序列化、内容哈希和原子 JSON 写入工具。
 
 
+# 读取配置或公开产物；文件访问权限由调用角色决定。
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+# ── 基础序列化与原子写入 ──
 # 将数据编码为字段顺序稳定的 JSON 字符串。
 def canonical(value):
     if hasattr(value, "model_dump"):
@@ -90,6 +96,7 @@ def path_component(value):
     return value
 
 
+# ── 可读结果路径与索引 ──
 def detector_result_root(
     data_root, dataset, method, seed, experiment="default", *, result_root=None
 ):
@@ -194,6 +201,7 @@ def pending_publication_state(path):
     return "MISSING"
 
 
+# ── 正式结果发布 ──
 class ResultStore:
     """以可读路径保存实体；内容键只用于索引和验证，不再建立缓存副本。
 
@@ -338,6 +346,7 @@ class ResultStore:
             return key, path
 
 
+# ── 共享缓存发布与恢复 ──
 # 管理可校验、不可变的内容寻址产物。
 class ArtifactStore:
     """Immutable content-addressed DAG nodes, process locks, and atomic publication."""
@@ -488,6 +497,7 @@ class ArtifactStore:
 # 保存可校验的窗口评分分片及共享的源事件引用。
 
 
+# ── 评分分片与因果可见性 ──
 # 计算评分全部输入就绪后的首个完整 Agent 窗口终点。
 def score_release_end(row):
     """First closed Agent window in which all scorer inputs are available."""
@@ -690,6 +700,7 @@ def verify_score_artifact(artifact):
     }
 
 
+# ── 部署与模型权重读取 ──
 # 加载部署清单并验证其冻结依赖与评分产物。
 def load_deployment(path, expected_hash=None):
     path = Path(path)
@@ -811,6 +822,7 @@ def load_tensor_artifact(*args, **kwargs):
     return torch.load(*args, pickle_module=reader, **kwargs)
 
 
+# ── 输入身份与配置快照 ──
 # 枚举输入资源文件身份。
 def resource_inventory(path):
     path = Path(path)

@@ -67,18 +67,26 @@ result/test_env/<dataset>/<model>/seed-N/<run>/
     checkpoints/            # Optional historical states for training branches
 ```
 
-`trace.json` has an `events` array. Each decision records the complete input in
-`decision_start`, followed by the LLM response and usage, memory transaction,
-tool result, produced cards, validation/execution errors where applicable, and
-`decision_end` with timing and state references. Later events reference that
-same decision input instead of copying it. No separate `spans.jsonl`,
-`trajectory.jsonl`, `context_packages.jsonl` or card dump is generated.
+`trace.json` version 2 stores run identity once and has a `steps` array. Each
+entry represents one Agent decision, including its input messages, model output,
+committed memory update, tool result, errors, evidence identifiers and completion
+timing. The model response and tool result are each stored once. Resolved routing
+metadata is distinguished from the original model output. Recovery checksums
+remain per step, rather than repeating resource metadata on every event.
 
-The file uses two-space indentation. New events append at the array tail rather
-than rewriting the full history. During resume, events after the durable
-checkpoint and any interrupted write are retained under `interrupted_attempts`
-in the same file. The committed event chain resumes from the checkpoint.
-Existing JSONL runs remain readable by the evaluation and recovery interfaces.
+JSON-valued model messages are pretty-printed as objects with
+`content_encoding: canonical_json`. Readers reconstruct the exact original
+message string and context body. This removes the duplicate body/messages copy
+while preserving the actual model input for inspection and SFT. Evidence bodies
+are in the tool result; `evidence_refs` only indexes them.
+
+The file uses two-space indentation. While a decision runs, only its tail entry
+is updated; completed steps are retained. On resume, steps after the durable
+checkpoint and interrupted writes are kept under `interrupted_attempts` in the
+same file. Historical event JSON and JSONL remain readable. A changed decision contract
+requires a new run rather than silently resuming a checkpoint under new semantics. Internal readers
+adapt steps to the existing evaluation/learning interface without creating
+another artifact.
 
 `investigation.json` is the final/current investigation summary. `metrics.json`
 first records `runtime`, `tools` and the available cost information, with
@@ -100,7 +108,7 @@ recording and independent evaluation.
 
 ## Reading an investigation
 
-Open `trace.json` directly in an editor, or select an event using the public CLI:
+Open `trace.json` directly in an editor, or select a decision step using the public CLI:
 
 ```bash
 bash scripts/run_agent.sh inspect /path/to/run/trace.json --record 142
@@ -108,8 +116,8 @@ bash scripts/run_agent.sh inspect /path/to/run/investigation.json
 bash scripts/run_agent.sh inspect /path/to/run/state/checkpoint.json
 ```
 
-`--record` is a one-based event number, not a decision number. Event fields
-`kind`, `sequence_id`, `span_id` and `parent_span_id` identify its role and decision.
+`--record` is a one-based array index: a step in new traces and an event in
+historical event traces. An initial-state entry may precede warm-start decisions.
 The command creates no extra files. It also displays historical JSONL records.
 
 ## Baseline outputs
