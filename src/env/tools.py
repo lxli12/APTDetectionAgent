@@ -11,6 +11,7 @@ from storage import digest
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _VALIDATION_MESSAGES = {
+    "investigation requires explicit basis": "investigation_basis_required: set next_action.basis_refs to evidence or anomaly IDs in the current context that motivate this query.",
     "unsupported baseline feature": "baseline_feature_unsupported: choose event_count, fanout, rarity or destination_novelty.",
     "incomplete comparison cannot establish conclusion": "comparison_incomplete: record this comparison as unresolved; use complete observations for supporting or refuting claims.",
     "benign closure requires supported explanation": "benign_closure_requires_support: establish an evidence-backed supported benign hypothesis, or select outcome=inconclusive with its evidence boundary.",
