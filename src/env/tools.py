@@ -20,6 +20,8 @@ _VALIDATION_MESSAGES = {
     "reserved background monitoring slot is due": "background_monitoring_due: call sample_background before other investigation tools (fetch_case_digest is also allowed).",
     "time advance must declare WAIT": "time_advance_phase_mismatch: use workflow_phase=wait for advance_time and select compatible memory_ops from context.L0.phase_memory_operations.wait.",
     "invalid cursor": "invalid_cursor: copy the cursor exactly from the original query result; use fetch_evidence offset for card event pages.",
+    "close requires benign check or insufficiency boundary": "case_closure_requires_assessment: record an evidence-backed supported/rejected/weakened assessment of the case benign hypothesis with revise_hypothesis before close_case, or state the actual evidence limitation in close_case.arguments.insufficient_evidence_boundary.",
+    "memory reference absent from current context": "memory_reference_outside_context: use record IDs included in the current context; retrieve the needed evidence, anomaly, knowledge, or case records before submitting memory_ops that cite them.",
     "duplicate decision id": "duplicate_decision_id: use a new decision_id; do not reuse a prior decision ID.",
 }
 
