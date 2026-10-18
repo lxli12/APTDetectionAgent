@@ -20,7 +20,7 @@ from detectors.inference import core_score_rows
 from env.schemas import AnomalyCard
 from preprocessing.datasets import NativeGraphBuffer
 from runtime_metrics import gpu_memory_usage
-from storage import digest, file_hash, load_tensor_artifact
+from storage import compact_score_rows, digest, file_hash, load_tensor_artifact
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
 
@@ -484,9 +484,13 @@ class FrozenDetectorRegistry:
         for backend in self.backends.values():
             backend.reset()
 
-    # 导出注册表身份、已释放评分和后端快照。
+    # 导出评分时共享每批输入事件列表，避免每一评分行重复展开整批事件。
     def snapshot(self):
-
+        required_sets = {}
+        rows = {
+            key: list(compact_score_rows(values, required_sets))
+            for key, values in self.rows.items()
+        }
         return deepcopy(
             {
                 "registry_hash": self.hash,
@@ -497,7 +501,9 @@ class FrozenDetectorRegistry:
                 "end": self.end,
                 "windows": self.windows,
                 "released_edges": sorted(self.released_edges),
-                "rows": self.rows,
+                "score_row_format": 2,
+                "rows": rows,
+                "required_edge_sets": required_sets,
                 "completed_inputs": {
                     k: sorted(v) for k, v in self.completed_inputs.items()
                 },
@@ -522,11 +528,26 @@ class FrozenDetectorRegistry:
             raise ValueError("detector snapshot resource/profile identity differs")
         if set(state["backends"]) != set(self.backends):
             raise ValueError("detector backend state incomplete")
+        # 在修改运行状态前检查引用，旧版逐行事件列表仍可直接恢复。
+        rows = deepcopy(state["rows"])
+        if state.get("score_row_format", 1) == 2:
+            required_sets = deepcopy(state["required_edge_sets"])
+            if any(digest(values) != key for key, values in required_sets.items()):
+                raise ValueError("detector score input identity mismatch")
+            for values in rows.values():
+                for row in values:
+                    if "required_input_ref" in row:
+                        reference = row.pop("required_input_ref")
+                        if reference not in required_sets or "required_edge_ids" in row:
+                            raise ValueError("detector score input reference invalid")
+                        row["required_edge_ids"] = required_sets[reference]
+        elif state.get("score_row_format", 1) != 1:
+            raise ValueError("unsupported detector score snapshot format")
         for key, backend in self.backends.items():
             backend.restore(deepcopy(state["backends"][key]))
         self.end = state["end"]
         self.windows = deepcopy(state["windows"])
-        self.rows = deepcopy(state["rows"])
+        self.rows = rows
         self.completed_inputs = {
             k: set(v) for k, v in state["completed_inputs"].items()
         }
@@ -562,7 +583,6 @@ class FrozenDetectorRegistry:
         from storage import (
             iter_visible_rows,
             score_release_end,
-            compact_score_rows,
         )
 
         if (
