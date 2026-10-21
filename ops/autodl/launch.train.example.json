@@ -92,7 +92,7 @@
         "/usr/bin/python3.11",
         "-I",
         "-m",
-        "evaluation.system_metrics",
+        "evaluation",
         "serve",
         "--config",
         "/CONFIRM_DATA_MOUNT/apt/evaluator-private/reward-service.json",

@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from detectors.models import OCRAPTModel
+from detectors.models.ocr_apt import OCRAPTModel
 from storage import atomic_json
 
 

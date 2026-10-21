@@ -14,6 +14,7 @@ import struct
 import sys
 import uuid
 
+from env.feedback import PublicValidationError, public_validation_error
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -25,7 +26,6 @@ from env.schemas import (
     ToolResult,
 )
 from preprocessing.datasets import Visibility
-from env.feedback import PublicValidationError, public_validation_error
 from storage import atomic_json, canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
@@ -241,7 +241,7 @@ class ToolWorker:
             e.restore(state, retry_policy_error=retry)
             result = None
         elif method == "match_triggers":
-            from apt_agent.triggers import TriggerIndex
+            from apt_agent.memory.triggers import TriggerIndex
 
             index = getattr(self, "trigger_index", None)
             if index is None or index.records != args["records"]:

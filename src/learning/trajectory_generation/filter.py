@@ -1,25 +1,28 @@
 """轨迹质量检查、去重、配额筛选及调用版本核验。"""
 
-# 延迟解析类型标注，避免类型声明造成运行时循环依赖。
 from __future__ import annotations
 
-# 引入 datetime，供本模块下面的接口使用。
-from datetime import datetime
-
-# 引入 Counter, defaultdict, deque，供本模块下面的接口使用。
 from collections import Counter, defaultdict, deque
-
-# 以路径对象处理资源和产物位置。
+from datetime import datetime
 from pathlib import Path
-
-# 读写结构化配置和轨迹记录。
 import json
 
-# 引入 validate_trace，供本模块下面的接口使用。
 from env.trace import validate_trace
+from storage import digest
+
+# 延迟解析类型标注，避免类型声明造成运行时循环依赖。
+
+# 引入 datetime，供本模块下面的接口使用。
+
+# 引入 Counter, defaultdict, deque，供本模块下面的接口使用。
+
+# 以路径对象处理资源和产物位置。
+
+# 读写结构化配置和轨迹记录。
+
+# 引入 validate_trace，供本模块下面的接口使用。
 
 # 引入 digest，供本模块下面的接口使用。
-from storage import digest
 
 # 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
@@ -434,7 +437,7 @@ def assess(records):
 # 核对候选轨迹与真实完成运行、教师身份和评估结果。
 def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
     # 引入 read_completed_run，供本模块下面的接口使用。
-    from evaluation.system_metrics import read_completed_run
+    from evaluation.report import read_completed_run
 
     # 将已执行调查设为read_completed_run 的返回值。
     run = read_completed_run(candidate["run_path"])
@@ -480,7 +483,7 @@ def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
         # 抛出 ValueError，具体失败原因保留在下面的英文消息中。
         raise ValueError("fresh independent evaluator verification required")
     # 引入 request_reward，供本模块下面的接口使用。
-    from evaluation.system_metrics import request_reward
+    from evaluation.reward import request_reward
 
     # 将独立评价或审阅回执设为request_reward 的返回值。
     receipt = request_reward(evaluator_socket, candidate["run_path"], evaluator_uid)

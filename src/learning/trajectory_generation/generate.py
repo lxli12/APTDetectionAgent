@@ -3,38 +3,26 @@
 from __future__ import annotations
 
 from copy import deepcopy
-
 from datetime import datetime, timezone
-
 from pathlib import Path
-
 import argparse
-
 import fcntl
-
 import json
 
 import yaml
 
-from apt_agent.loop import AgentRunner
-
-from apt_agent.interfaces import ModelResponse
 from apt_agent.factory import get_model, get_environment, get_agent, api_policy_identity
-
-from learning.sft_dataset import trace_to_decisions
-
-from preprocessing.datasets import source_TRAIN as TRAIN
+from apt_agent.interfaces import ModelResponse
+from apt_agent.loop import AgentRunner
 from apt_agent.memory import MemoryController
-
 from env.schemas import (
     AGENT_WINDOW_NS,
     DecisionEnvelope,
     EpisodeTask,
     TERMINAL_CASE_STATUSES,
 )
-
 from env.trace import export_checkpoint, load_checkpoint, validate_trace
-
+from learning.sft_dataset import trace_to_decisions
 from learning.trajectory_generation.filter import (
     MINIMUM,
     QUOTAS,
@@ -45,7 +33,7 @@ from learning.trajectory_generation.filter import (
     verify_corpus_review,
     version_inventory,
 )
-
+from preprocessing.datasets import source_TRAIN as TRAIN
 from storage import atomic_json, canonical, digest, file_hash
 
 # 提供教师轨迹生成、批处理、语料筛选和 SFT 导出命令。
@@ -539,7 +527,7 @@ def plan_batch(protocol, episodes, output):
 # 执行或恢复单次教师调查并保存质量与版本结果。
 def run_attempt(config, output, resume=False):
 
-    from evaluation.system_metrics import read_completed_run
+    from evaluation.report import read_completed_run
 
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])

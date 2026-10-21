@@ -100,7 +100,7 @@ apt_agent/logging.py 统一配置 named logger。控制台 INFO，文件 DEBUG�
 
 ## 8. Detector、知识和存储复用
 
-四个内部基础 detector 为 Velox、ORTHRUS-ano、OCR-APT detector、NODLINK。模型在 src/detectors/models.py，处理在 src/preprocessing，服务加载冻结模型/特征/校准，随可见流实际推理；完整 OCR-APT 系统属于 baseline，不能等同于一个内部 detector。
+四个内部基础 detector 为 Velox、ORTHRUS-ano、OCR-APT detector、NODLINK。模型在 src/detectors/models/，处理在 src/preprocessing，服务加载冻结模型/特征/校准，随可见流实际推理；完整 OCR-APT 系统属于 baseline，不能等同于一个内部 detector。
 
 实现来源以 [detector-source-manifest.json](detector-source-manifest.json) 和 [第三方声明](../THIRD_PARTY_NOTICES.md) 为准。来源 hash 证明资源身份，不证明论文指标复现。正常验证、阈值、数据范围与完整系统差异必须随比较披露。统计参考是辅助正常行为服务；比较特征为 event_count、fanout、rarity、destination_novelty，保留样本量、参考分位点、覆盖和完整性。
 

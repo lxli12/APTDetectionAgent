@@ -3,36 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
-
 import argparse
-
 import hashlib
-
 import json
-
 import subprocess
-
 import time
 
 import yaml
 
-from learning.dec_grpo import advantages, trace_credit
-
-from runtime_metrics import (
-    append_metrics,
-    finite_loss,
-    plot_metrics,
-    record_run,
-    resume_metrics,
-)
-
-from storage import atomic_json, file_hash, load_tensor_artifact
-
 from apt_agent.factory import get_model, get_environment, get_agent
-
 from env.schemas import EpisodeTask
-
-from learning.training_agent import (
+from learning.dec_grpo import advantages, trace_credit
+from learning.training_state import (
     archive_incomplete_group,
     bind_output,
     publish_checkpoint,
@@ -41,6 +23,14 @@ from learning.training_agent import (
     training_identity,
     verify_checkpoint,
 )
+from runtime_metrics import (
+    append_metrics,
+    finite_loss,
+    plot_metrics,
+    record_run,
+    resume_metrics,
+)
+from storage import atomic_json, file_hash, load_tensor_artifact
 
 # 根据独立评估信号计算证据信用、组内优势和裁剪优化目标。
 
@@ -357,7 +347,7 @@ def train(config):
                 reward_path = run_dir / "hidden_reward.json"
                 command = config["evaluator_command"]
                 if (
-                    "evaluation.system_metrics" not in command
+                    "evaluation" not in command
                     or "client" not in command
                     or "--socket" not in command
                     or "--evaluator-uid" not in command

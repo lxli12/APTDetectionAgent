@@ -36,15 +36,15 @@ line-length = 88
 
 [project.scripts]
 apt-agent = "main:main"
-apt-control = "main:control_main"
-apt-detector = "main:detectorctl_main"
+apt-control = "env.commands:control_main"
+apt-detector = "detectors.commands:detectorctl_main"
 apt-trajectories = "learning.trajectory_generation.generate:main"
 
 [tool.setuptools.package-data]
 preprocessing = ["metadata/*.json"]
 
 [tool.setuptools]
-py-modules = ["main", "config", "storage", "runtime_metrics"]
+py-modules = ["main", "config", "storage", "runtime_metrics", "artifacts", "experiments"]
 package-dir = {"" = "src"}
 
 [tool.setuptools.data-files]

@@ -47,7 +47,7 @@ def main():
     specs = [s for s in config["detectors"] if s.get("enabled", True)]
     if (
         len(specs) != 1
-        or specs[0]["adapter"] != "detectors.training:StatisticalAdapter"
+        or specs[0]["adapter"] != "detectors.preparation:StatisticalAdapter"
     ):
         raise ValueError("exactly one reviewed statistical adapter required")
     if partition not in specs[0]["supported_partitions"]:

@@ -6,6 +6,7 @@ from pathlib import Path
 import copy
 import json
 
+from env.event_store import EventRecorder as TraceRecorder
 from storage import atomic_json, canonical, digest
 
 
@@ -228,7 +229,7 @@ _STEP_FIELDS = {
 def _trace_decision(value):
     """规范化用于历史读取的决策，保留旧版本结案的原始含义。"""
     from env.schemas import InternalDecisionEnvelope
-    from apt_agent.memory_operations import compile_decision
+    from apt_agent.memory.operations import compile_decision
 
     value = copy.deepcopy(value)
     if value.get("schema_version", "2") == "2":
@@ -432,7 +433,6 @@ def _expand_steps(document):
 
 # ── 新轨迹：按决策写入与恢复 ──
 # ── 写入接口：每个决策更新文件尾部，已完成步骤保持不变 ──
-from env.event_store import EventRecorder as TraceRecorder
 
 __all__ = [
     "TraceRecorder",

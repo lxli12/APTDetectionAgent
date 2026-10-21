@@ -2,7 +2,9 @@
 
 from pathlib import Path
 from typing import Annotated
+
 import typer
+
 from apt_agent.configuration import load_runtime, freeze_runtime
 from env.event_store import export_readable
 
@@ -19,7 +21,7 @@ def run(
     resume: Annotated[bool, typer.Option("--resume")] = False,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
 ):
-    from main import run_agent
+    from apt_agent.commands import run_agent
 
     resolved = load_runtime(config, overrides or ())
     frozen = freeze_runtime(resolved, output, resume)

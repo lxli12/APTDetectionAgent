@@ -1,19 +1,20 @@
 """调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.error import HTTPError
 import copy
 import json
+import logging
 import time
-from urllib.error import HTTPError
+
 from apt_agent.context import ContextBudgetExceeded
 from apt_agent.interfaces import Memory, MemoryFactory, StepResult, Environment, Model
-import logging
-
 from apt_agent.loop_control import LoopControl
-from env.schemas import TERMINAL_CASE_STATUSES
 from env.feedback import public_validation_error, is_contract_error
+from env.schemas import TERMINAL_CASE_STATUSES
 from env.trace import TraceRecorder, load_checkpoint
 from runtime_metrics import ResourceMeter
 from storage import digest, file_hash
@@ -155,7 +156,7 @@ class APTDetectionAgent:
                     str(path.relative_to(Path(__file__).parent.parent)): file_hash(path)
                     for folder in ("apt_agent", "env")
                     for path in sorted(
-                        (Path(__file__).parent.parent / folder).glob("*.py")
+                        (Path(__file__).parent.parent / folder).rglob("*.py")
                     )
                 }
             ),

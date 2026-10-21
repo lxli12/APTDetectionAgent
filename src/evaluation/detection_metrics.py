@@ -1,9 +1,9 @@
-"""检测器效果、误报、排名与覆盖明细。"""
+"""节点检测指标与评分排序评价。"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from math import isfinite
+from math import isfinite, sqrt
 from pathlib import Path
 import argparse
 import csv
@@ -12,21 +12,77 @@ import json
 import sys
 import time
 
+from artifacts import refresh_result_index, update_run
 from config import CANDIDATE_METADATA, CORE
+from detectors.artifacts import iter_visible_rows, load_deployment, score_release_end
 from evaluation.ground_truth import load_ground_truth
-from evaluation.system_metrics import evaluation_scope, node_metrics
 from preprocessing.datasets import source_TRAIN as TRAIN
-from storage import (
-    atomic_json,
-    canonical,
-    digest,
-    file_hash,
-    iter_visible_rows,
-    load_deployment,
-    refresh_result_index,
-    score_release_end,
-    update_run,
-)
+from storage import atomic_json, canonical, digest, file_hash
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def confusion_metrics(tp, fp, tn, fn):
+    if any(not isinstance(n, int) or n < 0 for n in (tp, fp, tn, fn)):
+        raise ValueError("confusion counts must be nonnegative integers")
+    denominator = sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+    return {
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "precision": ratio(tp, tp + fp),
+        "recall": ratio(tp, tp + fn),
+        "f1": ratio(2 * tp, 2 * tp + fp + fn),
+        "accuracy": ratio(tp + tn, tp + fp + tn + fn),
+        "mcc": ratio(tp * tn - fp * fn, denominator),
+        "false_positive_nodes": fp,
+    }
+
+
+def node_metrics(universe, truth, prediction):
+    universe, truth, prediction = set(universe), set(truth), set(prediction)
+    if not truth <= universe or not prediction <= universe:
+        raise ValueError(
+            "submission or ground truth contains a node outside the test universe"
+        )
+    return confusion_metrics(
+        len(prediction & truth),
+        len(prediction - truth),
+        len(universe - (prediction | truth)),
+        len(truth - prediction),
+    )
+
+
+def evaluation_scope(universe, attacks):
+    """Fixed graph population shared by Agent and baselines, independent of scores.
+
+    References PIDSMaker node_evaluation.py at the pinned source commit: labels
+    are assigned within the evaluated population. Unlike a method-specific score
+    population, this project freezes one complete graph population for all methods.
+    Original campaign sets remain intact for campaign-level reporting.
+    """
+    from storage import digest
+
+    universe = set(universe)
+    original = (
+        set().union(*(set(nodes) for nodes in attacks.values())) if attacks else set()
+    )
+    truth = original & universe
+    return truth, {
+        "policy": "fixed_graph_population_v1",
+        "universe_hash": digest(sorted(universe)),
+        "source_nodes": len(universe),
+        "original_gt_nodes": len(original),
+        "evaluated_gt_nodes": len(truth),
+        "excluded_gt_nodes": len(original - universe),
+    }
+
+
+"""检测器效果、误报、排名与覆盖明细。"""
+
 
 # 生成候选检测器在训练分区上的私有准入证据。
 

@@ -1,17 +1,17 @@
 """组件装配入口：配置选择实现，Runner 不参与模型和存储初始化。"""
 
-from typing import Callable
 from contextlib import ExitStack
+from typing import Callable
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from apt_agent.agent import APTDetectionAgent
-from apt_agent.validation import ActionValidator
-from apt_agent.context import resolve_context
-from apt_agent.formatting import JSONFormatter
+from apt_agent.context import resolve_context, JSONFormatter
 from apt_agent.memory import MemoryController
+from apt_agent.memory.retrieval import CaseRetriever
+from apt_agent.memory.scheduling import Scheduler
 from apt_agent.policy import APIClient, LocalPolicy, load_local_policy
-from apt_agent.retrieval import CaseRetriever
-from apt_agent.scheduling import Scheduler
+from apt_agent.validation import ActionValidator
 from env.environment import create_environment
 
 

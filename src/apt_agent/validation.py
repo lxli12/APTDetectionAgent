@@ -1,8 +1,9 @@
 """联合决策校验：路由解析、引用范围与调查状态约束。"""
 
 from __future__ import annotations
+
+from apt_agent.memory.operations import compile_decision
 from env.tools import PHASE_TOOLS
-from apt_agent.memory_operations import compile_decision
 
 
 class ActionValidator:

@@ -3,34 +3,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
-
 from pathlib import Path
-
 import argparse
-
 import json
-
 import math
 import random
 import time
+
 import yaml
 
-from runtime_metrics import (
-    append_metrics,
-    finite_loss,
-    plot_metrics,
-    record_run,
-    resume_metrics,
-)
-
-from storage import atomic_json, file_hash, load_tensor_artifact
-
 from learning.sft_dataset import tokenize_target
-
-from learning.trajectory_generation.filter import verify_corpus_review
-
-# 以原子代际检查点保存模型、优化器状态和固定训练身份。
-from learning.training_agent import (
+from learning.training_state import (
     training_identity,
     bind_output,
     verify_checkpoint,
@@ -38,6 +21,17 @@ from learning.training_agent import (
     publish_final,
     require_latest_generation,
 )
+from learning.trajectory_generation.filter import verify_corpus_review
+from runtime_metrics import (
+    append_metrics,
+    finite_loss,
+    plot_metrics,
+    record_run,
+    resume_metrics,
+)
+from storage import atomic_json, file_hash, load_tensor_artifact
+
+# 以原子代际检查点保存模型、优化器状态和固定训练身份。
 
 
 def balanced_order(samples, seed):

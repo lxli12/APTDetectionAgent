@@ -16,11 +16,12 @@ import resource
 import time
 
 from config import CANDIDATE_METADATA, CORE, STATISTICAL_METADATA
+from detectors.artifacts import compact_score_rows
 from detectors.inference import core_score_rows
 from env.schemas import AnomalyCard
 from preprocessing.datasets import NativeGraphBuffer
 from runtime_metrics import gpu_memory_usage
-from storage import compact_score_rows, digest, file_hash, load_tensor_artifact
+from storage import digest, file_hash, load_tensor_artifact
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
 
@@ -49,7 +50,6 @@ class FrozenCoreBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, descriptor, node_resolver):
         from config import as_config
 
@@ -195,8 +195,8 @@ class FrozenCoreBackend:
     # 构造节点标签对应的冻结词向量特征。
     def _embedding(self, kind, attrs):
         import numpy as np
-        from preprocessing.features import tokenize_label
-        from preprocessing.features import cal_word_weight
+        from preprocessing.text_features import tokenize_label
+        from preprocessing.text_features import cal_word_weight
 
         if self.word2vec is None:
             from gensim.models import Word2Vec
@@ -233,7 +233,7 @@ class FrozenCoreBackend:
         import torch
         from preprocessing.datasets import get_node_map, get_rel2id
         from preprocessing.features import gen_relation_onehot
-        from preprocessing.graphs import (
+        from preprocessing.graph_data import (
             CollatableTemporalData,
             extract_msg_from_data,
             GraphReindexer,
@@ -307,7 +307,7 @@ class FrozenCoreBackend:
         import torch
 
         if self.model is None:
-            from detectors.models import build_model
+            from detectors.models.temporal import build_model
 
             self.model = build_model(
                 features["graph"], self.device, self.cfg, self.capacity
@@ -361,7 +361,6 @@ class FrozenCoreBackend:
 class FrozenDetectorRegistry:
     """Background frozen detector clock; Agent queries never execute a model."""
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(
         self,
         partition,
@@ -422,7 +421,7 @@ class FrozenDetectorRegistry:
             ):
                 raise ValueError("score checksum mismatch")
             if artifact.get("production_data") is True:
-                from storage import load_deployment
+                from detectors.artifacts import load_deployment
 
                 if not artifact.get("deployment_manifest"):
                     raise FileNotFoundError(
@@ -580,10 +579,7 @@ class FrozenDetectorRegistry:
     # 推进所有检测器并释放当前窗口可见的评分。
     def advance_window(self, start_ns, end_ns, edges):
         from runtime_metrics import WINDOW_NS
-        from storage import (
-            iter_visible_rows,
-            score_release_end,
-        )
+        from detectors.artifacts import iter_visible_rows, score_release_end
 
         if (
             end_ns - start_ns != WINDOW_NS
@@ -898,7 +894,6 @@ class FrozenStatisticalBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, profile, sorted_benign_scores, threshold):
         if (
             profile.get("fit_split") != "train"
@@ -1007,7 +1002,6 @@ class FrozenReconstructionBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, descriptor, dataset):
         import torch
         from detectors.inference import load_reconstruction_model
@@ -1186,7 +1180,8 @@ class FrozenReconstructionBackend:
     # 更新下一批所需的特征状态。
     def feature_update(self, batch):
         from preprocessing.datasets import Visibility
-        from preprocessing.features import ocr_features, nodlink_features
+        from preprocessing.feature_views import ocr_features
+        from preprocessing.text_features import nodlink_features
 
         start, end, edges, release_end, required = batch
         nodes = [

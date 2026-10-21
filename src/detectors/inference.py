@@ -10,7 +10,8 @@ import json
 import math
 
 from config import CANDIDATE_METADATA, CORE
-from storage import digest, iter_visible_rows
+from detectors.artifacts import iter_visible_rows
+from storage import digest
 
 
 # ── 原生批次评分转换 ──
@@ -58,7 +59,7 @@ def deployed_node_predictions(
 ):
     template = artifact["template_id"]
     if artifact.get("production_data") is True:
-        from storage import load_deployment
+        from detectors.artifacts import load_deployment
 
         verified, _ = load_deployment(artifact["deployment_manifest"])
         if verified != artifact:
@@ -120,7 +121,6 @@ def deployed_node_predictions(
 class StatisticalProfile:
     """Deterministic partition-local auxiliary; no maliciousness inference."""
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, partition, interval_ns):
         self.partition, self.interval_ns = partition, interval_ns
 
@@ -532,7 +532,8 @@ def load_reconstruction_model(descriptor):
     """只加载冻结资源；训练代码不属于工具进程的依赖。"""
     import torch
     from storage import load_tensor_artifact
-    from detectors.models import OCRAPTModel, NODLINKModel
+    from detectors.models.ocr_apt import OCRAPTModel
+    from detectors.models.nodlink import NODLINKModel
 
     weights = load_tensor_artifact(
         descriptor["resources"]["weights"]["path"],

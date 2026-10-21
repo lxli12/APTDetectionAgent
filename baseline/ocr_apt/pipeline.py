@@ -16,7 +16,7 @@ from baseline.ocr_apt.data import source_index, build_graph_store, read_graph, m
 from baseline.ocr_apt.training import seed_all, train_models
 from baseline.ocr_apt.subgraphs import SubgraphDetector
 from evaluation.ground_truth import load_ground_truth
-from evaluation.system_metrics import node_metrics
+from evaluation.detection_metrics import node_metrics
 from storage import atomic_json, file_hash
 
 

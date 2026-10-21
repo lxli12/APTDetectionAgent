@@ -33,11 +33,11 @@ Runner 只驱动 Agent 生命周期；`APTDetectionAgent.step()` 执行一次模
 | apt_agent/configuration.py、cli.py | Pydantic 运行配置、多文件合并、最终配置冻结及 Typer 参数入口。 |
 | apt_agent/policy.py | API/本地推理、响应解析、模型身份和采样状态。 |
 | apt_agent/validation.py、loop_control.py | 动作路由、依据与范围验证、有限次循环。 |
-| apt_agent/memory_operations.py | 将五类高层调查操作编译为确定性领域操作。 |
-| apt_agent/memory.py、memory_records.py | Memory 事务、不可变观察、版本记录与投影恢复。 |
-| apt_agent/triggers.py | 订阅配额、反向索引、期限队列与增量事件匹配。 |
-| apt_agent/retrieval.py、scheduling.py | 选择已有材料和可处理案件；不构造供应商消息。 |
-| apt_agent/context.py、formatting.py | 证据表示、预算裁剪、Context 身份与模型消息转换。 |
+| apt_agent/memory/operations.py | 将五类高层调查操作编译为确定性领域操作。 |
+| apt_agent/memory/controller.py、records.py | Memory 事务、不可变观察、版本记录与投影恢复。 |
+| apt_agent/memory/triggers.py | 订阅配额、反向索引、期限队列与增量事件匹配。 |
+| apt_agent/memory/retrieval.py、scheduling.py | 选择已有材料和可处理案件；不构造供应商消息。 |
+| apt_agent/context.py | 证据表示、预算裁剪、Context 身份与模型消息转换。 |
 | env/tools.py、tool_executors.py | 工具合同注册、执行器查找、具体查询及证据生成。 |
 | env/environment.py、tool_server.py | Episode 时间/预算/状态；本地和隔离 RPC 执行。 |
 | env/event_store.py、trace.py | 增量写入、原始对象存储、只读历史适配、可读导出和验证。 |
@@ -89,4 +89,17 @@ Environment 明确暴露可见时间、计数、公开结果和资源关闭方�
 
 Memory 的 set_focus 校验引用，仅在焦点改变时增加版本并维护投影；窗口内视图由 context_view 生成。执行顺序仍为 Memory 事务提交、工具执行、焦点更新；工具失败不撤销已提交 Memory。
 
-SFT 与 RL 平行依赖 learning/training_agent.py 管理输入身份、输出绑定、训练代际检查、原子检查点发布、未完成组归档和最终权重路径验证。各自数据处理、目标函数与训练循环保留原模块。
+SFT 与 RL 平行依赖 learning/training_state.py 管理输入身份、输出绑定、训练代际检查、原子检查点发布、未完成组归档和最终权重路径验证。各自数据处理、目标函数与训练循环保留原模块。
+
+
+## 7. 数据与检测器边界
+
+- `storage.py` 提供 JSON、身份、原子写入、资源清单与历史 Tensor 类路径读取；`artifacts.py` 管理两种已有产物布局的校验、索引和发布。两种布局均保留既有读写合同。
+- `detectors/artifacts.py` 管理评分分片、可见时间、部署加载和检测器结果路径。训练目录整理由 `detectors/training.py` 的 builder 在发布前执行；存储层只发布已构建目录。
+- `detectors/models/temporal.py` 保留 Velox 与 ORTHRUS 的共享时序实现；`ocr_apt.py` 与 `nodlink.py` 分别保存对应模型族。上游数学实现的路径及符号由来源 manifest 逐项记录。
+- `detectors/preparation.py` 编排任务、依赖身份和缓存阶段；`training.py` 管理训练、验证、早停与校准。
+- `preprocessing/graphs.py` 构图，`graph_data.py` 处理运行时图容器、批次与邻居；`feature_views.py` 管理公开视图及 OCR 特征，`text_features.py` 管理文本嵌入，`features.py` 编排特征流程，`runtime.py` 提供设备、种子及工作目录操作。
+- `evaluation/detection_metrics.py` 管理节点检测与评分排序，`investigation_metrics.py` 管理告警匹配和 TTD，`system_metrics.py` 管理资源与实时性，`reward.py` 管理训练信号与独立奖励服务，`report.py` 管理汇总与评价编排。`python -m evaluation` 分派这些评价命令；GT 读取仍在独立评价进程内。
+- `config.py` 保留 detector 配置和上游 Config 转换；`experiments.py` 管理实验组合与策略绑定并保存最终配置。`main.py` 仅分派命令，处理函数位于所属子系统的 `commands.py`。
+
+源码拆分会改变实现身份。身份计算覆盖新包中的源码；历史产物保持原身份，不修改历史清单来冒充可恢复的新任务。

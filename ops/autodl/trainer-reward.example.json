@@ -3,7 +3,7 @@
     "/usr/bin/python3.11",
     "-I",
     "-m",
-    "evaluation.system_metrics",
+    "evaluation",
     "client",
     "--socket",
     "/CONFIRM_DATA_MOUNT/apt/reward-ipc/reward.sock",

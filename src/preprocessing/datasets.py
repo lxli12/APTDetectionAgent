@@ -21,8 +21,9 @@ import urllib.request
 from psycopg.conninfo import make_conninfo
 from pydantic import Field
 
+from artifacts import ArtifactStore
 from env.schemas import Edge, Node, Strict
-from storage import ArtifactStore, atomic_json, digest, file_hash
+from storage import atomic_json, digest, file_hash
 
 # 来源：pidsmaker/utils/utils.py
 
@@ -52,7 +53,6 @@ class DatasetAdapter:
     UNION ALL SELECT node_uuid, hash_id, index_id, 'subject', jsonb_build_object('path',path,'cmd',cmd) FROM subject_node_table
     UNION ALL SELECT node_uuid, hash_id, index_id, 'netflow', jsonb_build_object('src_addr',src_addr,'src_port',src_port,'dst_addr',dst_addr,'dst_port',dst_port) FROM netflow_node_table"""
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(
         self, dsn, partition, date_intervals, relations, snapshot_id, dump_hash
     ):
@@ -1004,7 +1004,6 @@ class NativeGraphBuffer:
     The final daily batch is released only at the public day boundary.
     """
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, construction, dates):
         from preprocessing.datasets import date_bounds
 

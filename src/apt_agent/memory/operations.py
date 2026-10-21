@@ -1,7 +1,7 @@
 """将高层语义操作编译为确定性领域事务；不生成模型未提出的判断。"""
 
-from storage import digest
 from env.schemas import DecisionEnvelope, InternalDecisionEnvelope
+from storage import digest
 
 
 def compile_decision(response):

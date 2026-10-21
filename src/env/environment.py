@@ -17,6 +17,11 @@ import jsonschema
 import yaml
 
 from config import CANDIDATE_METADATA, CORE
+from env.feedback import (
+    public_validation_error,
+    is_contract_error,
+    PublicValidationError,
+)
 from env.knowledge import verify_artifact
 from env.schemas import (
     AGENT_WINDOW_NS,
@@ -28,11 +33,6 @@ from env.schemas import (
     ToolResult,
 )
 from env.tools import default_registry, execute_tool
-from env.feedback import (
-    public_validation_error,
-    is_contract_error,
-    PublicValidationError,
-)
 from preprocessing.datasets import (
     Visibility,
     date_bounds,
@@ -257,7 +257,7 @@ def data_preflight(env, task, universe_output=None):
     if not count:
         raise ValueError("declared partition has no loadable edges")
     for name, artifact in env.detectors.artifacts.items():
-        from storage import iter_visible_rows
+        from detectors.artifacts import iter_visible_rows
 
         identity = artifact["rows"] if "rows" in artifact else artifact["shards"]
         if artifact["partition"] != task.partition or artifact["score_hash"] != digest(
@@ -1076,7 +1076,7 @@ class APTStreamEnv:
         return self.adapter.edge(edge_id, self.replay.visible)
 
     def match_triggers(self, records):
-        from apt_agent.triggers import TriggerIndex
+        from apt_agent.memory.triggers import TriggerIndex
 
         index = TriggerIndex(records)
         matches = index.match(self.replay.batch, self.visible_until, self.node)

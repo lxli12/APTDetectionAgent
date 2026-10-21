@@ -1,24 +1,22 @@
 """确定性检索：选择记录及来源集合；不修改调查状态。"""
 
 import copy
+
 from apt_agent.interfaces import RetrievalResult
 
 
 class CaseRetriever:
-    def retrieve(self, observation, memory, case, limits):
+    def retrieve(self, observation, memory, case, limits) -> RetrievalResult:
         fresh = observation.get("last_result") or {}
-        fetched_refs = [
-            card[key]
-            for card in fresh.get("payload", {}).get("cards", [])
-            for key in ("anomaly_id", "evidence_id", "knowledge_id")
-            if key in card
-        ]
-        required_retrieval_refs = {
-            card[key]
-            for card in fresh.get("payload", {}).get("cards", [])
-            for key in ("evidence_id", "knowledge_id")
-            if key in card
-        }
+        fetched_refs = []
+        required_retrieval_refs = set()
+        fetched_cards = fresh.get("payload", {}).get("cards", [])
+        for card in fetched_cards:
+            for key in ("anomaly_id", "evidence_id", "knowledge_id"):
+                if key in card:
+                    fetched_refs.append(card[key])
+                    if key != "anomaly_id":
+                        required_retrieval_refs.add(card[key])
         refs = set(
             fetched_refs
             + fresh.get("evidence_card_ids", [])
@@ -57,5 +55,9 @@ class CaseRetriever:
             for key in selected_refs
         }
         return RetrievalResult(
-            cards, refs, fresh_refs, case_refs, required_retrieval_refs
+            cards=cards,
+            refs=refs,
+            fresh_refs=fresh_refs,
+            case_refs=case_refs,
+            required_refs=required_retrieval_refs,
         )

@@ -29,7 +29,7 @@ evaluator_command:
   - /CONFIRMED_DATA_DISK/apt/envs/agent/bin/python
   - -I
   - -m
-  - evaluation.system_metrics
+  - evaluation
   - client
   - --socket
   - /CONFIRMED_DATA_DISK/apt/reward-ipc/reward.sock

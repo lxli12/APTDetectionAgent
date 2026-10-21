@@ -1,6 +1,7 @@
 """版本化调查记录及其可重建读视图；原始观察由不可变卡片仓库保存。"""
 
 import copy
+
 from storage import digest
 
 MAPPINGS = ("cases", "hypotheses", "gaps", "alerts", "entities", "candidates")

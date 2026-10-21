@@ -23,7 +23,7 @@ detectors:
       calibration: {method: max_val_loss, quantile: 1.0}
       scoring: {shard_by: event_day, state_policy: frozen, max_rows: 10000}
     template_id: velox_edge_semantic
-    adapter: &core_adapter detectors.training:CoreAdapter
+    adapter: &core_adapter detectors.preparation:CoreAdapter
     feature_view: semantic
     anomaly_view: semantic
     output_granularity: edge
@@ -42,7 +42,7 @@ detectors:
   - <<: *detector_defaults
     template_id: statistical_profile
     enabled: false  # 设计符合性审查未通过：评分公式/原生窗口待确认，逐事件输出不符合 entity-window。
-    adapter: detectors.training:StatisticalAdapter
+    adapter: detectors.preparation:StatisticalAdapter
     feature_view: partition_local_normal
     anomaly_view: statistical
     output_granularity: entity_window
@@ -66,7 +66,7 @@ detectors:
       <<: *detector_defaults
       adapter_version: candidate-pinned-v1
       enabled: false  # 通过训练侧配对资格测试后才启用。
-      adapter: detectors.training:ReconstructionPreparation
+      adapter: detectors.preparation:ReconstructionPreparation
       feature_view: source_feature_view_v1
       anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
