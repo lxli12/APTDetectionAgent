@@ -13,9 +13,9 @@ import sys
 
 import yaml
 
-from apt_agent.context import resolve_context
 from apt_agent.loop import AgentRunner
-from apt_agent.policy import APIClient, load_local_policy
+from apt_agent.factory import get_model, get_environment, get_agent
+from apt_agent.logging import attach_file_handler, detach_file_handler
 from config import (
     AGENT_ABLATIONS,
     DetectorConfig,
@@ -27,7 +27,6 @@ from config import (
 from detectors.training import execute, gate, jobs, prepare_one
 from env.environment import (
     build_environment as control_build_environment,
-    create_environment,
     data_preflight,
     prepare_agent_environment,
 )
@@ -53,48 +52,24 @@ from storage import (
 
 # 解析运行参数，加载任务与策略并启动调查循环。
 def cli_main():
-    parser = argparse.ArgumentParser(
-        description="One evidence-grounded loop for teachers and policies"
-    )
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--resume", action="store_true")
-    args = parser.parse_args()
+    from apt_agent.cli import app
 
-    config = yaml.safe_load(Path(args.config).read_text())
+    app()
+
+
+def run_agent(config, output, resume=False):
+    """执行已验证的运行配置；入口负责保存最终配置。"""
     task = EpisodeTask.model_validate(config["task"])
-    # 先解析策略/上下文配置，避免配置错误时已启动数据库与检测推理。
-    policy_config = dict(config["policy"])
-    kind = policy_config.pop("kind", "api")
-    if kind == "local":
-        policy, tokenizer = load_local_policy(policy_config)
-        builder, output_limit = resolve_context(
-            config,
-            {"max_new_tokens": policy.max_new_tokens, **policy_config},
-            tokenizer,
-            policy.model,
-        )
-        policy.max_new_tokens = output_limit
-    elif kind == "api":
-        builder, output_limit = resolve_context(config, policy_config)
-        policy_config["max_tokens"] = output_limit
-        policy = APIClient(**policy_config)
-    else:
-        raise ValueError("unknown policy kind")
-    env = create_environment(config["environment"], task)
+    # 模型和上下文在环境初始化前解析，运行器仅接收已构造的 Agent。
+    policy, builder = get_model(config)
+    env = get_environment(config["environment"], task)
+    handler = attach_file_handler(Path(output) / "logs/debug.log")
     try:
-        result = AgentRunner(
-            env,
-            policy,
-            args.output,
-            builder,
-            ablations=config.get("ablations"),
-            memory_lifecycle=config.get("memory_lifecycle"),
-            retain_checkpoints=config.get("artifacts", {}).get(
-                "retain_checkpoints", False
-            ),
-        ).run(
-            task, resume=args.resume, source_checkpoint=config.get("source_checkpoint")
+        agent = get_agent(
+            config, env=env, policy=policy, output=output, builder=builder
+        )
+        result = AgentRunner(agent=agent).run(
+            task, resume=resume, source_checkpoint=config.get("source_checkpoint")
         )
         reason = result["environment"]["counters"]["reason"]
         print(
@@ -109,6 +84,7 @@ def cli_main():
         if reason in {"policy_error", "runtime_error", "tool_error"}:
             raise SystemExit(1)
     finally:
+        detach_file_handler(handler)
         env.adapter.close()
 
 
@@ -510,11 +486,18 @@ def detector_measurement_main(argv=None):
 
 
 # ── 命令入口：解析参数后调用上述公开流程 ──
+def export_trace_main():
+    from apt_agent.cli import export_app
+
+    export_app()
+
+
 def main():
     """统一入口；Bash只负责环境和启动，YAML保存实验参数。"""
 
     actions = {
         "agent": cli_main,
+        "export-trace": export_trace_main,
         "evaluate-detectors": detector_evaluation_main,
         "measure": detector_measurement_main,
         "agent-jobs": agent_jobs_main,

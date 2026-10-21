@@ -88,9 +88,6 @@ def load_config(path):
     return config
 
 
-# 将官方 STIX 对象筛选为运行时允许的通用 ATT&CK 知识。
-
-
 normalize_NORMALIZATION_VERSION = "attack-allowlist-v1"
 # 限定可进入运行时知识库的对象类型。
 normalize_OBJECT_TYPES = {
@@ -291,7 +288,6 @@ def normalize(config):
     }
     relationships = {}
 
-    # 将合法知识对象之间的结构关系加入索引。
     def relate(source, relation, target, provenance):
         if source not in objects or target not in objects:
             return
@@ -418,7 +414,6 @@ def normalize(config):
 
 
 # ── 词法检索 ──
-# 将文本切分为用于词法匹配的规范化词项。
 def tokens(text):
     return re.findall(r"[a-z]+[0-9]+(?:\.[0-9]+)?|[a-z0-9_]+", text.lower())
 
@@ -478,7 +473,6 @@ def bm25(index, query, candidates, k1, b):
 class LocalNeuralRetriever:
     """Only verified artifact-local model files; no network, fitting or fallback."""
 
-    # 初始化实例的参数、依赖和状态。
     def __init__(self, root):
         import numpy as np
         from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -547,7 +541,6 @@ def identity(config):
     }
 
 
-# 将官方来源规范化并写入离线知识文件。
 def normalize_to_disk(config):
     data = normalize(config)
     ident = identity(config)
@@ -800,7 +793,6 @@ class FrozenAttackKnowledgeService:
             self._neural = LocalNeuralRetriever(self.root)
         return self._neural
 
-    # 将知识对象封装为带来源身份的知识卡。
     def _card(self, index, query_hash, call_id, path, matched):
         obj = self.objects[index]
         limit = self.config["max_description_chars"]

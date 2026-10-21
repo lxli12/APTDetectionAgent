@@ -1,0 +1,70 @@
+"""运行配置的分层合并、严格边界校验与最终快照。"""
+
+from pathlib import Path
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+from config import merge
+from env.schemas import EpisodeTask
+from apt_agent.factory import Components
+from storage import atomic_json, digest
+
+
+class Artifacts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    retain_checkpoints: bool = False
+
+
+class MemoryLifecycle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    archive_after_ns: int | None = Field(default=None, gt=0)
+
+
+class RuntimeConfig(BaseModel):
+    """组件私有选项由各工厂验证；运行层拒绝未声明顶层字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+    task: EpisodeTask
+    environment: dict
+    policy: dict
+    context: dict = Field(default_factory=dict)
+    context_budget: int | None = Field(default=None, gt=0)
+    context_limits: dict = Field(default_factory=dict)
+    components: Components = Field(default_factory=Components)
+    artifacts: Artifacts = Field(default_factory=Artifacts)
+    memory_lifecycle: MemoryLifecycle = Field(default_factory=MemoryLifecycle)
+    ablations: dict[str, bool] = Field(default_factory=dict)
+    source_checkpoint: str | None = None
+
+
+def load_runtime(paths, overrides=()):
+    """文件按给定顺序递归覆盖，--set 最后覆盖；叶值使用 YAML 类型。"""
+    combined = {}
+    for path in paths:
+        layer = yaml.safe_load(Path(path).read_text())
+        if not isinstance(layer, dict):
+            raise ValueError("configuration file must contain a mapping")
+        combined = merge(combined, layer)
+    for item in overrides:
+        key, separator, value = item.partition("=")
+        if not separator or any(not part for part in key.split(".")):
+            raise ValueError("override must be dotted.path=value")
+        layer = yaml.safe_load(value)
+        for part in reversed(key.split(".")):
+            layer = {part: layer}
+        combined = merge(combined, layer)
+    return RuntimeConfig.model_validate(combined)
+
+
+def freeze_runtime(config, output, resume=False):
+    path = Path(output) / "effective_config.json"
+    value = config.model_dump(mode="json")
+    if path.exists():
+        import json
+
+        if not resume or digest(json.loads(path.read_text())) != digest(value):
+            raise ValueError(
+                "effective configuration changed; start a separate episode"
+            )
+    else:
+        atomic_json(path, value)
+    return value

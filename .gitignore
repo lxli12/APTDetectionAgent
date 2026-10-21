@@ -103,3 +103,6 @@ dist/
 
 # Private stage verification and monitoring, excluded from public releases
 /tests/
+
+# Historical documentation retained locally
+/docs/archive/

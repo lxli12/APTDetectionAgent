@@ -22,7 +22,16 @@ defaults:
       card_page_size: 20  # 每页证据边数；fetch_evidence 用 offset/limit 继续取回。
   # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。
   artifacts: {retain_checkpoints: false}
-  memory_lifecycle: {cold_after_ns: null, archive_after_ns: null}
+  memory_lifecycle: {archive_after_ns: null}
+  components:
+    agent: {kind: apt}
+    memory:
+      kind: case
+      options:
+        trigger_limits: {per_case: 32, per_run: 4096}
+    retriever: {kind: case}
+    scheduler: {kind: priority}
+    formatter: {kind: json}
   # 全时段调查的明确上限；触及预算则报告部分运行，不能声称全流完成。
   budgets:
     max_policy_decisions: 10000
@@ -31,7 +40,8 @@ defaults:
     max_tool_output_bytes: 500000000
     max_unique_nodes_retrieved: 200000
     max_unique_edges_retrieved: 1000000
-    max_consecutive_invalid: 5
+    max_consecutive_invalid: 3
+    max_consecutive_phase_steps: 3
 models:
   deepseek-v4-pro:
     policy:

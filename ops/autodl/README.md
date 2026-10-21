@@ -24,7 +24,7 @@ Prepared detector evaluation is `python -m main evaluate-detectors --base DATA_R
 
 The normal synchronization route is the reviewed Git commit. `sync.py` remains an explicit staging alternative, defaults to dry-run and does not activate or delete existing code. It excludes credentials, datasets and generated outputs. A stage-only check neither connects to a server nor trains a model.
 
-Source/test checks are not GPU, PostgreSQL or end-to-end experiment evidence. See [deployment](../../docs/autodl.md) and [storage layout](../../docs/storage-layout.md).
+Source/test checks are not GPU, PostgreSQL or end-to-end experiment evidence. See [deployment](../../docs/development.md) and [storage layout](../../docs/development.md).
 
 For an expanded Agent comparison plan, the public CLI invokes the configured
 launcher with `--plan-stdin`. The launcher checks the plan and frozen inputs,

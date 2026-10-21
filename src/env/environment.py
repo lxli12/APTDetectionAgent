@@ -7,6 +7,7 @@ from pathlib import Path
 import base64
 import copy
 import json
+import logging
 import os
 import platform
 import subprocess
@@ -26,7 +27,12 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from env.tools import default_registry, execute_tool, public_validation_error
+from env.tools import default_registry, execute_tool
+from env.feedback import (
+    public_validation_error,
+    is_contract_error,
+    PublicValidationError,
+)
 from preprocessing.datasets import (
     Visibility,
     date_bounds,
@@ -492,6 +498,7 @@ class APTStreamEnv:
         self.calls = self.decisions = self.input_tokens = self.output_bytes = (
             self.invalid_streak
         ) = 0
+        # 旧快照兼容字段；不再参与调度或更新。
         self.last_background_decision = 0
         self.successful = self.failed = self.empty_queries = self.successful_queries = 0
         self.categories = {
@@ -564,10 +571,11 @@ class APTStreamEnv:
                 else {}
             ),
             "remaining_budget": self.remaining(),
-            "background_due": bool(self.detectors.catalog())
-            # 观测描述下一次决策；invocation 随后才增加计数。
-            and self.decisions + 1 - self.last_background_decision
-            >= self.task.background_interval_decisions,
+            # 已停用按决策次数强制背景采样；保留原实现供设计对照。
+            # "background_due": bool(self.detectors.catalog())
+            # # 观测描述下一次决策；invocation 随后才增加计数。
+            # and self.decisions + 1 - self.last_background_decision
+            # >= self.task.background_interval_decisions,
             "done": self.done,
             "termination_reason": self.reason,
             "last_result": self.last_result.model_dump() if self.last_result else None,
@@ -578,6 +586,9 @@ class APTStreamEnv:
         b = self.task.budgets
         return {
             "policy_decisions": b.max_policy_decisions - self.decisions,
+            "consecutive_invalid": max(
+                0, b.max_consecutive_invalid - self.invalid_streak
+            ),
             "total_tool_calls": b.max_total_tool_calls - self.calls,
             "input_tokens": b.max_input_tokens - self.input_tokens,
             "tool_output_bytes": b.max_tool_output_bytes - self.output_bytes,
@@ -673,17 +684,16 @@ class APTStreamEnv:
     # 在执行前校验工具参数、时间范围和可见性。
     def validate(self, call):
         self.registry.validate(call)
-        if (
-            self.detectors.catalog()
-            and self.decisions - self.last_background_decision
-            >= self.task.background_interval_decisions
-            and call.tool_name not in ("sample_background", "fetch_case_digest")
-        ):
-            raise ValueError("reserved background monitoring slot is due")
+        # 已停用按决策次数强制背景采样；保留原实现供设计对照。
+        # if (
+        #     self.detectors.catalog()
+        #     and self.decisions - self.last_background_decision
+        #     >= self.task.background_interval_decisions
+        #     and call.tool_name not in ("sample_background", "fetch_case_digest")
+        # ):
+        #     raise ValueError("reserved background monitoring slot is due")
         a = call.arguments
         now = self.replay.visible.event_ns
-        if "basis_refs" in a and a["basis_refs"] != call.basis_refs:
-            raise ValueError("argument basis differs from action basis")
         # 校验显式目标引用是否属于当前可见调查上下文。
         if "target_refs" in a:
             targets = set(a["target_refs"])
@@ -787,13 +797,16 @@ class APTStreamEnv:
         manifest_before = copy.deepcopy(self.manifest)
         done_before = self.done
         reason_before = self.reason
+        execution_phase = "request"
         try:
             if forced_error:
-                raise ValueError(forced_error)
+                raise PublicValidationError(forced_error)
             self.validate(call)
+            execution_phase = "execution"
             payload, page, new_evidence, new_anomalies = execute_tool(
                 self, call, call_id
             )
+            execution_phase = "result"
             new_knowledge = [
                 KnowledgeCard.model_validate(c)
                 for c in payload.get("knowledge_cards", [])
@@ -863,8 +876,9 @@ class APTStreamEnv:
             self.successful += 1
             self.invalid_streak = 0
             self.version += 1
-            if name == "sample_background":
-                self.last_background_decision = self.decisions
+            # 已停用按决策次数强制背景采样；保留原实现供设计对照。
+            # if name == "sample_background":
+            #     self.last_background_decision = self.decisions
             if category in ("provenance", "detector", "knowledge"):
                 self.successful_queries += 1
                 if (
@@ -888,14 +902,20 @@ class APTStreamEnv:
             self.reason = reason_before
             if isinstance(exc, OverflowError):
                 status, error = "budget_exceeded", "budget_exceeded"
+            elif execution_phase == "result":
+                status, error = "tool_error", "tool returned an invalid result"
             elif isinstance(exc, FileNotFoundError):
                 status, error = "not_ready", "not_ready"
             elif name == "advance_time" and not forced_error:
                 status, error = "tool_error", "window processing failed"
-            elif isinstance(exc, (ValueError, KeyError, jsonschema.ValidationError)):
+            elif is_contract_error(exc):
                 status, error = "invalid", public_validation_error(exc)
             else:
                 status, error = "tool_error", "tool execution failed"
+            if status == "tool_error":
+                logging.getLogger("apt_agent.environment").debug(
+                    "Tool %s failed during %s", name, execution_phase, exc_info=True
+                )
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
@@ -1007,7 +1027,8 @@ class APTStreamEnv:
                 "platform",
                 "interval_ns",
                 "short_horizon_ns",
-                "background_interval_decisions",
+                # 已停用的旧调度参数不再约束 warm start。
+                # "background_interval_decisions",
                 "seed",
             )
         ):
@@ -1178,6 +1199,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
                 "context_limits",
                 "memory_lifecycle",
                 "artifacts",
+                "components",
             )
             if k in settings
         },

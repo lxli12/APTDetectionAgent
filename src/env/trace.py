@@ -5,13 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import copy
 import json
-import os
 
 from storage import atomic_json, canonical, digest
 
 
 # ── 产物读取与历史格式适配 ──
-# 区分完整读完数据流和预算、协议、错误导致的停止。
 def investigation_completed(metadata):
     return (
         metadata.get("done") is True
@@ -20,15 +18,25 @@ def investigation_completed(metadata):
     )
 
 
-# 定位新产物，旧名称仅用于读取既有实验。
+def trace_path(root):
+    root = Path(root)
+    for name in ("events.jsonl", "trace.json", "spans.jsonl"):
+        if (root / name).exists():
+            return root / name
+    raise FileNotFoundError("episode trace is missing")
+
+
 def run_metadata_path(root):
     root = Path(root)
     return root / ("run.json" if (root / "run.json").exists() else "manifest.json")
 
 
-# 统一读取新轨迹及历史 JSONL，恢复时保留尚未提交的尾部。
 def read_trace_document(path, recover=False):
     path = Path(path)
+    if path.name == "events.jsonl":
+        from env.event_store import read_events
+
+        return {"interrupted_attempts": [], "events": read_events(path)}
     text = path.read_text()
     if path.suffix == ".jsonl":
         return {
@@ -39,6 +47,11 @@ def read_trace_document(path, recover=False):
         document = json.loads(text)
         if not isinstance(document, dict):
             raise ValueError("invalid trace document")
+        if document.get("schema_version") == 3:
+            return {
+                **document,
+                "events": [e for step in document["steps"] for e in step["events"]],
+            }
         if document.get("schema_version") == 2:
             return {**document, "events": _expand_steps(document)}
         if not isinstance(document.get("events"), list):
@@ -47,7 +60,6 @@ def read_trace_document(path, recover=False):
     except json.JSONDecodeError:
         if not recover:
             raise
-        # 仅续跑允许读取完整事件前缀；损坏尾部作为同文件的中断记录保留。
         array_name = "steps" if '\n  "steps": [' in text else "events"
         marker = '\n  "' + array_name + '": ['
         start = text.index(marker) + len(marker)
@@ -74,7 +86,6 @@ def read_trace_document(path, recover=False):
         return header
 
 
-# 展示可读 JSON 或旧 JSONL；单条选择以事件序号计数。
 def iter_artifact_records(path, record=None):
     path = Path(path)
     if record is not None and record < 1:
@@ -109,7 +120,6 @@ def iter_artifact_records(path, record=None):
         raise ValueError("record exceeds artifact length")
 
 
-# 将旧分散产物读成统一调查摘要，供评价及历史实验使用。
 def read_investigation(root):
     root = Path(root)
     if (root / "investigation.json").exists():
@@ -126,11 +136,7 @@ def read_investigation(root):
     return result
 
 
-# 导出并校验可用于真实续跑的公开调查检查点。
-
-
 # ── 检查点导出与恢复校验 ──
-# 提取检查点允许公开的运行与资源身份。
 def public_identity(environment, memory):
     env = copy.deepcopy(environment)
     mem = copy.deepcopy(memory)
@@ -142,7 +148,6 @@ def public_identity(environment, memory):
     return digest(env), digest(mem)
 
 
-# 绑定状态、轨迹前缀与身份后发布检查点。
 def export_checkpoint(run_root, state_hash, output):
 
     root = Path(run_root)
@@ -164,16 +169,7 @@ def export_checkpoint(run_root, state_hash, output):
     if digest(state) != state_hash:
         raise ValueError("checkpoint content changed")
     manifest = json.loads(run_metadata_path(root).read_text())
-    recorder = TraceRecorder(
-        root,
-        manifest["task"]["run_id"],
-        {
-            **manifest["task"]["resource_hashes"],
-            "policy": manifest["policy_hash"],
-            "ablations": digest(manifest["ablations"]),
-        },
-    )
-    prefix = recorder.read()[: state["trace_sequence"]]
+    prefix = read_trace_document(trace_path(root))["events"][: state["trace_sequence"]]
     validate_trace(prefix)
     env_hash, memory_hash = public_identity(state["environment"], state["memory"])
     bundle = {
@@ -190,7 +186,6 @@ def export_checkpoint(run_root, state_hash, output):
     return digest(bundle)
 
 
-# 核验检查点完整性及公开状态后返回续跑数据。
 def load_checkpoint(path, expected_hash=None):
 
     bundle = json.loads(Path(path).read_text())
@@ -215,124 +210,7 @@ def load_checkpoint(path, expected_hash=None):
     return bundle
 
 
-# 记录可验证的调查轨迹、决策顺序与追加式运行产物。
-
-
 # ── 历史事件轨迹兼容 ──
-# 维护运行轨迹文件和跨度记录。
-class _LegacyTraceRecorder:
-    def __init__(self, root, run_id, resource_refs, recover_sequence=None):
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.run_id = run_id
-        self.resources = resource_refs
-        self.sequence = 0
-        self.previous = None
-        self.path = self.root / "trace.json"
-        legacy = self.root / "spans.jsonl"
-        if not self.path.exists() and legacy.exists():
-            self.path = legacy
-        if self.path.exists() and recover_sequence is not None:
-            document = read_trace_document(self.path, recover=True)
-            events = document["events"]
-            if len(events) < recover_sequence:
-                raise ValueError("checkpoint ahead of durable trace")
-            self._verify(events[:recover_sequence])
-            if len(events) > recover_sequence:
-                document["interrupted_attempts"].append(
-                    {
-                        "after_sequence": recover_sequence,
-                        "events": events[recover_sequence:],
-                    }
-                )
-            document["events"] = events[:recover_sequence]
-            # 历史续跑迁移为单份新轨迹；成功发布后移除旧轨迹文件。
-            old = self.path
-            self.path = self.root / "trace.json"
-            atomic_json(self.path, document)
-            if old != self.path:
-                old.unlink()
-        if self.path.exists():
-            for record in self.read():
-                self.sequence = record["sequence_id"]
-                self.previous = record["span_hash"]
-
-    # 核验事件前缀的顺序和内容指纹。
-    @staticmethod
-    def _verify(records):
-        previous = None
-        for index, record in enumerate(records):
-            body = {k: v for k, v in record.items() if k != "span_hash"}
-            if (
-                record["sequence_id"] != index + 1
-                or record["previous_hash"] != previous
-                or digest(body) != record["span_hash"]
-            ):
-                raise ValueError("trace order or integrity mismatch")
-            previous = record["span_hash"]
-        return records
-
-    # 单份轨迹保存所有事件；中断尝试仍保留在同一文件。
-    def read(self):
-        if not self.path.exists():
-            return []
-        return self._verify(read_trace_document(self.path)["events"])
-
-    # 追加带公共资源引用的轨迹跨度。
-    def append(self, kind, payload, parent=None):
-        self.sequence += 1
-        record = {
-            "rollout_id": self.run_id,
-            "attempt_id": self.run_id + "-attempt-1",
-            "sequence_id": self.sequence,
-            "span_id": f"SPAN-{self.sequence:08}",
-            "parent_span_id": parent,
-            "kind": kind,
-            "resource_refs": self.resources,
-            "previous_hash": self.previous,
-            "payload": payload,
-        }
-        record["span_hash"] = digest(record)
-        if not self.path.exists():
-            atomic_json(self.path, {"interrupted_attempts": [], "events": []})
-        # 原位追加数组尾部，避免每次重写已有的大型上下文。
-        with self.path.open("r+b") as handle:
-            handle.seek(0, os.SEEK_END)
-            end = handle.tell()
-            handle.seek(max(0, end - 64))
-            tail = handle.read()
-            closing = tail.rfind(b"]")
-            if closing < 0:
-                raise ValueError("trace missing array terminator")
-            position = max(0, end - 64) + closing
-            handle.seek(position)
-            # 去掉闭括号前的排版空白，保留上一条事件的末尾。
-            while position > 0:
-                handle.seek(position - 1)
-                if handle.read(1) not in b" \t\r\n":
-                    break
-                position -= 1
-            handle.seek(position)
-            formatted = json.dumps(
-                json.loads(canonical(record)), ensure_ascii=False, indent=2
-            )
-            body = "\n".join("    " + line for line in formatted.splitlines())
-            handle.write(
-                (
-                    ("," if self.sequence > 1 else "") + "\n" + body + "\n  ]\n}\n"
-                ).encode()
-            )
-            handle.truncate()
-            handle.flush()
-            os.fsync(handle.fileno())
-        self.previous = record["span_hash"]
-        return record["span_id"]
-
-    # 写入指定运行产物文件。
-    def write(self, name, value):
-        atomic_json(self.root / name, value)
-
-
 # ── 决策记录格式：输入、模型输出、执行结果各保存一份 ──
 _STEP_FIELDS = {
     "decision_start": "input",
@@ -349,7 +227,8 @@ _STEP_FIELDS = {
 
 def _trace_decision(value):
     """规范化用于历史读取的决策，保留旧版本结案的原始含义。"""
-    from env.schemas import DecisionEnvelope
+    from env.schemas import InternalDecisionEnvelope
+    from apt_agent.memory_operations import compile_decision
 
     value = copy.deepcopy(value)
     if value.get("schema_version", "2") == "2":
@@ -364,7 +243,11 @@ def _trace_decision(value):
                         else "benign"
                     ),
                 )
-    return DecisionEnvelope.model_validate(value)
+    return (
+        compile_decision(value)
+        if value.get("schema_version", "2") == "4"
+        else InternalDecisionEnvelope.model_validate(value)
+    )
 
 
 def _decision_operations(value):
@@ -385,7 +268,6 @@ def _pack_input(payload):
     """只保存实际模型消息；上下文结构可从同一消息无损恢复。"""
     payload = copy.deepcopy(payload)
     context = payload.get("context", {})
-    # 仅当消息与 body 完全一致时才去重，兼容旧的离线输入。
     messages = context.get("messages", [])
     for message in messages:
         content = message.get("content")
@@ -398,7 +280,6 @@ def _pack_input(payload):
         if canonical(value) == content and isinstance(value, dict):
             if value.get("context") == context.get("body") and "context" in value:
                 context.pop("body", None)
-            # 将 JSON 消息呈现为可展开对象，读取时恢复原始字节内容。
             message["content"] = value
             message["content_encoding"] = "canonical_json"
     return payload
@@ -424,7 +305,6 @@ def _pack_event(step, kind, payload):
     if kind == "llm":
         value.pop("context_ref", None)
     elif kind == "memory_transaction":
-        # 已提交操作与模型请求相同，读取时按合同补默认字段。
         value.pop("operations")
     elif kind == "cards":
         return {
@@ -442,7 +322,6 @@ def _pack_event(step, kind, payload):
         value.pop("usage", None)
         decision = value.pop("decision", None)
         if "memory_update" in step and isinstance(decision, dict):
-            # 工具参数、记忆操作和摘要来自原始输出；这里只留执行层元数据。
             value["resolved"] = {
                 "decision_id": decision["decision_id"],
                 "focus_case_id": decision["focus_case_id"],
@@ -553,146 +432,22 @@ def _expand_steps(document):
 
 # ── 新轨迹：按决策写入与恢复 ──
 # ── 写入接口：每个决策更新文件尾部，已完成步骤保持不变 ──
-class TraceRecorder:
-    """新运行使用按步骤组织的单文件；历史运行沿用原格式读取和续接。"""
+from env.event_store import EventRecorder as TraceRecorder
 
-    def __new__(cls, root, run_id, resource_refs, recover_sequence=None):
-        path = Path(root) / "trace.json"
-        # 只读取格式头，避免为识别历史格式扫描完整轨迹。
-        header = ""
-        if path.exists():
-            with path.open() as stream:
-                header = stream.read(128)
-        if (path.exists() and '"schema_version": 2' not in header) or (
-            not path.exists() and (Path(root) / "spans.jsonl").exists()
-        ):
-            return _LegacyTraceRecorder(root, run_id, resource_refs, recover_sequence)
-        return super().__new__(cls)
-
-    def __init__(self, root, run_id, resource_refs, recover_sequence=None):
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.path = self.root / "trace.json"
-        self.run = {"run_id": run_id, "resources": resource_refs}
-        self.sequence, self.previous = 0, None
-        self._current, self._offset = None, None
-        if not self.path.exists():
-            atomic_json(
-                self.path,
-                {
-                    "schema_version": 2,
-                    "run": self.run,
-                    "interrupted_attempts": [],
-                    "steps": [],
-                },
-            )
-        document = read_trace_document(self.path, recover=recover_sequence is not None)
-        if document["run"] != self.run:
-            raise ValueError("trace run identity differs")
-        records = document.pop("events")
-        if recover_sequence is not None:
-            if len(records) < recover_sequence:
-                raise ValueError("checkpoint ahead of durable trace")
-            count, keep = 0, []
-            for step in document["steps"]:
-                size = len(list(_step_payloads(step)))
-                if count + size > recover_sequence:
-                    break
-                keep.append(step)
-                count += size
-            if count != recover_sequence:
-                raise ValueError("checkpoint must end at a saved step boundary")
-            discarded = document["steps"][len(keep) :]
-            if discarded:
-                document["interrupted_attempts"].append(
-                    {"after_sequence": count, "steps": discarded}
-                )
-            document["steps"] = keep
-            atomic_json(self.path, document)
-            records = records[:count]
-        if records:
-            self.sequence, self.previous = (
-                records[-1]["sequence_id"],
-                records[-1]["span_hash"],
-            )
-        self._base_sequence, self._base_previous = self.sequence, self.previous
-        self._next_step = len(document["steps"]) + 1
-
-    def read(self):
-        return read_trace_document(self.path)["events"]
-
-    def _persist(self, new):
-        self._current["checksum"] = digest(
-            {k: v for k, v in self._current.items() if k != "checksum"}
-        )
-        with self.path.open("r+b") as handle:
-            if new:
-                handle.seek(0, os.SEEK_END)
-                end = handle.tell()
-                handle.seek(max(0, end - 64))
-                tail = handle.read()
-                closing = tail.rfind(b"]")
-                if closing < 0:
-                    raise ValueError("trace missing steps terminator")
-                self._offset = max(0, end - 64) + closing
-                handle.seek(self._offset)
-                # 新步骤只追加一次逗号；之后仅替换当前步骤的尾部。
-                prefix = ",\n" if self._next_step > 1 else "\n"
-                handle.write(prefix.encode())
-                self._offset = handle.tell()
-            else:
-                handle.seek(self._offset)
-            body = json.dumps(
-                self._current, ensure_ascii=False, indent=2, allow_nan=False
-            )
-            handle.write(
-                (
-                    "\n".join("    " + line for line in body.splitlines())
-                    + "\n  ]\n}\n"
-                ).encode()
-            )
-            handle.truncate()
-            handle.flush()
-            os.fsync(handle.fileno())
-
-    def append(self, kind, payload, parent=None):
-        standalone = kind not in _STEP_FIELDS
-        new = kind == "decision_start" or standalone
-        if new:
-            if (
-                self._current is not None
-                and "completion" not in self._current
-                and "kind" not in self._current
-            ):
-                raise ValueError("previous trace step is unfinished")
-            self._base_sequence, self._base_previous = self.sequence, self.previous
-            self._current = {"step": self._next_step}
-            if standalone:
-                self._current.update(kind=kind, data=copy.deepcopy(payload))
-        elif self._current is None or "input" not in self._current:
-            raise ValueError("trace event needs an active decision")
-        if not standalone:
-            field = _STEP_FIELDS[kind]
-            if field in self._current:
-                raise ValueError("duplicate trace step field")
-            if not new and parent != f"SPAN-{self._base_sequence + 1:08}":
-                raise ValueError("trace event belongs to another decision")
-            self._current[field] = _pack_event(self._current, kind, payload)
-        self._persist(new)
-        rows = _expand_step(
-            self._current, self.run, self._base_sequence, self._base_previous
-        )
-        self.sequence, self.previous = rows[-1]["sequence_id"], rows[-1]["span_hash"]
-        if new:
-            self._next_step += 1
-        return rows[-1]["span_id"]
-
-    def write(self, name, value):
-        atomic_json(self.root / name, value)
+__all__ = [
+    "TraceRecorder",
+    "validate_trace",
+    "read_trace_document",
+    "trace_path",
+    "load_checkpoint",
+    "export_checkpoint",
+    "iter_artifact_records",
+    "run_metadata_path",
+    "investigation_completed",
+]
 
 
 # ── 轨迹一致性校验 ──
-# 校验轨迹身份、跨度顺序及实际执行的决策链。
 def validate_trace(records):
     previous = None
     known_e = {}
@@ -703,7 +458,6 @@ def validate_trace(records):
     calls = []
     current = None
     last_time = None
-    # 逐跨度检查哈希链、调用顺序与卡片生产来源。
     for index, original in enumerate(records):
         row = dict(original)
         checksum = row.pop("span_hash")

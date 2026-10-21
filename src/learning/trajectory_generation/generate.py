@@ -197,7 +197,11 @@ def revise_and_reexecute(runner, task, checkpoint, corrected_action):
     # 建立所需输出目录；目标为 output。
     output.mkdir(parents=True, exist_ok=True)
     # 审阅续跑采用同一份可读轨迹格式。
-    atomic_json(output / "trace.json", {"interrupted_attempts": [], "events": prefix})
+    if state.get("runner_settings", {}).get("trajectory_schema_version") != 3:
+        raise ValueError("historical checkpoint cannot resume under the new contract")
+    from env.event_store import seed_events
+
+    seed_events(output, prefix)
     # 最新检查点放入状态目录。
     atomic_json(output / "state/checkpoint.json", state)
     # 将runner.策略模型.first_corrected_decision设为审阅后的替换动作。
@@ -906,8 +910,12 @@ def run_attempt(config, output, resume=False):
         if (
             # 取值：resume。
             resume
-            # 继续限定当前结果的迭代或筛选条件：and ((root / "trace.json").exists() or (root / "spans.jsonl").exists())。
-            and ((root / "trace.json").exists() or (root / "spans.jsonl").exists())
+            # 继续限定当前结果的迭代或筛选条件：and ((root / "events.jsonl").exists() or (root / "trace.json").exists() or (root / "spans.jsonl").exists())。
+            and (
+                (root / "events.jsonl").exists()
+                or (root / "trace.json").exists()
+                or (root / "spans.jsonl").exists()
+            )
             and not (root / "state/checkpoint.json").exists()
             # 同时兼容旧检查点。
             and not (root / "checkpoint.json").exists()

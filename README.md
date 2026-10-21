@@ -21,7 +21,7 @@ flowchart LR
     GT[Isolated ground truth] --> V
 ```
 
-See [architecture](docs/architecture.md), [configuration](docs/configuration.md), [storage](docs/storage-layout.md) and [method provenance](docs/detector-implementations.md).
+文档以中文为主：[核心方案](docs/流式_APT_Detection_Agent_完整实现方案_Memory修订版.md)、[项目架构](docs/architecture.md)、[Memory](docs/memory.md)、[工具合同](docs/tools.md)、[SFT/RL](docs/sft-rl.md)和[开发实验流程](docs/development.md)。
 
 ## Installation
 
@@ -98,7 +98,7 @@ bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/autodl.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run.
+Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run.
 
 Evaluate a completed run using its saved configuration:
 
@@ -129,4 +129,4 @@ Teacher generation uses the shared Agent loop; filtering precedes SFT conversion
 
 Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
-Public text is English; implementation comments are Chinese. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [the source manifest](docs/detector-source-manifest.json). See [artifact layout](docs/storage-layout.md) for the single execution trace, result summaries and recovery state.
+The docs directory uses Chinese as its primary language; implementation comments are Chinese. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [the source manifest](docs/detector-source-manifest.json). See [artifact layout](docs/development.md) for the single execution trace, result summaries and recovery state.

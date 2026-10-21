@@ -25,7 +25,7 @@ from env.schemas import (
     ToolResult,
 )
 from preprocessing.datasets import Visibility
-from env.tools import public_validation_error
+from env.feedback import PublicValidationError, public_validation_error
 from storage import atomic_json, canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
@@ -66,7 +66,6 @@ class ToolWorker:
                 )
         env.reset(task)
 
-    # 将不随调查动作变化的大块状态按内容单独保存；公开快照身份仍取完整状态。
     def _save_state(self, state):
         key = digest(state)
         target = self.root / (key[7:] + ".json")
@@ -241,60 +240,18 @@ class ToolWorker:
                 raise ValueError("retry_policy_error must be boolean")
             e.restore(state, retry_policy_error=retry)
             result = None
-        elif method == "wake":
-            # Predicate-only matching on newly released events. Returns reasons,
-            # never unrequested new raw events or inferred security conclusions.
-            result = {}
-            for case in args["cases"]:
-                reasons = []
-                now = e.replay.visible.event_ns
-                if case.get("review_at") is not None and now >= case["review_at"]:
-                    reasons.append("review_deadline")
-                triggers = case["wake_triggers"] + [
-                    t
-                    for g in args["gaps"]
-                    if g["case_id"] == case["case_id"] and g["status"] == "open"
-                    for t in g["wake_triggers"]
-                ]
-                for t in triggers:
-                    if (
-                        t["type"] == "time_deadline"
-                        and t.get("review_at") is not None
-                        and now >= t["review_at"]
-                    ):
-                        reasons.append("time_deadline")
-                    for edge in e.replay.batch:
-                        if t["type"] == "entity_activity" and t["node_uuid"] in (
-                            edge.src_uuid,
-                            edge.dst_uuid,
-                        ):
-                            reasons.append("entity_activity")
-                        if (
-                            t["type"] == "relation"
-                            and t["relation"] == edge.relation
-                            and (
-                                not t.get("node_uuid")
-                                or t["node_uuid"] in (edge.src_uuid, edge.dst_uuid)
-                            )
-                        ):
-                            reasons.append("relation")
-                        if t["type"] == "attribute_match" and any(
-                            digest(
-                                e.adapter.node(n, e.replay.visible).attributes.get(
-                                    t["field"]
-                                )
-                            )
-                            == t["value_hash"]
-                            for n in (edge.src_uuid, edge.dst_uuid)
-                        ):
-                            reasons.append("attribute_match")
-                if case["status"] == "alerted" and any(
-                    set((x.src_uuid, x.dst_uuid)) & set(case["frontier"])
-                    for x in e.replay.batch
-                ):
-                    reasons.append("alert_activity")
-                if reasons:
-                    result[case["case_id"]] = sorted(set(reasons))
+        elif method == "match_triggers":
+            from apt_agent.triggers import TriggerIndex
+
+            index = getattr(self, "trigger_index", None)
+            if index is None or index.records != args["records"]:
+                index = self.trigger_index = TriggerIndex(args["records"])
+            matches = index.match(
+                e.replay.batch,
+                e.replay.visible.event_ns,
+                lambda node: e.adapter.node(node, e.replay.visible),
+            )
+            result = {"records": index.records, "matches": matches}
         else:
             raise ValueError("RPC method is not allowed")
         return {"result": result, "state": self.public_state()}
@@ -415,14 +372,16 @@ class RemoteEnvironment:
             )
             response = json.loads(line)
         if "error" in response:
-            raise ValueError(
-                public_validation_error(response.get("validation_error", ""))
+            raise PublicValidationError(
+                response.get(
+                    "validation_error",
+                    "Invalid tool request; inspect the tool worker log for the unclassified validation failure.",
+                )
             )
         self._state = response["state"]
         self._sync()
         return response["result"]
 
-    # 将远程公开状态更新到本地代理。
     def _sync(self):
         s = self._state
         for k in ("calls", "decisions", "version", "done", "reason"):
@@ -514,9 +473,8 @@ class RemoteEnvironment:
     def restore(self, state, retry_policy_error=False):
         return self.rpc("restore", state=state, retry_policy_error=retry_policy_error)
 
-    # 在工具进程中检查案件唤醒条件。
-    def match_wake(self, cases, gaps):
-        return self.rpc("wake", cases=cases, gaps=gaps)
+    def match_triggers(self, records):
+        return self.rpc("match_triggers", records=records)
 
     # 请求从已验证快照启动后续任务。
     def start_from_snapshot(self, state, task):
@@ -646,7 +604,14 @@ def main():
         EpisodeTask.model_validate(t)
         for t in cfg.get("allowed_tasks", [task.model_dump()])
     ]
-    ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
+    from apt_agent.logging import attach_file_handler, detach_file_handler
+
+    handler = attach_file_handler(Path(a.state_root).parent / "logs/tool-debug.log")
+    try:
+        ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
+    finally:
+        detach_file_handler(handler)
+        env.adapter.close()
 
 
 if __name__ == "__main__":

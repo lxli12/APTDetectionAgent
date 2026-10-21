@@ -1,154 +1,79 @@
-# Repository architecture
+# 项目架构与组件边界
 
-This is the approved architecture. Source code lives on the system disk; datasets and experiment products live on the data disk. Architecture changes do not authorize experiments.
+实现核对：2026-10-22。新实验采用 Decision schema 4 与增量事件 schema 3；旧轨迹只读，旧检查点不跨合同恢复。本页说明代码组织，工程测试不代表真实检测效果。
 
-## Source modules
+## 1. 执行链
 
-Package `__init__.py` files only declare packages or explicit exports.
+```text
+CLI → RuntimeConfig → factories → AgentRunner
+                                   ↓ reset / step / finish / close
+                            APTDetectionAgent
+                                   ↓
+观察 → Retriever → ContextBuilder → Model Formatter → Model Adapter
+                                   ↓                    ↓
+                             Observation Message   LLM Response
+                                                        ↓
+                                Parser → 高层联合提议 → Validator
+                                                        ↓
+                             Memory 事务 → Environment → ToolRegistry → 执行器
+                                                        ↓
+                                   Raw Observation → 事件存储 → Checkpoint
+```
 
-| File under `src/` | Responsibility |
-| --- | --- |
-| `main.py` | Command parsing and dispatch; no model algorithms. |
-| `config.py` | Configuration loading, validation, overrides and run planning. |
-| `storage.py` | Readable paths, effective configuration snapshots, indexes and atomic publication. |
-| `runtime_metrics.py` | Raw loss, duration and resource measurements. |
-| `apt_agent/loop.py` | Investigation loop, termination and checkpoint recovery. |
-| `apt_agent/policy.py` | Model clients, generation and action parsing. |
-| `apt_agent/context.py` | Context assembly, token budgets and evidence presentation. |
-| `apt_agent/memory.py` | Investigation memory, hypotheses and evidence references. |
-| `env/environment.py` | Time advancement, visible data and detector integration. |
-| `env/schemas.py` | Actions, cards, references and interaction structures. |
-| `env/tools.py` | Tool business logic. |
-| `env/tool_server.py` | Tool transport and process isolation. |
-| `env/knowledge.py` | Knowledge indexing and retrieval. |
-| `env/trace.py` | Interaction trace recording. |
-| `preprocessing/datasets.py` | Dataset access, splits, dates and relation mappings. |
-| `preprocessing/graphs.py` | Provenance graphs, event batches and neighbors. |
-| `preprocessing/features.py` | Method-specific feature transformations. |
-| `preprocessing/metadata/dataset_public.json` | Public dataset mappings; no private attack labels. |
-| `detectors/models.py` | Four detector models and their required mathematical layers. |
-| `detectors/training.py` | Preparation, training, validation, early stopping and reusable training products. |
-| `detectors/inference.py` | Scoring, thresholds and streaming inference state. |
-| `detectors/service.py` | Environment-facing detector interface. |
-| `learning/trajectory_generation/generate.py` | Teacher trajectories using the shared investigation loop. |
-| `learning/trajectory_generation/filter.py` | Trajectory validation and quality filtering. |
-| `learning/sft_dataset.py` | Trajectory-to-SFT conversion using the inference message format. |
-| `learning/sft.py` | SFT training, validation and checkpoints. |
-| `learning/rl.py` | RL rollout, optimization and checkpoints. |
-| `learning/dec_grpo.py` | Evidence credit and decision advantage computation. |
-| `evaluation/ground_truth.py` | Private labels for independent evaluation only. |
-| `evaluation/detection_metrics.py` | Detection statistics and reports from prepared scores. |
-| `evaluation/system_metrics.py` | System duration, resources, Agent outcomes and GT-based detection delays. |
+Runner 只驱动 Agent 生命周期；`APTDetectionAgent.step()` 执行一次模型决策及相应更新。模型、环境、Memory、Retriever、Scheduler、Formatter 在工厂或构造函数注入。默认组件在 `apt_agent/factory.py` 注册；扩展实现可通过独立 ComponentRegistry 注册，不修改循环。
 
-## Repository directories
+## 2. 文件与职责
 
-| Path | Responsibility |
-| --- | --- |
-| `README.md` | Introduction, installation, minimal example and reproduction commands. |
-| `pyproject.toml` | Python requirements, dependencies, packaging and CLI entry points. |
-| `configs/agent.yaml` | Reusable Agent/model/context/memory settings and comparison grid. |
-| `configs/baselines.yaml` | Full-system baseline settings. |
-| `configs/paths.example.yaml` | Deployment path examples, without credentials. |
-| `configs/detectors/` | Detector registry, method profiles. |
-| `configs/knowledge/` | Knowledge sources and observable mappings. |
-| `configs/learning/` | Teacher, SFT and RL configuration. |
-| `prompts/` | Concise English TXT prompts shared by inference and trajectory generation. |
-| `scripts/` | Reusable SH entry points only: detectors, Agent, baselines, SFT and RL. |
-| `baseline/` | Full comparison systems; OCR-APT includes graph features, typed models, subgraphs and LLM investigation. |
-| `ops/` | Environment installation, deployment, database maintenance and process isolation. |
-| `resources/` | Public static knowledge resources and their licenses. |
-| `docs/` | Current architecture, configuration, storage and method documentation. |
-| `tests/` | Private, Git-ignored stage checks and fixtures; public reproduction does not import this directory. |
-| `licenses/` | Required third-party license texts. |
-| `.github/workflows/` | Published-source formatting, syntax and command checks; private stage tests are run locally. |
+| 模块 | 实际职责 |
+|---|---|
+| apt_agent/interfaces.py | Agent、Model、Environment、Memory、Retriever、Formatter 的结构接口与 StepResult。 |
+| apt_agent/loop.py | Episode 生命周期驱动；不编写工具业务。 |
+| apt_agent/agent.py | 单步联合决策、阶段错误边界、事件和检查点提交。 |
+| apt_agent/factory.py | 按配置创建模型、环境、Agent 与记忆相关组件。 |
+| apt_agent/configuration.py、cli.py | Pydantic 运行配置、多文件合并、最终配置冻结及 Typer 参数入口。 |
+| apt_agent/policy.py | API/本地推理、响应解析、模型身份和采样状态。 |
+| apt_agent/validation.py、loop_control.py | 动作路由、依据与范围验证、有限次循环。 |
+| apt_agent/memory_operations.py | 将五类高层调查操作编译为确定性领域操作。 |
+| apt_agent/memory.py、memory_records.py | Memory 事务、不可变观察、版本记录与投影恢复。 |
+| apt_agent/triggers.py | 订阅配额、反向索引、期限队列与增量事件匹配。 |
+| apt_agent/retrieval.py、scheduling.py | 选择已有材料和可处理案件；不构造供应商消息。 |
+| apt_agent/context.py、formatting.py | 证据表示、预算裁剪、Context 身份与模型消息转换。 |
+| env/tools.py、tool_executors.py | 工具合同注册、执行器查找、具体查询及证据生成。 |
+| env/environment.py、tool_server.py | Episode 时间/预算/状态；本地和隔离 RPC 执行。 |
+| env/event_store.py、trace.py | 增量写入、原始对象存储、只读历史适配、可读导出和验证。 |
+| apt_agent/logging.py | 独立调试日志、脱敏、文件队列、轮转与 Handler 生命周期。 |
+| preprocessing/、detectors/、evaluation/ | 数据库读取；基础 detector；独立 GT 评价。 |
+| learning/ | 教师生成、质量筛选、SFT 和 RL；读取相同事件合同。 |
 
-## Dependency boundaries
+## 3. 四种数据
 
-`main` parses commands and calls existing modules. Configuration selection and pure planning belong to `config`; snapshot persistence belongs to `storage`. `detectors.training` owns single-run model preparation, not machine scheduling. `scripts/run_detectors.sh` invokes the public detector command. Machine-specific resource gates, credentials and monitoring do not belong to the research training library; the public CLI can run independent preparations using the configured worker count. The caller selects a count suitable for the machine. Operational process launching remains in `ops`: `main.dispatch_plan` forwards the expanded plan to `ops/autodl/launch.py --plan-stdin`; only the deployment launcher handles administrator identities, directory permissions and completion receipts.
+| 数据 | 产生位置 | 保存及用途 |
+|---|---|---|
+| LLM Response | 模型 API/本地生成器 | responses 中保留原始响应、解析提议和供应商元数据；响应解析失败时也保留已收到的正文。 |
+| Agent Action | Parser、Validator | 高层提议编译和补齐后的可执行联合动作；与模型原提议分开记录。 |
+| Raw Observation | Environment/Tool | observations 中保存完整实际 ToolResult；包括业务正文、分页、状态与可见边界。 |
+| Observation Message | Formatter | contexts 中保存实际 messages 和 ContextPackage；可与原始观察逐项核对。 |
 
-The investigation loop calls the tool transport, which delegates to tool implementations and the environment. The environment controls visibility and invokes the detector service. Knowledge access and trace recording have distinct responsibilities. Neither policy nor tools may receive private ground truth. Independent evaluation runs after investigation in a separate authorized process.
+原始查询结果中的“完整”指该调用实际返回的页面，不代表全库结果。Knowledge 是解释材料，Anomaly 是调查线索，Evidence 是已观察事实，Assessment 是模型解释。
 
-`runtime_metrics` records raw observations; evaluation computes derived metrics. Teacher generation, SFT message construction and policy inference share the same message contract. DEC-GRPO contains the research-specific credit calculation, not a second RL trainer.
+## 4. 替换与接口约束
 
-## Configuration and outputs
+- 不改 AgentRunner 可替换整个 Agent；只需实现 reset/step/finish/close。
+- 不改 APTDetectionAgent 的循环可注入不同 Model、Environment、Memory 和上下文组件。
+- Memory 接口包含案件/证据等调查读视图，以及 ingest、preview、transaction、snapshot/restore、wake、查询摘要和能力说明。替换存储可自己实现事务预览，不要求复制数据库连接。
+- 默认 Memory 是案件式实现。这里不实现内部 M0–M4 变体；其他 Memory 机制通过同一读视图适配器接入，保持 Environment/Evaluator 固定。
+- ToolRegistry 持有合同与执行器；同类查询共用分页/证据帮助函数。数据库替换仍须保持 Dataset Adapter 的 UUID、时间门控和来源语义。
 
-Defaults are overridden by YAML and then explicit CLI arguments. Every run saves its effective configuration in its output directory. There are no per-run source configuration files and no `configs/experiments/` directory. Model context capacity may come from model metadata or an explicit override; output limits and tokenizer settings are separately configurable. Context trimming removes the oldest eligible history first and preserves current retrieved evidence. Evidence pages and source query cursors are distinct.
+结构接口不意味着任意对象可无适配替换：替代组件必须满足合同和隔离条件。新组件及其参数要单独冻结实验身份。
 
-SFT inputs use `/root/autodl-tmp/data/sft/`; RL inputs use `/root/autodl-tmp/data/rl/`. Detector results use `result/detectors/<dataset>/<method>/seed-N/<run>/`; Agent results use `result/test_env/<dataset>/<system>/`; full baselines use `result/baseline/<dataset>/<system>/`. Existing database, raw-dataset and LLM-weight locations are configured rather than moved by this architecture.
+## 5. 配置和异常
 
-## Review policy
+运行根配置使用 Pydantic；组件私有参数继续由所属实现验证。直接运行入口支持依次传入多个 `--config`，递归覆盖后应用 `--set`，保存 effective_config.json。工厂负责初始化，Runner 负责执行。
 
-Code comments and implementation docstrings are Chinese. Public documentation, identifiers, prompts, CLI messages and configuration values are English. Ordinary imports are grouped at module scope; optional heavyweight dependencies and imports required to avoid genuine dependency cycles are explicitly documented.
+Environment 统一返回 ToolResult。已声明请求错误返回具体纠正提示；未声明的内部 ValueError/KeyError 归为工具执行失败。单次工具状态与 Episode 终态分开。当前不可恢复 tool_error 停止运行，不进行隐式重试；请求纠正和连续阶段循环各有独立默认上限 3。
 
-Tests and local synthetic checks establish implementation behavior, not scientific effectiveness. GPU, database, API and end-to-end experiments must be reported separately. No model is retrained solely because files were reorganized.
+结构化终态使用 done/reason。stream_exhausted 是数据流结束；预算、协议及执行失败均单独记录。模型提交结论只表示调查处置，检测正确性由独立 Evaluator 判断。
 
-Core files under `src/apt_agent/` and `src/learning/` require Chinese line-level implementation comments, maintained alongside every code change. Comments explain state transitions, data provenance and numerical operations; public strings remain English.
+## 6. 当前边界
 
-## Agent implementation map
-
-Keep data contracts in `env/schemas.py` and behavior in the owning module. Python
-classes define their methods in the same file; a separate interface or abstract
-base class is useful only for interchangeable implementations. A class-per-file
-hierarchy is not required here.
-
-- `loop.ActionValidator`: `resolve` fills omitted execution metadata;
-  `validate` checks references and a projected memory transaction;
-  `_validate_scope`, `_validate_knowledge`, and `_validate_transition` check
-  independent domain boundaries. `RunState` holds runtime dependencies, while
-  `AgentRunner._run` orchestrates `_initialize_run`, `_step` and `_finish_run`.
-  Initialization/recovery, one decision and final reporting are separate methods.
-  `_ingest_result` and `_save_checkpoint` separate observation acceptance and
-  durable state from the single-step coordinator; `memory.record_query` owns
-  query-history updates.
-- `memory.MemoryController`: `snapshot`/`restore` persist state, `record_query` stores completed
-  attempts, `query_summary`
-  reads prior attempts, `ingest` receives immutable observations, and
-  `transaction` commits or rolls back updates. `_apply` dispatches to hypothesis,
-  gap, evidence assessment, case assessment, alert and case lifecycle methods.
-- `context.ContextBuilder`: selects case records and evidence pages, includes
-  query progress, renders messages and applies the configured input budget.
-  `build` follows `_memory_view` → `_select_cards` → `_assemble_body` →
-  `_fit_budget` → `_package_context`; selection and trimming operate on a view.
-- `policy.APIClient` and `policy.LocalPolicy`: interchangeable `act` clients;
-  transport/generation stays separate from investigation-state transitions.
-  API calls use `_build_request` and `_parse_response`; both clients use
-  `parse_decision` for JSON decoding. Semantic action validation stays in the loop.
-- `trace.TraceRecorder`: writes one decision step per array entry. Legacy event
-  traces are adapted for existing evaluation and learning readers in memory.
-  No second trace artifact is written.
-
-The relationship is **stored memory → selected context → model proposal →
-validated execution → memory update and trace**. A context is a view of stored
-state, not a second memory database. Workflow phase describes the tool action;
-each memory operation has its own typed arguments and evidence/state
-preconditions, rather than requiring a model to match two permission matrices.
-
-Implementation references: [SWE-agent history and trajectory](https://github.com/SWE-agent/SWE-agent/blob/v0.7.0/sweagent/agent/agents.py)
-and [smolagents ActionStep and AgentMemory](https://github.com/huggingface/smolagents/blob/main/src/smolagents/memory.py).
-These inform responsibility boundaries; APT evidence and lifecycle semantics
-remain project-specific.
-
-## Shared implementations and development boundaries
-
-- `env.schemas` owns closed/terminal case statuses. Scheduling, recovery and
-  memory lifecycle use these definitions.
-- `detectors.inference.core_score_rows` serves both training-time scoring and
-  live inference; training does not import the streaming service for conversion.
-- `storage.read_json` owns basic JSON reading. `runtime_metrics.gpu_memory_usage`
-  owns backend GPU sampling; detector services retain inference ordering.
-- `env.trace.investigation_completed` distinguishes an exhausted stream from
-  an interrupted run. Deployment reuse and shutdown use the same rule; shutdown
-  additionally requires successful independent evaluation.
-- SFT and RL load and validate training inputs before model setup through
-  `_load_training_samples` and `_load_training_episodes`, respectively.
-
-Large modules have Chinese section headings in execution or dependency order.
-Model-derived components retain their source attribution and required typed
-TorchScript overload declarations. Shared-looking mathematical methods are not
-merged merely because their current bodies match.
-
-Private connectivity probes, retrospective plot repair and review receipts are
-kept under Git-ignored `tests/`. Graph construction has no test-only truncation
-branch. Public CI checks the published sources and commands, with no dependency
-on the private test directory. Model training, GPU execution, database integration
-and API experiment outcomes require separate runtime validation.
+主 Agent 运行与导出入口已使用 Typer；detector/control/prepare 等既有入口仍使用 argparse。统一接口已具备，但本轮没有实现新的数据库后端、第三方 Memory 或多 Worker RL 算法。调试文件采用进程内队列；跨进程通过独立 Episode 文件隔离，禁止多个 Worker 共写同一事件流。完整 CLI 全量迁移、多供应商原生 function calling 不是本轮新加的行为。

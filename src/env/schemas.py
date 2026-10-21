@@ -7,25 +7,21 @@ import copy
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
-# 案件终态用于调度、恢复和生命周期判断；告警状态另行维护。
 CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive"})
 TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
 
 
 # ── 基础类型与任务预算 ──
-# 定义不可变交互契约的基础类型。
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
 
-# 描述原始溯源节点。
 class Node(Contract):
     node_uuid: str = Field(pattern=r"^node:.+")
     node_type: str
     attributes: dict = Field(default_factory=dict)
 
 
-# 描述原始审计事件边。
 class Edge(Contract):
     edge_id: str = Field(pattern=r"^edge:.+")
     src_uuid: str = Field(pattern=r"^node:.+")
@@ -35,12 +31,10 @@ class Edge(Contract):
     source_row_key: str
 
 
-# 拒绝未声明的交互字段。
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-# 声明调查执行的时间、调用、检索及上下文预算。
 class Budgets(Contract):
     max_policy_decisions: int = Field(default=200, gt=0)
     max_total_tool_calls: int = Field(default=300, gt=0)
@@ -48,10 +42,10 @@ class Budgets(Contract):
     max_tool_output_bytes: int = Field(default=50000000, gt=0)
     max_unique_nodes_retrieved: int = Field(default=20000, gt=0)
     max_unique_edges_retrieved: int = Field(default=50000, gt=0)
-    max_consecutive_invalid: int = Field(default=5, gt=0)
+    max_consecutive_invalid: int = Field(default=3, gt=0)
+    max_consecutive_phase_steps: int = Field(default=3, gt=0)
 
 
-# 返回各工具默认的结果数量上限。
 def default_tool_limits():
     return {
         "query_detector": {"top_k": 100},
@@ -74,7 +68,6 @@ AGENT_WINDOW_NS = 900_000_000_000
 ENVIRONMENT_VERSION = "apt-stream-env-v1"
 
 
-# 定义一次回放调查的分区、时间范围和冻结资源。
 class EpisodeTask(Contract):
     environment_version: Literal["apt-stream-env-v1"] = ENVIRONMENT_VERSION
     run_id: str
@@ -99,7 +92,6 @@ class EpisodeTask(Contract):
     initial_memory_hash: str | None = None
     initial_visible_until_exclusive: int | None = None
 
-    # 检查任务时间边界及相关约束。
     @model_validator(mode="after")
     def bounds(self):
         defaults = default_tool_limits()
@@ -153,7 +145,6 @@ class EpisodeTask(Contract):
 
 
 # ── 工具调用与能力描述 ──
-# 封装工具名称与调用参数。
 class ToolCall(Contract):
     tool_name: str
     arguments: dict
@@ -165,7 +156,6 @@ class ToolCall(Contract):
     knowledge_level: str | None = None
 
 
-# 声明工具参数、结果上限和允许的调用范围。
 class ToolSpec(Contract):
     name: str
     version: str = "2"
@@ -183,7 +173,6 @@ class ToolSpec(Contract):
     truncation_policy: dict = Field(default_factory=lambda: {"max_page": 100})
     failure_modes: list[str] = ["invalid", "budget_exceeded", "not_ready", "tool_error"]
 
-    # 生成可向策略公开的工具说明。
     def descriptor(self):
         return {
             "type": "function",
@@ -196,7 +185,6 @@ class ToolSpec(Contract):
 
 
 # ── 观测、异常和知识卡片 ──
-# 保存可追溯到原始节点与事件的调查证据。
 class EvidenceCard(Contract):
     evidence_id: str
     query_id: str
@@ -213,7 +201,6 @@ class EvidenceCard(Contract):
     coverage: dict
     data_quality: str = "complete"
 
-    # 检查证据事件是否落在已释放的时间前缀内。
     @model_validator(mode="after")
     def visible_event_bounds(self):
         lo, hi = self.event_time_min, self.event_time_max
@@ -226,7 +213,6 @@ class EvidenceCard(Contract):
         return self
 
 
-# 保存检测器异常线索及其源事件关联。
 class AnomalyCard(Contract):
     anomaly_id: str
     produced_by_call_id: str
@@ -247,7 +233,6 @@ class AnomalyCard(Contract):
     known_limits: list[str] = ["Anomaly score is not maliciousness."]
     artifact_hash: str
 
-    # 检查异常卡时间是否满足可见性边界。
     @model_validator(mode="after")
     def visible_event_bounds(self):
         if (
@@ -259,7 +244,6 @@ class AnomalyCard(Contract):
         return self
 
 
-# 保存通用知识内容与检索来源。
 class KnowledgeCard(Contract):
     model_config = ConfigDict(extra="forbid", frozen=True)
     knowledge_id: str
@@ -283,7 +267,6 @@ class KnowledgeCard(Contract):
     query_hash: str
 
 
-# 描述案件告警、涉事节点和支撑证据。
 class IncidentAlert(Contract):
     alert_id: str
     case_id: str
@@ -301,7 +284,6 @@ class IncidentAlert(Contract):
     version: int = 1
 
 
-# 统一工具执行状态与返回数据结构。
 class ToolResult(Contract):
     call_id: str
     tool_name: str
@@ -320,11 +302,7 @@ class ToolResult(Contract):
     error: str | None = None
 
 
-# 定义结构化决策、案件记忆操作与调查动作的参数模型。
-
-
 # ── 记忆操作参数 ──
-# 声明创建案件所需的种子实体与调查问题。
 class CaseArgs(Contract):
     case_id: str
     seed_entities: list[str] = Field(default_factory=list)
@@ -333,7 +311,6 @@ class CaseArgs(Contract):
     question: str = ""
 
 
-# 声明案件中的候选实体及其关联信息。
 class CandidateArgs(Contract):
     candidate_id: str
     node_uuids: list[str] = Field(default_factory=list)
@@ -342,7 +319,6 @@ class CandidateArgs(Contract):
     review_at: int | None = None
 
 
-# 声明调查假设及其证据依据。
 class HypothesisArgs(Contract):
     case_id: str
     hypothesis_id: str
@@ -352,7 +328,6 @@ class HypothesisArgs(Contract):
     unresolved_questions: list[str] = Field(default_factory=list)
 
 
-# 描述等待期间可唤醒案件的触发条件。
 class Trigger(Contract):
     type: Literal["entity_activity", "attribute_match", "time_deadline", "relation"]
     node_uuid: str | None = None
@@ -362,7 +337,6 @@ class Trigger(Contract):
     relation: str | None = None
 
 
-# 描述待解决的信息缺口和后续调查条件。
 class GapArgs(Contract):
     case_id: str
     gap_id: str
@@ -374,13 +348,11 @@ class GapArgs(Contract):
     status: Literal["open", "resolved"] = "open"
 
 
-# 声明要关联到案件的知识记录。
 class AttachKnowledgeArgs(Contract):
     case_id: str
     reason: str
 
 
-# 约束工具调用及其工作流、时间和知识范围。
 class StructuredAction(ToolCall):
     workflow_phase: (
         Literal[
@@ -424,7 +396,6 @@ class StructuredAction(ToolCall):
     ) = None
 
 
-# 声明案件生命周期变更及其原因。
 class LifecycleArgs(Contract):
     case_id: str
     reason: str = Field(min_length=1)
@@ -433,7 +404,6 @@ class LifecycleArgs(Contract):
     insufficient_evidence_boundary: str | None = Field(default=None, min_length=1)
 
 
-# 区分有支持的正常结论与因证据不足停止当前调查。
 class CloseCaseArgs(LifecycleArgs):
     outcome: Literal["benign", "inconclusive"]
 
@@ -446,7 +416,6 @@ class CloseCaseArgs(LifecycleArgs):
         return self
 
 
-# 描述候选实体的调查判断与证据引用。
 class AssessmentArgs(Contract):
     case_id: str
     claim: str
@@ -462,7 +431,6 @@ class AssessmentArgs(Contract):
     hypothesis_id: str | None = None
 
 
-# 声明临时判断的节点集合与依据。
 class ProvisionalArgs(Contract):
     case_id: str
     provisional_malicious_nodes: list[str]
@@ -472,7 +440,6 @@ class ProvisionalArgs(Contract):
     unresolved_gaps: list[str] = Field(default_factory=list)
 
 
-# 声明告警内容及支撑证据。
 class AlertArgs(Contract):
     case_id: str
     alert_id: str
@@ -483,14 +450,12 @@ class AlertArgs(Contract):
     techniques: list[str] = Field(default_factory=list)
 
 
-# 声明合并案件的来源与目标。
 class MergeArgs(Contract):
     case_id: str
     other_case_id: str
     reason: str
 
 
-# 声明拆分案件时的新案件及实体归属。
 class SplitArgs(Contract):
     case_id: str
     new_case_id: str
@@ -498,7 +463,6 @@ class SplitArgs(Contract):
     reason: str
 
 
-# 描述案件叙事及其证据引用。
 class StoryArgs(Contract):
     case_id: str
     story_edge_id: str
@@ -510,23 +474,18 @@ class StoryArgs(Contract):
     unresolved_gap_id: str | None = None
 
 
-# 记录调查中的冲突判断或矛盾证据。
 class ConflictArgs(Contract):
     case_id: str
     conflict_index: int = Field(ge=0)
     resolution: str
 
 
-# 描述候选调查动作与选择理由。
 class ChoiceArgs(Contract):
     template_id: str
     reason: str
 
 
-# Actual discriminated union: each operation has typed arguments and rejects SQL,
-# arbitrary patches, misspelled arguments, or fields from another operation.
-# 为每种记忆操作绑定严格参数模型，再生成带操作判别字段的联合类型。
-OP_ARGS = {
+INTERNAL_OP_ARGS = {
     "attach_knowledge": AttachKnowledgeArgs,
     "append_story_edge": StoryArgs,
     "resolve_conflict": ConflictArgs,
@@ -560,7 +519,7 @@ OP_ARGS = {
     "record_detector_choice": ChoiceArgs,
 }
 models = []
-for name, args in OP_ARGS.items():
+for name, args in INTERNAL_OP_ARGS.items():
     models.append(
         create_model(
             name.title().replace("_", "") + "Op",
@@ -576,13 +535,190 @@ MemoryOp = Annotated[Union[tuple(models)], Field(discriminator="op")]
 
 
 # ── 模型决策合同 ──
-# 封装一次决策的摘要、记忆操作和下一步动作。
-class DecisionEnvelope(Contract):
+class InternalDecisionEnvelope(Contract):
     schema_version: Literal["2", "3"] = "3"
     decision_id: str = ""
     focus_case_id: str | None = None
     decision_summary: str
     memory_ops: list[MemoryOp] = Field(default_factory=list)
+    next_action: StructuredAction
+
+
+# ── Policy 高层调查操作；存储/index/执行细节不进入模型动作空间 ──
+class WakeTrigger(Contract):
+    type: Literal["entity_activity", "attribute_match", "time_deadline"]
+    node_uuid: str | None = None
+    relation: str | None = None
+    field: str | None = None
+    value: str | int | None = None
+    review_at: int | None = None
+
+    @model_validator(mode="after")
+    def valid_predicate(self):
+        if self.type == "entity_activity":
+            if not self.node_uuid or any(
+                x is not None for x in (self.field, self.value, self.review_at)
+            ):
+                raise ValueError(
+                    "entity_activity requires an observed node and optional relation"
+                )
+        elif self.type == "attribute_match":
+            if (
+                not self.field
+                or self.value is None
+                or any(
+                    x is not None
+                    for x in (self.node_uuid, self.relation, self.review_at)
+                )
+            ):
+                raise ValueError("attribute_match requires field and value")
+        elif self.review_at is None or any(
+            x is not None
+            for x in (self.node_uuid, self.relation, self.field, self.value)
+        ):
+            raise ValueError("time_deadline requires review_at")
+        return self
+
+
+class HypothesisChange(Contract):
+    kind: Literal["hypothesis"]
+    action: Literal["create", "revise"]
+    hypothesis_id: str
+    hypothesis_kind: Literal["attack", "benign"]
+    claim: str
+    status: Literal["open", "weakened", "supported", "rejected"] = "open"
+    unresolved_questions: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    anomaly_refs: list[str] = Field(default_factory=list)
+    knowledge_refs: list[str] = Field(default_factory=list)
+
+
+class AssessmentChange(Contract):
+    kind: Literal["evidence_assessment", "anomaly_assessment"]
+    claim: str
+    relation: Literal[
+        "supporting",
+        "refuting",
+        "conflicting",
+        "unresolved",
+        "relevant",
+        "irrelevant",
+        "needs_corroboration",
+    ]
+    hypothesis_id: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+    anomaly_refs: list[str] = Field(default_factory=list)
+
+
+class ProvisionalChange(Contract):
+    kind: Literal["provisional"]
+    provisional_malicious_nodes: list[str]
+    provisional_incident_status: Literal[
+        "unresolved", "suspected", "likely_benign", "ready_to_alert"
+    ]
+    unresolved_gaps: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    anomaly_refs: list[str] = Field(default_factory=list)
+
+
+class KnowledgeChange(Contract):
+    kind: Literal["knowledge"]
+    reason: str
+    knowledge_refs: list[str] = Field(min_length=1)
+
+
+CaseChange = Annotated[
+    Union[HypothesisChange, AssessmentChange, ProvisionalChange, KnowledgeChange],
+    Field(discriminator="kind"),
+]
+
+
+class UpdateCaseArgs(Contract):
+    case_id: str
+    changes: list[CaseChange] = Field(min_length=1)
+
+
+class AddGapArgs(Contract):
+    action: Literal["add"]
+    case_id: str
+    gap_id: str
+    question: str = Field(min_length=1)
+    frontier_entities: list[str] = Field(default_factory=list)
+    expected_relations: list[str] = Field(default_factory=list)
+    wait_until: int | None = None
+    wake_triggers: list[WakeTrigger] = Field(default_factory=list)
+
+
+class ResolveGapArgs(Contract):
+    action: Literal["resolve"]
+    case_id: str
+    gap_id: str
+
+
+GapOperationArgs = Annotated[
+    Union[AddGapArgs, ResolveGapArgs], Field(discriminator="action")
+]
+
+
+class DeferCaseArgs(Contract):
+    action: Literal["defer"]
+    case_id: str
+    reason: str = Field(min_length=1)
+    review_at: int | None = None
+    wake_triggers: list[WakeTrigger] = Field(default_factory=list)
+    insufficient_evidence_boundary: str | None = None
+
+
+class ResumeCaseArgs(Contract):
+    action: Literal["resume", "reopen"]
+    case_id: str
+    reason: str = Field(min_length=1)
+
+
+CaseLifecycleArgs = Annotated[
+    Union[DeferCaseArgs, ResumeCaseArgs], Field(discriminator="action")
+]
+
+
+class PublicCloseArgs(Contract):
+    case_id: str
+    reason: str = Field(min_length=1)
+    outcome: Literal["benign", "inconclusive"]
+    insufficient_evidence_boundary: str | None = None
+
+
+OP_ARGS = {
+    "open_case": CaseArgs,
+    "update_case": UpdateCaseArgs,
+    "add_or_resolve_gap": GapOperationArgs,
+    "defer_or_resume_case": CaseLifecycleArgs,
+    "close_case": PublicCloseArgs,
+    "emit_alert": AlertArgs,
+    "update_alert": AlertArgs,
+    "retract_alert": AlertArgs,
+}
+public_models = []
+for name, args in OP_ARGS.items():
+    public_models.append(
+        create_model(
+            "Public" + name.title().replace("_", "") + "Op",
+            __base__=Contract,
+            op=(Literal[name], ...),
+            arguments=(args, ...),
+            evidence_refs=(list[str], Field(default_factory=list)),
+            anomaly_refs=(list[str], Field(default_factory=list)),
+            knowledge_refs=(list[str], Field(default_factory=list)),
+        )
+    )
+PublicMemoryOp = Annotated[Union[tuple(public_models)], Field(discriminator="op")]
+
+
+class DecisionEnvelope(Contract):
+    schema_version: Literal["4"] = "4"
+    decision_id: str = ""
+    focus_case_id: str | None = None
+    decision_summary: str
+    memory_ops: list[PublicMemoryOp] = Field(default_factory=list)
     next_action: StructuredAction
 
 
@@ -609,7 +745,6 @@ def card_view(card, offset=0, limit=20):
         selected = edges[offset : offset + limit]
         endpoints = {e[k] for e in selected for k in ("src_uuid", "dst_uuid")}
         nodes = observation.get("nodes", [])
-        # 无边的实体查询仍保留节点属性，不把无边误认为无证据。
         nodes = [n for n in nodes if not edges or n["node_uuid"] in endpoints]
         view["observation"] = {**observation, "nodes": nodes, "edges": selected}
         view["node_uuids"] = (

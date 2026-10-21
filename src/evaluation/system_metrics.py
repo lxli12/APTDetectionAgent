@@ -683,7 +683,11 @@ def score_provisional_snapshots(
 def read_completed_run(path):
     root = Path(path)
     names = (
-        ("run.json", "trace.json", "investigation.json")
+        (
+            "run.json",
+            "events.jsonl" if (root / "events.jsonl").exists() else "trace.json",
+            "investigation.json",
+        )
         if (root / "run.json").exists()
         else (
             "manifest.json",
@@ -726,7 +730,9 @@ def read_completed_run(path):
     context = None
     # 顺序验证跨度链并重建实际执行的状态和卡片来源。
     trace_path = root / (
-        "trace.json" if (root / "trace.json").exists() else "spans.jsonl"
+        "events.jsonl"
+        if (root / "events.jsonl").exists()
+        else "trace.json" if (root / "trace.json").exists() else "spans.jsonl"
     )
     for row in read_trace_document(trace_path)["events"]:
         body = {key: value for key, value in row.items() if key != "span_hash"}
