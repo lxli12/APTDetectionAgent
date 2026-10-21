@@ -54,8 +54,9 @@ from preprocessing.datasets import (
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
-from preprocessing.feature_views import ocr_features, validate_view
-from preprocessing.text_features import fit_nodlink_text, nodlink_features
+from preprocessing.features.ocr_apt import ocr_features
+from preprocessing.features.text import fit_nodlink_text, nodlink_features
+from preprocessing.features.views import validate_view
 from storage import atomic_json, digest, file_hash, load_tensor_artifact
 
 
@@ -460,7 +461,7 @@ class ReconstructionPreparation:
     # 计算候选来源对缓存身份的贡献。
     @staticmethod
     def input_identity(spec, partition, source):
-        from preprocessing.feature_views import input_identity
+        from preprocessing.features.views import input_identity
 
         params = _parameters(spec, partition, source)
         identity = input_identity(params, partition, source)
@@ -475,11 +476,12 @@ class ReconstructionPreparation:
                 "detectors/models/nodlink.py",
                 "detectors/models/__init__.py",
                 "detectors/preparation.py",
-                "preprocessing/feature_views.py",
-                "preprocessing/text_features.py",
+                "preprocessing/features/views.py",
+                "preprocessing/features/ocr_apt.py",
+                "preprocessing/features/text.py",
                 "preprocessing/runtime.py",
                 "detectors/training.py",
-                "preprocessing/features.py",
+                "preprocessing/features/pipeline.py",
             )
         }
         return identity
@@ -500,7 +502,7 @@ class ReconstructionPreparation:
         }
         if set(params) - allowed:
             raise ValueError("unsupported candidate adapter parameters")
-        from preprocessing.feature_views import prepare_source
+        from preprocessing.features.views import prepare_source
 
         source_index = prepare_source(
             params, partition, source, config, work, spec.adapter_version

@@ -36,3 +36,10 @@ evaluator_command:
   - --evaluator-uid
   - REPLACE_WITH_EVALUATOR_NUMERIC_UID
 # resume_from: /root/autodl-tmp/result/learning/rl/EXPERIMENT/seed-0/recovery.json
+
+# 梯度范数裁剪阈值；同时写入训练运行记录。
+max_grad_norm: 1.0
+optimizer:
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  eps: 1.0e-8

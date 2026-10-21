@@ -6,6 +6,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import time
 
@@ -16,12 +17,11 @@ from env.schemas import EpisodeTask
 from learning.dec_grpo import advantages, trace_credit
 from learning.training_state import (
     archive_incomplete_group,
-    bind_output,
+    prepare_training,
+    optimizer_options,
     publish_checkpoint,
     publish_final,
-    require_latest_generation,
     training_identity,
-    verify_checkpoint,
 )
 from runtime_metrics import (
     append_metrics,
@@ -123,6 +123,21 @@ def _load_training_episodes(config):
 # ── RL 采样、DEC 优势与优化更新 ──
 # 数据完成校验后装配模型、恢复检查点并执行训练。
 def train(config):
+    if {"context_tokens", "max_new_tokens"} & config.keys():
+        raise ValueError(
+            "configure RL token limits in context.max_input_tokens/max_output_tokens"
+        )
+    max_grad_norm = config.get("max_grad_norm", 1.0)
+    if (
+        isinstance(max_grad_norm, bool)
+        or not isinstance(max_grad_norm, (int, float))
+        or not math.isfinite(max_grad_norm)
+        or max_grad_norm <= 0
+    ):
+        raise ValueError("max_grad_norm must be finite and positive")
+
+    optimization = optimizer_options(config)
+
     import torch
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -138,6 +153,8 @@ def train(config):
     if config["learning_rate"] <= 0:
         raise ValueError("learning_rate must be positive")
 
+    torch.manual_seed(config["seed"])
+
     identity = training_identity(
         config,
         files=("episode_manifest",),
@@ -151,17 +168,9 @@ def train(config):
         for e in episodes
         if e.get("source_checkpoint")
     }
-    output = bind_output(config["output"], identity, bool(config.get("resume_from")))
-    (output / "config.yaml").write_text(
-        yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-    )
-    resume_entry = (
-        verify_checkpoint(config["resume_from"], identity)
-        if config.get("resume_from")
-        else None
-    )
-    require_latest_generation(config["output"], resume_entry, identity)
-    resume_path = resume_entry[0] if resume_entry else None
+    prepared = prepare_training(config, identity)
+    output = prepared.output
+    resume_path = prepared.resume_path
     tokenizer = AutoTokenizer.from_pretrained(
         config["base_model_path"],
         local_files_only=True,
@@ -192,6 +201,7 @@ def train(config):
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
         lr=config["learning_rate"],
+        **optimization,
     )
     if not episodes:
         raise ValueError("empty episode manifest")
@@ -220,7 +230,7 @@ def train(config):
         optimizer.load_state_dict(saved["optimizer"])
         torch.set_rng_state(saved["torch_rng"])
         resume_version = saved["version"]
-        if resume_version != resume_entry[1][
+        if resume_version != prepared.resume_manifest[
             "step"
         ] or not 0 <= resume_version <= config["epochs"] * len(episodes):
             raise ValueError("optimizer generation mismatch")
@@ -236,11 +246,11 @@ def train(config):
             "optimizer": optimizer.defaults,
             "world_size": 1,
             "dtype": "bfloat16",
-            "max_grad_norm": 1.0,
+            "max_grad_norm": max_grad_norm,
             "clip_epsilon": config.get("clip_epsilon", 0.2),
             "beta": config.get("beta", 0.01),
             "temperature": config.get("temperature", 0.7),
-            "context_tokens": config.get("context_tokens", 16384),
+            "context": config.get("context", {}),
         },
     )
     if resume_path is not None:
@@ -321,14 +331,12 @@ def train(config):
                 )
                 runtime = {
                     **config,
-                    "context_budget": config.get("context_tokens", 16384),
                     "policy": {
                         "kind": "local",
                         "seed": config["seed"]
                         + version * config["num_generations"]
                         + generation,
                         "temperature": config.get("temperature", 0.7),
-                        "max_new_tokens": config.get("max_new_tokens", 4096),
                     },
                 }
                 policy, builder = get_model(
@@ -419,7 +427,7 @@ def train(config):
                     loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 model.parameters(),
-                1.0,
+                max_grad_norm,
                 error_if_nonfinite=True,
             )
             optimizer.step()

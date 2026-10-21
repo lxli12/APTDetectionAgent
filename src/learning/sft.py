@@ -15,11 +15,10 @@ import yaml
 from learning.sft_dataset import tokenize_target
 from learning.training_state import (
     training_identity,
-    bind_output,
-    verify_checkpoint,
+    prepare_training,
+    optimizer_options,
     publish_checkpoint,
     publish_final,
-    require_latest_generation,
 )
 from learning.trajectory_generation.filter import verify_corpus_review
 from runtime_metrics import (
@@ -87,6 +86,17 @@ def _load_training_samples(config):
 # ── SFT 模型装配与优化 ──
 # 数据完成校验后装配模型、恢复检查点并执行训练。
 def train(config):
+    max_grad_norm = config.get("max_grad_norm", 1.0)
+    if (
+        isinstance(max_grad_norm, bool)
+        or not isinstance(max_grad_norm, (int, float))
+        or not math.isfinite(max_grad_norm)
+        or max_grad_norm <= 0
+    ):
+        raise ValueError("max_grad_norm must be finite and positive")
+
+    optimization = optimizer_options(config)
+
     import torch
 
     from transformers import (
@@ -115,17 +125,9 @@ def train(config):
         files=("dataset", "corpus_manifest"),
         trees=("model_path",),
     )
-    out = bind_output(config["output"], identity, bool(config.get("resume_from")))
-    (out / "config.yaml").write_text(
-        yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-    )
-    resume_entry = (
-        verify_checkpoint(config["resume_from"], identity)
-        if config.get("resume_from")
-        else None
-    )
-    require_latest_generation(config["output"], resume_entry, identity)
-    resume_path = resume_entry[0] if resume_entry else None
+    prepared = prepare_training(config, identity)
+    out = prepared.output
+    resume_path = prepared.resume_path
     tokenizer = AutoTokenizer.from_pretrained(
         config["model_path"],
         local_files_only=True,
@@ -167,7 +169,9 @@ def train(config):
     if type(batch) is not int or batch < 1:
         raise ValueError("effective_global_batch_size must be a positive integer")
     total_steps = config["epochs"] * math.ceil(len(eligible) / batch)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"])
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=config["learning_rate"], **optimization
+    )
     scheduler = get_linear_schedule_with_warmup(
         optimizer,
         num_warmup_steps=config.get("warmup_steps", 0),
@@ -207,7 +211,7 @@ def train(config):
             torch.cuda.set_rng_state_all(saved["cuda_rng"])
         resume_step = saved["step"]
         if (
-            resume_step != resume_entry[1]["step"]
+            resume_step != prepared.resume_manifest["step"]
             or not 0 <= resume_step <= total_steps
         ):
             raise ValueError("optimizer generation mismatch")
@@ -222,7 +226,7 @@ def train(config):
             "world_size": 1,
             "dtype": "bfloat16",
             "gradient_checkpointing": True,
-            "max_grad_norm": 1.0,
+            "max_grad_norm": max_grad_norm,
             "effective_global_batch_size": batch,
             "sequence_length": sequence_length,
             "scheduler": "linear",
@@ -295,7 +299,7 @@ def train(config):
                 (loss * sample["weight"] / weight_sum).backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 model.parameters(),
-                1.0,
+                max_grad_norm,
                 error_if_nonfinite=True,
             )
             learning_rate = optimizer.param_groups[0]["lr"]

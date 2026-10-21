@@ -521,7 +521,10 @@ class LocalNeuralRetriever:
 # 计算知识构建相关实现的内容指纹。
 def implementation_hash():
     return digest(
-        {p.name: file_hash(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
+        {
+            str(p.relative_to(Path(__file__).parent)): file_hash(p)
+            for p in sorted(Path(__file__).parent.rglob("*.py"))
+        }
     )
 
 

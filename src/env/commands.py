@@ -151,7 +151,7 @@ def control_main(argv=None):
 
         print(require_test_inputs(args.inventory))
     elif args.command == "tool-registry":
-        from env.tools import default_registry
+        from env.tools.registry import default_registry
 
         registry = default_registry()
         atomic_json(

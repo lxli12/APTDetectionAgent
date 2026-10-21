@@ -1,13 +1,15 @@
-"""特征准备、推理与图批处理编排。"""
+"""特征准备和推理编排。"""
 
 from __future__ import annotations
 
+from pathlib import Path
 import os
+import shutil
 
 from preprocessing.datasets import get_node_map, get_rel2id, get_split_to_files
-from preprocessing.runtime import get_device, copy_directory, set_seed
-from preprocessing.text_features import fit, embed_nodes
-from runtime_metrics import log, log_start, log_tqdm
+from preprocessing.features.text import fit, embed_nodes
+from preprocessing.runtime import set_seed
+from runtime_metrics import log_tqdm
 from storage import load_tensor_artifact
 
 
@@ -25,15 +27,16 @@ def gen_relation_onehot(rel2id):
     return rel2vec
 
 
-def no_transformation(base_dir, dst_dir):
-    # If no transformation is used, we copy all original graphs to the transformation task path
-    copy_directory(base_dir, dst_dir)
-
-
 def transform_graphs(cfg):
     if cfg.transformation.used_methods != "none":
         raise ValueError("core transform profile mismatch")
-    no_transformation(cfg.construction._graphs_dir, cfg.transformation._graphs_dir)
+    source = Path(cfg.construction._graphs_dir)
+    destination = Path(cfg.transformation._graphs_dir)
+    if not source.is_dir():
+        raise FileNotFoundError(f"Graph source directory is missing: {source}")
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(source, destination)
 
 
 def fit_features(cfg):
@@ -136,52 +139,3 @@ def get_indexid2vec(cfg):
 
 def infer_features(cfg):
     return main_from_config(cfg)
-
-
-def get_preprocessed_graphs(cfg):
-    from preprocessing.graph_data import load_all_datasets
-
-    if cfg.batching.save_on_disk:
-        log("Loading preprocessed graphs...")
-        out_dir = cfg.batching._preprocessed_graphs_dir
-        out_file = os.path.join(out_dir, "torch_graphs.pkl")
-        train_data, val_data, test_data, max_node_num = load_tensor_artifact(
-            out_file, weights_only=False
-        )
-
-    else:
-        log("Computing graphs...")
-        device = get_device(cfg)
-        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
-
-    return train_data, val_data, test_data, max_node_num
-
-
-def batch_graphs(cfg):
-    import torch
-    from preprocessing.graph_data import load_all_datasets
-
-    set_seed(cfg)
-    log_start(__file__)
-
-    if cfg.batching.save_on_disk:
-        device = get_device(cfg)
-        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
-
-        out_dir = cfg.batching._preprocessed_graphs_dir
-        out_file = os.path.join(out_dir, "torch_graphs.pkl")
-        os.makedirs(out_dir, exist_ok=True)
-        log(f"Saving preprocessed graphs to {out_file}...")
-        torch.save((train_data, val_data, test_data, max_node_num), out_file)
-
-    else:
-        log("Not saving to disk, skipping this task.")
-
-
-__all__ = [
-    "transform_graphs",
-    "fit_features",
-    "infer_features",
-    "batch_graphs",
-    "get_preprocessed_graphs",
-]

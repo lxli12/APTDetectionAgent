@@ -12,8 +12,8 @@ import time
 
 from apt_agent.context import ContextBudgetExceeded
 from apt_agent.interfaces import Memory, MemoryFactory, StepResult, Environment, Model
-from apt_agent.loop_control import LoopControl
-from env.feedback import public_validation_error, is_contract_error
+from apt_agent.loop import LoopControl
+from env.tools.feedback import public_validation_error, is_contract_error
 from env.schemas import TERMINAL_CASE_STATUSES
 from env.trace import TraceRecorder, load_checkpoint
 from runtime_metrics import ResourceMeter

@@ -1,13 +1,46 @@
 """SFT 与 RL 共享的训练身份、原子代际发布及中断采样管理。"""
 
+from dataclasses import dataclass
 from pathlib import Path
 import json
+import math
 import os
 import shutil
 import tempfile
 import uuid
 
+import yaml
+
 from storage import atomic_json, digest, file_hash
+
+
+def optimizer_options(config):
+    """解析共享 AdamW 参数；配置覆盖值与实际优化器使用同一合同。"""
+    options = {"weight_decay": 0.01, "betas": [0.9, 0.999], "eps": 1e-8}
+    supplied = config.get("optimizer", {})
+    if not isinstance(supplied, dict) or supplied.keys() - options.keys():
+        raise ValueError("optimizer accepts only weight_decay, betas and eps")
+    options.update(supplied)
+    for key in ("weight_decay", "eps"):
+        value = options[key]
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value < 0
+            or (key == "eps" and value == 0)
+        ):
+            raise ValueError(f"invalid optimizer.{key}")
+    betas = options["betas"]
+    if (
+        not isinstance(betas, (list, tuple))
+        or len(betas) != 2
+        or any(
+            type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v < 1
+            for v in betas
+        )
+    ):
+        raise ValueError("optimizer.betas must contain two values in [0, 1)")
+    return {**options, "betas": tuple(betas)}
 
 
 def tree_identity(root):
@@ -49,6 +82,32 @@ def bind_output(output, identity, resuming):
         )
     atomic_json(path, identity)
     return root
+
+
+@dataclass(frozen=True)
+class TrainingPreparation:
+    output: Path
+    resume_path: Path | None
+    resume_manifest: dict | None
+
+
+def prepare_training(config, identity) -> TrainingPreparation:
+    """绑定训练输出，保存配置，并验证恢复身份和最新已提交代际。"""
+    output = bind_output(config["output"], identity, bool(config.get("resume_from")))
+    (output / "config.yaml").write_text(
+        yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+    )
+    entry = (
+        verify_checkpoint(config["resume_from"], identity)
+        if config.get("resume_from")
+        else None
+    )
+    require_latest_generation(output, entry, identity)
+    return TrainingPreparation(
+        output=output,
+        resume_path=entry[0] if entry else None,
+        resume_manifest=entry[1] if entry else None,
+    )
 
 
 # ── 检查点校验与发布 ──

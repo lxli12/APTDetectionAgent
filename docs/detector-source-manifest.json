@@ -171,16 +171,24 @@
       "path": "features.py",
       "upstream_path": "pidsmaker/tasks/batching.py",
       "upstream_sha256": "1a4fbc55bacdb943d34c5aa61251cd48d67cb42bd9dbef7fd796abf776907bc7",
-      "changes": "Local namespace; retain original algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged.",
-      "project_path": "src/preprocessing/features.py",
+      "changes": "Local namespace; retain original algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
-        "no_transformation",
         "transform_graphs",
         "fit_features",
         "feat_inference",
         "main_from_config",
         "get_indexid2vec",
-        "infer_features",
+        "infer_features"
+      ]
+    },
+    {
+      "path": "features.py",
+      "upstream_path": "pidsmaker/tasks/batching.py",
+      "upstream_sha256": "1a4fbc55bacdb943d34c5aa61251cd48d67cb42bd9dbef7fd796abf776907bc7",
+      "changes": "Local namespace; retain original algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/graph_data.py",
+      "project_symbols": [
         "get_preprocessed_graphs",
         "batch_graphs"
       ]
@@ -190,7 +198,7 @@
       "upstream_path": "pidsmaker/featurization/featurization_methods/featurization_word2vec.py",
       "upstream_sha256": "c451da9f43118056043f6d907484a537db1e5475f86204704c6b120bef1149a7",
       "changes": "Local namespace; retain original algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Train, corpus and inference consolidated into one module; retained function ASTs unchanged except main names.",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "get_splits_to_train_featurization",
         "get_corpus",
@@ -205,7 +213,7 @@
       "upstream_path": "pidsmaker/featurization/feat_inference_methods/feat_inference_word2vec.py",
       "upstream_sha256": "38119d88ed78ca3474e6969efe44f312c6f90d6d54711b75d87a71d89b1d4bce",
       "changes": "Local namespace; retain original algorithms. Portable model path joining. Project formatting and unused local cleanup; algorithm mathematics retained. Train, corpus and inference consolidated into one module; retained function ASTs unchanged except main names.",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "get_splits_to_train_featurization",
         "get_corpus",
@@ -249,7 +257,7 @@
       "upstream_path": "pidsmaker/utils/utils.py",
       "upstream_sha256": "87db0639de13f4b43fd653703d7293420c42fc1c57bda5b2fca7d38612ed5708",
       "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer.",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "tokenize_path",
         "tokenize_netflow",
@@ -260,13 +268,10 @@
       "path": "utils/utils.py",
       "upstream_path": "pidsmaker/utils/utils.py",
       "upstream_sha256": "87db0639de13f4b43fd653703d7293420c42fc1c57bda5b2fca7d38612ed5708",
-      "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer.",
+      "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
       "project_path": "src/preprocessing/runtime.py",
       "project_symbols": [
         "get_device",
-        "copy_directory",
-        "get_indexid2msg",
-        "get_split2nodes",
         "set_seed"
       ]
     },
@@ -274,8 +279,29 @@
       "path": "utils/utils.py",
       "upstream_path": "pidsmaker/utils/utils.py",
       "upstream_sha256": "87db0639de13f4b43fd653703d7293420c42fc1c57bda5b2fca7d38612ed5708",
+      "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
+      "project_symbols": [
+        "transform_graphs"
+      ]
+    },
+    {
+      "path": "utils/utils.py",
+      "upstream_path": "pidsmaker/utils/utils.py",
+      "upstream_sha256": "87db0639de13f4b43fd653703d7293420c42fc1c57bda5b2fca7d38612ed5708",
+      "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/datasets.py",
+      "project_symbols": [
+        "get_indexid2msg",
+        "get_split2nodes"
+      ]
+    },
+    {
+      "path": "utils/utils.py",
+      "upstream_path": "pidsmaker/utils/utils.py",
+      "upstream_sha256": "87db0639de13f4b43fd653703d7293420c42fc1c57bda5b2fca7d38612ed5708",
       "changes": "Select core utility closure; psycopg3 read-only connections; remove import-time NLTK download; preserve explicit seed zero; reject cross-partition setup in local config. Project formatting and unused local cleanup; algorithm mathematics retained. Removed uncalled helpers and unsupported ATLAS/Carbon Black data branches; DARPA/OpTC mappings checked unchanged for all 12 project partitions; shared path tokenizer.",
-      "project_path": "src/preprocessing/features.py",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
         "gen_relation_onehot"
       ]
@@ -305,7 +331,7 @@
       "upstream_path": "pidsmaker/featurization/featurization_utils.py",
       "upstream_sha256": "90b8c81644a2b91d8d886298527c4641503a0779f858796e00173fccd19a0ad4",
       "changes": "Retain corpus/tokenization functions; disallow embedding training on val/test; remove unused neighbor corpus. Project formatting and unused local cleanup; algorithm mathematics retained. Train, corpus and inference consolidated into one module; retained function ASTs unchanged except main names.",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "get_splits_to_train_featurization",
         "get_corpus",
@@ -333,16 +359,24 @@
       "path": "features.py",
       "upstream_path": "pidsmaker/tasks/feat_inference.py",
       "upstream_sha256": "4c1f9b90e3596b3c425749c038d0c8c640632e18862938d366864733bcb0d26b",
-      "changes": "Retain word2vec inference and temporal data conversion only; single partition dispatch. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged.",
-      "project_path": "src/preprocessing/features.py",
+      "changes": "Retain word2vec inference and temporal data conversion only; single partition dispatch. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
-        "no_transformation",
         "transform_graphs",
         "fit_features",
         "feat_inference",
         "main_from_config",
         "get_indexid2vec",
-        "infer_features",
+        "infer_features"
+      ]
+    },
+    {
+      "path": "features.py",
+      "upstream_path": "pidsmaker/tasks/feat_inference.py",
+      "upstream_sha256": "4c1f9b90e3596b3c425749c038d0c8c640632e18862938d366864733bcb0d26b",
+      "changes": "Retain word2vec inference and temporal data conversion only; single partition dispatch. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/graph_data.py",
+      "project_symbols": [
         "get_preprocessed_graphs",
         "batch_graphs"
       ]
@@ -351,16 +385,24 @@
       "path": "features.py",
       "upstream_path": "pidsmaker/tasks/construction.py",
       "upstream_sha256": "fd330fbf332ed286c937f12d83b95183fb3e954d0bb0d76cf2c79216548a1a55",
-      "changes": "Select original default graph constructor only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged.",
-      "project_path": "src/preprocessing/features.py",
+      "changes": "Select original default graph constructor only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
-        "no_transformation",
         "transform_graphs",
         "fit_features",
         "feat_inference",
         "main_from_config",
         "get_indexid2vec",
-        "infer_features",
+        "infer_features"
+      ]
+    },
+    {
+      "path": "features.py",
+      "upstream_path": "pidsmaker/tasks/construction.py",
+      "upstream_sha256": "fd330fbf332ed286c937f12d83b95183fb3e954d0bb0d76cf2c79216548a1a55",
+      "changes": "Select original default graph constructor only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/graph_data.py",
+      "project_symbols": [
         "get_preprocessed_graphs",
         "batch_graphs"
       ]
@@ -369,16 +411,24 @@
       "path": "features.py",
       "upstream_path": "pidsmaker/tasks/transformation.py",
       "upstream_sha256": "7051f73c7bfd4fc9627119d4b43524bb0f75ff1eb0984a8aaf348b186935852c",
-      "changes": "Select original identity transformation only; remove synthetic attacks and alternative graph algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged.",
-      "project_path": "src/preprocessing/features.py",
+      "changes": "Select original identity transformation only; remove synthetic attacks and alternative graph algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
-        "no_transformation",
         "transform_graphs",
         "fit_features",
         "feat_inference",
         "main_from_config",
         "get_indexid2vec",
-        "infer_features",
+        "infer_features"
+      ]
+    },
+    {
+      "path": "features.py",
+      "upstream_path": "pidsmaker/tasks/transformation.py",
+      "upstream_sha256": "7051f73c7bfd4fc9627119d4b43524bb0f75ff1eb0984a8aaf348b186935852c",
+      "changes": "Select original identity transformation only; remove synthetic attacks and alternative graph algorithms. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/graph_data.py",
+      "project_symbols": [
         "get_preprocessed_graphs",
         "batch_graphs"
       ]
@@ -387,16 +437,24 @@
       "path": "features.py",
       "upstream_path": "pidsmaker/tasks/featurization.py",
       "upstream_sha256": "9c4c6c9476128391993197e152a92f2a6eb7f679b4b72dba2f1d625e52736b48",
-      "changes": "Select original word2vec trainer only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged.",
-      "project_path": "src/preprocessing/features.py",
+      "changes": "Select original word2vec trainer only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/features/pipeline.py",
       "project_symbols": [
-        "no_transformation",
         "transform_graphs",
         "fit_features",
         "feat_inference",
         "main_from_config",
         "get_indexid2vec",
-        "infer_features",
+        "infer_features"
+      ]
+    },
+    {
+      "path": "features.py",
+      "upstream_path": "pidsmaker/tasks/featurization.py",
+      "upstream_sha256": "9c4c6c9476128391993197e152a92f2a6eb7f679b4b72dba2f1d625e52736b48",
+      "changes": "Select original word2vec trainer only. Project formatting and unused local cleanup; algorithm mathematics retained. Pure dispatch consolidation; all function bodies/arguments preserved, main functions renamed, stage order unchanged. Directory copying is consolidated into transform_graphs; copy failures propagate to the caller.",
+      "project_path": "src/preprocessing/graph_data.py",
+      "project_symbols": [
         "get_preprocessed_graphs",
         "batch_graphs"
       ]
@@ -499,7 +557,7 @@
       "path": "featurization_fasttext.py",
       "upstream_path": "pidsmaker/featurization/featurization_methods/featurization_fasttext.py",
       "upstream_sha256": "1f7e8d3ad52baca49506d6d14c8a74d8cd22e955e544c3f45047404e9a93b200",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "fit_nodlink_text"
       ],
@@ -509,7 +567,7 @@
       "path": "feat_inference_fasttext.py",
       "upstream_path": "pidsmaker/featurization/feat_inference_methods/feat_inference_fasttext.py",
       "upstream_sha256": "1c5352fcf766da9841b23f56245b28fc84a1c351b961d817f55cff4775cc115b",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "nodlink_features"
       ],
@@ -519,7 +577,7 @@
       "path": "transformation_undirected.py",
       "upstream_path": "pidsmaker/preprocessing/transformation_methods/transformation_undirected.py",
       "upstream_sha256": "e2018901fbb79ffb2d77f0a89279ccdf79c650ff9c3f147282f2a1e08acb5fe2",
-      "project_path": "src/preprocessing/text_features.py",
+      "project_path": "src/preprocessing/features/text.py",
       "project_symbols": [
         "nodlink_features"
       ],

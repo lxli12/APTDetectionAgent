@@ -9,7 +9,7 @@ import urllib.request
 
 from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
-from apt_agent.memory.scheduling import Scheduler
+from apt_agent.memory.retrieval import Scheduler
 from config import resource_root
 from env.schemas import OP_ARGS, DecisionEnvelope, card_view
 from storage import canonical, digest

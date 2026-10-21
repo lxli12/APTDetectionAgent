@@ -39,7 +39,7 @@
         "/usr/bin/python3.11",
         "-I",
         "-m",
-        "env.tool_server",
+        "env.tools.server",
         "--config",
         "/opt/apt/config/tool-public.json",
         "--socket",

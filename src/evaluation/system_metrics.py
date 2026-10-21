@@ -341,7 +341,7 @@ def measure_main(argv=None):
     )
     partition = cfg["partition"]
     if partition not in TRAIN:
-        from env.tool_server import verify_public_receipt
+        from env.tools.server import verify_public_receipt
 
         verify_public_receipt(cfg["public_freeze_receipt"], cfg["frozen_config_hash"])
     if cfg["hardware_profile"] != hardware_inventory():

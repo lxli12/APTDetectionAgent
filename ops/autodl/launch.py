@@ -239,7 +239,7 @@ def worker_exec(spec, identity, denied, env, receipt=None, freeze_hash=None):
     close_inherited_fds()
     assert_denied(denied)
     if receipt:
-        from env.tool_server import verify_public_receipt
+        from env.tools.server import verify_public_receipt
 
         verify_public_receipt(receipt, freeze_hash, expected_owner_uid=0)
     os.chdir(spec["cwd"])
@@ -278,7 +278,7 @@ def prepare_receipt(c, identity):
     if c["split_role"] != "agent_test":
         return None, None
     from storage import require_test_inputs
-    from env.tool_server import issue_public_freeze_receipt
+    from env.tools.server import issue_public_freeze_receipt
 
     inventory = trusted_path(c["freeze_inventory"])
     receipt = Path(c["roles"][identity_role(c, identity)]["public_receipt"])

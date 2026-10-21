@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import jsonschema
-from env.feedback import PublicValidationError
+from env.tools.feedback import PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
 from env.schemas import ToolSpec, default_tool_limits
@@ -482,7 +482,7 @@ def default_registry(limits=None):
                 cache_policy="none" if name == "advance_time" else "prefix_state",
             )
         )
-    from env.tool_executors import DEFAULT_EXECUTORS
+    from env.tools.executors import DEFAULT_EXECUTORS
 
     return ToolRegistry(specs, DEFAULT_EXECUTORS)
 

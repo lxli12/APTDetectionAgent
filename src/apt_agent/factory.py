@@ -9,7 +9,7 @@ from apt_agent.agent import APTDetectionAgent
 from apt_agent.context import resolve_context, JSONFormatter
 from apt_agent.memory import MemoryController
 from apt_agent.memory.retrieval import CaseRetriever
-from apt_agent.memory.scheduling import Scheduler
+from apt_agent.memory.retrieval import Scheduler
 from apt_agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_agent.validation import ActionValidator
 from env.environment import create_environment

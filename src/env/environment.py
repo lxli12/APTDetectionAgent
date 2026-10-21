@@ -17,7 +17,7 @@ import jsonschema
 import yaml
 
 from config import CANDIDATE_METADATA, CORE
-from env.feedback import (
+from env.tools.feedback import (
     public_validation_error,
     is_contract_error,
     PublicValidationError,
@@ -32,7 +32,7 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from env.tools import default_registry, execute_tool
+from env.tools.registry import default_registry, execute_tool
 from preprocessing.datasets import (
     Visibility,
     date_bounds,
@@ -56,7 +56,7 @@ def build_environment(config, task=None):
     """
     from preprocessing.datasets import DatasetAdapter
     from detectors.service import FrozenDetectorRegistry
-    from env.tool_server import verify_public_receipt
+    from env.tools.server import verify_public_receipt
 
     task = EpisodeTask.model_validate(config["task"]) if task is None else task
     if task.split_role == "agent_test":
@@ -447,7 +447,7 @@ class APTStreamEnv:
         ):
             raise ValueError("partition mismatch")
         if task.split_role == "agent_test":
-            from env.tool_server import verify_public_receipt
+            from env.tools.server import verify_public_receipt
 
             verify_public_receipt(
                 task.public_freeze_receipt
@@ -1091,7 +1091,7 @@ class APTStreamEnv:
 # 根据配置创建本地或隔离工具环境。
 def create_environment(config, task):
     if config.get("worker_socket"):
-        from env.tool_server import RemoteEnvironment
+        from env.tools.server import RemoteEnvironment
 
         return RemoteEnvironment(
             config["worker_socket"],

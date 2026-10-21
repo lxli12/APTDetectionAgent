@@ -7,12 +7,12 @@ import argparse
 import json
 import os
 import socket
-import struct
 
 from evaluation.ground_truth import load_ground_truth
 from evaluation.investigation_metrics import maximum_weight_matching
 from evaluation.report import read_completed_run
-from storage import atomic_json, canonical, digest, file_hash
+from env.tools.server import peer_uid, read_json_line, write_json_line
+from storage import atomic_json, digest, file_hash
 
 MAX_REQUEST = 16384
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -203,26 +203,21 @@ class RewardService:
                     conn, _ = server.accept()
                     with conn:
                         conn.settimeout(300)
-                        _, uid, _ = struct.unpack(
-                            "3i",
-                            conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-                        )
+                        uid = peer_uid(conn)
                         if uid not in allowed:
                             continue
                         with conn.makefile("rwb") as stream:
                             try:
-                                raw = stream.readline(MAX_REQUEST + 1)
-                                if not raw or len(raw) > MAX_REQUEST:
-                                    raise ValueError("request too large")
-                                request = json.loads(raw)
+                                request = read_json_line(
+                                    stream, MAX_REQUEST, size_error="request too large"
+                                )
                                 if set(request) != {"run"}:
                                     raise ValueError("unsupported reward request")
                                 response = {"result": self.score(request["run"])}
                             except (ValueError, KeyError, OSError, TypeError):
                                 # Error details could disclose label/resource paths.
                                 response = {"error": "rejected_completed_run"}
-                            stream.write((canonical(response) + "\n").encode())
-                            stream.flush()
+                            write_json_line(stream, response)
             finally:
                 path.unlink(missing_ok=True)
 
@@ -238,22 +233,16 @@ def request_reward(socket_path, run, expected_uid):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(300)
         conn.connect(str(socket_path))
-        _, server_uid, _ = struct.unpack(
-            "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        )
+        server_uid = peer_uid(conn)
         if server_uid != expected_uid:
             raise ValueError(
                 "reward socket is not owned by the expected evaluator process"
             )
         with conn.makefile("rwb") as stream:
-            stream.write(
-                (canonical({"run": str(Path(run).absolute())}) + "\n").encode()
+            write_json_line(stream, {"run": str(Path(run).absolute())})
+            response = read_json_line(
+                stream, MAX_RESPONSE, size_error="invalid reward response size"
             )
-            stream.flush()
-            raw = stream.readline(MAX_RESPONSE + 1)
-            if not raw or len(raw) > MAX_RESPONSE:
-                raise ValueError("invalid reward response size")
-            response = json.loads(raw)
     if set(response) != {"result"}:
         raise ValueError("independent evaluator rejected completed run")
     result = response["result"]

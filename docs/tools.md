@@ -42,7 +42,7 @@ APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封
 | fetch_case_digest | case_id | 经 memory_reader 返回当前案件记录，位于 payload.case。 |
 | advance_time | 无 | 推进下一个完整 15 分钟窗口并返回 detector_processing；流耗尽时 window 为 null。 |
 
-对应实现：[工具合同和执行](../src/env/tools.py)、[数据类型和默认限额](../src/env/schemas.py)、[环境门控](../src/env/environment.py)。
+对应实现：[工具合同和执行](../src/env/tools/registry.py)、[数据类型和默认限额](../src/env/schemas.py)、[环境门控](../src/env/environment.py)。
 
 ### 2.1 需要纠正的旧文档细节
 
@@ -91,7 +91,7 @@ ToolResult 是模型无关的环境结果，含 call_id、tool_name/version、st
 | 具体 Tool | 业务查询条件及查询结果的完整性。 |
 | 反馈模块 | 将已知合同失败转为安全、具体的纠正说明；保留经 RPC 传回的已净化提示。 |
 
-当前反馈实现见 [feedback.py](../src/env/feedback.py)。例如缺少 template_id 会指出缺失字段；arguments.basis_refs 会指出正确位置。未知底层异常仍存在通用兜底，不能宣称所有失败都已获得完整定位。
+当前反馈实现见 [feedback.py](../src/env/tools/feedback.py)。例如缺少 template_id 会指出缺失字段；arguments.basis_refs 会指出正确位置。未知底层异常仍存在通用兜底，不能宣称所有失败都已获得完整定位。
 
 Environment 捕获异常后构造统一 ToolResult。声明的合同错误归为 invalid；资源缺失归为 not_ready；预算耗尽归为 budget_exceeded；未声明的内部 ValueError/KeyError 等归为 tool_error。公开反馈描述请求能如何修正；内部堆栈进入脱敏调试日志，不向模型暴露 SQL、凭据或 GT。
 

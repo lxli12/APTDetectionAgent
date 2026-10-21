@@ -20,3 +20,10 @@ checkpoint_interval: 100
 
 length_quantile: 0.99
 max_sequence_length: 32768
+
+# 梯度范数裁剪阈值；同时写入训练运行记录。
+max_grad_norm: 1.0
+optimizer:
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  eps: 1.0e-8

@@ -18,7 +18,7 @@ These tools manage deployment and isolation; model and evaluation algorithms liv
 
 Use each command's `--help` before supplying real paths. Examples contain placeholders and do not authorize remote mutations. Existing environments should be checked before installing packages. Credentials remain outside the repository.
 
-Production entry points are `python -I -m env.tool_server`, `python -I -m main agent`, `python -I -m learning.sft`, `python -I -m learning.rl` and `python -I -m evaluation`. Isolated Python requires the project to be installed in that interpreter. The tool socket and expected peer UID are supplied explicitly; fixture shortcuts are not production settings.
+Production entry points are `python -I -m env.tools.server`, `python -I -m main agent`, `python -I -m learning.sft`, `python -I -m learning.rl` and `python -I -m evaluation`. Isolated Python requires the project to be installed in that interpreter. The tool socket and expected peer UID are supplied explicitly; fixture shortcuts are not production settings.
 
 Prepared detector evaluation is `python -m main evaluate-detectors --base DATA_ROOT --runs RUN_DIR`; it is not duplicated under `ops/`.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,8 @@ from pydantic import Field
 
 from artifacts import ArtifactStore
 from env.schemas import Edge, Node, Strict
-from storage import atomic_json, digest, file_hash
+from runtime_metrics import log
+from storage import atomic_json, digest, file_hash, load_tensor_artifact
 
 # 来源：pidsmaker/utils/utils.py
 
@@ -992,6 +994,65 @@ def get_multi_datasets(cfg):
         )
     )
     return [cfg.dataset.name] + [d for d in multi_datasets if d != cfg.dataset.name]
+
+
+@dataclass(frozen=True)
+class _DatasetNodeSpace:
+    config: dict
+    messages: dict
+    offset: int
+
+
+def _load_node_messages(cfg):
+    return load_tensor_artifact(
+        os.path.join(cfg.construction._dicts_dir, "indexid2msg.pkl"), weights_only=False
+    )
+
+
+def _dataset_node_spaces(cfg):
+    """按既有数据集顺序和最大索引累计偏移，保留原编号语义。"""
+    from config import update_cfg_for_multi_dataset
+
+    offset = 0
+    for dataset in get_multi_datasets(cfg):
+        cfg, _ = update_cfg_for_multi_dataset(cfg, dataset)
+        messages = _load_node_messages(cfg)
+        yield _DatasetNodeSpace(config=cfg, messages=messages, offset=offset)
+        offset += max(map(int, messages))
+
+
+def get_indexid2msg(cfg, gather_multi_dataset=False):
+    """读取节点属性；偏移仅应用于内部数值索引，保留属性中的原始 UUID。"""
+    if gather_multi_dataset:
+        log(f"Multi-dataset order: {get_multi_datasets(cfg)}")
+        messages = {}
+        for space in _dataset_node_spaces(cfg):
+            messages.update(
+                {
+                    str(int(key) + space.offset): value
+                    for key, value in space.messages.items()
+                }
+            )
+        return messages
+    return dict(sorted(_load_node_messages(cfg).items(), key=lambda item: int(item[0])))
+
+
+def get_split2nodes(cfg, gather_multi_dataset=False):
+    """读取各划分节点索引，和属性映射共享同一数据集偏移。"""
+
+    def load_split(config):
+        return load_tensor_artifact(
+            os.path.join(config.construction._dicts_dir, "split2nodes.pkl"),
+            weights_only=False,
+        )
+
+    if gather_multi_dataset and "none" not in cfg.construction.multi_dataset:
+        splits = defaultdict(set)
+        for space in _dataset_node_spaces(cfg):
+            for split, nodes in load_split(space.config).items():
+                splits[split].update(str(int(node) + space.offset) for node in nodes)
+        return splits
+    return load_split(cfg)
 
 
 # ── 原生流式闭图边界 ──

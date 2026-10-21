@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from apt_agent.memory.operations import compile_decision
-from env.tools import PHASE_TOOLS
+from env.tools.registry import PHASE_TOOLS
 
 
 class ActionValidator:

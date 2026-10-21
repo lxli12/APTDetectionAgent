@@ -1,19 +1,18 @@
 """节点文本分词、嵌入训练及特征表示。"""
 
-# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
-# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
-
-
 from __future__ import annotations
 
 from pathlib import Path
 import os
 import re
 
-from preprocessing.feature_views import validate_view, view_manifest
-from preprocessing.runtime import get_indexid2msg, get_split2nodes
+from preprocessing.datasets import get_indexid2msg, get_split2nodes
+from preprocessing.features.views import validate_view, view_manifest
 from runtime_metrics import log, log_start, log_tqdm
 from storage import atomic_json, digest, file_hash
+
+# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
+# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
 def nodlink_label(node):

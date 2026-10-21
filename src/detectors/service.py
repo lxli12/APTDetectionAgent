@@ -195,8 +195,8 @@ class FrozenCoreBackend:
     # 构造节点标签对应的冻结词向量特征。
     def _embedding(self, kind, attrs):
         import numpy as np
-        from preprocessing.text_features import tokenize_label
-        from preprocessing.text_features import cal_word_weight
+        from preprocessing.features.text import tokenize_label
+        from preprocessing.features.text import cal_word_weight
 
         if self.word2vec is None:
             from gensim.models import Word2Vec
@@ -232,7 +232,7 @@ class FrozenCoreBackend:
             return None
         import torch
         from preprocessing.datasets import get_node_map, get_rel2id
-        from preprocessing.features import gen_relation_onehot
+        from preprocessing.features.pipeline import gen_relation_onehot
         from preprocessing.graph_data import (
             CollatableTemporalData,
             extract_msg_from_data,
@@ -1180,8 +1180,8 @@ class FrozenReconstructionBackend:
     # 更新下一批所需的特征状态。
     def feature_update(self, batch):
         from preprocessing.datasets import Visibility
-        from preprocessing.feature_views import ocr_features
-        from preprocessing.text_features import nodlink_features
+        from preprocessing.features.ocr_apt import ocr_features
+        from preprocessing.features.text import nodlink_features
 
         start, end, edges, release_end, required = batch
         nodes = [

@@ -27,18 +27,18 @@ Runner 只驱动 Agent 生命周期；`APTDetectionAgent.step()` 执行一次模
 | 模块 | 实际职责 |
 |---|---|
 | apt_agent/interfaces.py | Agent、Model、Environment、Memory、Retriever、Formatter 的结构接口与 StepResult、ModelResponse、RetrievalResult。 |
-| apt_agent/loop.py | Episode 生命周期驱动；不编写工具业务。 |
+| apt_agent/loop.py | AgentRunner 驱动生命周期；LoopControl 管理连续阶段计数。 |
 | apt_agent/agent.py | 单步联合决策、阶段错误边界、事件和检查点提交。 |
 | apt_agent/factory.py | 按配置创建模型、环境、Agent 与记忆相关组件。 |
 | apt_agent/configuration.py、cli.py | Pydantic 运行配置、多文件合并、最终配置冻结及 Typer 参数入口。 |
 | apt_agent/policy.py | API/本地推理、响应解析、模型身份和采样状态。 |
-| apt_agent/validation.py、loop_control.py | 动作路由、依据与范围验证、有限次循环。 |
+| apt_agent/validation.py、loop.py | 动作路由、依据与范围验证、有限次循环。 |
 | apt_agent/memory/operations.py | 将五类高层调查操作编译为确定性领域操作。 |
 | apt_agent/memory/controller.py、records.py | Memory 事务、不可变观察、版本记录与投影恢复。 |
 | apt_agent/memory/triggers.py | 订阅配额、反向索引、期限队列与增量事件匹配。 |
-| apt_agent/memory/retrieval.py、scheduling.py | 选择已有材料和可处理案件；不构造供应商消息。 |
+| apt_agent/memory/retrieval.py | 选择已有材料和可处理案件；不构造供应商消息。 |
 | apt_agent/context.py | 证据表示、预算裁剪、Context 身份与模型消息转换。 |
-| env/tools.py、tool_executors.py | 工具合同注册、执行器查找、具体查询及证据生成。 |
+| env/tools/registry.py、executors.py | 工具合同注册、执行器查找、具体查询及证据生成。 |
 | env/environment.py、tool_server.py | Episode 时间/预算/状态；本地和隔离 RPC 执行。 |
 | env/event_store.py、trace.py | 增量写入、原始对象存储、只读历史适配、可读导出和验证。 |
 | apt_agent/logging.py | 独立调试日志、脱敏、文件队列、轮转与 Handler 生命周期。 |
@@ -98,8 +98,29 @@ SFT 与 RL 平行依赖 learning/training_state.py 管理输入身份、输出�
 - `detectors/artifacts.py` 管理评分分片、可见时间、部署加载和检测器结果路径。训练目录整理由 `detectors/training.py` 的 builder 在发布前执行；存储层只发布已构建目录。
 - `detectors/models/temporal.py` 保留 Velox 与 ORTHRUS 的共享时序实现；`ocr_apt.py` 与 `nodlink.py` 分别保存对应模型族。上游数学实现的路径及符号由来源 manifest 逐项记录。
 - `detectors/preparation.py` 编排任务、依赖身份和缓存阶段；`training.py` 管理训练、验证、早停与校准。
-- `preprocessing/graphs.py` 构图，`graph_data.py` 处理运行时图容器、批次与邻居；`feature_views.py` 管理公开视图及 OCR 特征，`text_features.py` 管理文本嵌入，`features.py` 编排特征流程，`runtime.py` 提供设备、种子及工作目录操作。
+- `preprocessing/graphs.py` 构图，`graph_data.py` 处理运行时图容器、批次与邻居；`features/views.py` 管理公开视图，`features/ocr_apt.py` 管理 OCR 特征，`features/text.py` 管理文本嵌入，`features/pipeline.py` 编排特征流程。节点属性与划分读取位于 `datasets.py`；`runtime.py` 只管理设备和随机状态。
 - `evaluation/detection_metrics.py` 管理节点检测与评分排序，`investigation_metrics.py` 管理告警匹配和 TTD，`system_metrics.py` 管理资源与实时性，`reward.py` 管理训练信号与独立奖励服务，`report.py` 管理汇总与评价编排。`python -m evaluation` 分派这些评价命令；GT 读取仍在独立评价进程内。
 - `config.py` 保留 detector 配置和上游 Config 转换；`experiments.py` 管理实验组合与策略绑定并保存最终配置。`main.py` 仅分派命令，处理函数位于所属子系统的 `commands.py`。
 
 源码拆分会改变实现身份。身份计算覆盖新包中的源码；历史产物保持原身份，不修改历史清单来冒充可恢复的新任务。
+
+
+## 8. 公共流程收拢
+
+- `memory/retrieval.py` 保留独立的 Scheduler 和 CaseRetriever，分别选择案件和材料；事务、操作编译、版本记录及触发索引各自独立。
+- SFT、RL 在完成各自输入身份构造后调用 `training_state.prepare_training`，返回具名的输出目录、恢复路径及恢复清单；训练和优化循环仍归各自模块。
+- 多数据集节点读取共用配置与偏移生成器。仅偏移内部数值索引，不改原始 UUID；当前跨分区特征拟合禁令保持不变。
+- RemoteEnvironment 直接 RPC 查询 node/edge，visible_until 与 production_data 来自同步后的公开状态；不再构造远程 adapter 或 replay 仿制对象。
+- `env/tools/server.py` 中的共享传输函数处理对端 UID 读取、有界 JSON 行读取和 JSON 行写入。各服务继续管理平台条件、UID 白名单、请求字段、脱敏和长度限额。
+- `detectors.models` 公开四个模型类，按需解析历史类路径和 cross_entropy 回调。新代码从模型子模块导入，包入口不再转导出内部工厂或指标函数。
+- 图目录复制由准备流程直接执行；缺失源目录或复制失败会抛出异常，阻止继续使用不完整图数据。
+
+### 训练参数与传输边界
+
+SFT/RL 的 `max_grad_norm` 控制实际梯度裁剪；`optimizer` 配置 AdamW 的 `weight_decay`、`betas`、`eps`，学习率仍由 `learning_rate` 控制。默认数值保持原行为，实际优化器参数和裁剪值写入训练运行记录，配置参与恢复身份校验。
+
+RL 的 Token 配额统一使用 `context.max_input_tokens/max_output_tokens`，由模型工厂解析容量并传给 ContextBuilder 与 LocalPolicy；旧顶层 `context_tokens/max_new_tokens` 明确拒绝，避免静默覆盖。各 rollout 保留解析后的模型上下文参数。RL 初始 Torch 随机状态采用训练 seed，恢复时加载已保存的随机状态。
+
+Unix RPC 的请求大小上限属于传输隔离边界，独立于模型上下文及工具输出预算；工具服务和奖励服务分别维护各自的限额与 UID 授权。共享 JSON 传输函数位于 `env/tools/server.py`，奖励服务复用该函数，工具侧不导入奖励或 Ground Truth 模块。
+
+工具相关实现集中在 `src/env/tools/`：`registry.py` 管理合同和分派，`executors.py` 实现具体工具，`feedback.py` 提供公开错误反馈，`server.py` 管理隔离服务和远程代理。工具进程入口为 `python -I -m env.tools.server`；环境与知识源码身份递归覆盖该子包。

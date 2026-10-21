@@ -14,7 +14,7 @@ import struct
 import sys
 import uuid
 
-from env.feedback import PublicValidationError, public_validation_error
+from env.tools.feedback import PublicValidationError, public_validation_error
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -25,7 +25,6 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from preprocessing.datasets import Visibility
 from storage import atomic_json, canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
@@ -35,12 +34,24 @@ from storage import atomic_json, canonical, digest, verify_input_manifest
 MAX_REQUEST = 4 * 1024 * 1024
 
 
-# 从连接读取并解析单条 JSON 消息。
-def _read(stream):
-    line = stream.readline(MAX_REQUEST + 1)
-    if not line or len(line) > MAX_REQUEST:
-        raise ValueError("RPC message size")
+def peer_uid(connection) -> int:
+    """读取 Linux SO_PEERCRED；平台与 UID 授权条件由调用服务检查。"""
+    _, uid, _ = struct.unpack(
+        "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    return uid
+
+
+def read_json_line(stream, max_bytes: int, *, size_error: str):
+    line = stream.readline(max_bytes + 1)
+    if not line or len(line) > max_bytes:
+        raise ValueError(size_error)
     return json.loads(line)
+
+
+def write_json_line(stream, value) -> None:
+    stream.write((canonical(value) + "\n").encode())
+    stream.flush()
 
 
 # ── 工具进程与共享状态快照 ──
@@ -280,56 +291,30 @@ class ToolWorker:
                 with conn:
                     conn.settimeout(300)
                     if hasattr(socket, "SO_PEERCRED"):
-                        _, uid, _ = struct.unpack(
-                            "3i",
-                            conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-                        )
+                        uid = peer_uid(conn)
                         if uid != allowed_uid:
                             continue
-                    stream = conn.makefile("rwb")
-                    try:
-                        request = _read(stream)
-                        response = self.dispatch(
-                            request["method"], request.get("arguments", {})
-                        )
-                    except Exception as exc:
-                        response = {
-                            "error": type(exc).__name__,
-                            "validation_error": public_validation_error(exc),
-                        }
-                    stream.write((canonical(response) + "\n").encode())
-                    stream.flush()
-
-
-# 为策略提供仅能读取已公开记录的适配器视图。
-class _RemoteAdapter:
-    def __init__(self, proxy):
-        self.proxy = proxy
-
-    # 暴露远程数据源是否为正式数据的标记。
-    @property
-    def production(self):
-        return self.proxy._state["production"]
-
-    # 请求工具进程解析当前允许访问的节点。
-    def node(self, uuid, visible):
-        return Node.model_validate(self.proxy.rpc("node", uuid=uuid))
-
-    # 请求工具进程读取当前允许访问的事件边。
-    def edge(self, edge_id, visible):
-        result = self.proxy.rpc("edge", edge_id=edge_id)
-        return Edge.model_validate(result) if result else None
-
-    # 提供远程适配器的统一关闭接口。
-    def close(self):
-        pass
+                    with conn.makefile("rwb") as stream:
+                        try:
+                            request = read_json_line(
+                                stream, MAX_REQUEST, size_error="RPC message size"
+                            )
+                            response = self.dispatch(
+                                request["method"], request.get("arguments", {})
+                            )
+                        except Exception as exc:
+                            response = {
+                                "error": type(exc).__name__,
+                                "validation_error": public_validation_error(exc),
+                            }
+                        write_json_line(stream, response)
 
 
 # ── 策略侧远程环境接口 ──
 # 以远程调用实现调查循环所需的环境接口。
 class RemoteEnvironment:
     def __init__(self, socket_path, task, expected_uid=None, timeout_seconds=300):
-        from env.tools import default_registry
+        from env.tools.registry import default_registry
 
         if not 0 < timeout_seconds <= 7200:
             raise ValueError("tool timeout must be in (0, 7200] seconds")
@@ -337,7 +322,6 @@ class RemoteEnvironment:
         self.socket_path = str(socket_path)
         self.task = task
         self.registry = default_registry(task.tool_limits)
-        self.adapter = _RemoteAdapter(self)
         self.expected_uid = expected_uid
         self.memory_reader = None
         self.ablations = {}
@@ -357,21 +341,16 @@ class RemoteEnvironment:
             if self.expected_uid is not None:
                 if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
                     raise ValueError("peer UID verification requires Linux")
-                _, uid, _ = struct.unpack(
-                    "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                )
+                uid = peer_uid(conn)
                 if uid != self.expected_uid or uid in (0, os.geteuid()):
                     raise ValueError("tool server UID mismatch")
-            stream = conn.makefile("rwb")
-            stream.write(
-                (canonical({"method": method, "arguments": arguments}) + "\n").encode()
-            )
-            stream.flush()
-            # Responses can contain retrieved evidence; still bounded by run budget.
-            line = stream.readline(
-                self.task.budgets.max_tool_output_bytes + MAX_REQUEST
-            )
-            response = json.loads(line)
+            with conn.makefile("rwb") as stream:
+                write_json_line(stream, {"method": method, "arguments": arguments})
+                response = read_json_line(
+                    stream,
+                    self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
+                    size_error="RPC response size",
+                )
         if "error" in response:
             raise PublicValidationError(
                 response.get(
@@ -400,7 +379,6 @@ class RemoteEnvironment:
             k: AnomalyCard.model_validate(v) for k, v in s["anomalies"].items()
         }
         self.detectors = SimpleNamespace(hash=s["detector_registry_hash"])
-        self.replay = SimpleNamespace(visible=Visibility(**s["visible"]), batch=[])
         for key in (
             "window_started_monotonic",
             "previous_window_finished_monotonic",
@@ -483,17 +461,18 @@ class RemoteEnvironment:
 
     @property
     def visible_until(self):
-        return self.replay.visible.event_ns
+        return self._state["visible"]["event_ns"]
 
     @property
     def production_data(self):
-        return self.adapter.production
+        return self._state["production"]
 
     def node(self, node_id):
-        return self.adapter.node(node_id, self.replay.visible)
+        return Node.model_validate(self.rpc("node", uuid=node_id))
 
     def edge(self, edge_id):
-        return self.adapter.edge(edge_id, self.replay.visible)
+        result = self.rpc("edge", edge_id=edge_id)
+        return Edge.model_validate(result) if result else None
 
     def close(self):
         """RPC 连接按调用关闭；worker 生命周期由启动器持有。"""

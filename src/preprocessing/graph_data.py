@@ -1,9 +1,5 @@
 """运行时图数据、批处理、重索引和增量邻居。"""
 
-# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
-# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
-
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -30,8 +26,12 @@ from preprocessing.datasets import (
     get_possible_events,
     get_rel2id,
 )
-from runtime_metrics import log, log_tqdm
+from preprocessing.runtime import get_device, set_seed
+from runtime_metrics import log, log_tqdm, log_start
 from storage import load_tensor_artifact
+
+# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
+# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
 class CollatableTemporalData(TemporalData):
@@ -1095,3 +1095,41 @@ def log_dataset_stats(datasets):
     for test_graphs in test_data:
         for label, dataset in [("Test", test_graphs)]:
             log_helper(label, dataset)
+
+
+def get_preprocessed_graphs(cfg):
+
+    if cfg.batching.save_on_disk:
+        log("Loading preprocessed graphs...")
+        out_dir = cfg.batching._preprocessed_graphs_dir
+        out_file = os.path.join(out_dir, "torch_graphs.pkl")
+        train_data, val_data, test_data, max_node_num = load_tensor_artifact(
+            out_file, weights_only=False
+        )
+
+    else:
+        log("Computing graphs...")
+        device = get_device(cfg)
+        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
+
+    return train_data, val_data, test_data, max_node_num
+
+
+def batch_graphs(cfg):
+    import torch
+
+    set_seed(cfg)
+    log_start(__file__)
+
+    if cfg.batching.save_on_disk:
+        device = get_device(cfg)
+        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
+
+        out_dir = cfg.batching._preprocessed_graphs_dir
+        out_file = os.path.join(out_dir, "torch_graphs.pkl")
+        os.makedirs(out_dir, exist_ok=True)
+        log(f"Saving preprocessed graphs to {out_file}...")
+        torch.save((train_data, val_data, test_data, max_node_num), out_file)
+
+    else:
+        log("Not saving to disk, skipping this task.")
