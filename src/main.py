@@ -85,7 +85,6 @@ def run_agent(config, output, resume=False):
             raise SystemExit(1)
     finally:
         detach_file_handler(handler)
-        env.adapter.close()
 
 
 # 提供离线知识库规范化、索引构建与校验命令。
@@ -209,7 +208,7 @@ def control_main(argv=None):
             )
             return 0 if result["ok"] else 1
         finally:
-            env.adapter.close()
+            env.close()
     elif args.command == "prepare-inputs":
         from storage import resource_inventory, verify_input_manifest
 

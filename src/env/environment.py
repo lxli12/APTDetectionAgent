@@ -437,6 +437,7 @@ class APTStreamEnv:
                 raise ValueError("statistical scorer and normal reference differ")
         self.registry = registry or default_registry()
         self.memory_reader = None
+        self.ablations = {}
 
     # 绑定新任务并初始化回放、证据与预算状态。
     def reset(self, task):
@@ -1060,10 +1061,30 @@ class APTStreamEnv:
         return self.observe()
 
     # 释放数据适配器持有的资源。
+    @property
+    def visible_until(self):
+        return self.replay.visible.event_ns
+
+    @property
+    def production_data(self):
+        return self.adapter.production
+
+    def node(self, node_id):
+        return self.adapter.node(node_id, self.replay.visible)
+
+    def edge(self, edge_id):
+        return self.adapter.edge(edge_id, self.replay.visible)
+
+    def match_triggers(self, records):
+        from apt_agent.triggers import TriggerIndex
+
+        index = TriggerIndex(records)
+        matches = index.match(self.replay.batch, self.visible_until, self.node)
+        return {"records": index.records, "matches": matches}
+
     def close(self):
-        result = self.snapshot()
+        """释放本地数据连接；检查点由 Agent 在执行阶段保存。"""
         self.adapter.close()
-        return result
 
 
 # ── 本地或远程环境入口 ──

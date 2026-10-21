@@ -105,6 +105,33 @@ class MemoryController:
         self.detector_choices = []
         self.provisional_snapshots = []
 
+    def context_view(self, start):
+        """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
+        memory = copy.deepcopy(self)
+        memory.cases = {
+            k: c for k, c in memory.cases.items() if c["last_review"] > start
+        }
+        memory.focus = memory.focus if memory.focus in memory.cases else None
+        memory.hypotheses = {
+            k: h for k, h in memory.hypotheses.items() if h["case_id"] in memory.cases
+        }
+        memory.gaps = {
+            k: g for k, g in memory.gaps.items() if g["case_id"] in memory.cases
+        }
+        memory.alerts = {
+            k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases
+        }
+        memory.queries = []
+        return memory
+
+    def set_focus(self, case_id, now):
+        """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
+        self._case(case_id)
+        if self.focus != case_id:
+            self.focus = case_id
+            self.version += 1
+            self._publish_views("focus", now)
+
     def capabilities(self):
         return {"trigger_limits": self.trigger_limits, "schema_version": 4}
 
@@ -225,7 +252,7 @@ class MemoryController:
                 changed = True
                 store[key] = card.model_dump()
                 for uuid in card.node_uuids:
-                    node = env.adapter.node(uuid, env.replay.visible).model_dump()
+                    node = env.node(uuid).model_dump()
                     entity = self.entities.setdefault(
                         uuid,
                         {
@@ -234,8 +261,8 @@ class MemoryController:
                             "attribute_observations": {},
                             "first_seen_event_time": card.event_time_min,
                             "last_seen_event_time": card.event_time_max,
-                            "first_observed_at": env.replay.visible.event_ns,
-                            "last_observed_at": env.replay.visible.event_ns,
+                            "first_observed_at": env.visible_until,
+                            "last_observed_at": env.visible_until,
                             "evidence_refs": [],
                             "anomaly_refs": [],
                             "coverage": [],
@@ -263,7 +290,7 @@ class MemoryController:
                         ),
                         default=None,
                     )
-                    entity["last_observed_at"] = env.replay.visible.event_ns
+                    entity["last_observed_at"] = env.visible_until
                     entity[
                         "evidence_refs" if kind == "evidence" else "anomaly_refs"
                     ].append(key)
@@ -289,12 +316,12 @@ class MemoryController:
                                 {
                                     "value": value,
                                     "source": key,
-                                    "observed_at": env.replay.visible.event_ns,
+                                    "observed_at": env.visible_until,
                                 }
                             )
         if changed:
             self.version += 1
-            self._publish_views("observation", env.replay.visible.event_ns)
+            self._publish_views("observation", env.visible_until)
 
     def _case(self, case_id):
         if case_id not in self.cases:
@@ -447,11 +474,11 @@ class MemoryController:
                     )
             self._trigger_index.synchronize(
                 list(subscriptions(self.cases, self.gaps, self.alerts)),
-                env.replay.visible.event_ns,
+                env.visible_until,
                 self.trigger_limits,
                 env.observed_nodes,
             )
-            self._publish_views(decision_id, env.replay.visible.event_ns)
+            self._publish_views(decision_id, env.visible_until)
             self.committed_decisions[decision_id] = operation_hash
             if operations:
                 self.provisional_snapshots.append(
@@ -464,7 +491,7 @@ class MemoryController:
                         ),
                         "decision_id": decision_id,
                         "call_id": f"CALL-{env.calls+1:06}",
-                        "event_time": env.replay.visible.event_ns,
+                        "event_time": env.visible_until,
                         "predicted_incidents": [
                             sorted(c["provisional_malicious_nodes"])
                             for c in self.cases.values()
@@ -487,7 +514,7 @@ class MemoryController:
     def _apply(self, op, env):
         name = op.op
         a = op.arguments.model_dump()
-        now = env.replay.visible.event_ns
+        now = env.visible_until
         evidence = set(op.evidence_refs)
         anomalies = set(op.anomaly_refs)
         knowledge = set(op.knowledge_refs)
@@ -678,7 +705,7 @@ class MemoryController:
         elif a["edge_id"]:
             if not any(a["edge_id"] in self.evidence[r]["edge_ids"] for r in evidence):
                 raise ValueError("story edge not grounded")
-            edge = env.adapter.edge(a["edge_id"], env.replay.visible)
+            edge = env.edge(a["edge_id"])
             if edge is None or (edge.src_uuid, edge.dst_uuid) != (
                 a["source_ref"],
                 a["target_ref"],
@@ -826,9 +853,7 @@ class MemoryController:
             e for ref in evidence for e in self.evidence[ref]["edge_ids"]
         }:
             raise ValueError("alert edge not in evidence")
-        edges = [
-            env.adapter.edge(e, env.replay.visible) for e in a["evidence_edge_ids"]
-        ]
+        edges = [env.edge(e) for e in a["evidence_edge_ids"]]
         if any(e is None for e in edges):
             raise ValueError("invalid or future alert edge")
         if not set(a["anchor_nodes"]) <= nodes:
@@ -936,16 +961,9 @@ class MemoryController:
 
     def wake(self, env):
         """仅匹配新释放窗口；命中为复查线索，不生成恶意判断。"""
-        if hasattr(env, "match_triggers"):
-            result = env.match_triggers(self._trigger_index.records)
-            self._trigger_index = TriggerIndex(result["records"])
-            matches = result["matches"]
-        else:
-            matches = self._trigger_index.match(
-                env.replay.batch,
-                env.replay.visible.event_ns,
-                lambda node: env.adapter.node(node, env.replay.visible),
-            )
+        result = env.match_triggers(self._trigger_index.records)
+        self._trigger_index = TriggerIndex(result["records"])
+        matches = result["matches"]
         for cid, hits in matches.items():
             self.cases[cid].update(
                 status="ready_for_review",
@@ -954,7 +972,7 @@ class MemoryController:
                 wake_matches=hits,
             )
             self.version += 1
-        self._publish_views("trigger", env.replay.visible.event_ns)
+        self._publish_views("trigger", env.visible_until)
         return matches
 
     def active_alerts(self):

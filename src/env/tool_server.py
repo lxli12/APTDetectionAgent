@@ -340,6 +340,7 @@ class RemoteEnvironment:
         self.adapter = _RemoteAdapter(self)
         self.expected_uid = expected_uid
         self.memory_reader = None
+        self.ablations = {}
         self._state = {}
         self.rpc("observe")
         if self._state["production"] and expected_uid is None:
@@ -480,9 +481,23 @@ class RemoteEnvironment:
     def start_from_snapshot(self, state, task):
         return self.rpc("warm_start", state=state, task=task.model_dump())
 
-    # 在关闭接口中返回远程环境快照，保留当前运行状态。
+    @property
+    def visible_until(self):
+        return self.replay.visible.event_ns
+
+    @property
+    def production_data(self):
+        return self.adapter.production
+
+    def node(self, node_id):
+        return self.adapter.node(node_id, self.replay.visible)
+
+    def edge(self, edge_id):
+        return self.adapter.edge(edge_id, self.replay.visible)
+
     def close(self):
-        return self.snapshot()
+        """RPC 连接按调用关闭；worker 生命周期由启动器持有。"""
+        pass
 
 
 # ── 隔离角色的公开资源凭证 ──
@@ -611,7 +626,7 @@ def main():
         ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
     finally:
         detach_file_handler(handler)
-        env.adapter.close()
+        env.close()
 
 
 if __name__ == "__main__":

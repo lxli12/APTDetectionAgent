@@ -1,24 +1,8 @@
 """联合决策校验：路由解析、引用范围与调查状态约束。"""
 
 from __future__ import annotations
-from env.schemas import TERMINAL_CASE_STATUSES
 from env.tools import PHASE_TOOLS
 from apt_agent.memory_operations import compile_decision
-
-
-def phase(memory, env):
-    case = memory.cases.get(memory.focus)
-    if case:
-        if case["status"] in TERMINAL_CASE_STATUSES | {"deferred"}:
-            return "WAIT"
-        if case["provisional_incident_status"] == "ready_to_alert":
-            return "DECIDE"
-        if case["supporting_evidence"]:
-            return "CORROBORATE"
-        return "INVESTIGATE"
-    if any(c["status"] == "candidate" for c in memory.candidates.values()):
-        return "TRIAGE"
-    return "MONITOR"
 
 
 class ActionValidator:
@@ -111,7 +95,7 @@ class ActionValidator:
             )
         ):
             raise ValueError("unknown focus case")
-        if getattr(env, "ablations", {}).get("disable_memory"):
+        if env.ablations.get("disable_memory"):
             fresh_cases = (
                 {decision.focus_case_id}
                 if any(o.op == "open_case" for o in decision.memory_ops)
@@ -274,10 +258,7 @@ class ActionValidator:
                 if op.op in ("defer_case", "close_case", "emit_alert")
             }
             for c in memory.cases.values():
-                if (
-                    getattr(env, "ablations", {}).get("disable_memory")
-                    and c["case_id"] not in ids
-                ):
+                if env.ablations.get("disable_memory") and c["case_id"] not in ids:
                     continue
                 pending = [
                     g
@@ -285,8 +266,7 @@ class ActionValidator:
                     if g["case_id"] == c["case_id"]
                     and g["status"] == "open"
                     and (
-                        g["wait_until"] is None
-                        or g["wait_until"] <= env.replay.visible.event_ns
+                        g["wait_until"] is None or g["wait_until"] <= env.visible_until
                     )
                 ]
                 if (

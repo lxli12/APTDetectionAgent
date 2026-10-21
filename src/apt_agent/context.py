@@ -59,7 +59,9 @@ class ContextBuilder:
         retriever: Retriever | None = None,
         scheduler=None,
         formatter: Formatter | None = None,
+        disable_memory=False,
     ):
+        self.disable_memory = disable_memory
         self.retriever = retriever or CaseRetriever()
         self.scheduler = scheduler or Scheduler()
         self.formatter = formatter or JSONFormatter()
@@ -93,9 +95,10 @@ class ContextBuilder:
         memory = self._memory_view(observation, memory)
         focus = self.scheduler.select(memory, observation["visible_until_exclusive"])
         case = copy.deepcopy(memory.cases.get(focus))
-        cards, refs, fresh_refs, case_refs, required_refs = self.retriever.retrieve(
-            observation, memory, case, self.limits
-        )
+        selected = self.retriever.retrieve(observation, memory, case, self.limits)
+        cards, refs = selected.cards, selected.refs
+        fresh_refs, case_refs = selected.fresh_refs, selected.case_refs
+        required_refs = selected.required_refs
         fetched = {
             c.get("evidence_id", c.get("anomaly_id", c.get("knowledge_id"))): c
             for c in (observation.get("last_result") or {})
@@ -125,29 +128,12 @@ class ContextBuilder:
         )
 
     def _memory_view(self, observation, memory):
-        if getattr(self, "disable_memory", False):
-            memory = copy.deepcopy(memory)
-            start = (observation.get("window") or {}).get(
-                "window_start",
-                observation["visible_until_exclusive"],
-            )
-            memory.cases = {
-                k: c for k, c in memory.cases.items() if c["last_review"] > start
-            }
-            memory.focus = memory.focus if memory.focus in memory.cases else None
-            memory.hypotheses = {
-                k: h
-                for k, h in memory.hypotheses.items()
-                if h["case_id"] in memory.cases
-            }
-            memory.gaps = {
-                k: g for k, g in memory.gaps.items() if g["case_id"] in memory.cases
-            }
-            memory.alerts = {
-                k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases
-            }
-            memory.queries = []
-        return memory
+        if not self.disable_memory:
+            return memory
+        start = (observation.get("window") or {}).get(
+            "window_start", observation["visible_until_exclusive"]
+        )
+        return memory.context_view(start)
 
     def _assemble_body(self, observation, memory, focus, case, cards, fresh_refs):
         hypotheses = [
@@ -179,7 +165,7 @@ class ContextBuilder:
             "alert_ids": list(memory.alerts)[-self.limits["alerts"] :],
             "candidate_ids": list(memory.candidates)[-self.limits["candidates"] :],
         }
-        if getattr(self, "disable_memory", False):
+        if self.disable_memory:
             index = {key: [] for key in index}
         working = {
             "observation": copy.deepcopy(observation),
@@ -342,7 +328,7 @@ class ContextBuilder:
         return context
 
 
-def resolve_context(config, policy_config, tokenizer=None, model=None):
+def resolve_context(config, policy_config, tokenizer=None, model=None, **components):
     """解析模型元数据与实验覆盖值，返回 builder 和实际输出上限。
 
     API /models 不保证提供容量字段；缺失时要求配置 model_info，绝不猜容量。
@@ -510,6 +496,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None):
             limits=options.get("limits", config.get("context_limits")),
             message_counter=counter,
             model_context=resolved,
+            **components,
         ),
         output,
     )

@@ -134,3 +134,8 @@ apt-agent knowledge verify --config configs/knowledge/attack.yaml
 NODLINK 文本字段按主体命令、文件路径、网络端点构造，采用 PIDSMaker 的分词/标点处理；正常训练标签去重后拟合 FastText，推理加载冻结资源。目标函数沿所选 PIDSMaker 实现，不混入 Sysdig 的固定位置清洗、IDF 或额外 KL 目标。具体逐文件来源保留在 JSON manifest 与源码声明中。
 
 正常验证协议保留配置的最大 epoch、patience 5 和最佳 checkpoint 恢复；达到 epoch 上限不等于证明收敛。NODLINK 的正常验证分位阈值是需披露的协议选择。原生图批处理保留未完成批次与随机状态；相同时间边界的有限重叠须验证事件 ID 不重复，并遵守数据释放边界。
+
+
+### 接口迁移验证
+
+CI 执行 Black 格式检查、Agent/Environment/Learning 及主入口的 Pyflakes 静态检查、编译与 CLI 检查。合同测试继续保存在 Git 忽略的 tests/，仅本地执行，不作为公开 CI 依赖。迁移回归覆盖统一工厂、ModelResponse、首次修订动作与委托恢复、Memory 焦点版本、公开环境关闭接口，以及已有事务和恢复约束。

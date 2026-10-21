@@ -1,6 +1,6 @@
 """调查组件的结构化接口；实现通过依赖注入组合，无需继承公共基类。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 
@@ -18,16 +18,42 @@ class Agent(Protocol):
     def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class ModelResponse:
+    """适配器已解析的跨组件响应；业务校验由 Validator 执行。"""
+
+    decision: dict
+    raw_response: Any = None
+    usage: dict = field(default_factory=dict)
+    provider_metadata: dict = field(default_factory=dict)
+    token_trace: dict | None = None
+
+
+@dataclass(frozen=True)
+class RetrievalResult:
+    cards: dict
+    refs: set
+    fresh_refs: list
+    case_refs: set
+    required_refs: set
+
+
 class Model(Protocol):
     policy_hash: str
 
-    def act(self, context: dict, tools: list[dict]) -> dict: ...
+    last_raw_response: Any
+
+    def act(self, context: dict, tools: list[dict]) -> ModelResponse: ...
+    def reset(self, task) -> None: ...
+    def snapshot(self) -> dict | None: ...
+    def restore(self, state: dict | None, events: list[dict]) -> None: ...
+    def close(self) -> None: ...
 
 
 class Retriever(Protocol):
     def retrieve(
         self, observation: dict, memory: "Memory", case: dict | None, limits: dict
-    ) -> tuple: ...
+    ) -> RetrievalResult: ...
 
 
 class Formatter(Protocol):
@@ -54,6 +80,8 @@ class Memory(Protocol):
     alert_history: list
     provisional_snapshots: list
 
+    def context_view(self, start: int) -> "Memory": ...
+    def set_focus(self, case_id: str, now: int) -> None: ...
     def capabilities(self) -> dict: ...
     def snapshot(self) -> dict: ...
     def restore(self, data: dict) -> None: ...
@@ -79,6 +107,30 @@ class Environment(Protocol):
     reason: str | None
     registry: Any
     task: Any
+    ablations: dict
+    memory_reader: Callable | None
+    last_result: Any
+    input_tokens: int
+    decisions: int
+    calls: int
+    observed_nodes: set
+    observed_edges: set
+    evidence: dict
+    anomalies: dict
+    knowledge: dict
+    window_started_monotonic: float
+    previous_window_finished_monotonic: float | None
+    detector_window_timings: list[dict]
+
+    @property
+    def visible_until(self) -> int: ...
+    @property
+    def production_data(self) -> bool: ...
+    def node(self, node_id): ...
+    def edge(self, edge_id): ...
+    def match_triggers(self, records: dict) -> dict: ...
+    def start_from_snapshot(self, state: dict, task) -> dict: ...
+    def close(self) -> None: ...
 
     def reset(self, task) -> dict: ...
     def observe(self) -> dict: ...

@@ -13,6 +13,7 @@ import os
 import urllib.request
 
 from env.schemas import DecisionEnvelope
+from apt_agent.interfaces import ModelResponse
 
 from storage import canonical, digest, file_hash
 
@@ -20,12 +21,36 @@ from storage import canonical, digest, file_hash
 # ── 远程模型：配置、传输与响应解析 ──
 def parse_decision(text):
     try:
-        return json.loads(text)
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            return {"invalid_raw_response": text}
+        if "decision_summary" in value:
+            return {"schema_version": "4", **value}
+        return value
     except (json.JSONDecodeError, TypeError):
         return {"invalid_raw_response": text}
 
 
-class APIClient:
+class StatelessPolicy:
+    """无采样状态的模型实现；恢复时明确拒绝非空状态。"""
+
+    last_raw_response = None
+
+    def reset(self, task):
+        self.last_raw_response = None
+
+    def snapshot(self):
+        return None
+
+    def restore(self, state, events):
+        if state is not None:
+            raise ValueError("stateless policy received sampling state")
+
+    def close(self):
+        pass
+
+
+class APIClient(StatelessPolicy):
     def __init__(
         self,
         base_url,
@@ -210,11 +235,11 @@ class APIClient:
             decision = {
                 "invalid_finish_reason": body["choices"][0].get("finish_reason")
             }
-        return {
-            "decision": decision,
-            "provider_metadata": self.last_response,
-            "raw_response": body,
-            "usage": {
+        return ModelResponse(
+            decision=decision,
+            provider_metadata=self.last_response,
+            raw_response=body,
+            usage={
                 "input_tokens": usage.get("prompt_tokens", 0),
                 "output_tokens": usage.get("completion_tokens", 0),
                 "cached_input_tokens": usage.get("prompt_tokens_details", {}).get(
@@ -222,11 +247,11 @@ class APIClient:
                     usage.get("prompt_cache_hit_tokens", 0),
                 ),
             },
-        }
+        )
 
 
 # ── 本地模型：随机状态、生成与输出解析 ──
-class LocalPolicy:
+class LocalPolicy(StatelessPolicy):
     def __init__(
         self,
         model,
@@ -267,6 +292,8 @@ class LocalPolicy:
     def restore(self, state, spans):
         import torch
 
+        if state is None:
+            raise ValueError("checkpoint lacks policy sampling state")
         torch.set_rng_state(torch.tensor(state["cpu_rng"], dtype=torch.uint8))
         if state["cuda_rng"]:
             torch.cuda.set_rng_state_all(
@@ -345,17 +372,17 @@ class LocalPolicy:
         }
         self.calls.append(record)
         decision = parse_decision(text)
-        return {
-            "decision": decision,
-            "token_trace": record,
-            "raw_response": {"text": text, "output_ids": tokens.tolist()},
-            "usage": {
+        return ModelResponse(
+            decision=decision,
+            token_trace=record,
+            raw_response={"text": text, "output_ids": tokens.tolist()},
+            usage={
                 "input_tokens": prefix,
                 "output_tokens": len(tokens),
                 "cached_input_tokens": 0,
                 **gpu_usage,
             },
-        }
+        )
 
 
 # ── 本地权重和分词器装配 ──

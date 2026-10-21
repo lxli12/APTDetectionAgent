@@ -79,3 +79,6 @@ L0 为合同和能力，L1 为焦点案件、卡片、假设、缺口、近期�
 Memory Protocol 要求调查读视图及 capabilities、ingest、preview、transaction、wake、snapshot/restore、查询摘要和生命周期接口。其他 Memory 机制可实现这些接口或提供适配器，主循环不识别其数据库类型。
 
 Checkpoint 保存观察、调查版本、Trigger 订阅、可见时间、查询、预算、循环计数及策略状态。运行设置冻结组件选择、Memory 能力、实现源码身份和 Formatter 版本。新合同不强行恢复旧检查点；历史 trace 只读分析。
+
+
+焦点更新由 `Memory.set_focus(case_id, now)` 负责：检查案件存在性、实际变化时更新版本及记录。调用时机仍在工具返回后；工具执行失败不会回滚此前已提交的 Memory 事务。`context_view(start)` 生成独立的窗口内视图，ContextBuilder 不修改持久 Memory 集合。

@@ -1,4 +1,4 @@
-"""调查执行：ActionValidator 解析与校验动作；AgentRunner 编排调用、记录和检查点。"""
+"""调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
 
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -7,13 +7,10 @@ import copy
 import json
 import time
 from urllib.error import HTTPError
-from apt_agent.context import ContextBuilder, ContextBudgetExceeded
-from apt_agent.memory import MemoryController
-from apt_agent.interfaces import Memory, StepResult, Environment, Model
-from apt_agent.validation import ActionValidator
+from apt_agent.context import ContextBudgetExceeded
+from apt_agent.interfaces import Memory, MemoryFactory, StepResult, Environment, Model
 import logging
 
-logger = logging.getLogger("apt_agent.agent")
 from apt_agent.loop_control import LoopControl
 from env.schemas import TERMINAL_CASE_STATUSES
 from env.feedback import public_validation_error, is_contract_error
@@ -21,12 +18,13 @@ from env.trace import TraceRecorder, load_checkpoint
 from runtime_metrics import ResourceMeter
 from storage import digest, file_hash
 
+logger = logging.getLogger("apt_agent.agent")
+
 
 @dataclass
 class RunState:
     """一次运行的依赖引用与最新观察；领域状态仍由 MemoryController 管理。"""
 
-    env: Environment
     memory: Memory
     recorder: TraceRecorder
     meter: ResourceMeter
@@ -45,22 +43,22 @@ class APTDetectionAgent:
         env: Environment,
         policy: Model,
         output,
-        context_builder=None,
+        context_builder,
+        memory_factory: MemoryFactory,
+        validator,
         ablations=None,
         memory_lifecycle=None,
         retain_checkpoints=False,
-        memory_factory=MemoryController,
-        validator=None,
         component_config=None,
     ):
         self.env, self.policy, self.output = env, policy, output
         self.memory_factory = memory_factory
-        self.validator = validator or ActionValidator()
+        self.validator = validator
         self.component_config = component_config or {}
         self.state = None
         self._recorder = None
         self.task = None
-        self.builder = context_builder or ContextBuilder()
+        self.builder = context_builder
         self.memory_lifecycle = memory_lifecycle
         if type(retain_checkpoints) is not bool:
             raise ValueError("retain_checkpoints must be boolean")
@@ -81,7 +79,6 @@ class APTDetectionAgent:
         ):
             raise ValueError("unknown ablation settings")
         self.ablations.update(supplied)
-        self.builder.disable_memory = self.ablations["disable_memory"]
 
     def _configure_tools(self, env):
         env.registry = env.registry.filtered(
@@ -129,16 +126,18 @@ class APTDetectionAgent:
         return self._finish_run(self.task, self.state)
 
     def close(self):
-        if self._recorder is not None:
-            self._recorder.close()
-        if hasattr(self.policy, "finalize"):
-            self.policy.finalize()
+        try:
+            if self._recorder is not None:
+                self._recorder.close()
+        finally:
+            try:
+                self.policy.close()
+            finally:
+                self.env.close()
 
     # ── 初始化与恢复：公开任务、工具状态、调查记忆和运行身份 ──
     def _initialize_run(self, task, resume, source_checkpoint):
         checkpoint = Path(self.output) / "state/checkpoint.json"
-        if resume and not checkpoint.exists():
-            checkpoint = Path(self.output) / "checkpoint.json"
         if resume and not checkpoint.is_file():
             raise FileNotFoundError("resume requires an existing checkpoint.json")
         if resume and source_checkpoint:
@@ -172,28 +171,16 @@ class APTDetectionAgent:
             + type(memory).__qualname__,
             "formatter_version": self.builder.formatter.version,
         }
+        state = json.loads(checkpoint.read_text()) if resume else None
         if resume:
-            header = json.loads(checkpoint.read_text())
-            if header["policy_hash"] != self.policy.policy_hash:
-                raise ValueError("policy changed: cannot resume rollout")
-            if header.get("runner_settings") != settings:
-                raise ValueError("resume changes context or memory settings")
-            if header["environment"]["task"] != task.model_dump():
-                raise ValueError("resume task mismatch")
+            self._validate_resume(state, task, settings)
         meter = ResourceMeter()
         env = self.env
         observation = env.reset(task)
         meter.window_started = env.window_started_monotonic
         env.ablations = self.ablations
         self._configure_tools(env)
-        recover_sequence = None
-        if resume and checkpoint.exists():
-            resume_header = json.loads(checkpoint.read_text())
-            if resume_header.get("ablations") != self.ablations:
-                raise ValueError("resume changes ablations")
-            if resume_header["policy_hash"] != self.policy.policy_hash:
-                raise ValueError("policy changed: cannot resume rollout")
-            recover_sequence = resume_header["trace_sequence"]
+        recover_sequence = state["trace_sequence"] if resume else None
         recorder = TraceRecorder(
             self.output,
             task.run_id,
@@ -205,10 +192,7 @@ class APTDetectionAgent:
             recover_sequence,
         )
         self._recorder = recorder
-        if resume and checkpoint.exists():
-            state = json.loads(checkpoint.read_text())
-            if state["policy_hash"] != self.policy.policy_hash:
-                raise ValueError("policy changed: cannot reuse on-policy rollout")
+        if resume:
             env.restore(state["environment"], retry_policy_error=True)
             memory.restore(state["memory"])
             observation = env.observe()
@@ -239,8 +223,6 @@ class APTDetectionAgent:
             prior = copy.deepcopy(state["memory"])
             prior["run_id"] = task.run_id
             prior["provisional_snapshots"] = []
-            prior["alert_history"] = []
-            prior["alert_history"] = copy.deepcopy(state["memory"]["alert_history"])
             memory.restore(prior)
             initial_decisions = env.decisions
             recorder.append(
@@ -251,7 +233,7 @@ class APTDetectionAgent:
                     "source_memory_hash": digest(state["memory"]),
                     "initial_memory_hash": digest(memory.snapshot()),
                     "memory": memory.snapshot(),
-                    "visible_until_exclusive": env.replay.visible.event_ns,
+                    "visible_until_exclusive": env.visible_until,
                     "initial_policy_decisions": initial_decisions,
                     "initial_incidents": [
                         c["provisional_malicious_nodes"]
@@ -264,17 +246,13 @@ class APTDetectionAgent:
         elif task.source_checkpoint_hash and not resume:
             raise ValueError("source checkpoint required by task")
         elif resume:
-            initial_decisions = resume_header.get("initial_decisions", 0)
+            initial_decisions = state["initial_decisions"]
         self._configure_tools(env)
         env.memory_reader = lambda cid: memory.cases[cid]
-        if hasattr(self.policy, "reset"):
-            self.policy.reset(task)
-        if resume and hasattr(self.policy, "restore"):
-            if not state.get("policy_state"):
-                raise ValueError("checkpoint lacks policy sampling state")
+        self.policy.reset(task)
+        if resume:
             self.policy.restore(state["policy_state"], recorder.read())
         return RunState(
-            env,
             memory,
             recorder,
             meter,
@@ -285,9 +263,35 @@ class APTDetectionAgent:
             LoopControl(**state["loop_control"]) if resume else LoopControl(),
         )
 
+    def _validate_resume(self, state, task, settings):
+        """在恢复组件前统一核对运行身份，拒绝混用合同或资源。"""
+        if state["policy_hash"] != self.policy.policy_hash:
+            raise ValueError("policy changed: cannot resume rollout")
+        if state.get("runner_settings") != settings:
+            raise ValueError("resume changes context or memory settings")
+        if state["environment"]["task"] != task.model_dump():
+            raise ValueError("resume task mismatch")
+        if state.get("ablations") != self.ablations:
+            raise ValueError("resume changes ablations")
+
+    @staticmethod
+    def _record_model_response(recorder, output, parent):
+        recorder.append(
+            "llm",
+            {
+                "response": output.decision,
+                "raw_response": output.raw_response,
+                "context_ref": parent,
+                "usage": output.usage,
+                "provider_metadata": output.provider_metadata,
+                "token_trace": output.token_trace,
+            },
+            parent,
+        )
+
     # ── 单步执行：观察 → 模型提议 → 校验 → 执行 → 记录 ──
     def _step(self, task, run):
-        env, memory, recorder, meter = run.env, run.memory, run.recorder, run.meter
+        env, memory, recorder = self.env, run.memory, run.recorder
         initial_decisions, observation = (
             run.initial_decisions,
             run.observation,
@@ -322,43 +326,12 @@ class APTDetectionAgent:
         policy_started = time.perf_counter()
         policy_seconds = None
         try:
-            if hasattr(self.policy, "first_corrected_decision"):
-                output = self.policy.first_corrected_decision
-                del self.policy.first_corrected_decision
-            else:
-                output = self.policy.act(context, env.registry.descriptors())
+            output = self.policy.act(context, env.registry.descriptors())
             policy_seconds = time.perf_counter() - policy_started
-            response = (
-                output["decision"]
-                if isinstance(output, dict) and "decision" in output
-                else output
-            )
-            if isinstance(response, dict) and "decision_summary" in response:
-                response = {"schema_version": "4", **response}
-            policy_meta = output.get("usage", {}) if isinstance(output, dict) else {}
+            response = output.decision
+            policy_meta = output.usage
             env.input_tokens += policy_meta.get("input_tokens", 0)
-            recorder.append(
-                "llm",
-                {
-                    "response": response,
-                    "raw_response": (
-                        output.get("raw_response")
-                        if isinstance(output, dict)
-                        else output
-                    ),
-                    "context_ref": parent,
-                    "usage": policy_meta,
-                    "provider_metadata": (
-                        output.get("provider_metadata")
-                        if isinstance(output, dict)
-                        else None
-                    ),
-                    "token_trace": (
-                        output.get("token_trace") if isinstance(output, dict) else None
-                    ),
-                },
-                parent,
-            )
+            self._record_model_response(recorder, output, parent)
             if env.input_tokens >= task.budgets.max_input_tokens:
                 env.stop("token_budget", "token")
                 raise ValueError("input token budget exceeded")
@@ -398,14 +371,11 @@ class APTDetectionAgent:
                 run.loop_control.record_success(decision, phase_prefix)
             if result.status == "tool_error":
                 env.stop("tool_error")
-            if decision.focus_case_id and memory.focus != decision.focus_case_id:
-                memory.focus = decision.focus_case_id
-                memory.version += 1
+            if decision.focus_case_id:
+                memory.set_focus(decision.focus_case_id, env.visible_until)
         except Exception as exc:
             if stage == "validation" and is_contract_error(exc):
-                intended = (
-                    response.get("next_action") if isinstance(response, dict) else None
-                )
+                intended = response.get("next_action")
                 observation = env.reject(intended, public_validation_error(exc))
                 result = env.last_result
                 recorder.append(
@@ -417,10 +387,7 @@ class APTDetectionAgent:
                     parent,
                 )
             else:
-                if (
-                    stage == "policy"
-                    and getattr(self.policy, "last_raw_response", None) is not None
-                ):
+                if stage == "policy" and self.policy.last_raw_response is not None:
                     recorder.append(
                         "model_response_error",
                         {
@@ -454,6 +421,36 @@ class APTDetectionAgent:
         memory.record_query(
             decision, result, context, env.observe()["visible_until_exclusive"]
         )
+        self._complete_step(
+            run,
+            decision,
+            response,
+            result,
+            parent,
+            policy_meta,
+            started,
+            context_seconds,
+            policy_seconds,
+            prior_window,
+            observation,
+        )
+
+    def _complete_step(
+        self,
+        run,
+        decision,
+        response,
+        result,
+        parent,
+        policy_meta,
+        started,
+        context_seconds,
+        policy_seconds,
+        prior_window,
+        observation,
+    ):
+        """记录本次决策统计、窗口耗时和持久检查点。"""
+        env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
             "context_ref": parent,
             "decision": decision.model_dump() if decision else response,
@@ -489,14 +486,14 @@ class APTDetectionAgent:
         run.observation = observation
 
     def _ingest_result(self, run, result, parent):
-        env, memory, recorder = run.env, run.memory, run.recorder
+        env, memory, recorder = self.env, run.memory, run.recorder
         if result:
             recorder.append("tool", result.model_dump(), parent)
             memory.ingest(env)
             if result.tool_name == "advance_time" and result.status == "ok":
                 wake = {} if self.ablations["disable_memory"] else memory.wake(env)
                 memory.maintain_lifecycle(
-                    env.replay.visible.event_ns, **(self.memory_lifecycle or {})
+                    env.visible_until, **(self.memory_lifecycle or {})
                 )
                 if wake:
                     recorder.append("wake", wake, parent)
@@ -517,7 +514,7 @@ class APTDetectionAgent:
             )
 
     def _save_checkpoint(self, run):
-        env, memory, recorder = run.env, run.memory, run.recorder
+        env, memory, recorder = self.env, run.memory, run.recorder
         settings, initial_decisions = run.settings, run.initial_decisions
         state = {
             "policy_hash": self.policy.policy_hash,
@@ -527,75 +524,50 @@ class APTDetectionAgent:
             "trace_sequence": recorder.sequence,
             "environment": env.snapshot(),
             "memory": memory.snapshot(),
-            "visible_until_exclusive": env.replay.visible.event_ns,
+            "visible_until_exclusive": env.visible_until,
             "initial_decisions": initial_decisions,
-            "policy_state": (
-                self.policy.snapshot() if hasattr(self.policy, "snapshot") else None
-            ),
+            "policy_state": self.policy.snapshot(),
         }
         recorder.write("state/checkpoint.json", state)
         if self.retain_checkpoints:
             recorder.write("state/checkpoints/" + digest(state)[7:] + ".json", state)
 
     # ── 收尾：结果摘要、时间资源与停止原因 ──
-    def _finish_run(self, task, run):
-        env, memory, recorder, meter, settings = (
-            run.env,
-            run.memory,
-            run.recorder,
-            run.meter,
-            run.settings,
-        )
-        recorder.write(
-            "investigation.json",
-            {
-                "cases": memory.cases,
-                "alerts": memory.active_alerts(),
-                "alert_history": memory.alert_history,
-            },
-        )
-        recorder.write(
-            "run.json",
-            {
-                "task": task.model_dump(),
-                "policy_hash": self.policy.policy_hash,
-                "runner_settings": settings,
-                "loop_control": run.loop_control.snapshot(),
-                "ablations": self.ablations,
-                "tool_registry_hash": env.registry.hash,
-                "done": env.done,
-                "status": (
-                    "failed"
-                    if env.reason in {"policy_error", "runtime_error", "tool_error"}
-                    else "completed" if env.reason == "stream_exhausted" else "stopped"
-                ),
-                "termination_reason": env.reason,
-                "production_data": env.adapter.production,
-                "execution_profile": env.detector_window_timings[-1]["profile"],
-                "warm_cached": env.detector_window_timings[-1]["warm_cached"],
-                "hardware_profile": env.detector_window_timings[-1].get(
-                    "hardware_profile",
-                    {},
-                ),
-                "concurrency_profile": env.detector_window_timings[-1].get(
-                    "concurrency_profile",
-                    {},
-                ),
-            },
-        )
-        token_usage = {
-            "input_tokens": env.input_tokens,
-            "output_tokens": sum(
-                r["payload"].get("usage", {}).get("output_tokens", 0)
-                for r in recorder.read()
-                if r["kind"] == "llm"
+    def _build_reports(self, task, run, events):
+        env, memory, meter = self.env, run.memory, run.meter
+        investigation = {
+            "cases": memory.cases,
+            "alerts": memory.active_alerts(),
+            "alert_history": memory.alert_history,
+        }
+        summary = {
+            "task": task.model_dump(),
+            "policy_hash": self.policy.policy_hash,
+            "runner_settings": run.settings,
+            "loop_control": run.loop_control.snapshot(),
+            "ablations": self.ablations,
+            "tool_registry_hash": env.registry.hash,
+            "done": env.done,
+            "status": (
+                "failed"
+                if env.reason in {"policy_error", "runtime_error", "tool_error"}
+                else "completed" if env.reason == "stream_exhausted" else "stopped"
             ),
-            "cached_input_tokens": sum(
-                r["payload"].get("usage", {}).get("cached_input_tokens", 0)
-                for r in recorder.read()
-                if r["kind"] == "llm"
+            "termination_reason": env.reason,
+            "production_data": env.production_data,
+            "execution_profile": env.detector_window_timings[-1]["profile"],
+            "warm_cached": env.detector_window_timings[-1]["warm_cached"],
+            "hardware_profile": env.detector_window_timings[-1].get(
+                "hardware_profile",
+                {},
+            ),
+            "concurrency_profile": env.detector_window_timings[-1].get(
+                "concurrency_profile",
+                {},
             ),
         }
+        totals = self._event_totals(events)
+        token_usage = {"input_tokens": env.input_tokens, **totals["usage"]}
         meter.close_window()
         telemetry = meter.report()
         state = env.snapshot()
@@ -611,11 +583,7 @@ class APTDetectionAgent:
             + categories["knowledge"],
             knowledge_retrieval_calls=categories["knowledge"],
             memory_retrieval_calls=categories["memory_read"],
-            memory_write_operations=sum(
-                len(s["payload"]["operations"])
-                for s in recorder.read()
-                if s["kind"] == "memory_transaction"
-            ),
+            memory_write_operations=totals["memory_write_operations"],
             control_actions=categories["control"],
             detector_tool_calls=categories["detector"],
             provenance_tool_calls=categories["provenance"],
@@ -628,7 +596,7 @@ class APTDetectionAgent:
             successful_empty_query_calls=counters["empty_queries"],
             successful_query_calls=counters["successful_queries"],
             budget_exhaustion=counters["exhaustion"],
-            replayed_span_seconds=(env.replay.visible.event_ns - task.start_ns) / 1e9,
+            replayed_span_seconds=(env.visible_until - task.start_ns) / 1e9,
             execution_profile=state["detector_window_timings"][-1]["profile"],
             warm_cached=state["detector_window_timings"][-1]["warm_cached"],
             hardware_profile=state["detector_window_timings"][-1].get(
@@ -644,42 +612,65 @@ class APTDetectionAgent:
                 "training_diagnostic",
                 False,
             ),
-            context_seconds=[
-                s["payload"]["context_seconds"]
-                for s in recorder.read()
-                if s["kind"] == "decision_end" and "context_seconds" in s["payload"]
-            ],
-            policy_seconds=[
-                s["payload"]["policy_seconds"]
-                for s in recorder.read()
-                if s["kind"] == "decision_end" and "policy_seconds" in s["payload"]
-            ],
-            tool_timings=[
-                {
-                    "tool": s["payload"]["tool_name"],
-                    "seconds": s["payload"]["usage"]["latency_ms"] / 1000,
-                }
-                for s in recorder.read()
-                if s["kind"] == "tool" and "latency_ms" in s["payload"]["usage"]
-            ],
+            context_seconds=totals["context_seconds"],
+            policy_seconds=totals["policy_seconds"],
+            tool_timings=totals["tool_timings"],
             measurement_scope="current_process_segment" if run.resumed else "full_run",
         )
         telemetry.update(token_usage)
-        recorder.write(
-            "metrics.json",
-            {
-                "runtime": telemetry,
-                "tools": counters,
-                "api_cost_usd": None,
-                "cost_note": "Provider billing rates are not configured.",
-                "evaluation_status": "pending",
-            },
-        )
-        self.memory, self.recorder = memory, recorder
-        return {
+        metrics = {
+            "runtime": telemetry,
+            "tools": counters,
+            "api_cost_usd": None,
+            "cost_note": "Provider billing rates are not configured.",
+            "evaluation_status": "pending",
+        }
+        result = {
             "alerts": memory.active_alerts(),
             "history": memory.alert_history,
             "memory": memory.snapshot(),
-            "environment": env.snapshot(),
-            "spans": recorder.read(),
+            "environment": state,
+            "spans": events,
         }
+
+        return {
+            "investigation.json": investigation,
+            "run.json": summary,
+            "metrics.json": metrics,
+        }, result
+
+    def _finish_run(self, task, run):
+        events = run.recorder.read()
+        reports, result = self._build_reports(task, run, events)
+        for name, report in reports.items():
+            run.recorder.write(name, report)
+        return result
+
+    @staticmethod
+    def _event_totals(events):
+        totals = {
+            "usage": {"output_tokens": 0, "cached_input_tokens": 0},
+            "memory_write_operations": 0,
+            "context_seconds": [],
+            "policy_seconds": [],
+            "tool_timings": [],
+        }
+        for event in events:
+            payload, kind = event["payload"], event["kind"]
+            if kind == "llm":
+                for key in totals["usage"]:
+                    totals["usage"][key] += payload.get("usage", {}).get(key, 0)
+            elif kind == "memory_transaction":
+                totals["memory_write_operations"] += len(payload["operations"])
+            elif kind == "decision_end":
+                for key in ("context_seconds", "policy_seconds"):
+                    if key in payload:
+                        totals[key].append(payload[key])
+            elif kind == "tool" and "latency_ms" in payload["usage"]:
+                totals["tool_timings"].append(
+                    {
+                        "tool": payload["tool_name"],
+                        "seconds": payload["usage"]["latency_ms"] / 1000,
+                    }
+                )
+        return totals

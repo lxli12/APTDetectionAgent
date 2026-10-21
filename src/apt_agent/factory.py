@@ -1,13 +1,15 @@
 """组件装配入口：配置选择实现，Runner 不参与模型和存储初始化。"""
 
 from typing import Callable
+from contextlib import ExitStack
 from pydantic import BaseModel, ConfigDict, Field
 
 from apt_agent.agent import APTDetectionAgent
+from apt_agent.validation import ActionValidator
 from apt_agent.context import resolve_context
 from apt_agent.formatting import JSONFormatter
 from apt_agent.memory import MemoryController
-from apt_agent.policy import APIClient, load_local_policy
+from apt_agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_agent.retrieval import CaseRetriever
 from apt_agent.scheduling import Scheduler
 from env.environment import create_environment
@@ -73,36 +75,74 @@ def default_components():
     return registry
 
 
-def _local_model(config):
+def _local_model(config, context_components, resources=None):
     options = dict(config["policy"])
     options.pop("kind", None)
+    if resources is not None:
+        model, tokenizer, policy_hash = resources
+        builder, output_limit = resolve_context(
+            config, options, tokenizer, model, **context_components
+        )
+        return (
+            LocalPolicy(
+                model,
+                tokenizer,
+                policy_hash,
+                seed=options.get("seed", 0),
+                temperature=options.get("temperature", 0.7),
+                max_new_tokens=output_limit,
+            ),
+            builder,
+        )
     policy, tokenizer = load_local_policy(options)
     builder, output_limit = resolve_context(
         config,
         {"max_new_tokens": policy.max_new_tokens, **options},
         tokenizer,
         policy.model,
+        **context_components,
     )
-    policy.max_new_tokens = output_limit
-    return policy, builder
+    return (
+        LocalPolicy(
+            policy.model,
+            tokenizer,
+            policy.policy_hash,
+            seed=policy.seed,
+            temperature=policy.temperature,
+            max_new_tokens=output_limit,
+        ),
+        builder,
+    )
 
 
-def _api_model(config):
+def _api_model(config, context_components, resources=None):
     options = dict(config["policy"])
     options.pop("kind", None)
-    builder, output_limit = resolve_context(config, options)
+    builder, output_limit = resolve_context(config, options, **context_components)
     options["max_tokens"] = output_limit
     return APIClient(**options), builder
 
 
-def get_model(config, registry=None):
+def get_model(config, registry=None, *, resources=None):
     """模型工厂返回策略及匹配其 tokenizer/容量的 ContextBuilder。"""
     registry = registry or default_components()
     return registry.create(
         "model",
         ComponentChoice(kind=config["policy"].get("kind", "api")),
         config=config,
+        context_components=_context_components(config, registry),
+        resources=resources,
     )
+
+
+def _context_components(config, registry):
+    choices = Components.model_validate(config.get("components", {}))
+    return {
+        "retriever": registry.create("retriever", choices.retriever),
+        "scheduler": registry.create("scheduler", choices.scheduler),
+        "formatter": registry.create("formatter", choices.formatter),
+        "disable_memory": config.get("ablations", {}).get("disable_memory", False),
+    }
 
 
 def get_environment(config, task, registry=None):
@@ -115,27 +155,39 @@ def get_environment(config, task, registry=None):
 
 
 def get_agent(config, *, env, policy, output, builder, registry=None):
-    choices = Components.model_validate(config.get("components", {}))
-    registry = registry or default_components()
-    builder.retriever = registry.create("retriever", choices.retriever)
-    builder.scheduler = registry.create("scheduler", choices.scheduler)
-    builder.formatter = registry.create("formatter", choices.formatter)
+    # 工厂接管已创建依赖；构造失败时释放，成功后由 Agent.close 持有。
+    with ExitStack() as cleanup:
+        cleanup.callback(env.close)
+        cleanup.callback(policy.close)
+        choices = Components.model_validate(config.get("components", {}))
+        registry = registry or default_components()
 
-    def memory_factory(run_id, partition):
-        return registry.create(
-            "memory", choices.memory, run_id=run_id, partition=partition
+        def memory_factory(run_id, partition):
+            return registry.create(
+                "memory", choices.memory, run_id=run_id, partition=partition
+            )
+
+        agent = registry.create(
+            "agent",
+            choices.agent,
+            env=env,
+            policy=policy,
+            output=output,
+            context_builder=builder,
+            memory_factory=memory_factory,
+            validator=ActionValidator(),
+            ablations=config.get("ablations"),
+            memory_lifecycle=config.get("memory_lifecycle"),
+            retain_checkpoints=config.get("artifacts", {}).get(
+                "retain_checkpoints", False
+            ),
+            component_config=choices.model_dump(),
         )
 
-    return registry.create(
-        "agent",
-        choices.agent,
-        env=env,
-        policy=policy,
-        output=output,
-        context_builder=builder,
-        memory_factory=memory_factory,
-        ablations=config.get("ablations"),
-        memory_lifecycle=config.get("memory_lifecycle"),
-        retain_checkpoints=config.get("artifacts", {}).get("retain_checkpoints", False),
-        component_config=choices.model_dump(),
-    )
+        cleanup.pop_all()
+        return agent
+
+
+def api_policy_identity(provider):
+    """教师计划只核对供应商配置身份，不加载分词器或请求网络。"""
+    return APIClient(**provider).policy_hash

@@ -1,6 +1,7 @@
 """确定性检索：选择记录及来源集合；不修改调查状态。"""
 
 import copy
+from apt_agent.interfaces import RetrievalResult
 
 
 class CaseRetriever:
@@ -55,4 +56,6 @@ class CaseRetriever:
             )
             for key in selected_refs
         }
-        return cards, refs, fresh_refs, case_refs, required_retrieval_refs
+        return RetrievalResult(
+            cards, refs, fresh_refs, case_refs, required_retrieval_refs
+        )
