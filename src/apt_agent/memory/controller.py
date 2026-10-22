@@ -821,12 +821,13 @@ class MemoryController:
             raise ContractError("unobserved_provisional_node")
         support = {n for ref in evidence for n in self.evidence[ref]["node_uuids"]}
         if a["provisional_incident_status"] == "ready_to_alert" and (
-            not evidence
-            or not nodes
-            or not nodes <= support
-            or not self._benign_reviewed(case)
+            not evidence or not nodes or not nodes <= support
         ):
             raise ContractError("every_ready_node_requires_raw_evidence")
+        if a[
+            "provisional_incident_status"
+        ] == "ready_to_alert" and not self._benign_reviewed(case):
+            raise ContractError("ready_to_alert_requires_benign_review")
         case.update(a)
         case["supporting_evidence"] = sorted(evidence)
         case["anomaly_refs"] = sorted(anomalies)

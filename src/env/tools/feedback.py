@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _CONTRACT_ERRORS = {
+    "ready_to_alert_requires_benign_review": "Before setting ready_to_alert, evaluate the competing benign hypothesis using observed evidence. Revise it to supported, weakened or rejected with evidence_refs; an open hypothesis has not been reviewed. Retain unresolved status if the evidence cannot discriminate.",
     "corroborate_requires_a_hypothesis": "CORROBORATE requires a hypothesis in the focused case. Create it with update_case.changes (references inside that change), or use an allowed investigative phase to collect evidence first.",
     "explain_requires_prior_evidence_or_explicit_knowledge_gap": "EXPLAIN requires a current-context evidence reference or an open knowledge gap of the focused case. Fetch an addressable evidence card first, or investigate before explaining; case and anomaly IDs alone are insufficient.",
     "alert_edge_not_in_evidence": "alert edge not in evidence. Correct the referenced state or fields before retrying.",
