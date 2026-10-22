@@ -116,3 +116,9 @@ ToolRegistry 注册 `(ToolSpec, executor)` 并按名称查找；各具体 Tool �
 错误目录只保存在 env/tools/feedback.py 的 `_CONTRACT_ERRORS` 中，以稳定错误码查找本次纠错提示。校验处显式抛出 `ContractError(code)`，分类依赖异常类型，不匹配普通 `ValueError` 的文字；Pydantic 包装的自定义校验也检查原始异常类型。RPC 仅在动作 validate 入口将请求错误返回为 `invalid`，状态读取、封装或内部执行异常返回 `runtime_error`，客户端保留为运行故障，不计为模型协议拒绝。它不会被完整写入 context；策略仅看到实际失败对应的反馈。模型适配器只接收 `act(context)`，工具合同随 context.messages 传递，不再生成另一份未使用的 tools 参数。
 
 模型输入与工程状态分离：context 的 observation 使用显式字段清单；数据集/分区名、run_id、检测器支持的数据集清单、产物与查询哈希不进入模型消息。活动告警的 dataset/affected_host 是评估归属字段，不进入模型视图。原始卡片、告警、检查点与审计记录保留这些元数据；模型生成的 memory 操作不负责填写它们。证据时间、节点与事件 ID、ATT&CK 来源/版本、基线覆盖及检测器等待输入状态仍是调查信息，需要保留。
+
+决策格式现在统一由 `decision_schema(registry)` 生成，供模型消息、结构化响应和编译入口共用。它嵌入同一工具参数 schema、允许阶段/范围和知识级别；必需引用、条件字段及子类型字段限制也在其中。`update_case` 的引用属于各条 `changes`，外层不再声明或接受引用。假设结论、证据/异常评价、告警、结案、延期及唤醒条件使用相应的字段约束。
+
+格式检查与状态检查职责不同：schema 检查请求形状和静态组合；ActionValidator/Memory 检查当前可见性、已有记录、证据支撑及状态转换。`PHASE_REQUIREMENTS` 同时用于模型上下文和阶段校验。通过 schema 不代表已经具备作出判断的证据，但不能再以另一套隐含格式拒绝它。搜索知识的证据/缺口参数、非空查询、关系类型和部署检索上限与服务一致。
+
+局部限制达到后，框架记录 `local_recovery` 和 `recovery_result`，先选择未让出的可调查案件，否则执行 `advance_time`。本窗口让出的案件保留到后续窗口，未解决的问题不会自动结案。恢复步骤不是模型决策，不增加 policy decision 数；实际推进仍消耗工具预算。恢复后的 memory 哈希和调度状态进入检查点，可导出校验及续跑。全局预算、流结束及运行故障仍保留独立的终止语义。

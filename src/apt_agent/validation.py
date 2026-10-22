@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from apt_agent.memory.operations import compile_decision
+from env.schemas import PHASE_REQUIREMENTS, INVESTIGATION_BASIS_TOOLS
 from env.tools.feedback import ContractError, validate_references
 
 
@@ -11,7 +12,7 @@ class ActionValidator:
 
     # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
     def resolve(self, response, context, env):
-        decision = compile_decision(response)
+        decision = compile_decision(response, env.registry)
         if not decision.decision_id:
             decision.decision_id = f"DECISION-{env.decisions:06}"
         cases = {
@@ -120,7 +121,7 @@ class ActionValidator:
         cid = decision.focus_case_id or context["focus_case_id"]
         case = projected.cases.get(cid)
         if (
-            selected in ("INVESTIGATE", "EXPLAIN", "CORROBORATE", "DECIDE")
+            "focused_case" in PHASE_REQUIREMENTS.get(selected.lower(), [])
             and case is None
         ):
             raise ContractError("focus_case_required")
@@ -195,7 +196,9 @@ class ActionValidator:
             and action.tool_name != "fetch_knowledge"
         ):
             raise ContractError("knowledge_level_mismatch")
-        if selected == "EXPLAIN":
+        if "prior_evidence_or_open_case_gap" in PHASE_REQUIREMENTS.get(
+            selected.lower(), []
+        ):
             observed = set(action.arguments.get("evidence_refs", [])) | (
                 set(action.basis_refs) & memory.evidence.keys()
             )
@@ -231,9 +234,9 @@ class ActionValidator:
     def _validate_transition(
         self, decision, action, selected, cid, ids, projected, memory, env
     ):
-        if selected == "CORROBORATE" and not any(
-            h["case_id"] == cid for h in projected.hypotheses.values()
-        ):
+        if "case_hypothesis" in PHASE_REQUIREMENTS.get(
+            selected.lower(), []
+        ) and not any(h["case_id"] == cid for h in projected.hypotheses.values()):
             raise ContractError("corroborate_requires_a_hypothesis")
         if action.tool_name == "advance_time" and selected != "WAIT":
             raise ContractError("time_advance_phase_mismatch")
@@ -249,8 +252,7 @@ class ActionValidator:
         ):
             raise ContractError("deep_investigation_requires_focus_case")
         if (
-            decision.next_action.tool_name
-            in ("trace_provenance", "get_entity_timeline", "compare_baseline")
+            decision.next_action.tool_name in INVESTIGATION_BASIS_TOOLS
             and not decision.next_action.basis_refs
         ):
             raise ContractError("investigation_basis_required")

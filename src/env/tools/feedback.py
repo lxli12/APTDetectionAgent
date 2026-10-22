@@ -7,8 +7,8 @@ from pydantic import ValidationError
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _CONTRACT_ERRORS = {
-    "corroborate_requires_a_hypothesis": "CORROBORATE requires a hypothesis. Correct the referenced state or fields before retrying.",
-    "explain_requires_prior_evidence_or_explicit_knowledge_gap": "EXPLAIN requires prior evidence or explicit knowledge gap. Correct the referenced state or fields before retrying.",
+    "corroborate_requires_a_hypothesis": "CORROBORATE requires a hypothesis in the focused case. Create it with update_case.changes (references inside that change), or use an allowed investigative phase to collect evidence first.",
+    "explain_requires_prior_evidence_or_explicit_knowledge_gap": "EXPLAIN requires a current-context evidence reference or an open knowledge gap of the focused case. Fetch an addressable evidence card first, or investigate before explaining; case and anomaly IDs alone are insufficient.",
     "alert_edge_not_in_evidence": "alert edge not in evidence. Correct the referenced state or fields before retrying.",
     "alert_node_lacks_observed_evidence": "alert node lacks observed evidence. Correct the referenced state or fields before retrying.",
     "alert_requires_supported_attack_and_checked_competing_benign_explanation": "alert requires supported attack and checked competing benign explanation. Correct the referenced state or fields before retrying.",
@@ -171,11 +171,35 @@ def validate_references(refs, available, *, field, addressable=()):
 
 
 # 把内部校验失败映射为可向策略公开的固定说明。
-def public_validation_error(exc):
+def public_validation_error(exc, prefix=("next_action", "arguments")):
     if isinstance(exc, PublicValidationError):
         return str(exc)
     if isinstance(exc, jsonschema.ValidationError):
-        path = _field_path(["next_action", "arguments", *exc.absolute_path])
+        # Select the submitted tool's branch, not errors from unrelated tool variants.
+        while exc.validator == "oneOf" and isinstance(exc.instance, dict):
+            branches = exc.schema.get("oneOf", [])
+            selected = next(
+                (
+                    i
+                    for i, branch in enumerate(branches)
+                    if branch.get("properties", {}).get("tool_name", {}).get("const")
+                    == exc.instance.get("tool_name")
+                    and "tool_name" in exc.instance
+                ),
+                None,
+            )
+            error = next(
+                (
+                    e
+                    for e in exc.context
+                    if e.schema_path and e.schema_path[0] == selected
+                ),
+                None,
+            )
+            if error is None:
+                break
+            exc = error
+        path = _field_path([*prefix, *exc.absolute_path])
         fixes = {
             "required": "Supply the required fields listed in this tool's parameter contract.",
             "additionalProperties": "Remove undeclared fields; use only this tool's declared parameters.",

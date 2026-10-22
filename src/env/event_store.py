@@ -197,7 +197,10 @@ def export_readable(root, output=None):
     root = Path(root)
     steps = []
     for event in read_events(root / "events.jsonl"):
-        if event["kind"] in ("decision_start", "initial_state") or not steps:
+        if (
+            event["kind"] in ("decision_start", "initial_state", "local_recovery")
+            or not steps
+        ):
             steps.append({"step": len(steps) + 1, "events": []})
         steps[-1]["events"].append(event)
     target = Path(output) if output else root / "trace.json"

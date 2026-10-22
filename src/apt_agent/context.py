@@ -15,7 +15,7 @@ from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
 from apt_agent.memory.retrieval import Scheduler
 from config import resource_root
-from env.schemas import OP_ARGS, DecisionEnvelope, card_view
+from env.schemas import OP_ARGS, PHASE_REQUIREMENTS, decision_schema, card_view
 from storage import canonical, digest
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
@@ -108,7 +108,11 @@ class ContextBuilder:
     # ── 构建入口：记忆视图 → 卡片选择 → 消息组装 → 预算裁剪 → 身份封装 ──
     def build(self, observation, memory, registry):
         memory = self._memory_view(observation, memory)
-        focus = self.scheduler.select(memory, observation["visible_until_exclusive"])
+        focus = self.scheduler.select(
+            memory,
+            observation["visible_until_exclusive"],
+            excluded=observation.get("loop_control", {}).get("yielded_cases", ()),
+        )
         case = copy.deepcopy(memory.cases.get(focus))
         selected = self.retriever.retrieve(observation, memory, case, self.limits)
         cards, refs = selected.cards, selected.refs
@@ -139,7 +143,15 @@ class ContextBuilder:
             body, registry, fresh_refs, case_refs, required_refs
         )
         return self._package_context(
-            observation, memory, focus, body, refs, hypotheses, actual, messages
+            observation,
+            memory,
+            focus,
+            body,
+            refs,
+            hypotheses,
+            actual,
+            messages,
+            registry,
         )
 
     def _memory_view(self, observation, memory):
@@ -238,6 +250,7 @@ class ContextBuilder:
         body = {
             "L0": {
                 "memory_operations": sorted(OP_ARGS),
+                "phase_requirements": PHASE_REQUIREMENTS,
                 "memory_capabilities": memory.capabilities(),
                 "short_horizon_ns": observation.get("short_horizon_ns"),
                 "schema": observation.get("schema", {}),
@@ -258,7 +271,7 @@ class ContextBuilder:
         system = (
             load_policy_prompt()
             + "\nDecision schema: "
-            + canonical(compact_schema(DecisionEnvelope.model_json_schema()))
+            + canonical(compact_schema(decision_schema(registry)))
         )
 
         tools = [
@@ -341,11 +354,21 @@ class ContextBuilder:
         return included, addressable | included
 
     def _package_context(
-        self, observation, memory, focus, body, refs, hypotheses, actual, messages
+        self,
+        observation,
+        memory,
+        focus,
+        body,
+        refs,
+        hypotheses,
+        actual,
+        messages,
+        registry,
     ):
         included, addressable = self._reference_scope(body)
         cards, index = body["L1"]["cards"], body["L2"]
         context = {
+            "decision_schema": decision_schema(registry),
             "memory_version": memory.version,
             "visible_until_exclusive": observation["visible_until_exclusive"],
             "focus_case_id": focus,

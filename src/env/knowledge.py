@@ -20,6 +20,7 @@ import tempfile
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
+from env.tools.feedback import PublicValidationError
 from storage import atomic_json, canonical, digest, file_hash
 
 # 定义知识来源、模型版本与检索上限的严格配置。
@@ -843,7 +844,7 @@ class FrozenAttackKnowledgeService:
                 if type(offset) is not int or offset < 0 or offset >= len(indices):
                     raise ValueError("invalid cursor offset")
             except (KeyError, TypeError, ValueError, UnicodeError) as exc:
-                raise ValueError("invalid knowledge cursor") from exc
+                raise PublicValidationError("invalid knowledge cursor") from exc
         selected = indices[offset : offset + limit]
         truncated = offset + limit < len(indices)
         cursor = None
@@ -881,15 +882,15 @@ class FrozenAttackKnowledgeService:
         # 根据工具名称执行知识搜索、对象读取或关系扩展。
         if tool_name == "search_attack_knowledge":
             if not args.get("evidence_refs") and not args.get("knowledge_gap_id"):
-                raise ValueError(
+                raise PublicValidationError(
                     "knowledge search requires observed evidence or a knowledge gap"
                 )
             query = args.get("query", "").strip()
             if not query:
-                raise ValueError("knowledge search query cannot be empty")
+                raise PublicValidationError("knowledge search query cannot be empty")
             limit = args.get("top_k", self.config["top_k"])
             if type(limit) is not int or not 1 <= limit <= self.config["max_top_k"]:
-                raise ValueError("knowledge top_k outside frozen limit")
+                raise PublicValidationError("knowledge top_k outside frozen limit")
             fields = {
                 "platforms": "platforms",
                 "observable_types": "observable_types",
@@ -902,7 +903,9 @@ class FrozenAttackKnowledgeService:
                 if not isinstance(values, list) or any(
                     not isinstance(v, str) for v in values
                 ):
-                    raise ValueError("knowledge filter must be a string list")
+                    raise PublicValidationError(
+                        "knowledge filter must be a string list"
+                    )
                 if values:
                     requested = {v.casefold() for v in values}
                     candidates = [
@@ -990,23 +993,27 @@ class FrozenAttackKnowledgeService:
         elif tool_name in {"get_attack_object", "expand_attack_relations"}:
             oid = args.get("attack_id")
             if oid not in self.by_id:
-                raise ValueError("ATT&CK ID absent from allowed frozen corpus")
+                raise PublicValidationError(
+                    "ATT&CK ID absent from allowed frozen corpus"
+                )
             matched = {"attack_id"}
             if tool_name == "get_attack_object":
                 selected, page = [self.by_id[oid]], {"cursor": None, "truncated": False}
                 path = ["attack_id"]
             else:
                 if args.get("depth", 1) != 1:
-                    raise ValueError("knowledge expansion is one hop")
+                    raise PublicValidationError("knowledge expansion is one hop")
                 kinds = set(args.get("relation_types") or normalize_RELATION_TYPES)
                 if not kinds <= normalize_RELATION_TYPES:
-                    raise ValueError("unsupported knowledge relation")
+                    raise PublicValidationError("unsupported knowledge relation")
                 limit = args.get("limit", self.config["max_relation_limit"])
                 if (
                     type(limit) is not int
                     or not 1 <= limit <= self.config["max_relation_limit"]
                 ):
-                    raise ValueError("knowledge relation limit outside frozen manifest")
+                    raise PublicValidationError(
+                        "knowledge relation limit outside frozen manifest"
+                    )
                 related = self._relations({oid}, kinds)
                 ids = sorted(
                     {

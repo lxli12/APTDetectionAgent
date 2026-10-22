@@ -467,6 +467,15 @@ class APTStreamEnv:
                 or source["dump_hash"] != self.adapter.dump_hash
             ):
                 raise ValueError("normal reference snapshot differs from runtime")
+        if self.knowledge_service:
+            knowledge_limits = self.knowledge_service.config
+            if (
+                task.tool_limits["search_attack_knowledge"]["top_k"]
+                > knowledge_limits["max_top_k"]
+                or task.tool_limits["expand_attack_relations"]["limit"]
+                > knowledge_limits["max_relation_limit"]
+            ):
+                raise ValueError("tool contract exceeds deployed knowledge limits")
         self.registry = self._custom_registry or default_registry(task.tool_limits)
         if (
             self._custom_registry
@@ -585,9 +594,6 @@ class APTStreamEnv:
         b = self.task.budgets
         return {
             "policy_decisions": b.max_policy_decisions - self.decisions,
-            "consecutive_invalid": max(
-                0, b.max_consecutive_invalid - self.invalid_streak
-            ),
             "total_tool_calls": b.max_total_tool_calls - self.calls,
             "input_tokens": b.max_input_tokens - self.input_tokens,
             "tool_output_bytes": b.max_tool_output_bytes - self.output_bytes,
@@ -638,8 +644,6 @@ class APTStreamEnv:
 
     # 检查是否达到调查终止条件或资源上限。
     def _end_limits(self):
-        if self.invalid_streak >= self.task.budgets.max_consecutive_invalid:
-            self.stop("protocol_invalid_limit")
         if self.decisions >= self.task.budgets.max_policy_decisions:
             self.stop("decision_budget", "decision")
         if self.calls >= self.task.budgets.max_total_tool_calls:
@@ -673,11 +677,12 @@ class APTStreamEnv:
         except Exception:
             raise ContractError("invalid_cursor") from None
         if (
-            data.get("identity") != identity
-            or not isinstance(data.get("offset"), int)
+            not isinstance(data, dict)
+            or data.get("identity") != identity
+            or type(data.get("offset")) is not int
             or data["offset"] < 0
         ):
-            raise ValueError("cursor scope mismatch")
+            raise ContractError("invalid_cursor")
         return data["offset"]
 
     # 在执行前校验工具参数、时间范围和可见性。

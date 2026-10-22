@@ -12,6 +12,18 @@ CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive"})
 TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
 
 
+# State requirements are shared by the model view and transition validator.
+PHASE_REQUIREMENTS = {
+    "investigate": ["focused_case"],
+    "explain": ["focused_case", "prior_evidence_or_open_case_gap"],
+    "corroborate": ["focused_case", "case_hypothesis"],
+    "decide": ["focused_case"],
+}
+INVESTIGATION_BASIS_TOOLS = frozenset(
+    {"trace_provenance", "get_entity_timeline", "compare_baseline"}
+)
+
+
 # ── 基础类型与任务预算 ──
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
@@ -546,42 +558,44 @@ class InternalDecisionEnvelope(Contract):
 
 
 # ── Policy 高层调查操作；存储/index/执行细节不进入模型动作空间 ──
-class WakeTrigger(Contract):
-    type: Literal["entity_activity", "attribute_match", "time_deadline"]
-    node_uuid: str | None = None
+class EntityWakeTrigger(Contract):
+    type: Literal["entity_activity"]
+    node_uuid: str = Field(min_length=1)
     relation: str | None = None
-    field: str | None = None
-    value: str | int | None = None
-    review_at: int | None = None
 
-    @model_validator(mode="after")
-    def valid_predicate(self):
-        if self.type == "entity_activity":
-            if not self.node_uuid or any(
-                x is not None for x in (self.field, self.value, self.review_at)
-            ):
-                raise ContractError(
-                    "entity_activity_requires_an_observed_node_and_optional_relation"
-                )
-        elif self.type == "attribute_match":
-            if (
-                not self.field
-                or self.value is None
-                or any(
-                    x is not None
-                    for x in (self.node_uuid, self.relation, self.review_at)
-                )
-            ):
-                raise ContractError("attribute_match_requires_field_and_value")
-        elif self.review_at is None or any(
-            x is not None
-            for x in (self.node_uuid, self.relation, self.field, self.value)
-        ):
-            raise ContractError("time_deadline_requires_review_at")
-        return self
+
+class AttributeWakeTrigger(Contract):
+    type: Literal["attribute_match"]
+    field: str = Field(min_length=1)
+    value: str | int
+
+
+class DeadlineWakeTrigger(Contract):
+    type: Literal["time_deadline"]
+    review_at: int
+
+
+WakeTrigger = Annotated[
+    Union[EntityWakeTrigger, AttributeWakeTrigger, DeadlineWakeTrigger],
+    Field(discriminator="type"),
+]
 
 
 class HypothesisChange(Contract):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "properties": {
+                    "status": {"enum": ["supported", "rejected", "weakened"]}
+                },
+                "required": ["status"],
+            },
+            "then": {
+                "required": ["evidence_refs"],
+                "properties": {"evidence_refs": {"minItems": 1}},
+            },
+        }
+    )
     kind: Literal["hypothesis"]
     action: Literal["create", "revise"]
     hypothesis_id: str
@@ -594,8 +608,8 @@ class HypothesisChange(Contract):
     knowledge_refs: list[str] = Field(default_factory=list)
 
 
-class AssessmentChange(Contract):
-    kind: Literal["evidence_assessment", "anomaly_assessment"]
+class EvidenceAssessmentChange(Contract):
+    kind: Literal["evidence_assessment"]
     claim: str
     relation: Literal[
         "supporting",
@@ -607,11 +621,37 @@ class AssessmentChange(Contract):
         "needs_corroboration",
     ]
     hypothesis_id: str | None = None
-    evidence_refs: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(min_length=1)
     anomaly_refs: list[str] = Field(default_factory=list)
 
 
+class AnomalyAssessmentChange(Contract):
+    kind: Literal["anomaly_assessment"]
+    claim: str
+    relation: Literal["relevant", "irrelevant", "needs_corroboration"]
+    hypothesis_id: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+    anomaly_refs: list[str] = Field(min_length=1)
+
+
 class ProvisionalChange(Contract):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "properties": {
+                    "provisional_incident_status": {"const": "ready_to_alert"}
+                },
+                "required": ["provisional_incident_status"],
+            },
+            "then": {
+                "required": ["evidence_refs"],
+                "properties": {
+                    "evidence_refs": {"minItems": 1},
+                    "provisional_malicious_nodes": {"minItems": 1},
+                },
+            },
+        }
+    )
     kind: Literal["provisional"]
     provisional_malicious_nodes: list[str]
     provisional_incident_status: Literal[
@@ -629,7 +669,13 @@ class KnowledgeChange(Contract):
 
 
 CaseChange = Annotated[
-    Union[HypothesisChange, AssessmentChange, ProvisionalChange, KnowledgeChange],
+    Union[
+        HypothesisChange,
+        EvidenceAssessmentChange,
+        AnomalyAssessmentChange,
+        ProvisionalChange,
+        KnowledgeChange,
+    ],
     Field(discriminator="kind"),
 ]
 
@@ -662,12 +708,26 @@ GapOperationArgs = Annotated[
 
 
 class DeferCaseArgs(Contract):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "anyOf": [
+                {
+                    "required": ["review_at"],
+                    "properties": {"review_at": {"type": "integer"}},
+                },
+                {
+                    "required": ["wake_triggers"],
+                    "properties": {"wake_triggers": {"minItems": 1}},
+                },
+            ]
+        }
+    )
     action: Literal["defer"]
     case_id: str
     reason: str = Field(min_length=1)
     review_at: int | None = None
     wake_triggers: list[WakeTrigger] = Field(default_factory=list)
-    insufficient_evidence_boundary: str | None = None
+    insufficient_evidence_boundary: str | None = Field(default=None, min_length=1)
 
 
 class ResumeCaseArgs(Contract):
@@ -681,11 +741,22 @@ CaseLifecycleArgs = Annotated[
 ]
 
 
-class PublicCloseArgs(Contract):
+class BenignCloseArgs(Contract):
     case_id: str
     reason: str = Field(min_length=1)
-    outcome: Literal["benign", "inconclusive"]
-    insufficient_evidence_boundary: str | None = None
+    outcome: Literal["benign"]
+
+
+class InconclusiveCloseArgs(Contract):
+    case_id: str
+    reason: str = Field(min_length=1)
+    outcome: Literal["inconclusive"]
+    insufficient_evidence_boundary: str = Field(min_length=1)
+
+
+PublicCloseArgs = Annotated[
+    Union[BenignCloseArgs, InconclusiveCloseArgs], Field(discriminator="outcome")
+]
 
 
 OP_ARGS = {
@@ -700,17 +771,90 @@ OP_ARGS = {
 }
 public_models = []
 for name, args in OP_ARGS.items():
+    refs = (
+        {}
+        if name == "update_case"
+        else {
+            key: (list[str], Field(default_factory=list))
+            for key in ("evidence_refs", "anomaly_refs", "knowledge_refs")
+        }
+    )
     public_models.append(
         create_model(
             "Public" + name.title().replace("_", "") + "Op",
             __base__=Contract,
             op=(Literal[name], ...),
             arguments=(args, ...),
-            evidence_refs=(list[str], Field(default_factory=list)),
-            anomaly_refs=(list[str], Field(default_factory=list)),
-            knowledge_refs=(list[str], Field(default_factory=list)),
+            **refs,
         )
     )
+for model in public_models:
+    name = model.model_fields["op"].annotation.__args__[0]
+    constraints = []
+    if name in {"emit_alert", "update_alert", "retract_alert"}:
+        constraints.append(
+            {
+                "required": ["evidence_refs"],
+                "properties": {"evidence_refs": {"minItems": 1}},
+            }
+        )
+    if name in {"emit_alert", "update_alert"}:
+        constraints.append(
+            {
+                "properties": {
+                    "arguments": {
+                        "required": ["predicted_malicious_nodes"],
+                        "properties": {"predicted_malicious_nodes": {"minItems": 1}},
+                    }
+                }
+            }
+        )
+    if name == "open_case":
+        constraints.append(
+            {
+                "properties": {
+                    "arguments": {
+                        "required": ["seed_entities"],
+                        "properties": {"seed_entities": {"minItems": 1}},
+                    }
+                }
+            }
+        )
+        constraints.append(
+            {
+                "anyOf": [
+                    {"required": [key], "properties": {key: {"minItems": 1}}}
+                    for key in ("evidence_refs", "anomaly_refs")
+                ]
+                + [
+                    {
+                        "properties": {
+                            "arguments": {
+                                "required": ["candidate_id"],
+                                "properties": {"candidate_id": {"type": "string"}},
+                            }
+                        }
+                    }
+                ]
+            }
+        )
+    if name == "add_or_resolve_gap":
+        constraints.append(
+            {
+                "if": {
+                    "properties": {
+                        "arguments": {"properties": {"action": {"const": "resolve"}}}
+                    }
+                },
+                "then": {
+                    "required": ["evidence_refs"],
+                    "properties": {"evidence_refs": {"minItems": 1}},
+                },
+            }
+        )
+    if constraints:
+        model.model_config["json_schema_extra"] = {"allOf": constraints}
+
 PublicMemoryOp = Annotated[Union[tuple(public_models)], Field(discriminator="op")]
 
 
@@ -721,6 +865,108 @@ class DecisionEnvelope(Contract):
     decision_summary: str
     memory_ops: list[PublicMemoryOp] = Field(default_factory=list)
     next_action: StructuredAction
+
+
+def decision_schema(registry=None):
+    """One public contract for prompts, structured responses and request validation."""
+    schema = DecisionEnvelope.model_json_schema()
+    if registry is not None:
+        schema["properties"]["next_action"] = {
+            "allOf": [
+                schema["properties"]["next_action"],
+                {
+                    "oneOf": [
+                        {
+                            "properties": {
+                                "tool_name": {"const": spec.name},
+                                "arguments": spec.input_schema,
+                                **(
+                                    {"basis_refs": {"minItems": 1}}
+                                    if spec.name in INVESTIGATION_BASIS_TOOLS
+                                    else {}
+                                ),
+                                "workflow_phase": {
+                                    "enum": [
+                                        None,
+                                        *[p.lower() for p in spec.allowed_phases],
+                                    ]
+                                },
+                                "target_level": {"enum": [None, *spec.target_levels]},
+                                "temporal_scope": {
+                                    "enum": [None, *spec.temporal_scopes]
+                                },
+                                "knowledge_level": {
+                                    "enum": (
+                                        [
+                                            "tactic",
+                                            "technique",
+                                            "sub_technique",
+                                            "data_component",
+                                            "observable",
+                                        ]
+                                        if spec.category == "knowledge"
+                                        else (
+                                            [
+                                                None,
+                                                "none",
+                                                "tactic",
+                                                "technique",
+                                                "sub_technique",
+                                                "data_component",
+                                                "observable",
+                                            ]
+                                            if spec.name == "fetch_knowledge"
+                                            else [None, "none"]
+                                        )
+                                    )
+                                },
+                            },
+                            "required": ["tool_name", "arguments"]
+                            + (
+                                ["basis_refs"]
+                                if spec.name in INVESTIGATION_BASIS_TOOLS
+                                else []
+                            )
+                            + (
+                                ["knowledge_level"]
+                                if spec.category == "knowledge"
+                                else []
+                            ),
+                        }
+                        for spec in registry.specs.values()
+                    ]
+                },
+            ],
+        }
+    if registry is not None:
+        schema["properties"]["next_action"]["allOf"].extend(
+            {
+                "if": {
+                    "properties": {
+                        "tool_name": {
+                            "enum": ["query_detector", "scan_statistical_anomalies"]
+                        },
+                        "target_level": {"const": level},
+                    },
+                    "required": ["tool_name", "target_level"],
+                },
+                "then": {
+                    "properties": {
+                        "arguments": {
+                            "required": ["target_refs"],
+                            "properties": {
+                                "target_refs": {
+                                    "minItems": 1,
+                                    **({"maxItems": 1} if level == "entity" else {}),
+                                }
+                            },
+                        }
+                    },
+                },
+            }
+            for level in ("entity", "local_subgraph")
+        )
+    return schema
 
 
 # ── 展示层：不可变卡片的分页视图 ──

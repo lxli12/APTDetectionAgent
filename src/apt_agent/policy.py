@@ -6,7 +6,6 @@ from pathlib import Path
 import json
 import os
 import urllib.request
-from env.schemas import DecisionEnvelope
 from apt_agent.interfaces import ModelResponse
 from storage import canonical, digest, file_hash
 
@@ -181,7 +180,7 @@ class APIClient(StatelessPolicy):
             payload["response_format"]["json_schema"] = {
                 "name": "decision",
                 "strict": True,
-                "schema": DecisionEnvelope.model_json_schema(),
+                "schema": context["decision_schema"],
             }
         request = urllib.request.Request(
             self.base_url + "/chat/completions",

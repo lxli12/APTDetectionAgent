@@ -6,6 +6,7 @@ import jsonschema
 from env.tools.feedback import ContractError, PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
+from env.knowledge import normalize_RELATION_TYPES
 from env.schemas import ToolSpec, default_tool_limits
 from storage import digest
 
@@ -284,9 +285,9 @@ def default_registry(limits=None):
                 "observable_types": strings,
                 "tactics": strings,
                 "object_levels": strings,
-                "query": string,
+                "query": {"type": "string", "pattern": r"\S"},
                 "evidence_refs": strings,
-                "knowledge_gap_id": string,
+                "knowledge_gap_id": {"type": "string", "minLength": 1},
                 "top_k": integer(limits["search_attack_knowledge"]["top_k"]),
                 "cursor": {"type": ["string", "null"]},
             },
@@ -297,7 +298,10 @@ def default_registry(limits=None):
             "knowledge",
             {
                 "attack_id": string,
-                "relation_types": strings,
+                "relation_types": {
+                    "type": "array",
+                    "items": {"enum": sorted(normalize_RELATION_TYPES)},
+                },
                 "depth": {"const": limits["expand_attack_relations"]["depth"]},
                 "limit": integer(limits["expand_attack_relations"]["limit"]),
                 "cursor": {"type": ["string", "null"]},
@@ -337,7 +341,11 @@ def default_registry(limits=None):
         "get_attack_object",
         "expand_attack_relations",
     ):
-        definitions[name][1]["target_refs"] = strings
+        definitions[name][1]["target_refs"] = {
+            **strings,
+            "minItems": 1,
+            "uniqueItems": True,
+        }
     definitions["inspect_entity"][1].update(
         limit=integer(limits["inspect_entity"]["limit"]),
         cursor={"type": ["string", "null"]},
@@ -500,6 +508,19 @@ def default_registry(limits=None):
                     "properties": props,
                     "required": required,
                     "additionalProperties": False,
+                    **(
+                        {
+                            "anyOf": [
+                                {
+                                    "required": ["evidence_refs"],
+                                    "properties": {"evidence_refs": {"minItems": 1}},
+                                },
+                                {"required": ["knowledge_gap_id"]},
+                            ]
+                        }
+                        if name == "search_attack_knowledge"
+                        else {}
+                    ),
                 },
             )
         )

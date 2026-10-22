@@ -1,12 +1,17 @@
 """将高层语义操作编译为确定性领域事务；不生成模型未提出的判断。"""
 
-from env.tools.feedback import ContractError
-from env.schemas import DecisionEnvelope, InternalDecisionEnvelope
+import jsonschema
+from env.schemas import DecisionEnvelope, InternalDecisionEnvelope, decision_schema
+from env.tools.feedback import PublicValidationError, public_validation_error
 from storage import digest
 
 
-def compile_decision(response):
+def compile_decision(response, registry=None):
     proposed = DecisionEnvelope.model_validate(response).model_dump()
+    try:
+        jsonschema.Draft202012Validator(decision_schema(registry)).validate(proposed)
+    except jsonschema.ValidationError as exc:
+        raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
     operations = []
     for op in proposed["memory_ops"]:
         args = op["arguments"]
@@ -16,10 +21,6 @@ def compile_decision(response):
                 digest(value) if trigger["type"] == "attribute_match" else None
             )
         if op["op"] == "update_case":
-            if any(op[k] for k in ("evidence_refs", "anomaly_refs", "knowledge_refs")):
-                raise ContractError(
-                    "update_case_references_belong_to_each_typed_change"
-                )
             for item in args["changes"]:
                 change = dict(item)
                 kind = change.pop("kind")

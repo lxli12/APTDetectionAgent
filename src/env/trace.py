@@ -195,7 +195,7 @@ def load_checkpoint(path, expected_hash=None):
     state = bundle["state"]
     if digest(state) != bundle["state_hash"]:
         raise ValueError("source checkpoint state corrupt")
-    calls = validate_trace(bundle["source_spans"])
+    validate_trace(bundle["source_spans"])
     if (
         len(bundle["source_spans"]) != state["trace_sequence"]
         or bundle["source_spans"][-1]["span_hash"] != bundle["source_span_hash"]
@@ -206,7 +206,10 @@ def load_checkpoint(path, expected_hash=None):
         raise ValueError("source public state hash differs")
     if state["memory"]["run_id"] != state["environment"]["task"]["run_id"]:
         raise ValueError("source state cross-run contamination")
-    if calls[-1]["end"]["memory_hash"] != digest(state["memory"]):
+    terminal = bundle["source_spans"][-1]
+    if terminal["kind"] not in {"decision_end", "recovery_result"}:
+        raise ValueError("checkpoint must end after a committed decision or recovery")
+    if terminal["payload"]["memory_hash"] != digest(state["memory"]):
         raise ValueError("checkpoint memory differs from executed trace")
     return bundle
 
@@ -414,6 +417,7 @@ def validate_trace(records):
     known_k = {}
     resources = records[0]["resource_refs"] if records else {}
     pending = None
+    recovery = None
     calls = []
     current = None
     last_time = None
@@ -447,8 +451,50 @@ def validate_trace(records):
             ):
                 raise ValueError("future warm-start facts")
             continue
+        if kind == "local_recovery":
+            if (
+                pending is not None
+                or recovery is not None
+                or row["parent_span_id"] is not None
+            ):
+                raise ValueError("nested recovery")
+            if p["action"] not in {"switch_case", "advance_window"}:
+                raise ValueError("invalid recovery action")
+            recovery = {"span_id": row["span_id"], **p}
+            continue
+        if kind == "recovery_result":
+            if recovery is None or row["parent_span_id"] != recovery["span_id"]:
+                raise ValueError("recovery result without scheduling event")
+            result = p.get("result")
+            if not p.get("error_type"):
+                if recovery["action"] == "advance_window" and result is None:
+                    raise ValueError("window recovery requires an actual tool result")
+                if recovery["action"] == "switch_case" and (
+                    result is not None
+                    or not p.get("next_case_id")
+                    or p["next_case_id"] != recovery["next_case_id"]
+                ):
+                    raise ValueError("case recovery must match the scheduled case")
+            if result:
+                if result["tool_name"] != "advance_time" or any(
+                    result.get(k)
+                    for k in (
+                        "evidence_card_ids",
+                        "anomaly_card_ids",
+                        "knowledge_card_ids",
+                    )
+                ):
+                    raise ValueError("recovery must not fabricate investigation facts")
+                if (
+                    last_time is not None
+                    and result["visible_until_exclusive"] < last_time
+                ):
+                    raise ValueError("recovery time moved backward")
+                last_time = result["visible_until_exclusive"]
+            recovery = None
+            continue
         if kind == "decision_start":
-            if pending is not None:
+            if pending is not None or recovery is not None:
                 raise ValueError("nested decision")
             pending = row["span_id"]
             current = {
@@ -598,6 +644,6 @@ def validate_trace(records):
                     raise ValueError("decision output changed")
             calls.append(current)
             pending = None
-    if pending is not None or not calls:
+    if pending is not None or recovery is not None or not calls:
         raise ValueError("incomplete or empty trace")
     return calls

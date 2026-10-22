@@ -7,11 +7,12 @@ from env.schemas import TERMINAL_CASE_STATUSES
 
 
 class Scheduler:
-    def select(self, memory, now):
+    def select(self, memory, now, excluded=()):
         cases = [
             c
             for c in memory.cases.values()
             if c["status"] not in TERMINAL_CASE_STATUSES | {"deferred"}
+            and c["case_id"] not in excluded
         ]
 
         def rank(c):

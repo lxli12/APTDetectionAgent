@@ -14,7 +14,7 @@ from apt_agent.context import ContextBudgetExceeded
 from apt_agent.interfaces import Memory, MemoryFactory, StepResult, Environment, Model
 from apt_agent.loop import LoopControl
 from env.tools.feedback import public_validation_error, is_contract_error
-from env.schemas import TERMINAL_CASE_STATUSES
+from env.schemas import TERMINAL_CASE_STATUSES, ToolCall
 from env.trace import TraceRecorder, load_checkpoint
 from runtime_metrics import ResourceMeter
 from storage import digest, file_hash
@@ -297,6 +297,79 @@ class APTDetectionAgent:
             run.initial_decisions,
             run.observation,
         )
+        recovery = run.loop_control.route(env.visible_until, task.budgets)
+        if recovery:
+            next_case = self.builder.scheduler.select(
+                memory, env.visible_until, excluded=run.loop_control.yielded_cases
+            )
+            recovery["next_case_id"] = next_case
+            recovery["action"] = "switch_case" if next_case else "advance_window"
+            parent = recorder.append("local_recovery", recovery)
+            try:
+                if next_case:
+                    memory.set_focus(next_case, env.visible_until)
+                    recorder.append(
+                        "recovery_result",
+                        {
+                            "result": None,
+                            "next_case_id": next_case,
+                            "memory_hash": digest(memory.snapshot()),
+                        },
+                        parent,
+                    )
+                else:
+                    # Scheduling only: do not invent a closure, verdict, hypothesis or model decision.
+                    prior_window = observation.get("window")
+                    observation = env.step(
+                        ToolCall(tool_name="advance_time", arguments={})
+                    )
+                    result = env.last_result
+                    memory.ingest(env)
+                    wake = {}
+                    if result.status == "ok":
+                        wake = (
+                            {} if self.ablations["disable_memory"] else memory.wake(env)
+                        )
+                        memory.maintain_lifecycle(
+                            env.visible_until, **(self.memory_lifecycle or {})
+                        )
+                    if result.status != "ok" and not env.done:
+                        env.stop(
+                            "tool_error"
+                            if result.status == "tool_error"
+                            else "recovery_error"
+                        )
+                    if result.status == "ok":
+                        run.meter.close_window(env.previous_window_finished_monotonic)
+                        if observation.get("window") is not None:
+                            run.meter.window_started = env.window_started_monotonic
+                    recorder.append(
+                        "recovery_result",
+                        {
+                            "result": result.model_dump(),
+                            "prior_window": prior_window,
+                            "window": observation.get("window"),
+                            "wake": wake,
+                            "memory_hash": digest(memory.snapshot()),
+                        },
+                        parent,
+                    )
+            except Exception as exc:
+                logger.exception("Episode stopped during local recovery")
+                if not env.done:
+                    env.stop("runtime_error")
+                recorder.append(
+                    "recovery_result",
+                    {
+                        "result": None,
+                        "error_type": type(exc).__name__,
+                        "memory_hash": digest(memory.snapshot()),
+                    },
+                    parent,
+                )
+            run.observation = observation = env.observe()
+            self._save_checkpoint(run)
+            return
         observation = {
             **observation,
             "loop_control": run.loop_control.observation(task.budgets),
@@ -339,9 +412,13 @@ class APTDetectionAgent:
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
             phase_prefix = env.observe()["visible_until_exclusive"]
-            run.loop_control.validate(
-                decision, phase_prefix, task.budgets.max_consecutive_phase_steps
-            )
+            if decision.focus_case_id in run.loop_control.yielded_cases:
+                from env.tools.feedback import PublicValidationError
+
+                raise PublicValidationError(
+                    "This case yielded for the current window. Work on the selected case; "
+                    "its evidence and unresolved questions are retained for a later window."
+                )
             stage = "memory"
             prior = memory.version
             memory.transaction(
@@ -370,14 +447,25 @@ class APTDetectionAgent:
             result = env.last_result
             if result.status == "ok":
                 run.loop_control.record_success(decision, phase_prefix)
+            elif result.status in {"invalid", "not_ready"}:
+                run.loop_control.record_rejection(decision.focus_case_id, phase_prefix)
             if result.status == "tool_error":
                 env.stop("tool_error")
             if decision.focus_case_id:
                 memory.set_focus(decision.focus_case_id, env.visible_until)
         except Exception as exc:
             if stage == "validation" and is_contract_error(exc):
-                intended = response.get("next_action")
-                observation = env.reject(intended, public_validation_error(exc))
+                intended = (
+                    response.get("next_action") if isinstance(response, dict) else None
+                )
+                error = public_validation_error(exc) + (
+                    " No proposed memory updates were committed and the tool was not executed. "
+                    "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."
+                )
+                observation = env.reject(intended, error)
+                run.loop_control.record_rejection(
+                    context.get("focus_case_id"), env.visible_until
+                )
                 result = env.last_result
                 recorder.append(
                     "validation_error",
