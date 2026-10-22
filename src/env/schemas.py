@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from env.tools.feedback import ContractError
 from typing import Annotated, Literal, Union
 import copy
 
@@ -83,6 +84,7 @@ class EpisodeTask(Contract):
     budgets: Budgets = Field(default_factory=Budgets)
     resource_hashes: dict[str, str]
     seed: int = 0
+    # Historical task/checkpoint compatibility only; sampling is explicitly selected by the agent.
     background_interval_decisions: int = Field(default=10, ge=2)
     frozen_config_hash: str | None = None
     frozen_inventory_path: str | None = None
@@ -102,12 +104,12 @@ class EpisodeTask(Contract):
             )
             for name, fields in defaults.items()
         ):
-            raise ValueError("task must freeze complete positive tool limits")
+            raise ContractError("task_must_freeze_complete_positive_tool_limits")
         if (
             self.tool_limits["trace_provenance"]["max_depth"] != 1
             or self.tool_limits["expand_attack_relations"]["depth"] != 1
         ):
-            raise ValueError("relationship expansion is one hop per call")
+            raise ContractError("relationship_expansion_is_one_hop_per_call")
         if any(
             x is not None
             for x in (
@@ -125,22 +127,22 @@ class EpisodeTask(Contract):
                 self.initial_visible_until_exclusive,
             )
         ):
-            raise ValueError(
-                "continuation requires all public initial-state references"
+            raise ContractError(
+                "continuation_requires_all_public_initial_state_references"
             )
         if self.end_ns <= self.start_ns:
-            raise ValueError("invalid episode bounds")
+            raise ContractError("invalid_episode_bounds")
         if self.start_ns % AGENT_WINDOW_NS or self.end_ns % AGENT_WINDOW_NS:
-            raise ValueError("episode bounds must align to UTC quarter-hour windows")
+            raise ContractError("episode_bounds_must_align_to_utc_quarter_hour_windows")
         if self.initial_visible_until_exclusive is not None and (
             self.initial_visible_until_exclusive % AGENT_WINDOW_NS
             or not self.start_ns <= self.initial_visible_until_exclusive <= self.end_ns
         ):
-            raise ValueError(
-                "continuation visibility must be an aligned episode boundary"
+            raise ContractError(
+                "continuation_visibility_must_be_an_aligned_episode_boundary"
             )
         if self.split_role == "agent_test" and not self.frozen_config_hash:
-            raise ValueError("test requires frozen experiment")
+            raise ContractError("test_requires_frozen_experiment")
         return self
 
 
@@ -148,7 +150,10 @@ class EpisodeTask(Contract):
 class ToolCall(Contract):
     tool_name: str
     arguments: dict
-    basis_refs: list[str] = Field(default_factory=list)
+    basis_refs: list[str] = Field(
+        default_factory=list,
+        description="Action justification: IDs from context.references.basis_refs only. Retrieval targets belong in arguments, not here. Omit when no basis is needed.",
+    )
     expected_information: str = ""
     workflow_phase: str | None = None
     target_level: str | None = None
@@ -164,23 +169,19 @@ class ToolSpec(Contract):
     allowed_phases: list[str] = Field(default_factory=list)
     target_levels: list[str] = Field(min_length=1)
     temporal_scopes: list[str] = Field(min_length=1)
-    read_only: bool = True
     input_schema: dict
     output_schema: dict = Field(default_factory=lambda: {"type": "object"})
-    preconditions: list[str] = Field(default_factory=list)
-    cost_model: dict = Field(default_factory=lambda: {"attempts": 1})
-    cache_policy: Literal["none", "pure", "prefix_state"] = "pure"
-    truncation_policy: dict = Field(default_factory=lambda: {"max_page": 100})
-    failure_modes: list[str] = ["invalid", "budget_exceeded", "not_ready", "tool_error"]
 
-    def descriptor(self):
+    def model_descriptor(self):
+        """Only actionable contract fields; execution bookkeeping stays private."""
         return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": self.input_schema,
-            },
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.input_schema,
+            "returns": self.output_schema,
+            "allowed_phases": [phase.lower() for phase in self.allowed_phases],
+            "target_levels": self.target_levels,
+            "temporal_scopes": self.temporal_scopes,
         }
 
 
@@ -205,11 +206,11 @@ class EvidenceCard(Contract):
     def visible_event_bounds(self):
         lo, hi = self.event_time_min, self.event_time_max
         if (lo is None) != (hi is None):
-            raise ValueError("empty event bounds must both be null")
+            raise ContractError("empty_event_bounds_must_both_be_null")
         if lo is not None and not lo <= hi < self.visible_until_exclusive:
-            raise ValueError("evidence event lies outside exclusive visibility")
+            raise ContractError("evidence_event_lies_outside_exclusive_visibility")
         if self.edge_ids and lo is None:
-            raise ValueError("raw edge evidence requires actual event bounds")
+            raise ContractError("raw_edge_evidence_requires_actual_event_bounds")
         return self
 
 
@@ -240,7 +241,7 @@ class AnomalyCard(Contract):
             <= self.event_time_max
             < self.visible_until_exclusive
         ):
-            raise ValueError("anomaly event lies outside exclusive visibility")
+            raise ContractError("anomaly_event_lies_outside_exclusive_visibility")
         return self
 
 
@@ -410,9 +411,9 @@ class CloseCaseArgs(LifecycleArgs):
     @model_validator(mode="after")
     def closure_boundary(self):
         if self.outcome == "inconclusive" and not self.insufficient_evidence_boundary:
-            raise ValueError("inconclusive closure requires evidence boundary")
+            raise ContractError("closure_boundary_required")
         if self.outcome == "benign" and self.insufficient_evidence_boundary:
-            raise ValueError("benign closure requires supported explanation")
+            raise ContractError("benign_closure_requires_support")
         return self
 
 
@@ -559,8 +560,8 @@ class WakeTrigger(Contract):
             if not self.node_uuid or any(
                 x is not None for x in (self.field, self.value, self.review_at)
             ):
-                raise ValueError(
-                    "entity_activity requires an observed node and optional relation"
+                raise ContractError(
+                    "entity_activity_requires_an_observed_node_and_optional_relation"
                 )
         elif self.type == "attribute_match":
             if (
@@ -571,12 +572,12 @@ class WakeTrigger(Contract):
                     for x in (self.node_uuid, self.relation, self.review_at)
                 )
             ):
-                raise ValueError("attribute_match requires field and value")
+                raise ContractError("attribute_match_requires_field_and_value")
         elif self.review_at is None or any(
             x is not None
             for x in (self.node_uuid, self.relation, self.field, self.value)
         ):
-            raise ValueError("time_deadline requires review_at")
+            raise ContractError("time_deadline_requires_review_at")
         return self
 
 
@@ -729,9 +730,11 @@ class DecisionEnvelope(Contract):
 def card_view(card, offset=0, limit=20):
     """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
     view = copy.deepcopy(card)
-    for key in ("raw_refs", "query_id", "artifact_hash"):
+    for key in ("raw_refs", "query_id", "artifact_hash", "query_hash"):
         view.pop(key, None)
     observation = view.get("observation")
+    if isinstance(observation, dict):
+        observation.pop("profile_hash", None)
     if (
         "evidence_id" in view
         and isinstance(observation, dict)
@@ -739,9 +742,9 @@ def card_view(card, offset=0, limit=20):
     ):
         edges = observation["edges"]
         if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
-            raise ValueError("invalid card page")
+            raise ContractError("invalid_card_page")
         if offset > len(edges):
-            raise ValueError("card offset exceeds edge count")
+            raise ContractError("card_offset_exceeds_edge_count")
         selected = edges[offset : offset + limit]
         endpoints = {e[k] for e in selected for k in ("src_uuid", "dst_uuid")}
         nodes = observation.get("nodes", [])

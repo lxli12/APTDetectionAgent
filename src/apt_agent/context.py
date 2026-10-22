@@ -6,6 +6,10 @@ import copy
 import json
 import os
 import urllib.request
+from typing import Annotated
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
 
 from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
@@ -14,9 +18,29 @@ from config import resource_root
 from env.schemas import OP_ARGS, DecisionEnvelope, card_view
 from storage import canonical, digest
 
+PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
+
+
+class ContextLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cases: PositiveLimit
+    cards: PositiveLimit
+    entities: PositiveLimit
+    alerts: PositiveLimit
+    candidates: PositiveLimit
+    hypotheses: PositiveLimit
+    recent_actions: PositiveLimit
+    card_page_size: PositiveLimit
+
+
+def resolve_limits(overrides=None):
+    path = resource_root() / "configs/agent.yaml"
+    defaults = yaml.safe_load(path.read_text())["defaults"]["context"]["limits"]
+    return ContextLimits.model_validate({**defaults, **(overrides or {})}).model_dump()
+
 
 class JSONFormatter:
-    version = "json-messages-v1"
+    version = "json-messages-v2"
 
     def format(self, context, tools, system):
         return [
@@ -71,24 +95,9 @@ class ContextBuilder:
         self.retriever = retriever or CaseRetriever()
         self.scheduler = scheduler or Scheduler()
         self.formatter = formatter or JSONFormatter()
-        self.limits = {
-            "cases": 20,
-            "cards": 30,
-            "entities": 40,
-            "alerts": 20,
-            "candidates": 20,
-            "hypotheses": 4,
-            "recent_actions": 12,
-            "card_page_size": 20,
-        }
-        supplied = limits or {}
-        if set(supplied) - self.limits.keys() or any(
-            type(v) is not int or v <= 0 for v in supplied.values()
-        ):
-            raise ValueError("context limits must be known positive integers")
+        self.limits = resolve_limits(limits)
         if type(token_budget) is not int or token_budget <= 0:
             raise ValueError("context token budget must be a positive integer")
-        self.limits.update(supplied)
         self.token_budget = token_budget
         self.model_context = model_context or {
             "count_method": "utf8_bytes_fixture_only"
@@ -130,7 +139,7 @@ class ContextBuilder:
             body, registry, fresh_refs, case_refs, required_refs
         )
         return self._package_context(
-            observation, memory, focus, body, refs, hypotheses, gaps, actual, messages
+            observation, memory, focus, body, refs, hypotheses, actual, messages
         )
 
     def _memory_view(self, observation, memory):
@@ -174,12 +183,31 @@ class ContextBuilder:
         if self.disable_memory:
             index = {key: [] for key in index}
         working = {
-            "observation": copy.deepcopy(observation),
+            "observation": {
+                key: copy.deepcopy(observation[key])
+                for key in (
+                    "visible_until_exclusive",
+                    "window",
+                    "remaining_budget",
+                    "done",
+                    "termination_reason",
+                    "last_result",
+                    "loop_control",
+                )
+                if key in observation
+            },
             "focus_case": case,
             "hypotheses": hypotheses[: self.limits["hypotheses"]],
             "gaps": gaps,
             "cards": cards,
-            "active_alerts": memory.active_alerts(),
+            "active_alerts": [
+                {
+                    k: v
+                    for k, v in alert.items()
+                    if k not in {"dataset", "affected_host"}
+                }
+                for alert in memory.active_alerts()
+            ],
             "recent_actions": memory.queries[-self.limits["recent_actions"] :],
             "query_summary": memory.query_summary(
                 focus,
@@ -187,18 +215,26 @@ class ContextBuilder:
                 self.limits["recent_actions"],
             ),
         }
-        for key in (
-            "schema",
-            "catalog",
-            "detector_processing",
-            "knowledge_manifest_hash",
-            "tool_limits",
-            "short_horizon_ns",
-        ):
-            working["observation"].pop(key, None)
         last = working["observation"].get("last_result")
-        if last and fresh_refs:
-            last["payload"] = {"retrievable_by_id": True}
+        if last:
+            for key in (
+                "artifact_refs",
+                "tool_version",
+                "state_version_before",
+                "state_version_after",
+            ):
+                last.pop(key, None)
+            if fresh_refs:
+                last["payload"] = {"retrievable_by_id": True}
+            else:
+                payload = last["payload"]
+                for key in ("cards", "anomalies", "knowledge_cards"):
+                    if key in payload:
+                        payload[key] = [
+                            card_view(c, limit=self.limits["card_page_size"])
+                            for c in payload[key]
+                        ]
+                payload.pop("profile_hash", None)
         body = {
             "L0": {
                 "memory_operations": sorted(OP_ARGS),
@@ -207,7 +243,6 @@ class ContextBuilder:
                 "schema": observation.get("schema", {}),
                 "detector_catalog": observation.get("catalog", []),
                 "detector_processing": observation.get("detector_processing", {}),
-                "knowledge_manifest_hash": observation.get("knowledge_manifest_hash"),
                 "tool_limits": observation.get("tool_limits", {}),
             },
             "L1": working,
@@ -227,16 +262,13 @@ class ContextBuilder:
         )
 
         tools = [
-            {
-                **compact_schema(spec.descriptor()),
-                "allowed_phases": spec.allowed_phases,
-                "target_levels": spec.target_levels,
-                "temporal_scopes": spec.temporal_scopes,
-            }
-            for spec in registry.specs.values()
+            compact_schema(spec.model_descriptor()) for spec in registry.specs.values()
         ]
 
         def messages():
+            # Recompute after each trim so displayed references equal validator scope.
+            included, _ = self._reference_scope(body)
+            body["references"] = {"basis_refs": sorted(included)}
             return self.formatter.format(body, tools, system)
 
         def count():
@@ -285,19 +317,16 @@ class ContextBuilder:
             )
         return actual, messages()
 
-    def _package_context(
-        self, observation, memory, focus, body, refs, hypotheses, gaps, actual, messages
-    ):
+    @staticmethod
+    def _reference_scope(body):
         working, index = body["L1"], body["L2"]
         cards, case = working["cards"], working["focus_case"]
         included = set(cards)
         if case:
             included.add(case["case_id"])
             included.update(case["frontier"])
-        included.update(
-            h["hypothesis_id"] for h in hypotheses[: self.limits["hypotheses"]]
-        )
-        included.update(g["gap_id"] for g in gaps)
+        included.update(h["hypothesis_id"] for h in working["hypotheses"])
+        included.update(g["gap_id"] for g in working["gaps"])
         addressable = set(included)
         for key, items in index.items():
             if key == "cases":
@@ -309,12 +338,19 @@ class ContextBuilder:
             if card:
                 included.update(card.get("node_uuids", []))
                 included.update(card.get("edge_ids", []))
+        return included, addressable | included
+
+    def _package_context(
+        self, observation, memory, focus, body, refs, hypotheses, actual, messages
+    ):
+        included, addressable = self._reference_scope(body)
+        cards, index = body["L1"]["cards"], body["L2"]
         context = {
             "memory_version": memory.version,
             "visible_until_exclusive": observation["visible_until_exclusive"],
             "focus_case_id": focus,
             "included_record_ids": sorted(included),
-            "addressable_record_ids": sorted(addressable | included),
+            "addressable_record_ids": sorted(addressable),
             "omitted_record_counts": {
                 "cards": len(refs) - len(cards),
                 "knowledge": len(memory.knowledge) - len(index["knowledge_ids"]),
@@ -340,6 +376,10 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     API /models 不保证提供容量字段；缺失时要求配置 model_info，绝不猜容量。
     本地按实际 chat template 计数；API 可使用独立 tokenizer 并记录计数方式。
     """
+    if config.keys() & {"context_budget", "context_limits"}:
+        raise ValueError(
+            "use context.max_input_tokens and context.limits, not top-level context aliases"
+        )
     options = dict(config.get("context", {}))
     allowed = {
         "max_input_tokens",
@@ -401,7 +441,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     available = capacity - output - margin
     input_limit = options.get("max_input_tokens")
     if input_limit is None:
-        input_limit = config.get("context_budget", available)
+        input_limit = available
     if type(input_limit) is not int or not 0 < input_limit <= available:
         raise ValueError("input + output + safety margin exceeds model context window")
     token_options = dict(options.get("tokenizer") or {})
@@ -499,7 +539,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     return (
         ContextBuilder(
             input_limit,
-            limits=options.get("limits", config.get("context_limits")),
+            limits=options.get("limits"),
             message_counter=counter,
             model_context=resolved,
             **components,

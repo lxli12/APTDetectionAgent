@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import argparse
 import gzip
 import json
+import logging
 import os
 import socket
 import stat
@@ -14,7 +15,11 @@ import struct
 import sys
 import uuid
 
-from env.tools.feedback import PublicValidationError, public_validation_error
+from env.tools.feedback import (
+    PublicValidationError,
+    public_validation_error,
+    is_contract_error,
+)
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -207,7 +212,17 @@ class ToolWorker:
             e.input_tokens += args["count"]
             result = None
         elif method == "validate":
-            e.validate(ToolCall.model_validate(args["call"]))
+            try:
+                e.validate(ToolCall.model_validate(args["call"]))
+            except Exception as exc:
+                if not is_contract_error(exc):
+                    raise
+                return {
+                    "error": {
+                        "kind": "invalid",
+                        "message": public_validation_error(exc),
+                    }
+                }
             result = None
         elif method == "step":
             result = e.step(args["call"], args.get("forced_error"))
@@ -302,10 +317,15 @@ class ToolWorker:
                             response = self.dispatch(
                                 request["method"], request.get("arguments", {})
                             )
-                        except Exception as exc:
+                        except Exception:
+                            logging.getLogger("apt_agent.tool_worker").exception(
+                                "Tool worker RPC failed"
+                            )
                             response = {
-                                "error": type(exc).__name__,
-                                "validation_error": public_validation_error(exc),
+                                "error": {
+                                    "kind": "runtime_error",
+                                    "message": "Tool worker RPC failed; inspect tool-debug.log.",
+                                }
                             }
                         write_json_line(stream, response)
 
@@ -352,12 +372,15 @@ class RemoteEnvironment:
                     size_error="RPC response size",
                 )
         if "error" in response:
-            raise PublicValidationError(
-                response.get(
-                    "validation_error",
-                    "Invalid tool request; inspect the tool worker log for the unclassified validation failure.",
-                )
-            )
+            error = response["error"]
+            if (
+                method == "validate"
+                and isinstance(error, dict)
+                and error.get("kind") == "invalid"
+                and isinstance(error.get("message"), str)
+            ):
+                raise PublicValidationError(error["message"])
+            raise RuntimeError("Tool worker RPC failed; inspect tool-debug.log.")
         self._state = response["state"]
         self._sync()
         return response["result"]

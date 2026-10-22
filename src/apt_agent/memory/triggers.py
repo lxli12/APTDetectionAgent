@@ -1,5 +1,6 @@
 """前瞻记忆投影：稳定订阅、反向索引与新窗口单次扫描。"""
 
+from env.tools.feedback import ContractError
 from collections import Counter, defaultdict
 import copy
 import heapq
@@ -53,12 +54,14 @@ class TriggerIndex:
             if p["type"] not in ("entity_activity", "attribute_match", "time_deadline"):
                 raise ValueError("relation is a filter of entity_activity")
             if p["type"] == "entity_activity" and p["node_uuid"] not in observed_nodes:
-                raise ValueError("trigger entity must already be observed")
+                raise ContractError("trigger_entity_must_already_be_observed")
             if (
                 p["type"] == "attribute_match"
                 and p["field"] not in limits.attribute_fields
             ):
-                raise ValueError("trigger attribute is not in the configured whitelist")
+                raise ContractError(
+                    "trigger_attribute_is_not_in_the_configured_whitelist"
+                )
             key = "TRG-" + digest([owner, p])[7:27]
             old = self.records.get(key)
             if (
@@ -66,7 +69,7 @@ class TriggerIndex:
                 and p["type"] == "time_deadline"
                 and p["review_at"] <= now
             ):
-                raise ValueError("new trigger deadline must be in the future")
+                raise ContractError("new_trigger_deadline_must_be_in_the_future")
             validated[key] = {
                 "trigger_id": key,
                 "case_id": case_id,
@@ -81,8 +84,8 @@ class TriggerIndex:
         if sum(counts.values()) > limits.per_run or any(
             n > limits.per_case for n in counts.values()
         ):
-            raise ValueError(
-                "trigger quota exceeded; existing subscriptions are retained"
+            raise ContractError(
+                "trigger_quota_exceeded_existing_subscriptions_are_retained"
             )
         for key, row in self.records.items():
             if row["status"] == "active" and key not in validated:

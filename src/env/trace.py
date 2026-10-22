@@ -298,47 +298,6 @@ def _unpack_input(payload):
     return payload
 
 
-def _pack_event(step, kind, payload):
-    """删除同一步内的重复副本，保留模型原始输出与执行层补齐的字段。"""
-    value = copy.deepcopy(payload)
-    if kind == "decision_start":
-        return _pack_input(value)
-    if kind == "llm":
-        value.pop("context_ref", None)
-    elif kind == "memory_transaction":
-        value.pop("operations")
-    elif kind == "cards":
-        return {
-            name: [c[key] for c in cards]
-            for name, key in (
-                ("evidence", "evidence_id"),
-                ("anomalies", "anomaly_id"),
-                ("knowledge", "knowledge_id"),
-            )
-            for cards in [value.get(name, [])]
-        }
-    elif kind == "decision_end":
-        value.pop("context_ref", None)
-        value.pop("result", None)
-        value.pop("usage", None)
-        decision = value.pop("decision", None)
-        if "memory_update" in step and isinstance(decision, dict):
-            value["resolved"] = {
-                "decision_id": decision["decision_id"],
-                "focus_case_id": decision["focus_case_id"],
-                "action": {
-                    key: decision["next_action"][key]
-                    for key in (
-                        "workflow_phase",
-                        "target_level",
-                        "temporal_scope",
-                        "knowledge_level",
-                    )
-                },
-            }
-    return value
-
-
 def _step_payloads(step):
     """旧评价/学习接口的只读适配；磁盘中仍只有一份按决策组织的轨迹。"""
     if "kind" in step:

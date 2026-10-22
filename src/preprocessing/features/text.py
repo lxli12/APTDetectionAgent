@@ -27,7 +27,7 @@ def nodlink_label(node):
     )
 
 
-def fit_nodlink_text(root, views, output, seed, embedding_epochs=100, workers=1):
+def fit_nodlink_text(views, output, seed, embedding_epochs=100, workers=1):
     """只使用正常训练节点的去重标签拟合 PIDSMaker FastText。"""
     from gensim.models import FastText
 
@@ -71,7 +71,7 @@ def fit_nodlink_text(root, views, output, seed, embedding_epochs=100, workers=1)
     return {"model": model, "manifest_hash": file_hash(output / "text.json")}
 
 
-def nodlink_features(adapter, view, text_reference, output=None):
+def nodlink_features(view, text_reference):
     """与 PIDSMaker 相同的标签均值/L2向量及补反向边规则；不在线拟合。"""
     import numpy as np
     import torch

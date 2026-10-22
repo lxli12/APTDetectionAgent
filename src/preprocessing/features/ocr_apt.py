@@ -1,4 +1,8 @@
-"""OCR-APT 特征包装及上游统计特征计算。"""
+"""OCR-APT 特征包装及 Agent/baseline 共享统计计算。
+
+来源：CoDS-GCS/OCR-APT d927daf6 src/encode_to_PyG.py（Apache-2.0）。
+调用方显式提供特征列顺序；保留上游去零列、L2 与 MinMax 计算顺序。
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ from preprocessing.features.views import validate_view, view_manifest
 from storage import digest, file_hash
 
 
-def ocr_features(root, view):
+def ocr_features(view):
     """Original incoming/outgoing relation-degree features with fixed columns.
 
     Upstream removes zero columns separately per graph. Reindex to the frozen
@@ -45,10 +49,8 @@ def ocr_features(root, view):
             for e in edges
         ]
     )
-    features = ocr_feature_engineering(
-        args, frame, view["relation_vocabulary"]
-    ).set_index("node_uuid")
     columns = order_x_features(view["partition"], view["relation_vocabulary"])
+    features = ocr_feature_engineering(args, frame, columns).set_index("node_uuid")
     node_ids = sorted(node.node_uuid for node in nodes)
     matrix = features.reindex(index=node_ids, columns=columns, fill_value=0).to_numpy(
         dtype="float32"
@@ -85,7 +87,7 @@ def ocr_features(root, view):
     return data, manifest
 
 
-def ocr_feature_engineering(args, graph_df, edge_types):
+def ocr_feature_engineering(args, graph_df, sorted_edge_types):
     import pandas as pd
     from sklearn.preprocessing import normalize
 
@@ -93,7 +95,6 @@ def ocr_feature_engineering(args, graph_df, edge_types):
         graph_df["source-id"].unique().tolist()
         + graph_df["destination-id"].unique().tolist()
     )
-    sorted_edge_types = order_x_features(args.host, edge_types)
     edge_types_dic = {edge: 0 for edge in sorted_edge_types}
     x_list = {node: edge_types_dic.copy() for node in all_nodes_uuid}
     if args.dataset == "optc":
@@ -107,20 +108,14 @@ def ocr_feature_engineering(args, graph_df, edge_types):
             edge_time = datetime.strptime(row[dict_columns["timestamp"]], date_format)
         else:
             edge_time = row[dict_columns["timestamp"]]
-        x_list[src_uuid][str("out_" + edge_type)] += 1
-        x_list[dst_uuid][str("in_" + edge_type)] += 1
+        x_list[src_uuid]["out_" + edge_type] += 1
+        x_list[dst_uuid]["in_" + edge_type] += 1
         if args.get_timestamps_features:
-            if "event_timestamp_lst" in x_list[src_uuid].keys():
-                x_list[src_uuid]["event_timestamp_lst"].append(edge_time)
-            else:
-                x_list[src_uuid]["event_timestamp_lst"] = [edge_time]
-            if "event_timestamp_lst" in x_list[dst_uuid].keys():
-                x_list[dst_uuid]["event_timestamp_lst"].append(edge_time)
-            else:
-                x_list[dst_uuid]["event_timestamp_lst"] = [edge_time]
+            for uuid in (src_uuid, dst_uuid):
+                x_list[uuid].setdefault("event_timestamp_lst", []).append(edge_time)
     if args.get_timestamps_features:
         second_threshold = 1.00
-        for node_uuid in x_list.keys():
+        for node_uuid in x_list:
             if len(x_list[node_uuid]["event_timestamp_lst"]) > 1:
                 x_list[node_uuid]["event_timestamp_lst"].sort()
                 event_timestamps = pd.Series(x_list[node_uuid]["event_timestamp_lst"])
@@ -180,17 +175,16 @@ def ocr_feature_engineering(args, graph_df, edge_types):
     del x_list
 
     if args.timestamps_in_minutes:
-        timeFeatures_to_scale = []
+        time_features = []
         if args.get_idle_time:
-            timeFeatures_to_scale.extend(
-                ["max_idle_time", "min_idle_time", "avg_idle_time"]
-            )
+            time_features.extend(["max_idle_time", "min_idle_time", "avg_idle_time"])
         if args.get_cumulative_active_time:
-            timeFeatures_to_scale.append("cumulative_active_time")
+            time_features.append("cumulative_active_time")
         if args.get_lifespan:
-            timeFeatures_to_scale.append("lifespan")
-        if len(timeFeatures_to_scale) > 0:
-            x_list_df[timeFeatures_to_scale] = x_list_df[timeFeatures_to_scale] / 60
+            time_features.append("lifespan")
+        time_features = [name for name in time_features if name in x_list_df.columns]
+        if time_features:
+            x_list_df[time_features] = x_list_df[time_features] / 60
     x_list_df = x_list_df.reset_index()
     x_list_df.rename(columns={"index": "node_uuid"}, inplace=True)
     if args.fill_with_mean:
@@ -217,7 +211,9 @@ def ocr_feature_engineering(args, graph_df, edge_types):
         normalized_x_list_df[sorted_edge_types] = pd.DataFrame(
             normalized_data, columns=sorted_edge_types
         )
-        if args.get_idle_time or args.get_cumulative_active_time or args.get_lifespan:
+        if timestamp_features and (
+            args.get_idle_time or args.get_cumulative_active_time or args.get_lifespan
+        ):
             from sklearn.preprocessing import MinMaxScaler
 
             scaler = MinMaxScaler()
@@ -336,30 +332,7 @@ def order_x_features(host, edge_types):
             "START_INBOUND",
             "START_OUTBOUND",
         ]
-    elif host == "SysClient0501":
-        edge_types = [
-            "COMMAND",
-            "DELETE",
-            "MODIFY",
-            "RENAME",
-            "WRITE",
-            "READ",
-            "CREATE",
-            "MESSAGE_OUTBOUND",
-            "MESSAGE_INBOUND",
-            "LOAD",
-            "REMOTE_CREATE",
-            "OPEN_INBOUND",
-            "OPEN",
-            "REMOVE",
-            "EDIT",
-            "ADD",
-            "START",
-            "TERMINATE",
-            "START_INBOUND",
-            "START_OUTBOUND",
-        ]
-    elif host == "SysClient0201":
+    elif host in {"SysClient0501", "SysClient0201"}:
         edge_types = [
             "COMMAND",
             "DELETE",
@@ -402,15 +375,14 @@ def order_x_features(host, edge_types):
             "pipe",
             "fcntl",
         ]
-    elif host == "SimulatedW10":
-        edge_types = ["Write", "Read", "Send", "Recv", "Start", "Load"]
-    elif host == "SimulatedWS12":
+    elif host in {"SimulatedW10", "SimulatedWS12"}:
         edge_types = ["Write", "Read", "Send", "Recv", "Start", "Load"]
     else:
         print("Undefined dataset", host)
-    sorted_edge_types = []
-    for edge in edge_types:
-        sorted_edge_types.append("out_" + edge.replace("EVENT_", "").lower())
-        sorted_edge_types.append("in_" + edge.replace("EVENT_", "").lower())
+    sorted_edge_types = [
+        direction + edge.replace("EVENT_", "").lower()
+        for edge in edge_types
+        for direction in ("out_", "in_")
+    ]
     print("Available edges for this host", sorted_edge_types)
     return sorted_edge_types

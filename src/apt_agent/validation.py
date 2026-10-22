@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from apt_agent.memory.operations import compile_decision
-from env.tools.registry import PHASE_TOOLS
+from env.tools.feedback import ContractError, validate_references
 
 
 class ActionValidator:
     """解析可推导的调用元数据，并校验可见性、证据和状态转换。"""
 
     # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
-    def resolve(self, response, context, memory, env):
+    def resolve(self, response, context, env):
         decision = compile_decision(response)
         if not decision.decision_id:
             decision.decision_id = f"DECISION-{env.decisions:06}"
@@ -23,7 +23,7 @@ class ActionValidator:
             )
         action = decision.next_action
         if action.tool_name not in env.registry.specs:
-            raise ValueError("unknown tool")
+            raise ContractError("unknown_tool")
         spec = env.registry.specs[action.tool_name]
         if action.workflow_phase is None:
             if action.tool_name == "advance_time":
@@ -32,18 +32,12 @@ class ActionValidator:
                 selected = "EXPLAIN"
             elif action.tool_name == "describe_detector":
                 selected = "BOOTSTRAP"
-            elif (
-                decision.focus_case_id
-                and "INVESTIGATE" in PHASE_TOOLS
-                and action.tool_name in PHASE_TOOLS["INVESTIGATE"]
-            ):
+            elif decision.focus_case_id and "INVESTIGATE" in spec.allowed_phases:
                 selected = "INVESTIGATE"
             else:
                 selected = "MONITOR"
-            if action.tool_name not in PHASE_TOOLS.get(selected, set()):
-                selected = next(
-                    k for k, names in PHASE_TOOLS.items() if action.tool_name in names
-                )
+            if selected not in spec.allowed_phases:
+                selected = spec.allowed_phases[0]
             action.workflow_phase = selected.lower()
         if action.target_level is None:
             targets = action.arguments.get("target_refs", [])
@@ -79,14 +73,18 @@ class ActionValidator:
 
     # ── 执行前校验：引用、领域事务、工具边界 ──
     def validate(self, response, context, memory, env):
-        decision = self.resolve(response, context, memory, env)
+        decision = self.resolve(response, context, env)
         ids = set(context["included_record_ids"])
         if any(q.get("decision_id") == decision.decision_id for q in memory.queries):
-            raise ValueError("duplicate decision id")
+            raise ContractError("duplicate_decision_id")
         if context["memory_version"] != memory.version:
-            raise ValueError("stale context")
-        if not set(decision.next_action.basis_refs) <= ids:
-            raise ValueError("basis ref outside context")
+            raise ContractError("stale_context")
+        validate_references(
+            decision.next_action.basis_refs,
+            ids,
+            field="next_action.basis_refs",
+            addressable=context["addressable_record_ids"],
+        )
         if (
             decision.focus_case_id
             and decision.focus_case_id not in memory.cases
@@ -95,7 +93,7 @@ class ActionValidator:
                 for op in decision.memory_ops
             )
         ):
-            raise ValueError("unknown focus case")
+            raise ContractError("unknown_focus_case")
         if env.ablations.get("disable_memory"):
             fresh_cases = (
                 {decision.focus_case_id}
@@ -106,17 +104,17 @@ class ActionValidator:
                 decision.focus_case_id
                 and decision.focus_case_id not in ids | fresh_cases
             ):
-                raise ValueError("case outside current-window ablation context")
+                raise ContractError("case_outside_current_window_ablation_context")
         for op in decision.memory_ops:
             cid = getattr(op.arguments, "case_id", None)
             if cid and decision.focus_case_id != cid:
-                raise ValueError("one focus case per decision")
+                raise ContractError("focus_case_mismatch")
         env.validate(decision.next_action)
 
         action = decision.next_action
         selected = action.workflow_phase.upper()
-        if action.tool_name not in PHASE_TOOLS[selected]:
-            raise ValueError("tool unavailable in current phase")
+        if selected not in env.registry.specs[action.tool_name].allowed_phases:
+            raise ContractError("tool_phase_mismatch")
 
         projected = memory.preview(decision.memory_ops, env, ids, decision.decision_id)
         cid = decision.focus_case_id or context["focus_case_id"]
@@ -125,7 +123,7 @@ class ActionValidator:
             selected in ("INVESTIGATE", "EXPLAIN", "CORROBORATE", "DECIDE")
             and case is None
         ):
-            raise ValueError("phase requires a focus case")
+            raise ContractError("focus_case_required")
         self._validate_scope(action, context, env, case)
         self._validate_knowledge(action, selected, cid, ids, memory, env)
         self._validate_transition(
@@ -137,23 +135,23 @@ class ActionValidator:
     def _validate_scope(self, action, context, env, case):
         spec = env.registry.specs[action.tool_name]
         if action.target_level not in spec.target_levels:
-            raise ValueError("target level incompatible with tool")
+            raise ContractError("target_level_incompatible_with_tool")
         if action.temporal_scope not in spec.temporal_scopes:
-            raise ValueError("temporal scope incompatible with tool")
+            raise ContractError("temporal_scope_incompatible_with_tool")
         if (
             action.target_level == "case"
             and case is None
             and action.tool_name not in ("describe_detector",)
         ):
-            raise ValueError("case target requires focus case")
+            raise ContractError("case_target_requires_focus_case")
         if action.tool_name in (
             "query_detector",
             "scan_statistical_anomalies",
         ) and action.target_level in ("entity", "local_subgraph"):
             targets = action.arguments.get("target_refs", [])
             if not targets or (action.target_level == "entity" and len(targets) != 1):
-                raise ValueError(
-                    "entity detector action requires one explicit observed target"
+                raise ContractError(
+                    "entity_detector_action_requires_one_explicit_observed_target"
                 )
             if action.target_level == "local_subgraph":
                 catalog = context["body"]["L0"]["detector_catalog"]
@@ -162,7 +160,7 @@ class ActionValidator:
                     and t["granularity"] == "local_subgraph"
                     for t in catalog
                 ):
-                    raise ValueError("detector does not produce local subgraphs")
+                    raise ContractError("detector_does_not_produce_local_subgraphs")
         tr = action.arguments.get("time_range")
         window = context["body"]["L1"]["observation"].get("window") or {}
         if (
@@ -170,19 +168,19 @@ class ActionValidator:
             and action.temporal_scope == "current_window"
             and tr["start"] < window.get("window_start", env.task.start_ns)
         ):
-            raise ValueError("current_window query crosses released window boundary")
+            raise ContractError("current_window_query_crosses_released_window_boundary")
         if (
             tr
             and action.temporal_scope == "short_horizon"
             and context["visible_until_exclusive"] - tr["start"]
             > env.task.short_horizon_ns
         ):
-            raise ValueError("short_horizon query exceeds frozen task horizon")
+            raise ContractError("short_horizon_query_exceeds_frozen_task_horizon")
         if action.temporal_scope == "case_lifetime":
             if case is None:
-                raise ValueError("case_lifetime requires focus case")
+                raise ContractError("case_lifetime_requires_focus_case")
             if tr and tr["start"] < case["event_time_start"]:
-                raise ValueError("case_lifetime query precedes case evidence")
+                raise ContractError("case_lifetime_query_precedes_case_evidence")
 
     # ── 知识访问：已有观察与显式调查缺口 ──
     def _validate_knowledge(self, action, selected, cid, ids, memory, env):
@@ -190,13 +188,13 @@ class ActionValidator:
         if knowledge_tool and (
             selected != "EXPLAIN" or action.knowledge_level == "none"
         ):
-            raise ValueError("knowledge lookup requires explicit explanation level")
+            raise ContractError("knowledge_lookup_requires_explicit_explanation_level")
         if (
             not knowledge_tool
             and action.knowledge_level != "none"
             and action.tool_name != "fetch_knowledge"
         ):
-            raise ValueError("non-knowledge action must use knowledge_level none")
+            raise ContractError("knowledge_level_mismatch")
         if selected == "EXPLAIN":
             observed = set(action.arguments.get("evidence_refs", [])) | (
                 set(action.basis_refs) & memory.evidence.keys()
@@ -214,18 +212,20 @@ class ActionValidator:
                 and memory.gaps[key]["status"] == "open"
             }
             if gap_ids - valid_gaps:
-                raise ValueError("knowledge gap outside context or focus case")
+                raise ContractError("knowledge_gap_outside_context_or_focus_case")
             if not observed and not valid_gaps:
-                raise ValueError(
-                    "EXPLAIN requires prior evidence or explicit knowledge gap"
+                raise ContractError(
+                    "explain_requires_prior_evidence_or_explicit_knowledge_gap"
                 )
             if not observed <= memory.evidence.keys() or not observed <= ids:
-                raise ValueError("knowledge basis outside observed context")
+                raise ContractError("knowledge_basis_outside_observed_context")
         if action.tool_name == "expand_attack_relations" and not any(
             k in ids and c["attack_id"] == action.arguments["attack_id"]
             for k, c in memory.knowledge.items()
         ):
-            raise ValueError("knowledge expansion requires an observed ATT&CK object")
+            raise ContractError(
+                "knowledge_expansion_requires_an_observed_att_ck_object"
+            )
 
     # ── 生命周期：调查前置条件及数据时间推进 ──
     def _validate_transition(
@@ -234,24 +234,26 @@ class ActionValidator:
         if selected == "CORROBORATE" and not any(
             h["case_id"] == cid for h in projected.hypotheses.values()
         ):
-            raise ValueError("CORROBORATE requires a hypothesis")
+            raise ContractError("corroborate_requires_a_hypothesis")
         if action.tool_name == "advance_time" and selected != "WAIT":
-            raise ValueError("time advance must declare WAIT")
+            raise ContractError("time_advance_phase_mismatch")
         if (
             action.tool_name == "compare_baseline"
             and action.temporal_scope != "normal_baseline"
         ):
-            raise ValueError("baseline comparison must declare normal_baseline scope")
+            raise ContractError(
+                "baseline_comparison_must_declare_normal_baseline_scope"
+            )
         if decision.next_action.tool_name == "trace_provenance" and not (
             decision.focus_case_id or memory.focus
         ):
-            raise ValueError("deep investigation requires focus case")
+            raise ContractError("deep_investigation_requires_focus_case")
         if (
             decision.next_action.tool_name
             in ("trace_provenance", "get_entity_timeline", "compare_baseline")
             and not decision.next_action.basis_refs
         ):
-            raise ValueError("investigation requires explicit basis")
+            raise ContractError("investigation_basis_required")
         if decision.next_action.tool_name == "advance_time":
             changed = {
                 getattr(op.arguments, "case_id", None)
@@ -276,4 +278,4 @@ class ActionValidator:
                     and pending
                     and c["case_id"] not in changed
                 ):
-                    raise ValueError("urgent actionable gap before time advance")
+                    raise ContractError("urgent_actionable_gap_before_time_advance")

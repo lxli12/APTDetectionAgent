@@ -20,7 +20,7 @@ from learning.training_state import (
     prepare_training,
     optimizer_options,
     publish_checkpoint,
-    publish_final,
+    validate_final_checkpoint,
     training_identity,
 )
 from runtime_metrics import (
@@ -466,7 +466,7 @@ def train(config):
                 },
             )
     plot_metrics(output / "training")
-    publish_final(output, final_checkpoint)
+    validate_final_checkpoint(final_checkpoint)
     atomic_json(
         output / "training/summary.json",
         {

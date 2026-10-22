@@ -1,5 +1,6 @@
 """将高层语义操作编译为确定性领域事务；不生成模型未提出的判断。"""
 
+from env.tools.feedback import ContractError
 from env.schemas import DecisionEnvelope, InternalDecisionEnvelope
 from storage import digest
 
@@ -16,7 +17,9 @@ def compile_decision(response):
             )
         if op["op"] == "update_case":
             if any(op[k] for k in ("evidence_refs", "anomaly_refs", "knowledge_refs")):
-                raise ValueError("update_case references belong to each typed change")
+                raise ContractError(
+                    "update_case_references_belong_to_each_typed_change"
+                )
             for item in args["changes"]:
                 change = dict(item)
                 kind = change.pop("kind")

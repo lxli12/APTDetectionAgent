@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from config import merge
 from env.schemas import EpisodeTask
 from apt_agent.factory import Components
+from apt_agent.context import resolve_limits
 from storage import atomic_json, digest
 
 
@@ -27,8 +28,6 @@ class RuntimeConfig(BaseModel):
     environment: dict
     policy: dict
     context: dict = Field(default_factory=dict)
-    context_budget: int | None = Field(default=None, gt=0)
-    context_limits: dict = Field(default_factory=dict)
     components: Components = Field(default_factory=Components)
     artifacts: Artifacts = Field(default_factory=Artifacts)
     memory_lifecycle: MemoryLifecycle = Field(default_factory=MemoryLifecycle)
@@ -52,7 +51,9 @@ def load_runtime(paths, overrides=()):
         for part in reversed(key.split(".")):
             layer = {part: layer}
         combined = merge(combined, layer)
-    return RuntimeConfig.model_validate(combined)
+    resolved = RuntimeConfig.model_validate(combined)
+    resolved.context["limits"] = resolve_limits(resolved.context.get("limits"))
+    return resolved
 
 
 def freeze_runtime(config, output, resume=False):

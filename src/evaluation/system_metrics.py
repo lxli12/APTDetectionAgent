@@ -289,10 +289,6 @@ def hardware_inventory():
     return result
 
 
-def rows_equivalent(actual, expected, atol, rtol):
-    return comparison_summary(actual, expected, atol, rtol)["passed"]
-
-
 def measurement_templates(cfg, partition):
     """Private Train preparation does not imply an admitted public Registry."""
     from storage import file_hash

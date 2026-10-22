@@ -327,7 +327,7 @@ class APTDetectionAgent:
         policy_started = time.perf_counter()
         policy_seconds = None
         try:
-            output = self.policy.act(context, env.registry.descriptors())
+            output = self.policy.act(context)
             policy_seconds = time.perf_counter() - policy_started
             response = output.decision
             policy_meta = output.usage

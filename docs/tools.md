@@ -9,14 +9,14 @@ LLM 返回 DecisionEnvelope
 → ActionValidator：联合校验记忆、引用、阶段和范围
 → ToolRegistry.validate：工具名及参数 JSON Schema
 → APTStreamEnv.step：预算、可见性、状态与执行管理
-→ execute_tool：按工具名执行对应查询
+→ ToolRegistry.execute：直接分派到对应查询实现
 → ToolResult：状态、业务正文、卡片 ID、分页、用量和错误
 → Memory 收录 → ContextBuilder 选择并提供下一轮消息
 ```
 
 Registry 持有 ToolSpec 与执行器映射，execute 按工具名调用执行器。tool_executors.py 实现查询与证据生成，同类查询共用分页函数；Environment 管理 Episode、时间和预算。
 
-APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封装选择工具；没有发送原生 API `tools` 字段。工具输入 schema 当前由 `tools.py` 构造，ToolSpec 自身使用 Pydantic，不能写成“每个工具参数已经由 Pydantic 参数模型统一生成”。
+APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封装选择工具；没有发送原生 API `tools` 字段。工具输入 schema 当前由 `env/tools/registry.py` 构造，ToolSpec 自身使用 Pydantic，不能写成“每个工具参数已经由 Pydantic 参数模型统一生成”。
 
 ## 2. 已实现的 17 项工具
 
@@ -49,7 +49,7 @@ APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封
 - 当前名称为 `compare_baseline`，不是 `compare_normal_profile`。
 - `inspect_entity` 已移除未使用的 facets 参数。
 - `basis_refs` 统一放在 `next_action`，不再在 arguments 内重复声明。
-- `query_detector.target_scope` 必须匹配任务 partition，旧示例缺少该必填字段。
+- `query_detector` 和 `compare_baseline` 的数据与正常基线由环境固定绑定；模型不传 `target_scope` 或 `reference_scope`。跨分区隔离由环境初始化、资源校验及查询适配器保证。
 - 原始事件字段是 src_uuid、dst_uuid、relation、event_ns、edge_id、source_row_key。证据说明应精炼描述记录了什么。
 - `sample_background` 是可选查询；按决策次数强制执行的周期采样规则已停用。
 - 基础比较特征为 event_count、fanout、rarity、destination_novelty；路径/命令是实体属性。
@@ -102,3 +102,17 @@ Environment 捕获异常后构造统一 ToolResult。声明的合同错误归为
 ToolRegistry 注册 `(ToolSpec, executor)` 并按名称查找；各具体 Tool 接收已注入的查询服务并返回业务结果；Environment 包装统一 ToolResult、推进预算和发布可见状态。Tool 不创建模型客户端，Registry 不复制业务逻辑，Parser 不调用数据库。
 
 工具描述与验证必须来自同一合同，并实际进入模型上下文。名称、参数、分页和返回字段变化应改变合同版本与资源 hash；训练、推理、恢复使用一致合同。只声明而未消费的参数必须移除或完成执行链，不能以注释掩盖。
+
+## 模型可见合同与引用纠错
+
+`ToolSpec.model_descriptor()` 从校验使用的 input_schema/output_schema、阶段和范围生成精简工具说明；参数描述就在同一输入 schema 内。模型只收到名称、用途、参数、返回 payload 结构和可用范围，版本身份不进入工具说明；未参与执行的 cache_policy/cost_model/read_only/preconditions/truncation_policy/failure_modes 占位字段已删除。通用状态及分页语义在 prompts/agent.txt 中说明。scan_statistical_anomalies 归入 MONITOR，注册时禁止没有允许阶段的工具。
+
+`context.references.basis_refs` 与后台 `included_record_ids` 共用同一计算函数，预算裁剪后重新计算，并计入真实消息 token。L2 仍是取回索引：取回目标放 arguments，不能自动用作 basis_refs 或 Memory 判断依据。保持原可见性校验，不扩大引用权限。
+
+引用错误指出字段、已知索引中的无效依据及修正方式；未知字符串仅报告数量，不回显任意输入。Memory 引用错误沿用原错误代码；公开动态消息通过 PublicValidationError 保留，不能把任意 ValueError 字符串当可信公开反馈。参数错误报告 next_action.arguments 下的字段路径、类型/边界和修正建议。
+
+写法参考：AgentDojo 的类型/schema 与执行前校验（https://github.com/ethz-spylab/agentdojo/blob/main/src/agentdojo/functions_runtime.py），SWE-agent 编辑工具的具体字段、失败原因和修正提示（https://github.com/SWE-agent/SWE-agent/blob/main/tools/edit_anthropic/bin/str_replace_editor）。这里采用简短公开错误文本，保留现有 ToolResult/RPC 合同，不复制其完整框架。
+
+错误目录只保存在 env/tools/feedback.py 的 `_CONTRACT_ERRORS` 中，以稳定错误码查找本次纠错提示。校验处显式抛出 `ContractError(code)`，分类依赖异常类型，不匹配普通 `ValueError` 的文字；Pydantic 包装的自定义校验也检查原始异常类型。RPC 仅在动作 validate 入口将请求错误返回为 `invalid`，状态读取、封装或内部执行异常返回 `runtime_error`，客户端保留为运行故障，不计为模型协议拒绝。它不会被完整写入 context；策略仅看到实际失败对应的反馈。模型适配器只接收 `act(context)`，工具合同随 context.messages 传递，不再生成另一份未使用的 tools 参数。
+
+模型输入与工程状态分离：context 的 observation 使用显式字段清单；数据集/分区名、run_id、检测器支持的数据集清单、产物与查询哈希不进入模型消息。活动告警的 dataset/affected_host 是评估归属字段，不进入模型视图。原始卡片、告警、检查点与审计记录保留这些元数据；模型生成的 memory 操作不负责填写它们。证据时间、节点与事件 ID、ATT&CK 来源/版本、基线覆盖及检测器等待输入状态仍是调查信息，需要保留。

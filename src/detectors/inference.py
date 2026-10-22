@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from env.tools.feedback import ContractError
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from math import isfinite
@@ -9,8 +10,6 @@ from pathlib import Path
 import json
 import math
 
-from config import CANDIDATE_METADATA, CORE
-from detectors.artifacts import iter_visible_rows
 from storage import digest
 
 
@@ -47,70 +46,6 @@ def core_score_rows(
                 grouped[key] = row
         rows = list(grouped.values())
     return rows
-
-
-# 将冻结检测器超阈值评分转换为资格评估用节点预测。
-
-
-# ── 已发布评分的节点归约 ──
-# 读取部署评分并汇总严格超过阈值的原始节点 UUID。
-def deployed_node_predictions(
-    artifact, visible_until_exclusive, released_edge_ids=None
-):
-    template = artifact["template_id"]
-    if artifact.get("production_data") is True:
-        from detectors.artifacts import load_deployment
-
-        verified, _ = load_deployment(artifact["deployment_manifest"])
-        if verified != artifact:
-            raise ValueError("baseline deployment differs")
-    if template not in {*CORE, *CANDIDATE_METADATA, "statistical_profile"}:
-        raise ValueError("baseline template has no registered node reduction")
-    if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
-        raise ValueError("score artifact changed")
-    if not artifact.get("weights_hash") or not artifact.get("calibration_hash"):
-        raise ValueError(
-            "baseline requires deployed weights and benign-calibration identity"
-        )
-    threshold = artifact["threshold"]
-    if not isfinite(threshold):
-        raise ValueError("invalid deployed threshold")
-    predictions, first_available = set(), {}
-    # 只从当前可见且严格超阈值的评分提取预测节点。
-    for row in iter_visible_rows(artifact, visible_until_exclusive):
-        if (
-            row["available_ns"] > visible_until_exclusive
-            or row["event_ns"] >= visible_until_exclusive
-        ):
-            continue
-        if (
-            released_edge_ids is not None
-            and not set(row["required_edge_ids"]) <= released_edge_ids
-        ):
-            continue
-        if row["available_ns"] < row["event_ns"] or not isfinite(row["score"]):
-            raise ValueError("invalid score time or value")
-        if row["score"] <= threshold:
-            continue
-        for node in row["node_uuids"]:
-            if not node.startswith("node:"):
-                raise ValueError("baseline requires source UUID lineage")
-            predictions.add(node)
-            first_available[node] = min(
-                first_available.get(node, row["available_ns"]), row["available_ns"]
-            )
-    return {
-        "partition": artifact["partition"],
-        "template_id": template,
-        "predicted_nodes": sorted(predictions),
-        "first_available_detection_ns": first_available,
-        "threshold": threshold,
-        "threshold_comparison": "strict_greater",
-        "score_hash": artifact["score_hash"],
-        "weights_hash": artifact["weights_hash"],
-        "calibration_hash": artifact["calibration_hash"],
-        "node_only": True,
-    }
 
 
 # 提供分区内的确定性活动统计、参考比较与异常校准。
@@ -427,7 +362,7 @@ def compare_reference(edges, reference, requested, coverage):
     if not requested or any(
         FEATURE_ALIASES.get(x, x) not in BASELINE_FEATURES for x in requested
     ):
-        raise ValueError("unsupported baseline feature")
+        raise ContractError("baseline_feature_unsupported")
     valid = bool(
         reference and reference.get("schema_version") == PROFILE_SCHEMA_VERSION
     )

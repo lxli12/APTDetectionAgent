@@ -1226,7 +1226,6 @@ def prepare_reconstruction_detector(config):
             },
             {"source": sources["train"]},
             lambda path: fit_nodlink_text(
-                adapter.root,
                 views["train"],
                 path,
                 config["seed"],
@@ -1248,9 +1247,9 @@ def prepare_reconstruction_detector(config):
         def build_features(path, role=role):
             rows = [
                 (
-                    ocr_features(adapter.root, view)
+                    ocr_features(view)
                     if reference is None
-                    else nodlink_features(adapter, view, reference, path / "documents")
+                    else nodlink_features(view, reference)
                 )
                 for view in views[role]
             ]

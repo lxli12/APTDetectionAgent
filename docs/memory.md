@@ -82,3 +82,9 @@ Checkpoint 保存观察、调查版本、Trigger 订阅、可见时间、查询�
 
 
 焦点更新由 `Memory.set_focus(case_id, now)` 负责：检查案件存在性、实际变化时更新版本及记录。调用时机仍在工具返回后；工具执行失败不会回滚此前已提交的 Memory 事务。`context_view(start)` 生成独立的窗口内视图，ContextBuilder 不修改持久 Memory 集合。
+
+## Context 选择配置
+
+八项默认选择限制统一位于 configs/agent.yaml 的 defaults.context.limits；运行配置可用 context.limits 覆盖，ContextLimits 只校验字段和正整数类型，不另藏数值默认值。load_runtime 将合并后的完整值冻结到 effective_config.json；仅接受 context.limits，不再接受顶层 context_limits/context_budget 别名。安装包同时携带该 YAML。
+
+模型实际消息现在包含 references.basis_refs，与校验使用的集合一致。L2 索引只表示可取回记录；这不改变 Memory 的事实存储或引用资格。消息中移除运行 ID 和知识清单 hash，运行追踪与冻结身份仍保留在后台产物。Formatter 版本提升为 json-messages-v2；新旧消息合同不能视为同一实验配置，已有停止实验不直接续跑。

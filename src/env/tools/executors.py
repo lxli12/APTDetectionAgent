@@ -1,5 +1,6 @@
 """具体工具执行器；查询使用 Environment 注入的已释放数据与服务。"""
 
+from env.tools.feedback import ContractError
 from env.schemas import EvidenceCard, card_view
 from storage import digest
 
@@ -50,7 +51,7 @@ def query_knowledge(env, call, call_id):
         name == "search_attack_knowledge"
         and not set(a.get("evidence_refs", [])) <= env.evidence.keys()
     ):
-        raise ValueError("unknown knowledge evidence basis")
+        raise ContractError("unknown_knowledge_evidence_basis")
     response = env.knowledge_service.execute(name, a, call_id)
     return (
         {
@@ -117,7 +118,7 @@ def query_detector(env, call, call_id):
     page = {"cursor": None, "truncated": False}
     if name == "scan_statistical_anomalies":
         if a["profile_id"] != "statistical_profile":
-            raise ValueError("unknown profile")
+            raise ContractError("unknown_profile")
         a = {**a, "detector_id": "statistical_profile"}
     tr = a["time_range"]
     offset = env._cursor(a)
@@ -128,7 +129,6 @@ def query_detector(env, call, call_id):
         visible,
         env.replay.edges,
         call_id,
-        env.anomalies,
     )
     if a.get("entity_types"):
         cards = [
@@ -167,8 +167,6 @@ def compare_baseline(env, call, call_id):
     name = call.tool_name
     visible = env.replay.visible
     page = {"cursor": None, "truncated": False}
-    if a["reference_scope"] != env.task.partition:
-        raise ValueError("cross-partition baseline")
     from detectors.inference import compare_reference
 
     node = env.adapter.node(a["node_uuid"], visible)
@@ -257,7 +255,7 @@ def query_graph(env, call, call_id):
     after = None
     if offset:
         if not isinstance(offset, int):
-            raise ValueError("invalid cursor")
+            raise ContractError("invalid_cursor")
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "cursor"}),
@@ -265,7 +263,7 @@ def query_graph(env, call, call_id):
             offset,
         )
         if not hasattr(env, "page_keys") or key not in env.page_keys:
-            raise ValueError("unknown cursor")
+            raise ContractError("unknown_cursor")
         after = env.page_keys[key]
     rows = env.adapter.query(
         visible,

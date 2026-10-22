@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from time import mktime
 from zoneinfo import ZoneInfo
-import argparse
 import ast
 import csv
 import hashlib
@@ -658,14 +657,8 @@ def get_num_edge_type(cfg):
         dataset_name not in optc_datasets
         and "edge_type_triplet" in cfg.batching.edge_features
     ):
-        possible_events = get_possible_events(cfg)
-        return sum([len(events) for events in possible_events.values()])
+        return sum(len(events) for events in possible_events_darpa_tc.values())
     return cfg.dataset.num_edge_types
-
-
-# 读取该数据集支持的事件关系。
-def get_possible_events(cfg):
-    return possible_events_darpa_tc
 
 
 # 下载并校验固定版本的私有评估元数据。
@@ -720,17 +713,6 @@ def prepare(output, fetch=None):
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
-
-
-# 解析输出目录并执行私有元数据准备。
-def prepare_source_metadata_main(argv=None):
-    parser = argparse.ArgumentParser(description="Prepare and inspect dataset metadata")
-    parser.add_argument("--output-private-root", type=Path, required=True)
-    args = parser.parse_args(argv)
-    prepare(args.output_private_root)
-    print(
-        "Verified private source metadata prepared; no external Python module installed."
-    )
 
 
 # 从原始图事件冻结完整节点总体，供独立评估使用。
@@ -862,20 +844,6 @@ def export(source_path, credentials, store_root, data_root, timeout_ms=3600000):
         "path": str(path / "nodes.json"),
         "hash": file_hash(path / "nodes.json"),
     }
-
-
-# 解析数据库与输出参数并导出节点总体。
-def universe_main():
-    p = argparse.ArgumentParser(description="Prepare and inspect dataset metadata")
-    for name in ["source", "credentials", "store-root", "data-root", "output"]:
-        p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--timeout-ms", type=int, default=3600000)
-    a = p.parse_args()
-    if a.data_root.resolve() not in a.output.resolve().parents or a.output.exists():
-        raise ValueError("fresh data-disk output receipt required")
-    result = export(a.source, a.credentials, a.store_root, a.data_root, a.timeout_ms)
-    atomic_json(a.output, result)
-    print(json.dumps(result), flush=True)
 
 
 # ── 原方法标识、时间和文件映射 ──

@@ -18,6 +18,7 @@ import yaml
 
 from config import CANDIDATE_METADATA, CORE
 from env.tools.feedback import (
+    ContractError,
     public_validation_error,
     is_contract_error,
     PublicValidationError,
@@ -32,7 +33,7 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from env.tools.registry import default_registry, execute_tool
+from env.tools.registry import default_registry
 from preprocessing.datasets import (
     Visibility,
     date_bounds,
@@ -500,7 +501,9 @@ class APTStreamEnv:
             self.invalid_streak
         ) = 0
         # 旧快照兼容字段；不再参与调度或更新。
-        self.last_background_decision = 0
+        self.last_background_decision = (
+            0  # Historical checkpoint field; no scheduling effect.
+        )
         self.successful = self.failed = self.empty_queries = self.successful_queries = 0
         self.categories = {
             k: 0
@@ -572,11 +575,6 @@ class APTStreamEnv:
                 else {}
             ),
             "remaining_budget": self.remaining(),
-            # 已停用按决策次数强制背景采样；保留原实现供设计对照。
-            # "background_due": bool(self.detectors.catalog())
-            # # 观测描述下一次决策；invocation 随后才增加计数。
-            # and self.decisions + 1 - self.last_background_decision
-            # >= self.task.background_interval_decisions,
             "done": self.done,
             "termination_reason": self.reason,
             "last_result": self.last_result.model_dump() if self.last_result else None,
@@ -673,7 +671,7 @@ class APTStreamEnv:
         try:
             data = json.loads(base64.urlsafe_b64decode(args["cursor"]))
         except Exception:
-            raise ValueError("invalid cursor") from None
+            raise ContractError("invalid_cursor") from None
         if (
             data.get("identity") != identity
             or not isinstance(data.get("offset"), int)
@@ -685,21 +683,13 @@ class APTStreamEnv:
     # 在执行前校验工具参数、时间范围和可见性。
     def validate(self, call):
         self.registry.validate(call)
-        # 已停用按决策次数强制背景采样；保留原实现供设计对照。
-        # if (
-        #     self.detectors.catalog()
-        #     and self.decisions - self.last_background_decision
-        #     >= self.task.background_interval_decisions
-        #     and call.tool_name not in ("sample_background", "fetch_case_digest")
-        # ):
-        #     raise ValueError("reserved background monitoring slot is due")
         a = call.arguments
         now = self.replay.visible.event_ns
         # 校验显式目标引用是否属于当前可见调查上下文。
         if "target_refs" in a:
             targets = set(a["target_refs"])
             if not targets or len(targets) != len(a["target_refs"]):
-                raise ValueError("target refs must be unique and nonempty")
+                raise ContractError("invalid_target_refs")
             identity_field = next(
                 (
                     key
@@ -717,15 +707,15 @@ class APTStreamEnv:
                 None,
             )
             if identity_field and targets != {a[identity_field]}:
-                raise ValueError("target refs differ from tool target")
+                raise ContractError("target_refs_differ_from_tool_target")
             elif id_list_field and targets != set(a[id_list_field]):
-                raise ValueError("target refs differ from retrieval IDs")
+                raise ContractError("target_refs_mismatch")
             elif (
                 identity_field is None
                 and id_list_field is None
                 and not targets <= self.observed_nodes
             ):
-                raise ValueError("target node not observed")
+                raise ContractError("target_node_not_observed")
         if call.tool_name == "search_attack_knowledge" and self.knowledge_service:
             relations = {
                 r.lower().removeprefix("event_")
@@ -739,22 +729,17 @@ class APTStreamEnv:
                 & {r.lower().removeprefix("event_") for r in item["relations"]}
             }
             if not set(a.get("observable_types", [])) <= supported:
-                raise ValueError("observable not supported by partition schema")
+                raise ContractError("observable_not_supported_by_environment_schema")
         tr = a.get("time_range")
         if tr and (
             tr["start"] >= tr["end"]
             or tr["end"] > now
             or tr["start"] < self.task.start_ns
         ):
-            raise ValueError("invalid visible time range")
+            raise ContractError("invalid_visible_time_range")
         for key in ("seed_uuid", "node_uuid"):
             if key in a and a[key] not in self.observed_nodes:
-                raise ValueError("seed not observed")
-        if (
-            call.tool_name == "query_detector"
-            and a["target_scope"] != self.task.partition
-        ):
-            raise ValueError("cross-partition scope")
+                raise ContractError("seed_not_observed")
 
     # 执行单次工具动作并更新预算、结果与终止状态。
     def step(self, call, forced_error=None):
@@ -804,7 +789,7 @@ class APTStreamEnv:
                 raise PublicValidationError(forced_error)
             self.validate(call)
             execution_phase = "execution"
-            payload, page, new_evidence, new_anomalies = execute_tool(
+            payload, page, new_evidence, new_anomalies = self.registry.execute(
                 self, call, call_id
             )
             execution_phase = "result"
@@ -877,9 +862,6 @@ class APTStreamEnv:
             self.successful += 1
             self.invalid_streak = 0
             self.version += 1
-            # 已停用按决策次数强制背景采样；保留原实现供设计对照。
-            # if name == "sample_background":
-            #     self.last_background_decision = self.decisions
             if category in ("provenance", "detector", "knowledge"):
                 self.successful_queries += 1
                 if (
@@ -1028,8 +1010,6 @@ class APTStreamEnv:
                 "platform",
                 "interval_ns",
                 "short_horizon_ns",
-                # 已停用的旧调度参数不再约束 warm start。
-                # "background_interval_decisions",
                 "seed",
             )
         ):

@@ -83,7 +83,7 @@ Environment 统一返回 ToolResult。已声明请求错误返回具体纠正提
 
 主运行、教师生成与 RL 在线采样均使用 `get_model / get_environment / get_agent`，最后交给 `AgentRunner(agent=agent)`。Runner 只持有 Agent，不创建默认实现、不转导出 Validator。RL 将已经加载的训练模型与分词器显式交给模型工厂，避免重新加载或覆盖已构造策略的属性。上下文组件在构造时注入。
 
-模型的 `act()` 返回 `ModelResponse(decision, raw_response, usage, provider_metadata, token_trace)`；JSON 解析和缺省 schema 版本由适配器处理，动作合法性仍由 Validator 判断。所有策略具有 reset/snapshot/restore/close：无状态策略的 snapshot 返回 None，并拒绝恢复非空状态；本地策略保存、恢复采样状态。Agent 不猜测这些能力。教师首次动作替换由 FirstDecisionPolicy 包装器处理，消费标记随检查点保存，其余调用委托原策略。
+模型的 `act(context)` 直接使用已组装的 messages（包含唯一工具合同），返回 `ModelResponse(decision, raw_response, usage, provider_metadata, token_trace)`；JSON 解析和缺省 schema 版本由适配器处理，动作合法性仍由 Validator 判断。所有策略具有 reset/snapshot/restore/close：无状态策略的 snapshot 返回 None，并拒绝恢复非空状态；本地策略保存、恢复采样状态。Agent 不猜测这些能力。教师首次动作替换由 FirstDecisionPolicy 包装器处理，消费标记随检查点保存，其余调用委托原策略。
 
 Environment 明确暴露可见时间、计数、公开结果和资源关闭方法。Agent 与 Memory 通过 node/edge/match_triggers 访问当前允许读取的数据，不接触 adapter/replay。Agent 在退出时调用 env.close；本地环境释放连接，远程环境的单次 RPC 连接自行关闭，worker 生命周期仍归启动器。
 

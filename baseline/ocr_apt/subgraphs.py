@@ -264,7 +264,6 @@ class SubgraphDetector:
         self,
         neighbour_nodes,
         visited_direct_anomalies_nodes,
-        correlated_anomalies_nodes,
     ):
         neighbour_nodes = neighbour_nodes.intersection(set(self.anomalies_nodes_uuid))
         if self.args.correlate_anomalous_once:
@@ -310,7 +309,6 @@ class SubgraphDetector:
                 anomalies_nodes_1_hop = self.filter_correlated_nodes(
                     neighbour_nodes,
                     visited_direct_anomalies_nodes,
-                    self.correlated_anomalies_nodes,
                 )
                 del neighbour_nodes
                 neighbour_nodes = {
@@ -321,7 +319,6 @@ class SubgraphDetector:
                     self.filter_correlated_nodes(
                         neighbour_nodes,
                         visited_direct_anomalies_nodes,
-                        self.correlated_anomalies_nodes,
                     )
                 )
                 if len(anomalies_nodes_1_hop) > 0:
@@ -358,7 +355,6 @@ class SubgraphDetector:
                     anomalies_nodes_2_hop = self.filter_correlated_nodes(
                         neighbour_nodes,
                         visited_direct_anomalies_nodes,
-                        self.correlated_anomalies_nodes,
                     )
                     del neighbour_nodes
                     neighbour_nodes = {
@@ -371,7 +367,6 @@ class SubgraphDetector:
                         self.filter_correlated_nodes(
                             neighbour_nodes,
                             visited_direct_anomalies_nodes,
-                            self.correlated_anomalies_nodes,
                         )
                     )
                     anomalies_nodes_2_hop = anomalies_nodes_2_hop - connected_nodes
@@ -407,7 +402,6 @@ class SubgraphDetector:
                 anomalies_nodes_2_hop = self.filter_correlated_nodes(
                     neighbour_nodes,
                     visited_direct_anomalies_nodes,
-                    self.correlated_anomalies_nodes,
                 )
                 del neighbour_nodes
                 neighbour_nodes = {
@@ -418,7 +412,6 @@ class SubgraphDetector:
                     self.filter_correlated_nodes(
                         neighbour_nodes,
                         visited_direct_anomalies_nodes,
-                        self.correlated_anomalies_nodes,
                     )
                 )
                 anomalies_nodes_2_hop = anomalies_nodes_2_hop - connected_nodes

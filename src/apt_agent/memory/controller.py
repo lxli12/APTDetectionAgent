@@ -6,6 +6,7 @@ import copy
 
 from apt_agent.memory.records import append_versions, rebuild_views
 from apt_agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions
+from env.tools.feedback import ContractError, validate_references
 from env.schemas import (
     IncidentAlert,
     KnowledgeCard,
@@ -324,7 +325,7 @@ class MemoryController:
 
     def _case(self, case_id):
         if case_id not in self.cases:
-            raise ValueError("unknown case")
+            raise ContractError("unknown_case")
         return self.cases[case_id]
 
     # ── 证据与结论：卡片是观察，假设状态是模型解释 ──
@@ -338,7 +339,7 @@ class MemoryController:
                     for item in observation["reference"].values()
                 )
             ):
-                raise ValueError("incomplete comparison cannot establish conclusion")
+                raise ContractError("comparison_incomplete")
 
     def _benign_reviewed(self, case):
         return any(
@@ -364,16 +365,16 @@ class MemoryController:
             a["case_id"] == case["case_id"] and a["status"] == "active"
             for a in self.alerts.values()
         ):
-            raise ValueError("closure requires resolved active alerts")
+            raise ContractError("active_alert_requires_review")
         if outcome == "benign":
             if not self._benign_supported(case):
-                raise ValueError("benign closure requires supported explanation")
+                raise ContractError("benign_closure_requires_support")
             for hypothesis in self.hypotheses.values():
                 if hypothesis["case_id"] != case["case_id"]:
                     continue
                 if hypothesis["status"] == "supported":
                     if hypothesis["kind"] == "attack":
-                        raise ValueError("closure has conflicting supported attack")
+                        raise ContractError("closure_conflicting_hypotheses")
                     self._require_conclusive_evidence(hypothesis["supporting_evidence"])
         case.update(
             status="closed_benign" if outcome == "benign" else "closed_inconclusive",
@@ -407,14 +408,15 @@ class MemoryController:
         if not set(op.evidence_refs) <= set(self.evidence) or not set(
             op.anomaly_refs
         ) <= set(self.anomalies):
-            raise ValueError("unobserved evidence or anomaly")
+            raise ContractError("unobserved_evidence_or_anomaly")
         if not set(op.knowledge_refs) <= self.knowledge.keys():
-            raise ValueError("unobserved knowledge")
-        if (
-            not (set(op.evidence_refs) | set(op.anomaly_refs) | set(op.knowledge_refs))
-            <= context_ids
-        ):
-            raise ValueError("memory reference absent from current context")
+            raise ContractError("unobserved_knowledge")
+        validate_references(
+            set(op.evidence_refs) | set(op.anomaly_refs) | set(op.knowledge_refs),
+            context_ids,
+            field=f"memory_ops.{op.op}.references",
+            addressable=set(self.evidence) | set(self.anomalies) | set(self.knowledge),
+        )
 
     def preview(self, operations, env, context_ids, decision_id):
         """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
@@ -436,7 +438,9 @@ class MemoryController:
         operation_hash = digest([op.model_dump() for op in operations])
         if decision_id in self.committed_decisions:
             if self.committed_decisions[decision_id] != operation_hash:
-                raise ValueError("decision id reused with different memory operations")
+                raise ContractError(
+                    "decision_id_reused_with_different_memory_operations"
+                )
             return
         before = self.snapshot()
         try:
@@ -468,8 +472,8 @@ class MemoryController:
                 if any(h["kind"] == "attack" for h in hypotheses) and not any(
                     h["kind"] == "benign" for h in hypotheses
                 ):
-                    raise ValueError(
-                        "an attack hypothesis requires a competing benign explanation in the same case"
+                    raise ContractError(
+                        "an_attack_hypothesis_requires_a_competing_benign_explanation_in_the_same_case"
                     )
             self._trigger_index.synchronize(
                 list(subscriptions(self.cases, self.gaps, self.alerts)),
@@ -525,7 +529,7 @@ class MemoryController:
             "add_causal_gap",
             "add_or_resolve_causal_gap",
         ):
-            raise ValueError("knowledge cannot establish raw fact")
+            raise ContractError("knowledge_cannot_establish_raw_fact")
         if name == "record_detector_choice":
             self.detector_choices.append(a)
             return
@@ -553,14 +557,14 @@ class MemoryController:
         case["last_review"] = now
         if name == "attach_knowledge":
             if not knowledge:
-                raise ValueError("attach_knowledge requires known knowledge refs")
+                raise ContractError("attach_knowledge_requires_known_knowledge_refs")
             case["knowledge_refs"] = sorted(set(case["knowledge_refs"]) | knowledge)
             return
         if name == "append_story_edge":
             return self._append_story_edge(env, a, evidence, cid, case)
         if name == "resolve_conflict":
             if not evidence or a["conflict_index"] >= len(self.conflicts):
-                raise ValueError("invalid conflict resolution")
+                raise ContractError("invalid_conflict_resolution")
             self.conflicts[a["conflict_index"]].update(
                 status="resolved",
                 resolution_evidence=sorted(evidence),
@@ -594,7 +598,7 @@ class MemoryController:
             if not a["wake_triggers"] and (
                 a["review_at"] is None or a["review_at"] <= now
             ):
-                raise ValueError("defer requires future trigger")
+                raise ContractError("defer_requires_future_trigger")
             case.update(wake_triggers=a["wake_triggers"], review_at=a["review_at"])
             if name == "defer_case":
                 case.update(status="deferred", temperature="warm")
@@ -609,7 +613,7 @@ class MemoryController:
                 else CLOSED_CASE_STATUSES
             )
             if case["status"] not in allowed:
-                raise ValueError("invalid case recovery")
+                raise ContractError("invalid_case_recovery")
             case.update(
                 status="investigating",
                 temperature="hot",
@@ -617,7 +621,7 @@ class MemoryController:
                 review_at=None,
             )
             return
-        raise ValueError("unsupported memory operation")
+        raise ContractError("unsupported_memory_operation")
 
     def _apply_candidate(self, env, name, a, now, evidence, anomalies):
         cid = a["candidate_id"]
@@ -627,9 +631,9 @@ class MemoryController:
                 or not a["node_uuids"]
                 or not (evidence or anomalies)
             ):
-                raise ValueError("candidate requires observed source")
+                raise ContractError("candidate_requires_observed_source")
             if not set(a["node_uuids"]) <= env.observed_nodes:
-                raise ValueError("unobserved candidate node")
+                raise ContractError("unobserved_candidate_node")
             self.candidates[cid] = {
                 **a,
                 "evidence_refs": list(evidence),
@@ -638,11 +642,11 @@ class MemoryController:
             }
         else:
             if cid not in self.candidates:
-                raise ValueError("unknown candidate")
+                raise ContractError("unknown_candidate")
             if name == "defer_candidate" and (
                 a["review_at"] is None or a["review_at"] <= now
             ):
-                raise ValueError("defer requires future review")
+                raise ContractError("defer_requires_future_review")
             if name == "attach_candidate":
                 self._case(a["case_id"])["candidate_ids"].append(cid)
             self.candidates[cid].update(a, status=name.removesuffix("_candidate"))
@@ -654,9 +658,9 @@ class MemoryController:
             or not a["seed_entities"]
             or not set(a["seed_entities"]) <= env.observed_nodes
         ):
-            raise ValueError("invalid case seeds")
+            raise ContractError("invalid_case_seeds")
         if not (evidence or anomalies or a["candidate_id"] in self.candidates):
-            raise ValueError("case requires source")
+            raise ContractError("case_requires_source")
         self.cases[cid] = {
             **a,
             "status": "open",
@@ -692,24 +696,24 @@ class MemoryController:
 
     def _append_story_edge(self, env, a, evidence, cid, case):
         if not evidence:
-            raise ValueError("story edge requires original evidence")
+            raise ContractError("story_edge_requires_original_evidence")
         known = self.record_ids() | env.observed_edges
         known -= set(self.knowledge)
         if a["source_ref"] not in known or a["target_ref"] not in known:
-            raise ValueError("unobserved storyline endpoint")
+            raise ContractError("unobserved_storyline_endpoint")
         if a["inferred"]:
             gap = self.gaps.get(a["unresolved_gap_id"])
             if gap is None or gap["case_id"] != cid or gap["status"] != "open":
-                raise ValueError("inference requires unresolved causal gap")
+                raise ContractError("inference_requires_unresolved_causal_gap")
         elif a["edge_id"]:
             if not any(a["edge_id"] in self.evidence[r]["edge_ids"] for r in evidence):
-                raise ValueError("story edge not grounded")
+                raise ContractError("story_edge_not_grounded")
             edge = env.edge(a["edge_id"])
             if edge is None or (edge.src_uuid, edge.dst_uuid) != (
                 a["source_ref"],
                 a["target_ref"],
             ):
-                raise ValueError("story direction differs from raw edge")
+                raise ContractError("story_direction_differs_from_raw_edge")
             labels = {
                 "executed": {"execute", "exec", "start"},
                 "read": {"read", "recvfrom", "recvmsg"},
@@ -718,11 +722,11 @@ class MemoryController:
             }
             raw_relation = edge.relation.lower().removeprefix("event_")
             if a["relation"] in labels and raw_relation not in labels[a["relation"]]:
-                raise ValueError("story relation contradicts raw edge")
+                raise ContractError("story_relation_contradicts_raw_edge")
         elif a["relation"] != "supports":
-            raise ValueError("observed story relation requires raw edge")
+            raise ContractError("observed_story_relation_requires_raw_edge")
         if any(x["story_edge_id"] == a["story_edge_id"] for x in case["storyline"]):
-            raise ValueError("duplicate story edge")
+            raise ContractError("duplicate_story_edge")
         case["storyline"].append({**a, "evidence_refs": sorted(evidence)})
         return
 
@@ -731,13 +735,13 @@ class MemoryController:
         hid = a["hypothesis_id"]
         prior = self.hypotheses.get(hid)
         if name == "revise_hypothesis" and (prior is None or prior["case_id"] != cid):
-            raise ValueError("unknown hypothesis")
+            raise ContractError("unknown_hypothesis")
         if name != "revise_hypothesis" and prior:
-            raise ValueError("duplicate hypothesis")
+            raise ContractError("duplicate_hypothesis")
         if name == "add_benign_alternative" and a["kind"] != "benign":
-            raise ValueError("normal alternative must be benign")
+            raise ContractError("normal_alternative_must_be_benign")
         if a["status"] in ("supported", "rejected", "weakened") and not evidence:
-            raise ValueError("hypothesis verdict requires raw evidence")
+            raise ContractError("hypothesis_verdict_requires_raw_evidence")
         if a["status"] in ("supported", "rejected", "weakened"):
             self._require_conclusive_evidence(evidence)
         self.hypotheses[hid] = {
@@ -762,21 +766,21 @@ class MemoryController:
     # ── 信息缺口与后续唤醒条件 ──
     def _apply_gap(self, env, name, a, evidence, knowledge, cid):
         if not set(a["frontier_entities"]) <= env.observed_nodes:
-            raise ValueError("unobserved frontier")
+            raise ContractError("unobserved_frontier")
         if name == "resolve_causal_gap":
             if (
                 a["gap_id"] not in self.gaps
                 or self.gaps[a["gap_id"]]["case_id"] != cid
                 or not evidence
             ):
-                raise ValueError("gap resolution requires evidence")
+                raise ContractError("gap_resolution_requires_evidence")
             a = {**self.gaps[a["gap_id"]], "status": "resolved"}
         elif not a["question"]:
-            raise ValueError("gap requires question")
+            raise ContractError("gap_requires_question")
         if a["gap_id"] in self.gaps and self.gaps[a["gap_id"]]["case_id"] != cid:
-            raise ValueError("cross-case gap mutation")
+            raise ContractError("cross_case_gap_mutation")
         if a["status"] == "resolved" and not evidence:
-            raise ValueError("gap resolution requires raw evidence")
+            raise ContractError("gap_resolution_requires_raw_evidence")
         self.gaps[a["gap_id"]] = {
             **a,
             "evidence_refs": sorted(evidence),
@@ -790,9 +794,9 @@ class MemoryController:
             not anomalies
             or a["relation"] not in ("relevant", "irrelevant", "needs_corroboration")
         ):
-            raise ValueError("anomaly cannot establish fact")
+            raise ContractError("anomaly_cannot_establish_fact")
         if name == "record_evidence_assessment" and not evidence:
-            raise ValueError("assessment requires raw evidence")
+            raise ContractError("assessment_requires_raw_evidence")
 
         if a["relation"] in ("supporting", "refuting", "conflicting"):
             self._require_conclusive_evidence(evidence)
@@ -814,7 +818,7 @@ class MemoryController:
     def _apply_case_assessment(self, env, name, a, evidence, anomalies, case):
         nodes = set(a["provisional_malicious_nodes"])
         if not nodes <= env.observed_nodes:
-            raise ValueError("unobserved provisional node")
+            raise ContractError("unobserved_provisional_node")
         support = {n for ref in evidence for n in self.evidence[ref]["node_uuids"]}
         if a["provisional_incident_status"] == "ready_to_alert" and (
             not evidence
@@ -822,7 +826,7 @@ class MemoryController:
             or not nodes <= support
             or not self._benign_reviewed(case)
         ):
-            raise ValueError("every ready node requires raw evidence")
+            raise ContractError("every_ready_node_requires_raw_evidence")
         case.update(a)
         case["supporting_evidence"] = sorted(evidence)
         case["anomaly_refs"] = sorted(anomalies)
@@ -836,27 +840,27 @@ class MemoryController:
             name != "emit_alert"
             and (not prior or prior["case_id"] != cid or prior["status"] != "active")
         ):
-            raise ValueError("invalid alert transition")
+            raise ContractError("invalid_alert_transition")
         if not evidence or (name != "retract_alert" and not self._alert_ready(case)):
-            raise ValueError(
-                "alert requires supported attack and checked competing benign explanation"
+            raise ContractError(
+                "alert_requires_supported_attack_and_checked_competing_benign_explanation"
             )
         nodes = set(a["predicted_malicious_nodes"])
         supported = {n for ref in evidence for n in self.evidence[ref]["node_uuids"]}
         if name != "retract_alert" and (
             not nodes or not nodes <= env.observed_nodes or not nodes <= supported
         ):
-            raise ValueError("alert node lacks observed evidence")
+            raise ContractError("alert_node_lacks_observed_evidence")
         edge_ids = set(a["evidence_edge_ids"])
         if not edge_ids <= {
             e for ref in evidence for e in self.evidence[ref]["edge_ids"]
         }:
-            raise ValueError("alert edge not in evidence")
+            raise ContractError("alert_edge_not_in_evidence")
         edges = [env.edge(e) for e in a["evidence_edge_ids"]]
         if any(e is None for e in edges):
-            raise ValueError("invalid or future alert edge")
+            raise ContractError("invalid_or_future_alert_edge")
         if not set(a["anchor_nodes"]) <= nodes:
-            raise ValueError("anchor outside alert")
+            raise ContractError("anchor_outside_alert")
         alert = IncidentAlert(
             alert_id=aid,
             case_id=cid,
@@ -891,7 +895,7 @@ class MemoryController:
             for r in evidence
         )
         if not shared and not bridge:
-            raise ValueError("merge requires observed relation")
+            raise ContractError("merge_requires_observed_relation")
         for field in (
             "frontier",
             "supporting_evidence",
@@ -926,14 +930,14 @@ class MemoryController:
             or a["new_case_id"] in self.cases
             or not evidence
         ):
-            raise ValueError("invalid split")
+            raise ContractError("invalid_split")
         for ref in evidence:
             for edge in self.evidence[ref]["observation"].get("edges", []):
                 if {edge["src_uuid"], edge["dst_uuid"]} & subset and {
                     edge["src_uuid"],
                     edge["dst_uuid"],
                 } & rest:
-                    raise ValueError("split evidence connects components")
+                    raise ContractError("split_evidence_connects_components")
         new = copy.deepcopy(case)
         new.update(case_id=a["new_case_id"], frontier=sorted(subset), version=1)
         new["provisional_malicious_nodes"] = sorted(

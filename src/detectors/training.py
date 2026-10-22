@@ -708,6 +708,11 @@ class ReconstructionTrainer:
             "seed": self.seed,
         }
 
+    def score(self, features, manifest):
+        from detectors.inference import reconstruction_scores
+
+        return reconstruction_scores(self.template, self.model, features)
+
 
 class OCRAPTTrainer(ReconstructionTrainer):
     def __init__(self, root, partition, profile, seed, **freeze):
@@ -831,12 +836,6 @@ class OCRAPTTrainer(ReconstructionTrainer):
             stopper.restore(detector.model, epoch + 1, stopped)
         return self.model
 
-    # 对给定特征计算模型异常分数。
-    def score(self, features, manifest):
-        from detectors.inference import reconstruction_scores
-
-        return reconstruction_scores(self.template, self.model, features)
-
 
 class NODLINKTrainer(ReconstructionTrainer):
     """PIDSMaker 的图级前向与均值 MSE，保留批准的正常验证早停。"""
@@ -929,12 +928,6 @@ class NODLINKTrainer(ReconstructionTrainer):
         if stopper:
             stopper.restore(self.model, epoch + 1, stopped)
         return self.model
-
-    # 对给定特征计算模型异常分数。
-    def score(self, features, manifest):
-        from detectors.inference import reconstruction_scores
-
-        return reconstruction_scores(self.template, self.model, features)
 
 
 def organize_training_output(path, run):

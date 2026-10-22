@@ -188,10 +188,6 @@ class FrozenCoreBackend:
                 yield selected[pos : pos + size]
                 self.batch_index += 1
 
-    # 返回原生图处理进度信息。
-    def processing_status(self):
-        return self.graph_buffer.status()
-
     # 构造节点标签对应的冻结词向量特征。
     def _embedding(self, kind, attrs):
         import numpy as np
@@ -557,7 +553,6 @@ class FrozenDetectorRegistry:
         allowed = {
             "granularity",
             "anomaly_view",
-            "supported_partitions",
             "supported_os",
             "supported_node_types",
             "supported_relation_types",
@@ -711,9 +706,7 @@ class FrozenDetectorRegistry:
             raise
 
     # 从已释放评分中筛选并分页返回异常卡。
-    def query(
-        self, detector_id, start, end, visible, released_edges, call_id, observed_before
-    ):
+    def query(self, detector_id, start, end, visible, released_edges, call_id):
         if self.qualification_mode:
             raise PermissionError("qualification worker cannot serve Agent queries")
         boundary = visible.event_ns
@@ -759,7 +752,7 @@ class FrozenDetectorRegistry:
                     node_uuids=row["node_uuids"],
                     edge_ids=row["edge_ids"],
                     raw_refs=row["node_uuids"] + row["edge_ids"],
-                    observation="Observed deviation from partition-local benign reference.",
+                    observation="Observed deviation from the environment's normal reference.",
                     artifact_hash=artifact["score_hash"],
                 )
             )
@@ -1202,8 +1195,8 @@ class FrozenReconstructionBackend:
             "edges": [e.model_dump() for e in edges],
         }
         if self.reference is None:
-            return ocr_features(None, view)
-        return nodlink_features(None, view, self.reference)
+            return ocr_features(view)
+        return nodlink_features(view, self.reference)
 
     # 执行当前批次的真实模型评分。
     def infer(self, features):

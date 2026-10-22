@@ -1,20 +1,13 @@
 """模型适配：APIClient 请求与响应解析；LocalPolicy 本地生成；参数与身份校验。"""
 
 from __future__ import annotations
-
 from datetime import datetime, timezone
-
 from pathlib import Path
-
 import json
-
 import os
-
 import urllib.request
-
 from env.schemas import DecisionEnvelope
 from apt_agent.interfaces import ModelResponse
-
 from storage import canonical, digest, file_hash
 
 
@@ -158,7 +151,7 @@ class APIClient(StatelessPolicy):
         self.last_response = None
         self.last_raw_response = None
 
-    def act(self, context, tools):
+    def act(self, context):
         self.last_raw_response = None
         payload, request = self._build_request(context)
         request_started_at_utc = datetime.now(timezone.utc).isoformat()
@@ -305,7 +298,7 @@ class LocalPolicy(StatelessPolicy):
             if s["kind"] == "llm" and s["payload"].get("token_trace")
         ]
 
-    def act(self, context, tools):
+    def act(self, context):
         import torch
 
         prompt = self.tokenizer.apply_chat_template(

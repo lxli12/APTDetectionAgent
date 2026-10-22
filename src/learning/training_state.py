@@ -220,7 +220,7 @@ def archive_incomplete_group(output, run_ids, policy_hash):
 
 
 # 检查最终权重目录存在；摘要保存真实路径，不生成符号链接。
-def publish_final(output, checkpoint):
+def validate_final_checkpoint(checkpoint):
     """检查选中检查点；实际路径由 training/summary.json 记录，不另建 final。"""
     if checkpoint is None or not Path(checkpoint).is_dir():
         raise ValueError("training did not produce a checkpoint")

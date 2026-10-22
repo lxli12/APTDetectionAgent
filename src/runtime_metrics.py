@@ -12,7 +12,6 @@ import math
 import os
 import platform
 import resource
-import shutil
 import subprocess
 import sys
 import time
@@ -458,30 +457,6 @@ def log_tqdm(iterator, desc="", logging=True, **kwargs):
 
 
 # ── 进程和设备资源采样 ──
-# 采集子进程和容器的原始资源记录；不把这些采样当作推理耗时。
-def sample_process_resources(path, process, data_root):
-    value = {
-        "time_ns": time.time_ns(),
-        "pid": process.pid,
-        "free_disk_bytes": shutil.disk_usage(data_root).free,
-    }
-    for name in ("memory.current", "memory.peak", "memory.events"):
-        item = Path("/sys/fs/cgroup") / name
-        if item.exists():
-            value[name] = item.read_text().strip()
-    gpu = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-gpu=timestamp,memory.used,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    value["gpu_device_sample"] = gpu.stdout.strip()
-    with path.open("a") as handle:
-        handle.write(json.dumps(value) + "\n")
 
 
 # 采样指定设备的峰值显存；CPU 路径保持无 GPU 依赖。

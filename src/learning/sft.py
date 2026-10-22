@@ -18,7 +18,7 @@ from learning.training_state import (
     prepare_training,
     optimizer_options,
     publish_checkpoint,
-    publish_final,
+    validate_final_checkpoint,
 )
 from learning.trajectory_generation.filter import verify_corpus_review
 from runtime_metrics import (
@@ -332,7 +332,7 @@ def train(config):
         if step > resume_step or resume_path is None:
             final_checkpoint = save_generation(step)
     plot_metrics(out / "training")
-    publish_final(out, final_checkpoint)
+    validate_final_checkpoint(final_checkpoint)
     atomic_json(
         out / "training/summary.json",
         {

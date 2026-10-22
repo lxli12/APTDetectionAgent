@@ -15,7 +15,7 @@ import torch
 from sklearn.model_selection import train_test_split
 from torch_geometric.data import Data
 
-from baseline.ocr_apt.features import feature_engineering
+from preprocessing.features.ocr_apt import ocr_feature_engineering
 from storage import file_hash, atomic_json
 
 TYPE_NAMES = {
@@ -148,7 +148,10 @@ def read_graph(store, roles, feature_config, columns=None):
         fill_with_mean=False,
         normalize_features=True,
     )
-    features = feature_engineering(edges, relations, args, relations).set_index(
+    ordered_features = [
+        direction + relation for relation in relations for direction in ("out_", "in_")
+    ]
+    features = ocr_feature_engineering(args, edges, ordered_features).set_index(
         "node_uuid"
     )
     if columns is None:

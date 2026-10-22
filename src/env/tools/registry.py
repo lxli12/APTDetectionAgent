@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import jsonschema
-from env.tools.feedback import PublicValidationError
+from env.tools.feedback import ContractError, PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
 from env.schemas import ToolSpec, default_tool_limits
@@ -136,20 +136,15 @@ class ToolRegistry:
         for s in specs:
             jsonschema.Draft202012Validator.check_schema(s.input_schema)
             jsonschema.Draft202012Validator.check_schema(s.output_schema)
-            if set(s.failure_modes) != {
-                "invalid",
-                "budget_exceeded",
-                "not_ready",
-                "tool_error",
-            }:
-                raise ValueError("incomplete errors")
+            if not s.allowed_phases:
+                raise ValueError(f"tool has no allowed phase: {s.name}")
         self.hash = digest(
             [s.model_dump() for s in sorted(specs, key=lambda s: s.name)]
         )
 
     def validate(self, call):
         if call.tool_name not in self.specs:
-            raise ValueError("unknown tool")
+            raise ContractError("unknown_tool")
         if "basis_refs" in call.arguments:
             raise PublicValidationError(
                 "Place evidence references in next_action.basis_refs; remove arguments.basis_refs."
@@ -159,7 +154,7 @@ class ToolRegistry:
             if isinstance(requested, list) and any(
                 x not in BASELINE_FEATURES for x in requested
             ):
-                raise ValueError("unsupported baseline feature")
+                raise ContractError("baseline_feature_unsupported")
         jsonschema.validate(call.arguments, self.specs[call.tool_name].input_schema)
 
     def execute(self, env, call, call_id):
@@ -174,9 +169,6 @@ class ToolRegistry:
             [s for name, s in self.specs.items() if name in names],
             {n: f for n, f in self.executors.items() if n in names},
         )
-
-    def descriptors(self):
-        return [s.descriptor() for s in self.specs.values()]
 
 
 # ── 公共工具能力目录 ──
@@ -197,23 +189,19 @@ def default_registry(limits=None):
             "detector",
             {
                 "detector_id": string,
-                "target_scope": {
-                    "type": "string",
-                    "description": "Exact current task partition, for example CADETS_E3. This is not target_level; do not pass candidate_set, entity, or local_subgraph.",
-                },
                 "time_range": tr,
                 "entity_types": strings,
-                "top_k": integer(100),
+                "top_k": integer(limits["query_detector"]["top_k"]),
                 "cursor": {"type": ["string", "null"]},
             },
-            ["detector_id", "target_scope", "time_range", "top_k"],
+            ["detector_id", "time_range", "top_k"],
         ),
         "scan_statistical_anomalies": (
             "detector",
             {
                 "profile_id": string,
                 "time_range": tr,
-                "top_k": integer(100),
+                "top_k": integer(limits["scan_statistical_anomalies"]["top_k"]),
                 "cursor": {"type": ["string", "null"]},
             },
             ["profile_id", "time_range", "top_k"],
@@ -223,7 +211,7 @@ def default_registry(limits=None):
             {
                 "time_range": tr,
                 "node_types": strings,
-                "sample_size": integer(100),
+                "sample_size": integer(limits["sample_background"]["sample_size"]),
                 "cursor": {"type": ["string", "null"]},
             },
             ["time_range", "sample_size"],
@@ -240,7 +228,7 @@ def default_registry(limits=None):
                 "time_range": tr,
                 "relation_types": strings,
                 "order": {"enum": ["asc"]},
-                "limit": integer(100),
+                "limit": integer(limits["get_entity_timeline"]["limit"]),
                 "cursor": {"type": ["string", "null"]},
             },
             ["node_uuid", "time_range", "limit"],
@@ -252,9 +240,9 @@ def default_registry(limits=None):
                 "direction": {"enum": ["forward", "backward", "both"]},
                 "relation_types": strings,
                 "time_range": tr,
-                "max_depth": {"const": 1},
-                "node_limit": integer(200),
-                "edge_limit": integer(100),
+                "max_depth": {"const": limits["trace_provenance"]["max_depth"]},
+                "node_limit": integer(limits["trace_provenance"]["node_limit"]),
+                "edge_limit": integer(limits["trace_provenance"]["edge_limit"]),
                 "cursor": {"type": ["string", "null"]},
             },
             [
@@ -276,9 +264,8 @@ def default_registry(limits=None):
                     "uniqueItems": True,
                     "items": {"type": "string", "enum": list(BASELINE_FEATURES)},
                 },
-                "reference_scope": string,
             },
-            ["node_uuid", "feature_set", "reference_scope"],
+            ["node_uuid", "feature_set"],
         ),
         "search_observed_entities": (
             "provenance",
@@ -286,7 +273,7 @@ def default_registry(limits=None):
                 "attribute_name": string,
                 "attribute_value": string,
                 "time_range": tr,
-                "limit": integer(100),
+                "limit": integer(limits["search_observed_entities"]["limit"]),
             },
             ["attribute_name", "attribute_value", "time_range", "limit"],
         ),
@@ -328,7 +315,7 @@ def default_registry(limits=None):
             {
                 "evidence_ids": strings,
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": integer(limits["trace_provenance"]["edge_limit"]),
+                "limit": integer(limits["fetch_evidence"]["limit"]),
             },
             ["evidence_ids"],
         ),
@@ -361,9 +348,6 @@ def default_registry(limits=None):
     )
     definitions["search_observed_entities"][1]["cursor"] = {"type": ["string", "null"]}
     for name, (_, props, _) in definitions.items():
-        for field, maximum in limits.get(name, {}).items():
-            if field in props and field not in ("max_depth", "depth"):
-                props[field] = integer(maximum)
         if name.startswith("fetch_") and name != "fetch_case_digest":
             key = next(iter(props))
             props[key] = {
@@ -372,18 +356,63 @@ def default_registry(limits=None):
                 "minItems": 1,
                 "uniqueItems": True,
             }
+    parameter_help = {
+        "template_id": "Detector template ID from context.L0.detector_catalog.",
+        "detector_id": "Detector ID from context.L0.detector_catalog.",
+        "profile_id": "Use statistical_profile.",
+        "time_range": "Visible event-time interval [start, end), in integer nanoseconds.",
+        "entity_types": "Filter by node types listed in context.L0.schema.",
+        "node_types": "Keep events with a matching endpoint type from context.L0.schema.",
+        "cursor": "Copy page.cursor from the same query and visible window; omit for the first page.",
+        "target_refs": "Optional observed targets consistent with the entity or retrieval IDs; not justification.",
+        "node_uuid": "An already observed node UUID.",
+        "seed_uuid": "An already observed node UUID from which to traverse.",
+        "top_k": "Maximum number of ranked results to return.",
+        "sample_size": "Maximum events to read from the visible event page; not a random sample.",
+        "limit": "Maximum results per page, within the declared bounds.",
+        "offset": "Saved evidence event offset; copy card.page.next_offset to continue. Default 0.",
+        "direction": "Traverse outgoing, incoming, or both directions.",
+        "max_depth": "One hop per call; follow returned nodes for further hops.",
+        "node_limit": "Maximum nodes in this traversal page.",
+        "edge_limit": "Maximum events in this traversal page.",
+        "relation_types": "Relations to retain, from the graph schema or the selected ATT&CK object.",
+        "order": "Ascending event-time order.",
+        "feature_set": "Outgoing activity features to compare with the normal reference.",
+        "attribute_name": "Node attribute field from context.L0.schema.",
+        "attribute_value": "Exact string value to match; no substring search.",
+        "platforms": "Optional ATT&CK platform filter.",
+        "observable_types": "Optional observable-type filter.",
+        "tactics": "Optional ATT&CK tactic filter.",
+        "object_levels": "Optional knowledge object-level filter.",
+        "query": "An explanation question grounded in observed evidence or a knowledge gap.",
+        "evidence_refs": "Presented EvidenceCard IDs motivating this knowledge question.",
+        "knowledge_gap_id": "Presented open knowledge gap belonging to the focus case.",
+        "attack_id": "ATT&CK object identifier for the explanation question.",
+        "depth": "One-hop knowledge expansion; not incident graph traversal.",
+        "knowledge_ids": "Saved KnowledgeCard IDs to retrieve, including L2 index entries.",
+        "anomaly_ids": "Saved AnomalyCard IDs to retrieve, including L2 index entries.",
+        "evidence_ids": "Saved EvidenceCard IDs to retrieve, including L2 index entries. They need not be basis_refs.",
+        "case_id": "Existing case ID to retrieve.",
+    }
+    for _, props, _ in definitions.values():
+        for field, schema in props.items():
+            props[field] = {
+                **schema,
+                "description": schema.get("description", parameter_help.get(field, "")),
+            }
+
     descriptions = {
         "describe_detector": "Read a frozen detector template's supported anomaly view, granularity and query limits. Select template_id from the bootstrap catalog.",
-        "query_detector": "Read ranked AnomalyCards within the released time prefix. Scores prioritize deviations for evidence-based investigation. top_k <= 100; cursor continues the same query, run and prefix. Uses detector and evidence budgets.",
-        "scan_statistical_anomalies": "Find visible bursts, rare behavior, fan-out and novel destinations against the partition's normal profile. Returns paginated anomaly leads for investigation.",
-        "sample_background": "Sample currently released audit events to establish background behavior. Returns evidence and query coverage; sample_size <= 100. Continue a truncated query using its bound cursor, including empty filtered pages.",
+        "query_detector": "Read ranked AnomalyCards within the released time prefix. Scores prioritize deviations for evidence-based investigation. top_k follows its parameter limit; cursor continues the same query, run and prefix. Uses detector and evidence budgets.",
+        "scan_statistical_anomalies": "Find visible bursts, rare behavior, fan-out and novel destinations against the current environment's normal profile. Returns paginated anomaly leads for investigation.",
+        "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
         "inspect_entity": "Read an observed entity's attributes and bounded adjacent events using the fields in context.L0.schema. Returns an EvidenceCard with event references and query coverage.",
-        "get_entity_timeline": "Read an entity's audit events in ascending event time, filtered by relation and visible time range. limit <= 100. The bound cursor continues the query; an empty page describes that query scope.",
+        "get_entity_timeline": "Read an entity's audit events in ascending event time, filtered by relation and visible time range. limit follows its parameter bound. The bound cursor continues the query; an empty page describes that query scope.",
         "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",
         "compare_baseline": "Compare outgoing event_count, fanout, rarity and destination_novelty with normal-training distributions. Interpret each feature using comparison_complete, sample_size and coverage; incomplete comparisons remain unresolved.",
-        "search_observed_entities": "Find observed entities on this host by one stored attribute and a visible activity range; limit <= 100.",
+        "search_observed_entities": "Find observed entities on this host by one stored attribute and a visible activity range; limit follows its parameter bound.",
         "fetch_anomalies": "Read saved AnomalyCards by ID, retaining the original producer and anomaly view. Retrieval revisits existing leads.",
-        "fetch_evidence": "Page saved card events with offset and limit; continue using each card.page.next_offset. Read a saved EvidenceCard event page by evidence_ids, offset and limit. Use card.page.next_offset to continue. The card retains its recorded facts, producer and source-query coverage; retrieval revisits existing evidence.",
+        "fetch_evidence": "Read saved EvidenceCard events by evidence_ids, offset and limit. Continue with card.page.next_offset. Preserves recorded facts, producer and source-query coverage.",
         "fetch_case_digest": "Read the current saved case status, evidence references, storyline and review conditions.",
         "advance_time": "Release the next complete UTC-aligned 15-minute window with workflow_phase=wait and compatible memory_ops. Settle urgent current questions or record their future review conditions before advancing.",
     }
@@ -454,13 +483,7 @@ def default_registry(limits=None):
                 category=category,
                 target_levels=TARGET_LEVELS[name],
                 temporal_scopes=temporal_scopes(name),
-                description=descriptions[name]
-                .replace("top_k <= 100", "top_k is bounded by the task manifest")
-                .replace("limit <= 100", "limit is bounded by the task manifest")
-                .replace(
-                    "sample_size <= 100", "sample_size is bounded by the task manifest"
-                ),
-                truncation_policy={"limits": limits.get(name, {})},
+                description=descriptions[name],
                 allowed_phases=[
                     phase for phase, names in PHASE_TOOLS.items() if name in names
                 ],
@@ -478,16 +501,8 @@ def default_registry(limits=None):
                     "required": required,
                     "additionalProperties": False,
                 },
-                read_only=name != "advance_time",
-                cache_policy="none" if name == "advance_time" else "prefix_state",
             )
         )
     from env.tools.executors import DEFAULT_EXECUTORS
 
     return ToolRegistry(specs, DEFAULT_EXECUTORS)
-
-
-# ── 工具执行与证据卡生成 ──
-def execute_tool(env, call, call_id):
-    """兼容环境调用入口；具体执行由注册表分派。"""
-    return env.registry.execute(env, call, call_id)

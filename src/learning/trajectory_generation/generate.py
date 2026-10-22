@@ -90,7 +90,7 @@ class FirstDecisionPolicy:
     def last_raw_response(self):
         return self.policy.last_raw_response
 
-    def act(self, context, tools):
+    def act(self, context):
         if self.pending:
             self.pending = False
             return ModelResponse(
@@ -98,7 +98,7 @@ class FirstDecisionPolicy:
                 raw_response={"reviewed_decision": deepcopy(self.decision)},
                 provider_metadata={"source": "teacher_revision"},
             )
-        return self.policy.act(context, tools)
+        return self.policy.act(context)
 
     def reset(self, task):
         self.policy.reset(task)

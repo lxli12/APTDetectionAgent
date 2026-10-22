@@ -46,7 +46,7 @@ def fit_features(cfg):
     fit(cfg)
 
 
-def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir, cfg):
+def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir):
     import torch
     from preprocessing.graph_data import CollatableTemporalData
 
@@ -107,7 +107,7 @@ def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir, cfg):
         torch.save(data, os.path.join(out_dir, f"{file}.TemporalData.simple"))
 
 
-def main_from_config(cfg):
+def infer_features(cfg):
     rel2id = get_rel2id(cfg)
     ntype2id = get_node_map()
     etype2onehot = gen_relation_onehot(rel2id=rel2id)
@@ -117,7 +117,9 @@ def main_from_config(cfg):
     split_to_files = get_split_to_files(cfg, base_dir)
 
     # Here we get a mapping {node_id => embedding vector}
-    indexid2vec = get_indexid2vec(cfg)
+    if cfg.featurization.used_method != "word2vec":
+        raise ValueError("core feature profile mismatch")
+    indexid2vec = embed_nodes(cfg)
 
     # Create edges for Train, Val, Test sets
     for split, sorted_paths in split_to_files.items():
@@ -127,15 +129,4 @@ def main_from_config(cfg):
             ntype2oh=ntype2onehot,
             sorted_paths=sorted_paths,
             out_dir=os.path.join(cfg.feat_inference._edge_embeds_dir, f"{split}/"),
-            cfg=cfg,
         )
-
-
-def get_indexid2vec(cfg):
-    if cfg.featurization.used_method != "word2vec":
-        raise ValueError("core feature profile mismatch")
-    return embed_nodes(cfg)
-
-
-def infer_features(cfg):
-    return main_from_config(cfg)

@@ -48,6 +48,7 @@ py-modules = ["main", "config", "storage", "runtime_metrics", "artifacts", "expe
 package-dir = {"" = "src"}
 
 [tool.setuptools.data-files]
+"share/apt_agent/configs" = ["configs/agent.yaml"]
 "share/apt_agent/configs/detectors/profiles" = ["configs/detectors/profiles/*.yml"]
 "share/apt_agent/docs" = ["docs/detector-source-manifest.json"]
 

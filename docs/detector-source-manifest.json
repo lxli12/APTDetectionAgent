@@ -13,8 +13,7 @@
         "decrement_dict",
         "get_rel2id",
         "get_node_map",
-        "get_num_edge_type",
-        "get_possible_events"
+        "get_num_edge_type"
       ]
     },
     {
@@ -177,8 +176,6 @@
         "transform_graphs",
         "fit_features",
         "feat_inference",
-        "main_from_config",
-        "get_indexid2vec",
         "infer_features"
       ]
     },
@@ -365,8 +362,6 @@
         "transform_graphs",
         "fit_features",
         "feat_inference",
-        "main_from_config",
-        "get_indexid2vec",
         "infer_features"
       ]
     },
@@ -391,8 +386,6 @@
         "transform_graphs",
         "fit_features",
         "feat_inference",
-        "main_from_config",
-        "get_indexid2vec",
         "infer_features"
       ]
     },
@@ -417,8 +410,6 @@
         "transform_graphs",
         "fit_features",
         "feat_inference",
-        "main_from_config",
-        "get_indexid2vec",
         "infer_features"
       ]
     },
@@ -443,8 +434,6 @@
         "transform_graphs",
         "fit_features",
         "feat_inference",
-        "main_from_config",
-        "get_indexid2vec",
         "infer_features"
       ]
     },

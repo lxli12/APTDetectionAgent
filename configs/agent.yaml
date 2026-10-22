@@ -18,6 +18,12 @@ defaults:
     model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。
     safety_margin_tokens: 1024  # 为服务端模板差异预留；API usage 才是实际计费 token。
     limits:
+      cases: 20
+      cards: 30
+      entities: 40
+      alerts: 20
+      candidates: 20
+      hypotheses: 4
       recent_actions: 12  # 先淘汰最早动作，至少保留最新动作和错误。
       card_page_size: 20  # 每页证据边数；fetch_evidence 用 offset/limit 继续取回。
   # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。

@@ -115,10 +115,6 @@ class ResultStore:
         self.dataset = path_component(dataset)
         self.root.mkdir(parents=True, exist_ok=True)
 
-    # 由阶段参数与依赖生成产物身份。
-    def key(self, kind, config, upstream):
-        return digest({"kind": kind, "config": config, "upstream": upstream})
-
     # 读取职责目录中的产物索引。
     def _index(self):
         path = self.root / "index.json"
@@ -221,7 +217,6 @@ class ArtifactStore:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
-    # 根据阶段及依赖内容计算产物键。
     def key(self, kind, config, upstream):
         return digest({"kind": kind, "config": config, "upstream": upstream})
 
