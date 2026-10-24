@@ -123,6 +123,7 @@ class ToolWorker:
         self._component_cache = None
         self.writer = None
         self._pending_tickets = {}
+        self._sealed_states = {}
         # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         mode = os.environ.get("APT_CHECKPOINT_MODE", "legacy_v2")
         if mode not in ("legacy_v2", "incremental_async"):
@@ -201,7 +202,11 @@ class ToolWorker:
                 )
             state = e.snapshot(include_components=False)
             document = {
-                "format": "shared_worker_state_v3",
+                "format": (
+                    "pending_worker_state_v3"
+                    if ticket.get("pending")
+                    else "shared_worker_state_v3"
+                ),
                 "state": state,
                 "ticket": ticket,
             }
@@ -240,6 +245,8 @@ class ToolWorker:
         if not valid(key):
             raise ValueError("invalid state ref")
         state = json.loads((self.root / (key[7:] + ".json")).read_text())
+        if state.get("format") == "pending_worker_state_v3":
+            raise FileNotFoundError("published window capture is not durable")
         if state.get("format") == "shared_worker_state_v3":
             if digest(state) != key or self.writer is None:
                 raise ValueError("v3 checkpoint corrupt or mode disabled")
@@ -274,19 +281,44 @@ class ToolWorker:
 
         if self.writer is None or not valid_ref(key):
             raise ValueError("invalid asynchronous checkpoint ref")
+        if key in self._sealed_states:
+            sealed = self._sealed_states[key]
+            document = json.loads((self.root / (sealed[7:] + ".json")).read_text())
+            if digest(document) != sealed:
+                raise ValueError("checkpoint manifest corrupt")
+            return {"worker_state_ref": sealed}
         path = self.root / (key[7:] + ".json")
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
         cached = self._pending_tickets.get(key)
         if cached is None or cached[0] != stamp:
             document = json.loads(path.read_text())
-            if (
-                digest(document) != key
-                or document.get("format") != "shared_worker_state_v3"
-            ):
+            if digest(document) != key or document.get("format") not in {
+                "shared_worker_state_v3",
+                "pending_worker_state_v3",
+            }:
                 raise ValueError("checkpoint manifest corrupt")
             self._pending_tickets[key] = (stamp, document["ticket"])
-        return self.writer.ready(self._pending_tickets[key][1])
+        ticket = self._pending_tickets[key][1]
+        if not ticket.get("pending"):
+            return self.writer.ready(ticket)
+        actual = self.writer.resolve(ticket)
+        if actual is None:
+            return False
+        # 仅在完整窗口落盘后生成带签名的恢复引用。临时引用从不进入持久检查点。
+        from env.checkpoint_store import durable_json, sync_directory
+
+        document = json.loads(path.read_text())
+        if digest(document) != key:
+            raise ValueError("checkpoint manifest corrupt")
+        document.update(format="shared_worker_state_v3", ticket=actual)
+        sealed = digest(document)
+        durable_json(self.root / (sealed[7:] + ".json"), document)
+        self._sealed_states[key] = sealed
+        path.unlink()
+        sync_directory(self.root)
+        self._pending_tickets.pop(key, None)
+        return {"worker_state_ref": sealed}
 
     def _recover_checkpoint(self, state, base):
         """Recompute only missing detector state; retain the saved Agent decisions.
@@ -295,9 +327,16 @@ class ToolWorker:
         closed, leaving the journal and original checkpoint untouched.
         """
         key = state["worker_state_ref"]
-        if self._checkpoint_ready(key):
-            return self._load_state(key)
+        resolved = self._checkpoint_ready(key)
+        if resolved:
+            return self._load_state(
+                resolved["worker_state_ref"] if isinstance(resolved, dict) else key
+            )
         document = json.loads((self.root / (key[7:] + ".json")).read_text())
+        if document.get("format") == "pending_worker_state_v3":
+            raise ValueError(
+                "published capture is not durable; restore the last committed checkpoint"
+            )
         target = document["state"]
         e = self.env
         e._stop_prefetch()
@@ -423,6 +462,12 @@ class ToolWorker:
                 state, key = self._snapshot()
             result = {
                 "worker_state_ref": key,
+                **(
+                    {"checkpoint_recovery": "last_durable"}
+                    if self.writer is not None
+                    and getattr(e, "_window_pipeline", None) is not None
+                    else {}
+                ),
                 "task": self.task.model_dump(),
                 "counters": state["counters"],
                 "released_unique_nodes": state["released_unique_nodes"],

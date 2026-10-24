@@ -24,6 +24,23 @@ INVESTIGATION_BASIS_TOOLS = frozenset(
 )
 
 
+TEMPORAL_SCOPE_RULES = {
+    "current_window": "The current released window only.",
+    "short_horizon": "Released data within short_horizon_ns of the visible frontier.",
+    "case_lifetime": "From focus_case.event_time_start to the visible frontier; requires a focus case.",
+    "released_history": "All selected source dates in the released run prefix, across cases; excludes unselected intervals and future data.",
+    "normal_baseline": "Frozen normal-training reference, not incident history.",
+}
+HISTORY_QUERY_TOOLS = frozenset(
+    {
+        "inspect_entity",
+        "get_entity_timeline",
+        "trace_provenance",
+        "search_observed_entities",
+    }
+)
+
+
 # ── 基础类型与任务预算 ──
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
@@ -393,7 +410,13 @@ class StructuredAction(ToolCall):
         | None
     ) = None
     temporal_scope: (
-        Literal["current_window", "short_horizon", "case_lifetime", "normal_baseline"]
+        Literal[
+            "current_window",
+            "short_horizon",
+            "case_lifetime",
+            "released_history",
+            "normal_baseline",
+        ]
         | None
     ) = None
     knowledge_level: (

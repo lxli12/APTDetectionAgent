@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from time import mktime
-from zoneinfo import ZoneInfo
 import ast
 import csv
 import hashlib
@@ -23,6 +22,7 @@ from pydantic import Field
 
 from artifacts import ArtifactStore
 from env.schemas import Edge, Node, Strict
+from preprocessing.calendar import SourceCalendar, date_bounds, eastern_ns
 from runtime_metrics import log
 from storage import atomic_json, digest, file_hash, load_tensor_artifact
 
@@ -328,19 +328,6 @@ def public_platform(partition):
         "optc": "Windows",
     }
     return systems[partition.split("_", 1)[0]]
-
-
-# 将美东日期时间转换为纳秒时间戳。
-def eastern_ns(value):
-    # Exact local wall-time interpretation of upstream datetime_to_ns_time_US.
-    dt = datetime.fromisoformat(value).replace(tzinfo=ZoneInfo("US/Eastern"))
-    return int(dt.timestamp()) * 1_000_000_000
-
-
-# 计算公开日期的起止时间边界。
-def date_bounds(date):
-    dt = datetime.fromisoformat(date)
-    return eastern_ns(dt.isoformat()), eastern_ns((dt + timedelta(days=1)).isoformat())
 
 
 # 依据固定数据声明构建训练与测试划分清单。
@@ -1034,11 +1021,9 @@ class NativeGraphBuffer:
     """
 
     def __init__(self, construction, dates):
-        from preprocessing.datasets import date_bounds
-
         self.span = int(construction.time_window_size * 60_000_000_000)
         self.fuse = construction.fuse_edge
-        self.days = [date_bounds(day) for day in sorted(dates)]
+        self.days = list(SourceCalendar.from_dates(dates).intervals)
         self.reset()
 
     # 清空图缓冲、批处理边界与已完成状态。
@@ -1072,9 +1057,7 @@ class NativeGraphBuffer:
 
     # 推进事件前缀并在批次或日期边界释放完整图。
     def advance(self, start, end, edges):
-        bounds = next(
-            (day for day in self.days if day[0] <= start < end <= day[1]), None
-        )
+        bounds = SourceCalendar(self.days).source_day(start, end)
         if bounds is None:
             raise ValueError("native input window is outside an official source day")
         if self.day != bounds:

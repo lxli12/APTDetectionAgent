@@ -34,6 +34,10 @@ def receipt():
     }
     if auxiliary != value.get("target_auxiliary_sources"):
         return None
+    if value.get("target_prompt_hash") != file_hash(
+        source.parent / "prompts/agent.txt"
+    ):
+        return None
     if digest(actual) != value.get("target_runner_hash"):
         return None
     env_sources = {k[4:]: v for k, v in actual.items() if k.startswith("env/")}
@@ -64,3 +68,29 @@ def compatible_knowledge(old_hash, current_hash):
         and old_hash == value["source_knowledge_hash"]
         and current_hash == value["target_knowledge_hash"]
     )
+
+
+# TEMP-EXPERIMENT: 仅供本次中断实验迁移；正式新实验前删除。
+def contract_upgrade(task, registry_hash):
+    value = receipt()
+    upgrade = value.get("contract_upgrade", {}) if value else {}
+    if (
+        digest(task.model_dump()) == upgrade.get("task_hash")
+        and task.resource_hashes.get("tool_registry")
+        == upgrade.get("source_tool_registry")
+        and registry_hash == upgrade.get("target_tool_registry")
+    ):
+        return upgrade
+    return None
+
+
+def registry_matches(task, registry_hash):
+    return task.resource_hashes.get("tool_registry") == registry_hash or bool(
+        contract_upgrade(task, registry_hash)
+    )
+
+
+# TEMP-EXPERIMENT: 精确匹配已定位的第96窗日期枚举故障，不重试其他工具错误。
+def recover_calendar_error(task, registry_hash, counters):
+    upgrade = contract_upgrade(task, registry_hash)
+    return bool(upgrade and digest(counters) == upgrade.get("failed_counters_hash"))

@@ -25,6 +25,10 @@ class ActionValidator:
         action = decision.next_action
         if action.tool_name not in env.registry.specs:
             raise ContractError("unknown_tool")
+        if action.tool_name not in context.get(
+            "available_tool_names", env.registry.specs
+        ):
+            raise ContractError("tool_not_available")
         spec = env.registry.specs[action.tool_name]
         if action.workflow_phase is None:
             if action.tool_name == "advance_time":
@@ -66,6 +70,8 @@ class ActionValidator:
                 <= env.task.short_horizon_ns
             ):
                 action.temporal_scope = "short_horizon"
+            elif "released_history" in spec.temporal_scopes:
+                action.temporal_scope = "released_history"
             else:
                 action.temporal_scope = "case_lifetime"
         if action.knowledge_level is None:
@@ -110,6 +116,13 @@ class ActionValidator:
             cid = getattr(op.arguments, "case_id", None)
             if cid and decision.focus_case_id != cid:
                 raise ContractError("focus_case_mismatch")
+        if decision.next_action.tool_name == "fetch_case_digest":
+            target = decision.next_action.arguments["case_id"]
+            if (
+                target not in memory.cases
+                or target not in context["addressable_record_ids"]
+            ):
+                raise ContractError("case_not_presented")
         env.validate(decision.next_action)
 
         action = decision.next_action

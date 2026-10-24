@@ -15,7 +15,13 @@ from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
 from apt_agent.memory.retrieval import Scheduler
 from config import resource_root
-from env.schemas import OP_ARGS, PHASE_REQUIREMENTS, decision_schema, card_view
+from env.schemas import (
+    OP_ARGS,
+    PHASE_REQUIREMENTS,
+    TEMPORAL_SCOPE_RULES,
+    decision_schema,
+    card_view,
+)
 from storage import canonical, digest
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
@@ -78,6 +84,18 @@ def compact_schema(value):
     return value
 
 
+def model_decision_schema(registry):
+    """工具参数只在 tools.parameters 展示一次，其余决策约束完整保留。"""
+    schema = decision_schema(registry)
+    branches = schema["properties"]["next_action"]["allOf"][1]["oneOf"]
+    for branch in branches:
+        branch["properties"].pop("arguments")
+    schema["$defs"]["StructuredAction"]["properties"]["arguments"][
+        "description"
+    ] = "Match the selected tool's parameters in tools."
+    return schema
+
+
 class ContextBuilder:
     def __init__(
         self,
@@ -107,6 +125,7 @@ class ContextBuilder:
 
     # ── 构建入口：记忆视图 → 卡片选择 → 消息组装 → 预算裁剪 → 身份封装 ──
     def build(self, observation, memory, registry):
+        registry = registry.filtered(observation.get("available_tools", registry.specs))
         memory = self._memory_view(observation, memory)
         focus = self.scheduler.select(
             memory,
@@ -253,6 +272,8 @@ class ContextBuilder:
                 "phase_requirements": PHASE_REQUIREMENTS,
                 "memory_capabilities": memory.capabilities(),
                 "short_horizon_ns": observation.get("short_horizon_ns"),
+                "temporal_scope_rules": TEMPORAL_SCOPE_RULES,
+                "history_start_ns": observation.get("history_start_ns"),
                 "schema": observation.get("schema", {}),
                 "detector_catalog": observation.get("catalog", []),
                 "detector_processing": observation.get("detector_processing", {}),
@@ -271,7 +292,7 @@ class ContextBuilder:
         system = (
             load_policy_prompt()
             + "\nDecision schema: "
-            + canonical(compact_schema(decision_schema(registry)))
+            + canonical(compact_schema(model_decision_schema(registry)))
         )
 
         tools = [
@@ -368,6 +389,7 @@ class ContextBuilder:
         included, addressable = self._reference_scope(body)
         cards, index = body["L1"]["cards"], body["L2"]
         context = {
+            "available_tool_names": sorted(registry.specs),
             "decision_schema": decision_schema(registry),
             "memory_version": memory.version,
             "visible_until_exclusive": observation["visible_until_exclusive"],

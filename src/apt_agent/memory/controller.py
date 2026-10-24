@@ -124,6 +124,45 @@ class MemoryController:
         memory.queries = []
         return memory
 
+    def case_digest(self, case_id):
+        """读取案件摘要和可检索卡片 ID，不把立案依据当成已证实结论。"""
+        case = self._case(case_id)
+        refs = {"evidence_ids": set(), "anomaly_ids": set(), "knowledge_ids": set()}
+        # 事务历史保留立案及后续操作的原始引用，避免增加重复的持久索引。
+        for row in self.history:
+            op = row["operation"]
+            if op["arguments"].get("case_id") == case_id:
+                for field, source in (
+                    ("evidence_ids", "evidence_refs"),
+                    ("anomaly_ids", "anomaly_refs"),
+                    ("knowledge_ids", "knowledge_refs"),
+                ):
+                    refs[field].update(op.get(source, []))
+        refs["evidence_ids"].update(
+            case["supporting_evidence"]
+            + case["refuting_evidence"]
+            + case["conflicting_evidence"]
+        )
+        refs["anomaly_ids"].update(case["anomaly_refs"])
+        refs["knowledge_ids"].update(case["knowledge_refs"])
+        fields = (
+            "case_id",
+            "status",
+            "priority",
+            "question",
+            "frontier",
+            "event_time_start",
+            "opened_at",
+            "last_review",
+            "review_at",
+            "wake_triggers",
+            "storyline",
+        )
+        return {
+            **{key: copy.deepcopy(case[key]) for key in fields},
+            **{key: sorted(values) for key, values in refs.items()},
+        }
+
     def set_focus(self, case_id, now):
         """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
         self._case(case_id)

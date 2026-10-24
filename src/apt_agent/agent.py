@@ -180,6 +180,7 @@ class APTDetectionAgent:
             "formatter_version": self.builder.formatter.version,
         }
         recovery_base = None
+        discard_pending = False
         state = (
             json.loads(checkpoint.read_text())
             if resume and checkpoint.exists()
@@ -195,13 +196,23 @@ class APTDetectionAgent:
             state, recovery_base = resume_state(self.output)
         if resume:
             self._validate_resume(state, task, settings)
+            if state["environment"].get("checkpoint_recovery") == "last_durable":
+                # 窗口尚未完整落盘：只恢复持久前缀，不保留这些未提交的模型决策。
+                discard_pending = True
+                state = recovery_base
+                has_journal = False
+                resume = state is not None
+                if resume:
+                    self._validate_resume(state, task, settings)
         meter = ResourceMeter()
         env = self.env
         observation = env.reset(task)
         meter.window_started = env.window_started_monotonic
         env.ablations = self.ablations
         self._configure_tools(env)
-        recover_sequence = state["trace_sequence"] if resume else None
+        recover_sequence = (
+            state["trace_sequence"] if resume else (0 if discard_pending else None)
+        )
         recorder = TraceRecorder(
             self.output,
             task.run_id,
@@ -213,6 +224,14 @@ class APTDetectionAgent:
             recover_sequence,
         )
         self._recorder = recorder
+        if discard_pending:
+            from apt_agent.checkpoint_journal import archive_pending
+
+            archive_pending(self.output, recorder.attempt_id, recover_sequence)
+            logger.info(
+                "Restored durable trace prefix %s; uncommitted results archived",
+                recover_sequence,
+            )
         if resume:
             if has_journal:
                 env.recover_checkpoint(
@@ -228,6 +247,9 @@ class APTDetectionAgent:
                 raise ValueError("uncommitted trace tail requires explicit recovery")
             # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
             if state["runner_settings"] != settings:
+                from env.runtime_compat import contract_upgrade
+
+                upgrade = contract_upgrade(task, env.registry.hash)
                 recorder.append(
                     "runtime_upgrade",
                     {
@@ -237,7 +259,8 @@ class APTDetectionAgent:
                         "to_implementation": settings["implementation_hash"],
                         "prior_trace_sequence": state["trace_sequence"],
                         "visible_until_exclusive": state["visible_until_exclusive"],
-                        "reason": "authorized compatible runtime performance upgrade",
+                        "reason": "authorized reviewed runtime upgrade",
+                        **({"contract_upgrade": upgrade} if upgrade else {}),
                     },
                 )
         elif recorder.sequence:
@@ -290,7 +313,7 @@ class APTDetectionAgent:
         elif resume:
             initial_decisions = state["initial_decisions"]
         self._configure_tools(env)
-        env.memory_reader = lambda cid: memory.cases[cid]
+        env.memory_reader = memory.case_digest
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
@@ -752,7 +775,11 @@ class APTDetectionAgent:
             successful_empty_query_calls=counters["empty_queries"],
             successful_query_calls=counters["successful_queries"],
             budget_exhaustion=counters["exhaustion"],
-            replayed_span_seconds=(env.visible_until - task.start_ns) / 1e9,
+            replayed_span_seconds=sum(
+                row["window_end_ns"] - row["window_start_ns"]
+                for row in state["detector_window_timings"]
+            )
+            / 1e9,
             execution_profile=state["detector_window_timings"][-1]["profile"],
             warm_cached=state["detector_window_timings"][-1]["warm_cached"],
             hardware_profile=state["detector_window_timings"][-1].get(

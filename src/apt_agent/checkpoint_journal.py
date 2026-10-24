@@ -2,7 +2,8 @@
 
 The Agent can continue while window blocks are written. checkpoint.json advances
 only after the worker confirms all blocks. Restart keeps recorded model results
-and memory snapshots; it does not re-query the model to repair detector state.
+and memory snapshots for fully captured states. Published pending captures roll
+back to the last durable checkpoint; their model decisions may repeat.
 """
 
 import json
@@ -56,6 +57,31 @@ def resume_state(root):
         if count != latest["trace_sequence"] or previous != tip:
             raise ValueError("journal ahead of durable trace")
     return latest, durable
+
+
+def archive_pending(root, attempt_id, durable_sequence):
+    """移动未提交日志供排查；保留事件尾部的归档由 EventRecorder 负责。"""
+    root = Path(root)
+    source = root / "state/checkpoint-journal"
+    if not source.exists():
+        return
+    destination = root / "interrupted" / (attempt_id + "-checkpoint-journal")
+    destination.parent.mkdir(exist_ok=True)
+    entries = [int(p.stem) for p in source.glob("*.json") if p.stem.isdigit()]
+    source.rename(destination)
+    durable_json(
+        destination / "rollback.json",
+        {
+            "reason": "window_not_durable",
+            "durable_trace_sequence": durable_sequence,
+            "uncommitted_latest_trace_sequence": max(entries, default=durable_sequence),
+        },
+    )
+    sync_directory(source.parent)
+    sync_directory(destination.parent)
+    live = root / "state/live-progress.json"
+    live.unlink(missing_ok=True)
+    sync_directory(live.parent)
 
 
 class CheckpointJournal:
@@ -116,10 +142,23 @@ class CheckpointJournal:
                     if not self._pending:
                         return
                     path, state = self._pending[0]
-                if not self.ready(state["environment"]["worker_state_ref"]):
+                resolved = self.ready(state["environment"]["worker_state_ref"])
+                if not resolved:
                     with self._condition:
                         self._condition.wait(timeout=0.25)
                     continue
+                if isinstance(resolved, dict):
+                    from env.checkpoint_store import valid_ref
+
+                    if set(resolved) != {"worker_state_ref"} or not valid_ref(
+                        resolved["worker_state_ref"]
+                    ):
+                        raise ValueError("invalid durable checkpoint resolution")
+                    state = {
+                        **state,
+                        "environment": {**state["environment"], **resolved},
+                    }
+                state["environment"].pop("checkpoint_recovery", None)
                 with measured(
                     "checkpoint.v3_commit", trace_sequence=state["trace_sequence"]
                 ):

@@ -212,11 +212,11 @@ def visibility_signature(replay, detector):
 
 
 class WindowWriter:
-    """One submitted undurable window; backpressure precedes next publication.
+    """One submitted disk write; backpressure precedes the next heavy capture.
 
-    Binary writes/hashlib release the GIL; no CUDA fork or second inference owner.
-    The caller must pass owned immutable snapshots, never live backend dictionaries.
-    The pipeline may retain its one unpublished lookahead while waiting here.
+    A newer query view may be published while that write is pending. Its backend
+    remains owned by the producer until capture completes. Only immutable states
+    enter the writer; no CUDA fork or second inference owner is introduced.
     """
 
     def __init__(self, root):
@@ -231,9 +231,14 @@ class WindowWriter:
         )
         self._future = None
         self._tickets = {}
+        self._captures = {}
+        self._tokens = {}
         self._lock = Lock()
 
     def check(self):
+        for capture in list(self._captures.values()):
+            if capture.done():
+                capture.result()
         if self._future is not None and self._future.done():
             self._future.result()
 
@@ -241,18 +246,52 @@ class WindowWriter:
         self.check()
         return self._tickets.get(frontier)
 
+    def reserve(self, frontier, capture):
+        """登记实时窗口；不编码后端，也不把临时票据当作持久状态。"""
+        with self._lock:
+            self.check()
+            if frontier in self._tickets:
+                if self._tickets[frontier].get("pending"):
+                    raise ValueError("window capture already reserved")
+                self._captures[frontier] = capture
+                return self._tickets[frontier]
+            ticket = {"token": uuid.uuid4().hex, "pending": True}
+            self._tickets[frontier] = ticket
+            self._captures[frontier] = capture
+            self._tokens[ticket["token"]] = frontier
+            return ticket
+
+    def wait_capacity(self):
+        # 编码前等待上一份落盘，限制大对象保留量；查询已公开视图不受此等待阻塞。
+        if self._future is not None:
+            self._future.result()
+
+    def resolve(self, ticket):
+        """只为当前进程完成的捕获返回完整签名票据。"""
+        self.check()
+        if ticket.get("pending") is not True:
+            return ticket if self.ready(ticket) else None
+        if set(ticket) != {"token", "pending"}:
+            raise ValueError("invalid pending window ticket")
+        frontier = self._tokens.get(ticket["token"])
+        actual = self._tickets.get(frontier)
+        if actual is None or actual.get("pending"):
+            return None
+        return actual if self.ready(actual) else None
+
     def stage(self, frontier, replay, detector):
         with self._lock:
-            if frontier in self._tickets:
-                return self._tickets[frontier]
-            # Bound immutable payload retention even if the disk is slower than Agent.
-            if self._future is not None:
-                self._future.result()
-            token = uuid.uuid4().hex
+            prior = self._tickets.get(frontier)
+            if prior is not None and not prior.get("pending"):
+                self._captures.pop(frontier, None)
+                return prior
+            self.wait_capacity()
+            token = prior["token"] if prior else uuid.uuid4().hex
             signature = visibility_signature(replay, detector)
             ticket = {"token": token, "signature": signature}
             self._future = self.pool.submit(self._write, token, replay, detector)
             self._tickets[frontier] = ticket
+            self._captures.pop(frontier, None)
             return ticket
 
     @timed("checkpoint.v3_window_total")
@@ -294,6 +333,12 @@ class WindowWriter:
         )
 
     def ready(self, ticket):
+        if not isinstance(ticket, dict):
+            raise ValueError("invalid window ticket")
+        if ticket.get("pending") is True:
+            return False
+        if set(ticket) != {"token", "signature"} or not valid_ref(ticket["signature"]):
+            raise ValueError("invalid window ticket signature")
         token = ticket["token"]
         if (
             not isinstance(token, str)
@@ -342,5 +387,4 @@ class WindowWriter:
 
     def close(self):
         self.pool.shutdown(wait=True)
-        if self._future is not None:
-            self._future.result()
+        self.check()

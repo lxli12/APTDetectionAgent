@@ -16,9 +16,17 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from storage import digest
+from storage import digest, file_hash
 
 ALLOWED = {
+    "apt_agent/context.py",
+    "apt_agent/validation.py",
+    "env/schemas.py",
+    "env/tools/registry.py",
+    "preprocessing/calendar.py",
+    "preprocessing/datasets.py",
+    "evaluation/system_metrics.py",
+    "runtime_metrics.py",
     "apt_agent/agent.py",
     "apt_agent/interfaces.py",
     "apt_agent/checkpoint_journal.py",
@@ -118,8 +126,9 @@ def build(base, compatible_runners=()):
         "target_auxiliary_sources": hashes(
             {p: v for p, v in new.items() if not p.startswith(("apt_agent/", "env/"))}
         ),
+        "target_prompt_hash": file_hash(ROOT / "prompts/agent.txt"),
         "changed_paths": sorted(changed),
-        "scope": "Exact compatible runtime upgrade; original resources, rules, model and budgets unchanged. Mixed implementation trace, not a frozen test score.",
+        "scope": "Exact reviewed runtime upgrade; any tool-contract migration is separately recorded. Original model, data selection, detector rules and budgets unchanged. Mixed implementation functional experiment, not a frozen test score.",
     }
 
 

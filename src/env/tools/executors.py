@@ -336,6 +336,11 @@ def _evidence_result(env, call, call_id, payload, page, rows):
     a = call.arguments
     name = call.tool_name
     visible = env.replay.visible
+    tr = a.get("time_range")
+    if tr:
+        skipped = env.replay.calendar.gaps(tr["start"], tr["end"])
+        if skipped:
+            page = {**page, "excluded_intervals": skipped}
     event_times = [e.event_ns for e in rows]
     body = {
         "visible_until_exclusive": visible.event_ns,
@@ -365,7 +370,11 @@ def _evidence_result(env, call, call_id, payload, page, rows):
             and any(
                 not row["comparison_complete"] for row in payload["reference"].values()
             )
-            else "truncated" if page["truncated"] else "complete"
+            else (
+                "source_selection_gap"
+                if page.get("excluded_intervals")
+                else "truncated" if page["truncated"] else "complete"
+            )
         ),
     )
     return {"evidence": [card.model_dump()]}, page, [card], []

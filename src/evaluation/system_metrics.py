@@ -18,7 +18,7 @@ import yaml
 
 from detectors.artifacts import compact_score_rows
 from evaluation.detection_metrics import ratio
-from preprocessing.datasets import date_bounds, public_dataset, source_TRAIN as TRAIN
+from preprocessing.datasets import source_TRAIN as TRAIN
 from runtime_metrics import WINDOW_NS, verify_timing_evidence
 from storage import digest, atomic_json
 
@@ -362,13 +362,11 @@ def measure_main(argv=None):
         raise ValueError(
             "time every admitted real detector, without dropping slow ones"
         )
-    dates = sorted(public_dataset(partition)["test_dates"])
-    bounds = [date_bounds(d) for d in dates]
-    windows = [
-        [s, s + WINDOW_NS]
-        for start, end in bounds
-        for s in range(start, end, WINDOW_NS)
-    ]
+    from preprocessing.calendar import SourceCalendar
+
+    calendar = SourceCalendar.for_partition(partition)
+    bounds = list(calendar.intervals)
+    windows = [list(window) for window in calendar.windows(bounds[0][0], bounds[-1][1])]
     db = cfg["database"]
     adapter = DatasetAdapter(
         os.environ[db["dsn_env"]],

@@ -36,12 +36,11 @@ from env.schemas import (
 from env.tools.registry import default_registry
 from preprocessing.datasets import (
     Visibility,
-    date_bounds,
-    public_dataset,
     public_platform,
     source_TRAIN,
     source_relations,
 )
+from preprocessing.calendar import SourceCalendar
 from storage import atomic_json, canonical, digest, read_json
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
@@ -116,8 +115,10 @@ def build_environment(config, task=None):
             registry=default_registry(task.tool_limits),
             knowledge_service=knowledge,
         )
-        expected = task.resource_hashes.get("tool_registry")
-        if expected != env.registry.hash:
+        # TEMP-EXPERIMENT: 正式实验前移除精确旧合同迁移入口。
+        from env.runtime_compat import registry_matches
+
+        if not registry_matches(task, env.registry.hash):
             raise ValueError("task must pin the actual tool registry hash")
         expected = task.resource_hashes.get("detector_registry")
         if expected != manager.hash:
@@ -201,10 +202,11 @@ def execution_resources(config, task):
             execution["hardware_profile"],
             execution["concurrency_profile"],
         )
-        expected = {
-            (start, start + AGENT_WINDOW_NS)
-            for start in range(task.start_ns, task.end_ns, AGENT_WINDOW_NS)
-        }
+        expected = set(
+            SourceCalendar.for_partition(task.partition).windows(
+                task.start_ns, task.end_ns
+            )
+        )
         if not expected <= {tuple(w) for w in timing["expected_windows"]}:
             raise ValueError(
                 "cold qualification evidence does not cover every episode window"
@@ -307,6 +309,19 @@ class TimeGatedReplayEngine:
             raise ValueError("database page size must be positive")
         self.adapter, self.task = adapter, task
         self.page_size = page_size
+        intervals = getattr(adapter, "date_intervals", None)
+        if adapter.production and not intervals:
+            raise ValueError("production replay requires selected source dates")
+        self.calendar = SourceCalendar(intervals or [(task.start_ns, task.end_ns)])
+        if (
+            adapter.production
+            and self.calendar.identity
+            != SourceCalendar.for_partition(task.partition).identity
+        ):
+            raise ValueError("replay source dates differ from the official test split")
+        self.windows = self.calendar.windows(task.start_ns, task.end_ns)
+        if not self.windows:
+            raise ValueError("episode contains no selected source windows")
         self.window_start = task.start_ns
         self.window_end = task.start_ns
         self.visible = Visibility(task.start_ns)
@@ -315,14 +330,15 @@ class TimeGatedReplayEngine:
         self.done = False
         self.sequence = 0
 
-    # 加载并释放下一完整窗口，空窗口也推进时钟。
+    # 只释放选定日期的完整窗口；有效日期内的空窗口仍推进。
     def advance(self):
         if self.done:
             return None
-        if self.window_end >= self.task.end_ns:
+        if self.sequence >= len(self.windows):
             self.done = True
             return None
-        start, end = self.window_end, self.window_end + AGENT_WINDOW_NS
+        start, end = self.windows[self.sequence]
+        skipped = self.calendar.gaps(self.window_end, start)
         after, batch, seen = None, [], set()
         # 读完当前完整窗口的全部内部页后再对外释放。
         while True:
@@ -359,6 +375,7 @@ class TimeGatedReplayEngine:
             "window_end": end,
             "visible_until_exclusive": end,
             "release_sequence": self.sequence,
+            "skipped_intervals": skipped,
             "new_nodes": len(new_nodes),
             "new_edges": len(batch),
             "edge_type_counts": dict(Counter(e.relation for e in batch)),
@@ -368,6 +385,7 @@ class TimeGatedReplayEngine:
     # 保存回放位置与已释放窗口状态。
     def snapshot(self):
         return {
+            "calendar_hash": self.calendar.identity,
             "batch": [e.model_dump() for e in self.batch],
             "window_start": self.window_start,
             "window_end": self.window_end,
@@ -388,7 +406,16 @@ class TimeGatedReplayEngine:
         if (
             type(sequence) is not int
             or sequence < 0
-            or end != self.task.start_ns + sequence * AGENT_WINDOW_NS
+            or sequence > len(self.windows)
+            or (start, end)
+            != (
+                self.windows[sequence - 1]
+                if sequence
+                else (self.task.start_ns, self.task.start_ns)
+            )
+            # TEMP-EXPERIMENT: 正式新实验前删除旧检查点缺省分支；现有续跑仍校验有效窗口序号。
+            or state.get("calendar_hash", self.calendar.identity)
+            != self.calendar.identity
             or not self.task.start_ns <= start <= end <= self.task.end_ns
             or start != (end - AGENT_WINDOW_NS if sequence else end)
             or state["visible"] != {"event_ns": end}
@@ -484,10 +511,10 @@ class APTStreamEnv:
             and self._custom_registry.hash != default_registry(task.tool_limits).hash
         ):
             raise ValueError("tool registry differs from frozen task limits")
-        if (
-            self.adapter.production
-            and task.resource_hashes.get("tool_registry") != self.registry.hash
-        ):
+        # TEMP-EXPERIMENT: 正式实验前移除精确旧合同迁移入口。
+        from env.runtime_compat import registry_matches
+
+        if self.adapter.production and not registry_matches(task, self.registry.hash):
             raise ValueError("production task must pin tool registry hash")
         expected = task.resource_hashes.get("knowledge_manifest_hash")
         if (
@@ -573,6 +600,15 @@ class APTStreamEnv:
     # 构造当前允许向策略公开的环境观测。
     def observe(self):
         return {
+            "available_tools": [
+                name
+                for name, spec in self.registry.specs.items()
+                if not (spec.category == "knowledge" and self.knowledge_service is None)
+                and not (
+                    name == "scan_statistical_anomalies"
+                    and "statistical_profile" not in self.detectors.artifacts
+                )
+            ],
             "catalog": self.detectors.catalog(),
             "schema": {
                 "node_types": ["subject", "file", "netflow"],
@@ -599,6 +635,7 @@ class APTStreamEnv:
             ),
             "tool_limits": self.task.tool_limits,
             "short_horizon_ns": self.task.short_horizon_ns,
+            "history_start_ns": self.replay.windows[0][0],
             "run_id": self.task.run_id,
             "partition": self.task.partition,
             "visible_until_exclusive": self.replay.visible.event_ns,
@@ -1029,6 +1066,12 @@ class APTStreamEnv:
         # 显式恢复仅解除策略服务故障；预算、工具故障和流终点不被绕过。
         if retry_policy_error and self.done and self.reason == "policy_error":
             self.done, self.reason = False, None
+        # TEMP-EXPERIMENT: 用户授权修复后恢复这一个已审计的日期枚举故障。
+        if retry_policy_error and self.done and self.reason == "tool_error":
+            from env.runtime_compat import recover_calendar_error
+
+            if recover_calendar_error(self.task, self.registry.hash, state["counters"]):
+                self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。
     def start_from_snapshot(self, state, task, *, verified_state_ref=None):
@@ -1105,13 +1148,15 @@ class APTStreamEnv:
 
     def close(self):
         """释放本地数据连接；检查点由 Agent 在执行阶段保存。"""
-        self._stop_prefetch()
         try:
-            writer = getattr(self, "checkpoint_writer", None)
-            if writer is not None:
-                writer.close()
+            self._stop_prefetch()
         finally:
-            self.adapter.close()
+            try:
+                writer = getattr(self, "checkpoint_writer", None)
+                if writer is not None:
+                    writer.close()
+            finally:
+                self.adapter.close()
 
 
 # ── 本地或远程环境入口 ──
@@ -1161,8 +1206,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         artifacts[template] = str(path)
         descriptors[template] = artifact["runtime_backend"]
         templates[template] = metadata[template]
-    dates = public_dataset(partition)["test_dates"]
-    intervals = [date_bounds(date) for date in dates]
+    intervals = list(SourceCalendar.for_partition(partition).intervals)
     gpu = subprocess.check_output(
         [
             "nvidia-smi",

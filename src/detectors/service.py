@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 import heapq
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock
@@ -548,7 +548,8 @@ class FrozenDetectorRegistry:
     # 导出评分时共享每批输入事件列表，避免每一评分行重复展开整批事件。
     def snapshot(self, *, binary=False):
         if getattr(self, "_published_snapshot", None) is not None:
-            return self._published_snapshot
+            state = self._published_snapshot
+            return state.result() if isinstance(state, Future) else state
         required_sets = {}
         rows = {
             key: list(compact_score_rows(values, required_sets))

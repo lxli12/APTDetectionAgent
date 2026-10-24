@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 
+from env.schemas import AGENT_WINDOW_NS as WINDOW_NS
 from storage import atomic_json, digest, file_hash
 
 # 来源：pidsmaker/utils/utils.py
@@ -137,8 +138,6 @@ def resume_metrics(output, step):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     kept = [r for r in rows if r["step"] <= step]
     if len(kept) != len(rows):
-        from storage import atomic_json
-
         atomic_json(
             root / "metrics" / f"discarded-{time.time_ns()}.json",
             [r for r in rows if r["step"] > step],
@@ -279,7 +278,6 @@ class ResourceMeter:
 # 校验检测器冷推理计时证据及硬件、并发配置绑定。
 
 
-WINDOW_NS = 900_000_000_000
 PHASES = ("feature_update_ms", "inference_ms", "state_update_ms", "materialization_ms")
 
 
@@ -338,13 +336,14 @@ def verify_timing_evidence(
         raise ValueError("timing coverage requires ordered aligned full 900s windows")
     # 正式准入额外要求生产来源与完整公开窗口证据。
     if require_production:
-        from preprocessing.datasets import public_dataset, date_bounds
+        from preprocessing.calendar import SourceCalendar
 
+        calendar = SourceCalendar.for_partition(partition)
         expected = [
-            [start, start + WINDOW_NS]
-            for day in sorted(public_dataset(partition)["test_dates"])
-            for lo, hi in [date_bounds(day)]
-            for start in range(lo, hi, WINDOW_NS)
+            list(window)
+            for window in calendar.windows(
+                calendar.intervals[0][0], calendar.intervals[-1][1]
+            )
         ]
         if report.get("production_data") is not True or windows != expected:
             raise ValueError(

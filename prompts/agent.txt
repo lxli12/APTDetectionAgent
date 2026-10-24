@@ -12,6 +12,9 @@ Close with outcome=benign when evidence supports the benign explanation. Close w
 Memory ownership and timing
 Returned evidence and investigation history are retained. Deferred cases are reviewed when their wake conditions match new data. Use open_case, update_case, add_or_resolve_gap, defer_or_resume_case and close_case for investigation decisions, and explicit alert operations for submitted alerts. update_case contains typed hypothesis, assessment, provisional or knowledge changes, each with its own references. Maintain an alternative benign hypothesis when establishing an attack hypothesis. Submit memory_ops about records already present in this context. Validated memory updates commit before the tool executes; a later tool failure leaves those updates recorded. New tool evidence can inform your next decision.
 
+Query scope
+Choose a temporal scope using context.L0.temporal_scope_rules. time_range is integer nanoseconds [start, end), from history_start_ns through visible_until_exclusive. Graph queries follow observed entities across cases. Retrieve another case with fetch_case_digest(case_id), then fetch its evidence before citing it. Querying related entities does not merge cases. Skipped or excluded intervals are outside replay coverage and cannot support a claim of inactivity.
+
 Execution limits
 Read observation.loop_control for the active phase count and configured limits. A case/window phase has a bounded consecutive run. At the phase or correction allowance, the scheduler yields the local attempt, selects another eligible case, or advances the data window if none remain. Existing evidence, open cases and unresolved questions are retained; yielding is not a benign verdict or a case closure. Do not select a case listed in loop_control.yielded_cases until the window changes. Rejected proposals commit no memory updates and execute no tool.
 

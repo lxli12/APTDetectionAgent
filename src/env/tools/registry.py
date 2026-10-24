@@ -7,7 +7,7 @@ from env.tools.feedback import ContractError, PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
 from env.knowledge import normalize_RELATION_TYPES
-from env.schemas import ToolSpec, default_tool_limits
+from env.schemas import HISTORY_QUERY_TOOLS, ToolSpec, default_tool_limits
 from storage import digest
 
 PHASE_TOOLS = {
@@ -122,7 +122,8 @@ def temporal_scopes(name):
         return ["current_window"]
     if name == "compare_baseline":
         return ["normal_baseline"]
-    return ["current_window", "short_horizon", "case_lifetime"]
+    scopes = ["current_window", "short_horizon", "case_lifetime"]
+    return scopes + (["released_history"] if name in HISTORY_QUERY_TOOLS else [])
 
 
 # ── 能力合同与参数校验 ──
@@ -415,14 +416,14 @@ def default_registry(limits=None):
         "scan_statistical_anomalies": "Find visible bursts, rare behavior, fan-out and novel destinations against the current environment's normal profile. Returns paginated anomaly leads for investigation.",
         "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
         "inspect_entity": "Read an observed entity's attributes and bounded adjacent events using the fields in context.L0.schema. Returns an EvidenceCard with event references and query coverage.",
-        "get_entity_timeline": "Read an entity's audit events in ascending event time, filtered by relation and visible time range. limit follows its parameter bound. The bound cursor continues the query; an empty page describes that query scope.",
-        "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",
+        "get_entity_timeline": "Read an observed entity's audit events across cases in ascending event time, filtered by relation and visible time range. limit follows its parameter bound. The bound cursor continues the query; an empty page describes that query scope.",
+        "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity across cases. No case-membership filter. Use released_history to look before the focus case began. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",
         "compare_baseline": "Compare outgoing event_count, fanout, rarity and destination_novelty with normal-training distributions. Interpret each feature using comparison_complete, sample_size and coverage; incomplete comparisons remain unresolved.",
         "search_observed_entities": "Find observed entities on this host by one stored attribute and a visible activity range; limit follows its parameter bound.",
         "fetch_anomalies": "Read saved AnomalyCards by ID, retaining the original producer and anomaly view. Retrieval revisits existing leads.",
         "fetch_evidence": "Read saved EvidenceCard events by evidence_ids, offset and limit. Continue with card.page.next_offset. Preserves recorded facts, producer and source-query coverage.",
-        "fetch_case_digest": "Read the current saved case status, evidence references, storyline and review conditions.",
-        "advance_time": "Release the next complete UTC-aligned 15-minute window with workflow_phase=wait and compatible memory_ops. Settle urgent current questions or record their future review conditions before advancing.",
+        "fetch_case_digest": "Read any saved case by case_id, including another case in L2: status, event_time_start, evidence_ids/anomaly_ids/knowledge_ids, storyline and review conditions. Fetch referenced evidence before citing it.",
+        "advance_time": "Release the next selected source-date, UTC-aligned 15-minute window; skipped_intervals are outside replay coverage, not evidence of inactivity. Proceed with workflow_phase=wait and compatible memory_ops. Settle urgent current questions or record their future review conditions before advancing.",
     }
     processing = {
         "type": "object",
@@ -488,6 +489,12 @@ def default_registry(limits=None):
         specs.append(
             ToolSpec(
                 name=name,
+                version=(
+                    "3"
+                    if name
+                    in HISTORY_QUERY_TOOLS | {"fetch_case_digest", "advance_time"}
+                    else "2"
+                ),
                 category=category,
                 target_levels=TARGET_LEVELS[name],
                 temporal_scopes=temporal_scopes(name),
