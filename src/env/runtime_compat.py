@@ -94,3 +94,13 @@ def registry_matches(task, registry_hash):
 def recover_calendar_error(task, registry_hash, counters):
     upgrade = contract_upgrade(task, registry_hash)
     return bool(upgrade and digest(counters) == upgrade.get("failed_counters_hash"))
+
+
+# TEMP-EXPERIMENT: 正式新实验前删除；仅恢复已复现并修复的案件摘要故障。
+def recover_case_digest_error(task, counters):
+    value = receipt()
+    recovery = value.get("case_digest_error_recovery", {}) if value else {}
+    return bool(
+        digest(task.model_dump()) == recovery.get("task_hash")
+        and digest(counters) == recovery.get("failed_counters_hash")
+    )

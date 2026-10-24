@@ -5,11 +5,12 @@
   "source_runner_hash": "sha256:e8009476429b5963cc6838f40904e89610fdd054fe766e51b85527b3f60772ad",
   "compatible_runner_commits": {
     "e0748c2e63eb05dc8760e0eac572a7649dc301f5": "sha256:21178541f57186f7fb60304c255465b05ddbfc095cd5b37c5b475d797b63a098",
-    "ca5debbe4715d3e908ce29c7e0a68a6efe9c9ed5": "sha256:a2c63efc3508f051961cf9eed9a818fad0766df91be4ca96679b2adb476d1b12"
+    "ca5debbe4715d3e908ce29c7e0a68a6efe9c9ed5": "sha256:a2c63efc3508f051961cf9eed9a818fad0766df91be4ca96679b2adb476d1b12",
+    "f15b65a0e6def5c976c0137b6b38277b243a8ccf": "sha256:51de25502b2199cfcd68810346405aaebb23cd039e7e7e50cfc856a112129c99"
   },
-  "target_runner_hash": "sha256:51de25502b2199cfcd68810346405aaebb23cd039e7e7e50cfc856a112129c99",
+  "target_runner_hash": "sha256:12e15de1dd7d0c95a27e769ecb49bcd2bfd40027bc672e8a7f9a7631d291ccaa",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
-  "target_knowledge_hash": "sha256:a9a559826264c7416a9ff558d1da2bf251f1f132781fda5ce896043bc55ddc20",
+  "target_knowledge_hash": "sha256:93a212599cf7960634d60bb81b1e67cdd4b305212dd61577fc5a46e3d8b56ebe",
   "target_sources": {
     "apt_agent/__init__.py": "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
     "apt_agent/agent.py": "sha256:a738f9600a1e8e17f78696006e556b22e1166750812c1c0d124102f88c6dc075",
@@ -23,7 +24,7 @@
     "apt_agent/logging.py": "sha256:3137958c8a9eda2b03ad1b9a650664fc53409cfddca39960a2b18254df3fe9c8",
     "apt_agent/loop.py": "sha256:d805113e2a729912e78d0dc27a1d389719cc88ebf72ce86a5ddff0a7c1dcc75a",
     "apt_agent/memory/__init__.py": "sha256:12c5f444b09b3da77e5420a1cbe22765c365456c6d710989f577db1119e5689a",
-    "apt_agent/memory/controller.py": "sha256:ef3dc4862595707e544ec1a00bcc11c593ce93fbfa1993489ce8284f48daff9b",
+    "apt_agent/memory/controller.py": "sha256:e89b3ed917d6f505e4d5e496b4be2d8cba90eb463fa2c3e129eaa1e690a56f0a",
     "apt_agent/memory/operations.py": "sha256:a6bcad9259230ac6246c39c87efe13f64876ce18904c0391209f96a8ce82a329",
     "apt_agent/memory/records.py": "sha256:f1639d0fffcfdf0ab09230a8a3c6abe08268a2eeb5f27952f5c34d1ca990efc9",
     "apt_agent/memory/retrieval.py": "sha256:9776bcea5f9c4982479a87c227cd0eed17efdaaab7b6e8c67f468f0bd655c5c8",
@@ -32,12 +33,12 @@
     "apt_agent/validation.py": "sha256:81ca720dda56dbd578bebe640a6f9e5de50b89c59755d7f27f8f86b5a3880ec0",
     "env/checkpoint_store.py": "sha256:d1caad67eaff179c4b4a4b0ce9de279b629f39b2cba655792559e020ee9b998d",
     "env/commands.py": "sha256:1d8f2bc28abbacf93af57b8225bf83ee67096c5c1097c4cf5da71e2ad48dae1f",
-    "env/environment.py": "sha256:9b72874acae540b0df41589297b01e6340b1be61c9a27e2d34ebc0f088a7c8c2",
+    "env/environment.py": "sha256:ec94f54f748668ab99d4c5357ba79e79b8cdb9bff42e8c09b803cc0d51da0afe",
     "env/event_store.py": "sha256:2929cab051a198588385605bf46bb3e038f42fab1c312db795956046c37e73ec",
     "env/knowledge.py": "sha256:e199d8fd24d2def31e115708a15e7f5a13d92edc28789b23a5ee1bfc3dd7ad97",
     "env/performance.py": "sha256:520c9cdb720cbb1b757c12e5131d6244e93057f8b3a16678b694964c613095f0",
     "env/pipeline.py": "sha256:06bc44ee7de8d2d80347f5527b63a58dfdd01cd667353e21c749d84ee33a868f",
-    "env/runtime_compat.py": "sha256:ba0d2ccbc6e23163b2571209a9a5c999014b9f533d76e55119f8406dbf9eaab4",
+    "env/runtime_compat.py": "sha256:cd93644196dd6517b65049e449c56b0bdbceec37f58bdb5fb52d709dde22ce3c",
     "env/schemas.py": "sha256:8e6af542e87e44e8e41ab590ebb0bfe3feee55030dc7f702d0c7f6ae1f8d71bb",
     "env/tools/__init__.py": "sha256:ba9bb7c54bc10a841020f075dfb96691b5351c2e4b1aa3abbadb083d9a4c2ad7",
     "env/tools/executors.py": "sha256:0e734e0f38a10c1285bbeaf67a92a218921946a72c9702464d457bd9933b232b",
@@ -134,5 +135,12 @@
       "Publish the query view before encoding backend state; recover only the last fully durable prefix"
     ],
     "target_prompt_hash": "sha256:f8298ec5774f5a72ea402063e0f4a4f8add1cf02d1c5d237a8c636fbade17510"
+  },
+  "case_digest_error_recovery": {
+    "_development_notice": "TEMP-EXPERIMENT: 正式新实验前删除；只恢复2576前缀已复现的案件摘要KeyError。",
+    "task_hash": "sha256:612beffc0def76a722896dec5bfc70dc24d255c5f129d6e70cae76a7a58bd835",
+    "failed_counters_hash": "sha256:b619b682ea9f395aabe2b7f39d59c4afb3e038ffbfde405a7273652379ab3824",
+    "trace_sequence": 2576,
+    "error": "fetch_case_digest / KeyError(arguments)"
   }
 }

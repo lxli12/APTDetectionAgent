@@ -1066,6 +1066,12 @@ class APTStreamEnv:
         # 显式恢复仅解除策略服务故障；预算、工具故障和流终点不被绕过。
         if retry_policy_error and self.done and self.reason == "policy_error":
             self.done, self.reason = False, None
+        # TEMP-EXPERIMENT: 正式新实验前删除；精确匹配本次已修复的摘要故障。
+        if retry_policy_error and self.done and self.reason == "runtime_error":
+            from env.runtime_compat import recover_case_digest_error
+
+            if recover_case_digest_error(self.task, state["counters"]):
+                self.done, self.reason = False, None
         # TEMP-EXPERIMENT: 用户授权修复后恢复这一个已审计的日期枚举故障。
         if retry_policy_error and self.done and self.reason == "tool_error":
             from env.runtime_compat import recover_calendar_error

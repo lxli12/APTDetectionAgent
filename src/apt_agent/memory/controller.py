@@ -131,6 +131,9 @@ class MemoryController:
         # 事务历史保留立案及后续操作的原始引用，避免增加重复的持久索引。
         for row in self.history:
             op = row["operation"]
+            # 驻留温度变化是内部审计记录，不携带模型操作的参数与卡片引用。
+            if op["op"] == "deterministic_residency":
+                continue
             if op["arguments"].get("case_id") == case_id:
                 for field, source in (
                     ("evidence_ids", "evidence_refs"),
