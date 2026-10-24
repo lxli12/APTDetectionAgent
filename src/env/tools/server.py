@@ -61,10 +61,36 @@ def peer_uid(connection) -> int:
     return uid
 
 
+class RPCProtocolError(ValueError):
+    """A framed-message error; messages never include request/response payloads."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+class RPCTransportError(RuntimeError):
+    def __init__(self, method, code):
+        self.method, self.code = method, code
+        super().__init__(
+            f"RPC {method} failed [{code}]; inspect role logs and runtime.exit.json"
+        )
+
+
 def read_json_line(stream, max_bytes: int, *, size_error: str):
     line = stream.readline(max_bytes + 1)
-    if not line or len(line) > max_bytes:
-        raise ValueError(size_error)
+    if not line:
+        raise RPCProtocolError(
+            "peer_closed", "RPC peer closed before sending a response"
+        )
+    if len(line) > max_bytes:
+        raise RPCProtocolError(
+            "message_too_large", f"{size_error}: exceeds {max_bytes} bytes"
+        )
+    if not line.endswith(b"\n"):
+        raise RPCProtocolError(
+            "truncated_response", "RPC message ended without a newline"
+        )
     return json.loads(line)
 
 
@@ -95,8 +121,26 @@ class ToolWorker:
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
         self._component_cache = None
+        self.writer = None
+        self._pending_tickets = {}
+        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
+        mode = os.environ.get("APT_CHECKPOINT_MODE", "legacy_v2")
+        if mode not in ("legacy_v2", "incremental_async"):
+            raise ValueError("unsupported checkpoint mode")
+        if mode == "incremental_async":
+            self._reset_writer()
         env.reset(task)
 
+    def _reset_writer(self):
+        from env.checkpoint_store import WindowWriter
+
+        if self.writer is not None:
+            self.env._stop_prefetch()
+            self.writer.close()
+        self.writer = WindowWriter(self.root / "v3")
+        self.env.checkpoint_writer = self.writer
+
+    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
     def _save_component(self, value):
         with measured("checkpoint.component_hash"):
             component = digest(value)
@@ -124,6 +168,7 @@ class ToolWorker:
                 temporary.unlink(missing_ok=True)
         return component
 
+    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
     def _save_state(self, state, references=None):
         # v2 hashes the authenticated component references, not their full content
         # on every decision. Components are verified independently on restore.
@@ -146,6 +191,30 @@ class ToolWorker:
     def _snapshot(self):
         e = self.env
         frontier = (e.replay.sequence, e.replay.window_end)
+        if self.writer is not None:
+            from env.checkpoint_store import durable_json
+
+            ticket = self.writer.ticket(frontier)
+            if ticket is None:
+                ticket = self.writer.stage(
+                    frontier, e.replay.snapshot(), e.detectors.snapshot(binary=True)
+                )
+            state = e.snapshot(include_components=False)
+            document = {
+                "format": "shared_worker_state_v3",
+                "state": state,
+                "ticket": ticket,
+            }
+            key = digest(document)
+            path = self.root / (key[7:] + ".json")
+            durable_json(path, document)
+            stat = path.stat()
+            self._pending_tickets[key] = (
+                (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size),
+                ticket,
+            )
+            return state, key
+        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         if self._component_cache is None or self._component_cache[0] != frontier:
             with measured("checkpoint.component_snapshot", window=e.replay.sequence):
                 components = {
@@ -171,6 +240,11 @@ class ToolWorker:
         if not valid(key):
             raise ValueError("invalid state ref")
         state = json.loads((self.root / (key[7:] + ".json")).read_text())
+        if state.get("format") == "shared_worker_state_v3":
+            if digest(state) != key or self.writer is None:
+                raise ValueError("v3 checkpoint corrupt or mode disabled")
+            return {**state["state"], **self.writer.load(state["ticket"])}
+        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         merkle = state.get("format") == "shared_worker_state_v2"
         if merkle and digest(state) != key:
             raise ValueError("worker checkpoint corrupt")
@@ -195,6 +269,54 @@ class ToolWorker:
             raise ValueError("worker checkpoint corrupt")
         return state
 
+    def _checkpoint_ready(self, key):
+        from env.checkpoint_store import valid_ref
+
+        if self.writer is None or not valid_ref(key):
+            raise ValueError("invalid asynchronous checkpoint ref")
+        path = self.root / (key[7:] + ".json")
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        cached = self._pending_tickets.get(key)
+        if cached is None or cached[0] != stamp:
+            document = json.loads(path.read_text())
+            if (
+                digest(document) != key
+                or document.get("format") != "shared_worker_state_v3"
+            ):
+                raise ValueError("checkpoint manifest corrupt")
+            self._pending_tickets[key] = (stamp, document["ticket"])
+        return self.writer.ready(self._pending_tickets[key][1])
+
+    def _recover_checkpoint(self, state, base):
+        """Recompute only missing detector state; retain the saved Agent decisions.
+
+        Every visible score/input identity must match the journal. A mismatch fails
+        closed, leaving the journal and original checkpoint untouched.
+        """
+        key = state["worker_state_ref"]
+        if self._checkpoint_ready(key):
+            return self._load_state(key)
+        document = json.loads((self.root / (key[7:] + ".json")).read_text())
+        target = document["state"]
+        e = self.env
+        e._stop_prefetch()
+        if base is not None:
+            e.restore(self._load_state(base["worker_state_ref"]))
+        else:
+            e.reset(self.task)
+        end = target["counters"]["manifest"]["window_end"]
+        if e.replay.window_end > end:
+            raise ValueError("checkpoint recovery base is ahead of journal")
+        while e.replay.window_end < end:
+            e._advance_window()
+        replay, detector = e.replay.snapshot(), e.detectors.snapshot(binary=True)
+        # Recompute data/state, retain the original recorded processing timings.
+        # Reconstructed wall-clock values are not new experimental observations.
+        detector["windows"] = target["detector_window_timings"]
+        self.writer.repair(document["ticket"], replay, detector)
+        return {**target, "replay": replay, "detector_runtime": detector}
+
     # 提取允许向策略发送的已释放环境状态。
     def public_state(self):
         e = self.env
@@ -218,11 +340,14 @@ class ToolWorker:
             "registry_hash": e.registry.hash,
             "detector_registry_hash": e.detectors.hash,
             "production": e.adapter.production,
+            "async_checkpoints": self.writer is not None,
         }
 
     # 校验请求方法与参数并调用受限环境接口。
     def dispatch(self, method, args):
         e = self.env
+        if self.writer is not None:
+            self.writer.check()
         # 只分派明确允许的远程方法并校验各方法参数。
         if method == "reset":
             key = digest(args["task"])
@@ -230,6 +355,8 @@ class ToolWorker:
                 raise ValueError("task is absent from coordinator episode manifest")
             self.task = self.allowed_tasks[key]
             self._component_cache = None
+            if self.writer is not None:
+                self._reset_writer()
             e.reset(self.task)
             result = e.observe()
         elif method == "warm_start":
@@ -242,7 +369,10 @@ class ToolWorker:
             if args["state"]["worker_state_ref"] != ref:
                 raise ValueError("continuation state not approved")
             state = self._load_state(ref)
-            result = e.start_from_snapshot(state, self.task)
+            if self.writer is not None:
+                result = e.start_from_snapshot(state, self.task, verified_state_ref=ref)
+            else:
+                result = e.start_from_snapshot(state, self.task)
         elif method == "observe":
             result = e.observe()
         elif method == "invocation":
@@ -299,6 +429,13 @@ class ToolWorker:
                 "released_unique_edges": state["released_unique_edges"],
                 "detector_window_timings": state["detector_window_timings"],
             }
+        elif method == "checkpoint_ready":
+            # Readiness polling must not repeatedly serialize the entire public view.
+            return {"result": self._checkpoint_ready(args["state_ref"]), "state": {}}
+        elif method == "recover_checkpoint":
+            state = self._recover_checkpoint(args["state"], args.get("base"))
+            e.restore(state, retry_policy_error=args.get("retry_policy_error", False))
+            result = None
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
             state = self._load_state(key)
@@ -369,7 +506,13 @@ class ToolWorker:
                                     "message": "Tool worker RPC failed; inspect tool-debug.log.",
                                 }
                             }
-                        write_json_line(stream, response)
+                        try:
+                            write_json_line(stream, response)
+                        except OSError:
+                            # A disconnected client must not terminate the tool server.
+                            logging.getLogger("apt_agent.tool_worker").warning(
+                                "RPC client disconnected while sending response"
+                            )
 
 
 # ── 策略侧远程环境接口 ──
@@ -395,24 +538,43 @@ class RemoteEnvironment:
             raise ValueError("remote tool registry differs")
 
     # 发送白名单请求并同步工具进程返回的公开状态。
-    def rpc(self, method, **arguments):
+    def rpc(self, method, *, _update_state=True, **arguments):
         # 核验服务端身份后发送请求并读取公开返回值。
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(self.timeout_seconds)
-            conn.connect(self.socket_path)
-            if self.expected_uid is not None:
-                if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
-                    raise ValueError("peer UID verification requires Linux")
-                uid = peer_uid(conn)
-                if uid != self.expected_uid or uid in (0, os.geteuid()):
-                    raise ValueError("tool server UID mismatch")
-            with conn.makefile("rwb") as stream:
-                write_json_line(stream, {"method": method, "arguments": arguments})
-                response = read_json_line(
-                    stream,
-                    self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
-                    size_error="RPC response size",
-                )
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(self.timeout_seconds)
+                conn.connect(self.socket_path)
+                if self.expected_uid is not None:
+                    if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
+                        raise ValueError("peer UID verification requires Linux")
+                    uid = peer_uid(conn)
+                    if uid != self.expected_uid or uid in (0, os.geteuid()):
+                        raise ValueError("tool server UID mismatch")
+                with conn.makefile("rwb") as stream:
+                    write_json_line(stream, {"method": method, "arguments": arguments})
+                    response = read_json_line(
+                        stream,
+                        self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
+                        size_error="RPC response size",
+                    )
+        except RPCProtocolError as exc:
+            raise RPCTransportError(
+                method,
+                "response_too_large" if exc.code == "message_too_large" else exc.code,
+            ) from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise RPCTransportError(method, "invalid_json") from None
+        except TimeoutError:
+            raise RPCTransportError(method, "timeout") from None
+        except OSError:
+            raise RPCTransportError(method, "connection_error") from None
+        if not isinstance(response, dict) or (
+            "error" not in response
+            and (
+                "result" not in response or not isinstance(response.get("state"), dict)
+            )
+        ):
+            raise RPCTransportError(method, "invalid_response")
         if "error" in response:
             error = response["error"]
             if (
@@ -423,12 +585,14 @@ class RemoteEnvironment:
             ):
                 raise PublicValidationError(error["message"])
             raise RuntimeError("Tool worker RPC failed; inspect tool-debug.log.")
-        self._state = response["state"]
-        self._sync()
+        if _update_state:
+            self._state = response["state"]
+            self._sync()
         return response["result"]
 
     def _sync(self):
         s = self._state
+        self.async_checkpoints = s.get("async_checkpoints", False)
         for k in ("calls", "decisions", "version", "done", "reason"):
             setattr(self, k, s[k])
         self._input_tokens = s["input_tokens"]
@@ -516,6 +680,18 @@ class RemoteEnvironment:
     # 请求远程环境恢复指定快照。
     def restore(self, state, retry_policy_error=False):
         return self.rpc("restore", state=state, retry_policy_error=retry_policy_error)
+
+    def checkpoint_ready(self, state_ref):
+        # Publisher thread must never overwrite the foreground observation/counters.
+        return self.rpc("checkpoint_ready", state_ref=state_ref, _update_state=False)
+
+    def recover_checkpoint(self, state, base, retry_policy_error=False):
+        return self.rpc(
+            "recover_checkpoint",
+            state=state,
+            base=base,
+            retry_policy_error=retry_policy_error,
+        )
 
     def match_triggers(self, records):
         return self.rpc("match_triggers", records=records)

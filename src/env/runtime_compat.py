@@ -1,3 +1,4 @@
+# TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
 """Exact, repository-versioned compatibility receipts for runtime-only upgrades.
 
 No user-provided hash override is accepted. All source files must match the
@@ -45,7 +46,11 @@ def compatible_settings(old, new):
     value = receipt()
     return bool(
         value
-        and old.get("implementation_hash") == value["source_runner_hash"]
+        and old.get("implementation_hash")
+        in {
+            value["source_runner_hash"],
+            *value.get("compatible_runner_commits", {}).values(),
+        }
         and new.get("implementation_hash") == value["target_runner_hash"]
         and {k: v for k, v in old.items() if k != "implementation_hash"}
         == {k: v for k, v in new.items() if k != "implementation_hash"}

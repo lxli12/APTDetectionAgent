@@ -59,6 +59,7 @@ class APTDetectionAgent:
         self.component_config = component_config or {}
         self.state = None
         self._recorder = None
+        self._checkpoint_journal = None
         self.task = None
         self.builder = context_builder
         self.memory_lifecycle = memory_lifecycle
@@ -129,8 +130,12 @@ class APTDetectionAgent:
 
     def close(self):
         try:
-            if self._recorder is not None:
-                self._recorder.close()
+            try:
+                if self._checkpoint_journal is not None:
+                    self._checkpoint_journal.close()
+            finally:
+                if self._recorder is not None:
+                    self._recorder.close()
         finally:
             try:
                 self.policy.close()
@@ -140,7 +145,8 @@ class APTDetectionAgent:
     # ── 初始化与恢复：公开任务、工具状态、调查记忆和运行身份 ──
     def _initialize_run(self, task, resume, source_checkpoint):
         checkpoint = Path(self.output) / "state/checkpoint.json"
-        if resume and not checkpoint.is_file():
+        has_journal = any((self.output / "state/checkpoint-journal").glob("*.json"))
+        if resume and not checkpoint.is_file() and not has_journal:
             raise FileNotFoundError("resume requires an existing checkpoint.json")
         if resume and source_checkpoint:
             raise ValueError("choose resume or source_checkpoint, not both")
@@ -173,7 +179,20 @@ class APTDetectionAgent:
             + type(memory).__qualname__,
             "formatter_version": self.builder.formatter.version,
         }
-        state = json.loads(checkpoint.read_text()) if resume else None
+        recovery_base = None
+        state = (
+            json.loads(checkpoint.read_text())
+            if resume and checkpoint.exists()
+            else None
+        )
+        if resume and has_journal:
+            if not getattr(self.env, "async_checkpoints", False):
+                raise ValueError(
+                    "pending checkpoint journal requires incremental_async mode; journal retained"
+                )
+            from apt_agent.checkpoint_journal import resume_state
+
+            state, recovery_base = resume_state(self.output)
         if resume:
             self._validate_resume(state, task, settings)
         meter = ResourceMeter()
@@ -195,11 +214,19 @@ class APTDetectionAgent:
         )
         self._recorder = recorder
         if resume:
-            env.restore(state["environment"], retry_policy_error=True)
+            if has_journal:
+                env.recover_checkpoint(
+                    state["environment"],
+                    recovery_base["environment"] if recovery_base else None,
+                    retry_policy_error=True,
+                )
+            else:
+                env.restore(state["environment"], retry_policy_error=True)
             memory.restore(state["memory"])
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
                 raise ValueError("uncommitted trace tail requires explicit recovery")
+            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
             if state["runner_settings"] != settings:
                 recorder.append(
                     "runtime_upgrade",
@@ -267,7 +294,7 @@ class APTDetectionAgent:
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
-        return RunState(
+        run = RunState(
             memory,
             recorder,
             meter,
@@ -277,11 +304,16 @@ class APTDetectionAgent:
             resume,
             LoopControl(**state["loop_control"]) if resume else LoopControl(),
         )
+        if resume and has_journal:
+            self._save_checkpoint(run)
+            self._checkpoint_journal.flush()
+        return run
 
     def _validate_resume(self, state, task, settings):
         """在恢复组件前统一核对运行身份，拒绝混用合同或资源。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
+        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         if state.get("runner_settings") != settings:
             from env.runtime_compat import compatible_settings
 
@@ -635,6 +667,15 @@ class APTDetectionAgent:
             "initial_decisions": initial_decisions,
             "policy_state": self.policy.snapshot(),
         }
+        if getattr(env, "async_checkpoints", False):
+            from apt_agent.checkpoint_journal import CheckpointJournal
+
+            if self._checkpoint_journal is None:
+                self._checkpoint_journal = CheckpointJournal(
+                    self.output, env.checkpoint_ready, retain=self.retain_checkpoints
+                )
+            self._checkpoint_journal.submit(state, recorder.previous)
+            return
         recorder.write("state/checkpoint.json", state)
         if self.retain_checkpoints:
             recorder.write("state/checkpoints/" + digest(state)[7:] + ".json", state)
@@ -661,9 +702,11 @@ class APTDetectionAgent:
                 else "completed" if env.reason == "stream_exhausted" else "stopped"
             ),
             "termination_reason": env.reason,
+            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
             "runtime_upgrades": [
                 e["payload"] for e in events if e["kind"] == "runtime_upgrade"
             ],
+            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
             "single_implementation": not any(
                 e["kind"] == "runtime_upgrade" for e in events
             ),
@@ -753,6 +796,8 @@ class APTDetectionAgent:
         }, result
 
     def _finish_run(self, task, run):
+        if self._checkpoint_journal is not None:
+            self._checkpoint_journal.flush()
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
         for name, report in reports.items():

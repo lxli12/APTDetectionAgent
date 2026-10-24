@@ -1,0 +1,346 @@
+"""Private content-addressed state blocks and bounded background persistence.
+
+Metadata is JSON; native tensors stay binary. A ticket is a *pending* version,
+not a durable checkpoint. Only a fully synced, verified window manifest makes
+its dependent Agent journal entries eligible for commit.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+from threading import Lock
+import time
+import uuid
+from weakref import WeakKeyDictionary
+
+from env.performance import measured, timed
+from storage import atomic_json, canonical, digest, file_hash
+
+
+def valid_ref(ref):
+    return (
+        isinstance(ref, str)
+        and len(ref) == 71
+        and ref.startswith("sha256:")
+        and all(c in "0123456789abcdef" for c in ref[7:])
+    )
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def durable_json(path, value):
+    atomic_json(path, value, indent=None)
+    sync_directory(Path(path).parent)
+
+
+@dataclass(frozen=True, eq=False)
+class BinaryState:
+    """Owned immutable bytes, never sent to the policy or decoded as code here."""
+
+    data: bytes
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+@dataclass(frozen=True)
+class _StoredBlock:
+    ref: str
+
+
+class BlockStore:
+    def __init__(self, root, *, binary_chunk_bytes=4 * 1024 * 1024, list_items=1024):
+        if binary_chunk_bytes <= 0 or list_items <= 0:
+            raise ValueError("checkpoint block sizes must be positive")
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        sync_directory(self.root.parent)
+        self.binary_chunk_bytes, self.list_items = binary_chunk_bytes, list_items
+        self._known = set()
+        self._binary_refs = WeakKeyDictionary()
+        self._lock = Lock()
+
+    def _path(self, ref):
+        if not valid_ref(ref):
+            raise ValueError("invalid checkpoint block ref")
+        return self.root / ref[7:]
+
+    def _put(self, raw, stats):
+        ref = "sha256:" + hashlib.sha256(raw).hexdigest()
+        path = self._path(ref)
+        with self._lock:
+            if ref not in self._known:
+                if path.exists():
+                    if file_hash(path) != ref:
+                        raise ValueError("checkpoint block corrupt")
+                else:
+                    tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+                    try:
+                        with tmp.open("xb") as f:
+                            f.write(raw)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp, path)
+                        sync_directory(path.parent)
+                        stats["written_bytes"] += len(raw)
+                        stats["written_blocks"] += 1
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                self._known.add(ref)
+        stats["logical_bytes"] += len(raw)
+        stats["blocks"] += 1
+        return ref
+
+    def save(self, value):
+        stats = dict(
+            logical_bytes=0,
+            binary_bytes=0,
+            reused_binary_bytes=0,
+            written_bytes=0,
+            blocks=0,
+            written_blocks=0,
+        )
+
+        def block(node):
+            return self._put(canonical(node).encode(), stats)
+
+        def json_only(item):
+            if isinstance(item, BinaryState):
+                return False
+            if isinstance(item, dict):
+                return all(json_only(v) for v in item.values())
+            if isinstance(item, list):
+                return all(json_only(v) for v in item)
+            return True
+
+        def visit(item):
+            if isinstance(item, _StoredBlock):
+                return item.ref
+            if isinstance(item, BinaryState):
+                stats["binary_bytes"] += len(item.data)
+                if item in self._binary_refs:
+                    stats["reused_binary_bytes"] += len(item.data)
+                    return self._binary_refs[item]
+                raw = item.data
+                chunks = [
+                    self._put(raw[i : i + self.binary_chunk_bytes], stats)
+                    for i in range(0, len(raw), self.binary_chunk_bytes)
+                ]
+                ref = block(["binary", len(raw), chunks])
+                self._binary_refs[item] = ref
+                return ref
+            if isinstance(item, dict):
+                return block(["dict", [[k, visit(v)] for k, v in sorted(item.items())]])
+            if isinstance(item, list):
+                # Fixed-size leaves preserve the references of the unchanged prefix.
+                chunks = []
+                for i in range(0, len(item), self.list_items):
+                    leaf = item[i : i + self.list_items]
+                    chunks.append(
+                        block(["json", leaf])
+                        if json_only(leaf)
+                        else block(["items", [visit(v) for v in leaf]])
+                    )
+                return block(["list", len(item), chunks])
+            # Inline scalars in one small JSON leaf; never one file per tensor value.
+            return block(["json", item])
+
+        with measured("checkpoint.v3_encode_write"):
+            ref = visit(value)
+        return ref, stats
+
+    def load(self, ref):
+        # Cache verified raw bytes only within this read, never trust stale files.
+        verified = {}
+
+        def raw(key):
+            if key not in verified:
+                data = self._path(key).read_bytes()
+                if "sha256:" + hashlib.sha256(data).hexdigest() != key:
+                    raise ValueError("checkpoint block corrupt")
+                verified[key] = data
+            return verified[key]
+
+        def visit(key):
+            node = json.loads(raw(key))
+            kind = node[0]
+            if kind == "json" and len(node) == 2:
+                return node[1]
+            if kind == "dict" and len(node) == 2:
+                pairs = node[1]
+                if len({p[0] for p in pairs}) != len(pairs):
+                    raise ValueError("duplicate checkpoint key")
+                return {k: visit(v) for k, v in pairs}
+            if kind in ("items", "list"):
+                values = (
+                    [visit(k) for k in node[1]]
+                    if kind == "items"
+                    else [v for k in node[2] for v in visit(k)]
+                )
+                if kind == "list" and len(values) != node[1]:
+                    raise ValueError("checkpoint list length differs")
+                return values
+            if kind == "binary" and len(node) == 3:
+                data = b"".join(raw(k) for k in node[2])
+                if len(data) != node[1]:
+                    raise ValueError("checkpoint binary length differs")
+                return BinaryState(data)
+            raise ValueError("unsupported checkpoint block")
+
+        return visit(ref)
+
+
+def visibility_signature(replay, detector):
+    # Wall-clock telemetry and opaque tensor serialization are not semantic IDs.
+    return digest(
+        {
+            "replay": replay,
+            "detector": {
+                k: v for k, v in detector.items() if k not in ("backends", "windows")
+            },
+        }
+    )
+
+
+class WindowWriter:
+    """One submitted undurable window; backpressure precedes next publication.
+
+    Binary writes/hashlib release the GIL; no CUDA fork or second inference owner.
+    The caller must pass owned immutable snapshots, never live backend dictionaries.
+    The pipeline may retain its one unpublished lookahead while waiting here.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.windows = self.root / "windows"
+        self.windows.mkdir(parents=True, exist_ok=True)
+        self.store = BlockStore(self.root / "blocks")
+        sync_directory(self.root)
+        sync_directory(self.root.parent)
+        self.pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="checkpoint-io"
+        )
+        self._future = None
+        self._tickets = {}
+        self._lock = Lock()
+
+    def check(self):
+        if self._future is not None and self._future.done():
+            self._future.result()
+
+    def ticket(self, frontier):
+        self.check()
+        return self._tickets.get(frontier)
+
+    def stage(self, frontier, replay, detector):
+        with self._lock:
+            if frontier in self._tickets:
+                return self._tickets[frontier]
+            # Bound immutable payload retention even if the disk is slower than Agent.
+            if self._future is not None:
+                self._future.result()
+            token = uuid.uuid4().hex
+            signature = visibility_signature(replay, detector)
+            ticket = {"token": token, "signature": signature}
+            self._future = self.pool.submit(self._write, token, replay, detector)
+            self._tickets[frontier] = ticket
+            return ticket
+
+    @timed("checkpoint.v3_window_total")
+    def _write(self, token, replay, detector):
+        began = time.perf_counter()
+        components, profile = {}, {}
+        for name, value in (("replay", replay), ("detector_runtime", detector)):
+            if name == "detector_runtime":
+                backends = {}
+                for key, backend in value["backends"].items():
+                    fields = {}
+                    for field, payload in backend.items():
+                        before = time.perf_counter()
+                        ref, stats = self.store.save(payload)
+                        profile[f"backend/{key}/{field}"] = {
+                            **stats,
+                            "seconds": time.perf_counter() - before,
+                        }
+                        fields[field] = _StoredBlock(ref)
+                    before = time.perf_counter()
+                    ref, stats = self.store.save(fields)
+                    profile["backend/" + key] = {
+                        **stats,
+                        "seconds": time.perf_counter() - before,
+                    }
+                    backends[key] = _StoredBlock(ref)
+                value = {**value, "backends": backends}
+            before = time.perf_counter()
+            components[name], profile[name] = self.store.save(value)
+            profile[name]["seconds"] = time.perf_counter() - before
+        manifest = {"format": "window_blocks_v3", "components": components}
+        ref = digest(manifest)
+        durable_json(
+            self.windows / (token + ".json"), {"ref": ref, "manifest": manifest}
+        )
+        durable_json(
+            self.windows / (token + ".profile.json"),
+            {"seconds": time.perf_counter() - began, "fields": profile},
+        )
+
+    def ready(self, ticket):
+        token = ticket["token"]
+        if (
+            not isinstance(token, str)
+            or len(token) != 32
+            or any(c not in "0123456789abcdef" for c in token)
+        ):
+            raise ValueError("invalid window ticket")
+        if self._future is not None and self._future.done():
+            self._future.result()  # Surface disk errors, never silently report pending.
+        path = self.windows / (token + ".json")
+        if not path.is_file():
+            return False
+        value = json.loads(path.read_text())
+        if digest(value["manifest"]) != value["ref"]:
+            raise ValueError("checkpoint window manifest corrupt")
+        return True
+
+    def repair(self, ticket, replay, detector):
+        if visibility_signature(replay, detector) != ticket["signature"]:
+            raise ValueError("replayed detector visibility differs; journal retained")
+        repaired = self.stage(("repair", ticket["token"]), replay, detector)
+        self._future.result()
+        value = json.loads((self.windows / (repaired["token"] + ".json")).read_text())
+        durable_json(self.windows / (ticket["token"] + ".json"), value)
+        self._tickets[(replay["sequence"], replay["window_end"])] = ticket
+
+    def load(self, ticket):
+        if not self.ready(ticket):
+            raise FileNotFoundError("pending checkpoint window is not durable")
+        value = json.loads((self.windows / (ticket["token"] + ".json")).read_text())
+        if not valid_ref(value["ref"]) or digest(value["manifest"]) != value["ref"]:
+            raise ValueError("checkpoint window manifest corrupt")
+        manifest = value["manifest"]
+        if manifest["format"] != "window_blocks_v3" or set(manifest["components"]) != {
+            "replay",
+            "detector_runtime",
+        }:
+            raise ValueError("invalid window manifest")
+        parts = {k: self.store.load(v) for k, v in manifest["components"].items()}
+        if (
+            visibility_signature(parts["replay"], parts["detector_runtime"])
+            != ticket["signature"]
+        ):
+            raise ValueError("checkpoint visibility signature differs")
+        return parts
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+        if self._future is not None:
+            self._future.result()

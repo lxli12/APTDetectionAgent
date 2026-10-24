@@ -114,6 +114,7 @@ class FrozenCoreBackend:
     # 重置模型时序状态和事件缓冲。
     def reset(self):
         self.neighbor_state = {}
+        self._checkpoint_graphs = {}
         self.history = list(self.normal_history)
         self.graph_buffer.reset()
         self.batch_index = 0
@@ -134,6 +135,7 @@ class FrozenCoreBackend:
         return gpu_memory_usage(self.device)
 
     # 导出可恢复的后端缓冲与模型状态。
+    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
     def snapshot(self):
         import torch
 
@@ -158,19 +160,78 @@ class FrozenCoreBackend:
 
         if state["identity"] != self.identity:
             raise ValueError("core state identity differs")
-        saved = load_tensor_artifact(
-            io.BytesIO(base64.b64decode(state["state"])),
-            map_location="cpu",
-            weights_only=False,
-        )
+        if state.get("format") == "native_chunks_v3":
+            from env.checkpoint_store import BinaryState
+
+            def decode(blob):
+                if not isinstance(blob, BinaryState):
+                    raise ValueError("native checkpoint requires verified binary state")
+                return load_tensor_artifact(
+                    io.BytesIO(blob.data), map_location="cpu", weights_only=False
+                )
+
+            saved = decode(state["control"])
+            saved["history"] = [decode(blob) for blob in state["history"]]
+            saved["seen_ids"] = state["seen_ids"]
+        else:
+            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
+            saved = load_tensor_artifact(
+                io.BytesIO(base64.b64decode(state["state"])),
+                map_location="cpu",
+                weights_only=False,
+            )
         # Rebuild native neighbor state once from the checkpoint's raw prefix.
         self.neighbor_state = {}
         self.history = list(self.normal_history) + saved["history"]
         self.graph_buffer.__dict__.update(saved["buffer"])
         self.batch_index = saved["batch_index"]
         self.seen_ids = saved["seen_ids"]
+        self._checkpoint_graphs = {}
         if self.model is not None:
             self.model.reset_state()
+
+    def checkpoint_snapshot(self):
+        """Freeze append-only raw graphs once; preserve every original state field.
+
+        Native feature construction reads clones of history, not these raw graphs.
+        Tensor version counters invalidate a cached block if a graph is modified.
+        Immutable weights and rebuildable neighbor_state remain excluded, as in v2.
+        """
+        import torch
+        from env.checkpoint_store import BinaryState
+
+        def encode(value):
+            stream = io.BytesIO()
+            torch.save(value, stream)
+            return BinaryState(stream.getvalue())
+
+        cache = getattr(self, "_checkpoint_graphs", {})
+        history, current = [], {}
+        for graph in self.history[len(self.normal_history) :]:
+            signature = tuple(
+                (
+                    k,
+                    id(v),
+                    getattr(v, "_version", None),
+                    repr(v) if not torch.is_tensor(v) else None,
+                )
+                for k, v in sorted(graph.items())
+            )
+            cached = cache.get(id(graph))
+            if cached is None or cached[0] is not graph or cached[1] != signature:
+                cached = (graph, signature, encode(graph))
+            current[id(graph)] = cached
+            history.append(cached[2])
+        self._checkpoint_graphs = current
+        return {
+            "identity": self.identity,
+            "format": "native_chunks_v3",
+            "history": history,
+            "seen_ids": list(self.seen_ids),
+            "control": encode(
+                {"buffer": self.graph_buffer.__dict__, "batch_index": self.batch_index}
+            ),
+        }
 
     # 把新释放事件交给原生图缓冲并返回完成批次。
     def native_batches(self, start, end, edges):
@@ -485,7 +546,7 @@ class FrozenDetectorRegistry:
             backend.reset()
 
     # 导出评分时共享每批输入事件列表，避免每一评分行重复展开整批事件。
-    def snapshot(self):
+    def snapshot(self, *, binary=False):
         if getattr(self, "_published_snapshot", None) is not None:
             return self._published_snapshot
         required_sets = {}
@@ -510,7 +571,12 @@ class FrozenDetectorRegistry:
                     k: sorted(v) for k, v in self.completed_inputs.items()
                 },
                 "backends": {
-                    key: value.snapshot() for key, value in self.backends.items()
+                    key: (
+                        value.checkpoint_snapshot()
+                        if binary and hasattr(value, "checkpoint_snapshot")
+                        else value.snapshot()
+                    )
+                    for key, value in self.backends.items()
                 },
             }
         )
@@ -581,7 +647,7 @@ class FrozenDetectorRegistry:
     catalog = capabilities
 
     # 推进所有检测器并释放当前窗口可见的评分。
-    def advance_window(self, start_ns, end_ns, edges):
+    def advance_window(self, start_ns, end_ns, edges, *, rollback_state=None):
         from runtime_metrics import WINDOW_NS
         from detectors.artifacts import iter_visible_rows, score_release_end
 
@@ -603,7 +669,7 @@ class FrozenDetectorRegistry:
             raise ValueError("source edge released more than once")
         began = time.perf_counter_ns()
         with measured("detector.rollback_snapshot"):
-            before = self.snapshot()
+            before = rollback_state if rollback_state is not None else self.snapshot()
         new_released = self.released_edges | {e.edge_id for e in edges}
         try:
             ids = self.concurrency_profile["order"]

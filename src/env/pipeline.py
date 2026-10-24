@@ -35,9 +35,17 @@ class WindowPipeline:
     def __init__(self, env):
         self.replay = replay_view(env.replay)
         self.runtime = env.detectors
+        self.writer = getattr(env, "checkpoint_writer", None)
         # Freeze the current backend state before allowing its owner to run ahead.
         with measured("prefetch.initial_snapshot"):
-            state = self.runtime.snapshot()
+            state = self.runtime.snapshot(binary=self.writer is not None)
+        self.state = state
+        if self.writer is not None:
+            self.writer.stage(
+                (self.replay.sequence, self.replay.window_end),
+                self.replay.snapshot(),
+                state,
+            )
         env.detectors = score_view(self.runtime, state)
         self.pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="detector-window"
@@ -52,11 +60,21 @@ class WindowPipeline:
             manifest = self.replay.advance()
             source_ms = (time.perf_counter() - began) * 1000
             telemetry = self.runtime.advance_window(
-                self.replay.window_start, self.replay.window_end, self.replay.batch
+                self.replay.window_start,
+                self.replay.window_end,
+                self.replay.batch,
+                rollback_state=self.state,
             )
             telemetry["source_read_ms"] = source_ms
             with measured("prefetch.publish_snapshot"):
-                state = self.runtime.snapshot()
+                state = self.runtime.snapshot(binary=self.writer is not None)
+            self.state = state
+            if self.writer is not None:
+                self.writer.stage(
+                    (self.replay.sequence, self.replay.window_end),
+                    self.replay.snapshot(),
+                    state,
+                )
             return (
                 manifest,
                 replay_view(self.replay),

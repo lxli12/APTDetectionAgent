@@ -435,6 +435,7 @@ def validate_trace(records):
             raise ValueError("trace changes frozen resources")
         kind = row["kind"]
         p = row["payload"]
+        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         if kind == "runtime_upgrade":
             if (
                 pending is not None

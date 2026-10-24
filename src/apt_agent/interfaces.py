@@ -121,6 +121,10 @@ class Environment(Protocol):
     window_started_monotonic: float
     previous_window_finished_monotonic: float | None
     detector_window_timings: list[dict]
+    # Optional checkpoint callbacks are used only when this capability is true.
+    async_checkpoints: bool
+    checkpoint_ready: Callable[[str], bool]
+    recover_checkpoint: Callable
 
     @property
     def visible_until(self) -> int: ...

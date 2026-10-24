@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import pwd
 import stat
+import signal
+import time
 import sys
 import subprocess
 
@@ -24,6 +26,8 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
+    # TEMP-EXPERIMENT: 正式实验统一存储格式后删除此迁移开关。
+    "APT_CHECKPOINT_MODE",
     "APT_RUNTIME_TIMINGS",
     "APT_DETECTOR_PREFETCH",
     "CUDA_VISIBLE_DEVICES",
@@ -298,6 +302,28 @@ def prepare_receipt(c, identity):
     return str(receipt), freeze_hash
 
 
+def record_role_status(spec, role, pid, status=None):
+    """Record the actual wait status, including signals lost by shell exit codes."""
+    row = {"role": role, "pid": pid, "state": "running", "updated_at_unix": time.time()}
+    if status is not None:
+        number = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
+        row.update(
+            state="exited",
+            exit_code=os.waitstatus_to_exitcode(status),
+            signal=number,
+            signal_name=signal.Signals(number).name if number else None,
+            core_dumped=bool(os.WCOREDUMP(status)) if number else False,
+        )
+    try:
+        atomic_json(Path(spec["log"]).with_suffix(".exit.json"), row)
+    except OSError as exc:
+        # Diagnostics must not orphan a worker or mask its original exit code.
+        print(
+            f"Role exit status could not be saved ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+
+
 # 由管理员协调进程创建并等待指定角色子进程。
 def launch(c, role):
     if sys.platform != "linux" or os.geteuid() != 0:
@@ -316,7 +342,10 @@ def launch(c, role):
             # No exception details: they can contain private paths or metadata.
             os._exit(126)
         os._exit(127)
+    # One overwritten status file per role, separate from research results.
+    record_role_status(spec, role, pid)
     _, status = os.waitpid(pid, 0)
+    record_role_status(spec, role, pid, status)
     return os.waitstatus_to_exitcode(status)
 
 

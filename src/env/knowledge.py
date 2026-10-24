@@ -698,6 +698,7 @@ def verify_artifact(path, expected_manifest_hash=None):
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest.get("status") != "COMPLETE" or manifest.get("schema_version") != 1:
         raise ValueError("knowledge manifest is not COMPLETE")
+    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
     if manifest.get("implementation_hash") != implementation_hash():
         from env.runtime_compat import compatible_knowledge
 

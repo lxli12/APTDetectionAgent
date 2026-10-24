@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
 """Build an exact source receipt for a reviewed runtime-only upgrade.
 
 Run in the source checkout after tests/formatting. No checkpoint, knowledge file,
@@ -19,6 +20,8 @@ from storage import digest
 
 ALLOWED = {
     "apt_agent/agent.py",
+    "apt_agent/interfaces.py",
+    "apt_agent/checkpoint_journal.py",
     "apt_agent/memory/controller.py",
     "env/tools/feedback.py",
     "env/trace.py",
@@ -28,12 +31,13 @@ ALLOWED = {
     "env/knowledge.py",
     "env/pipeline.py",
     "env/performance.py",
+    "env/checkpoint_store.py",
     "env/runtime_compat.py",
     "detectors/service.py",
 }
 
 
-def build(base):
+def build(base, compatible_runners=()):
     paths = subprocess.check_output(
         ["git", "ls-tree", "-r", "--name-only", base, "src"], cwd=ROOT, text=True
     ).splitlines()
@@ -73,12 +77,36 @@ def build(base):
     target = hashes(
         {p: v for p, v in new.items() if p.startswith(("apt_agent/", "env/"))}
     )
+    additional = {}
+    for ref in compatible_runners:
+        prior_paths = subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", ref, "src"], cwd=ROOT, text=True
+        ).splitlines()
+        prior = {
+            p[4:]: subprocess.check_output(["git", "show", f"{ref}:{p}"], cwd=ROOT)
+            for p in prior_paths
+            if p.endswith(".py")
+        }
+        if {
+            p for p in old.keys() | prior.keys() if old.get(p) != prior.get(p)
+        } - ALLOWED:
+            raise ValueError("compatible predecessor includes unaudited source changes")
+        commit = subprocess.check_output(
+            ["git", "rev-parse", ref], cwd=ROOT, text=True
+        ).strip()
+        additional[commit] = digest(
+            hashes(
+                {p: v for p, v in prior.items() if p.startswith(("apt_agent/", "env/"))}
+            )
+        )
     return {
+        "_development_notice": "TEMP-EXPERIMENT: 正式实验前删除此固定版本迁移收据；现有中断续跑保留。详见 development/release-cleanup.txt。",
         "schema_version": 1,
         "source_commit": subprocess.check_output(
             ["git", "rev-parse", base], cwd=ROOT, text=True
         ).strip(),
         "source_runner_hash": digest(old_runner),
+        "compatible_runner_commits": additional,
         "target_runner_hash": digest(target),
         "source_knowledge_hash": digest(
             {p[4:]: v for p, v in old_runner.items() if p.startswith("env/")}
@@ -98,8 +126,12 @@ def build(base):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--base", required=True)
+    p.add_argument("--compatible-runner", action="append", default=[])
     p.add_argument(
         "--output", type=Path, default=ROOT / "configs/runtime-compatibility.json"
     )
     a = p.parse_args()
-    a.output.write_text(json.dumps(build(a.base), indent=2) + "\n")
+    a.output.write_text(
+        json.dumps(build(a.base, a.compatible_runner), indent=2, ensure_ascii=False)
+        + "\n"
+    )

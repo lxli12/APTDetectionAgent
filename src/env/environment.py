@@ -419,6 +419,7 @@ class APTStreamEnv:
         self, adapter, detectors, profiles=None, registry=None, knowledge_service=None
     ):
         self.knowledge_service = knowledge_service
+        self.async_checkpoints = False
         self._custom_registry = registry
         self.adapter, self.detectors = adapter, detectors
         self.profiles = profiles or {}
@@ -1030,10 +1031,14 @@ class APTStreamEnv:
             self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。
-    def start_from_snapshot(self, state, task):
+    def start_from_snapshot(self, state, task, *, verified_state_ref=None):
         if not task.source_checkpoint_hash:
             raise ValueError("task does not authorize warm start")
-        if digest(state) != task.initial_environment_ref:
+        # The worker supplies this only after validating the v3 manifest and blocks.
+        if verified_state_ref is not None:
+            if verified_state_ref != task.initial_environment_ref:
+                raise ValueError("initial environment state hash mismatch")
+        elif digest(state) != task.initial_environment_ref:
             from env.tools.server import worker_state_digest
 
             if worker_state_digest(state) != task.initial_environment_ref:
@@ -1101,7 +1106,12 @@ class APTStreamEnv:
     def close(self):
         """释放本地数据连接；检查点由 Agent 在执行阶段保存。"""
         self._stop_prefetch()
-        self.adapter.close()
+        try:
+            writer = getattr(self, "checkpoint_writer", None)
+            if writer is not None:
+                writer.close()
+        finally:
+            self.adapter.close()
 
 
 # ── 本地或远程环境入口 ──
