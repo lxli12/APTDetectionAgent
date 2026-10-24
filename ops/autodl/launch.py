@@ -302,7 +302,8 @@ def prepare_receipt(c, identity):
     return str(receipt), freeze_hash
 
 
-def record_role_status(spec, role, pid, status=None):
+# TEMP-DEVELOPMENT: 退出诊断；正式实验前按 development/release-cleanup.txt 审查迁出。
+def record_role_status(spec, role, pid, status=None, forwarded_signals=()):
     """Record the actual wait status, including signals lost by shell exit codes."""
     row = {"role": role, "pid": pid, "state": "running", "updated_at_unix": time.time()}
     if status is not None:
@@ -314,6 +315,8 @@ def record_role_status(spec, role, pid, status=None):
             signal_name=signal.Signals(number).name if number else None,
             core_dumped=bool(os.WCOREDUMP(status)) if number else False,
         )
+    row["supervisor_pid"] = os.getpid()
+    row["forwarded_signals"] = list(forwarded_signals)
     try:
         atomic_json(Path(spec["log"]).with_suffix(".exit.json"), row)
     except OSError as exc:
@@ -322,6 +325,54 @@ def record_role_status(spec, role, pid, status=None):
             f"Role exit status could not be saved ({type(exc).__name__})",
             file=sys.stderr,
         )
+
+
+# TEMP-DEVELOPMENT: 先转发终止信号并回收子进程，再保存真实 wait status。
+def wait_for_role(spec, role, pid, signal_mask=None):
+    forwarded = []
+    watched = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)
+    previous = {number: signal.getsignal(number) for number in watched}
+
+    def forward(number, frame):
+        actual = signal.SIGKILL if number == signal.SIGALRM else number
+        delivered = True
+        try:
+            # 子角色有独立进程组，避免清理协调进程时连同证据记录者一起杀掉。
+            os.killpg(pid, actual)
+        except ProcessLookupError:
+            try:
+                os.kill(pid, actual)  # 子进程可能尚未完成setsid。
+            except ProcessLookupError:
+                delivered = False
+        forwarded.append(
+            {
+                "signal": actual,
+                "name": signal.Signals(actual).name,
+                "delivered": delivered,
+                "at_unix": time.time(),
+            }
+        )
+        if number != signal.SIGALRM:
+            signal.setitimer(signal.ITIMER_REAL, 30)
+
+    try:
+        for number in watched:
+            signal.signal(number, forward)
+        if signal_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, signal_mask)
+        record_role_status(spec, role, pid)
+        while True:
+            try:
+                _, status = os.waitpid(pid, 0)
+                break
+            except InterruptedError:
+                continue
+        record_role_status(spec, role, pid, status, forwarded)
+        return os.waitstatus_to_exitcode(status)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 # 由管理员协调进程创建并等待指定角色子进程。
@@ -334,19 +385,27 @@ def launch(c, role):
     env = make_environment(spec, identity, receipt, freeze_hash)
     env.update(teacher_credentials(spec, role))
     denied = [] if role == "evaluator" else list(c["private_roots"].values())
-    pid = os.fork()
+    # TEMP-DEVELOPMENT: 关闭fork至信号处理器安装之间的退出记录空档。
+    masked = signal.pthread_sigmask(
+        signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    )
+    try:
+        pid = os.fork()
+    except BaseException:
+        signal.pthread_sigmask(signal.SIG_SETMASK, masked)
+        raise
     if pid == 0:
         try:
+            # TEMP-DEVELOPMENT: 与父监督进程分组，保证TERM清理后仍能记录退出信号。
+            os.setsid()
+            signal.pthread_sigmask(signal.SIG_SETMASK, masked)
             worker_exec(spec, identity, denied, env, receipt, freeze_hash)
         except BaseException:
             # No exception details: they can contain private paths or metadata.
             os._exit(126)
         os._exit(127)
     # One overwritten status file per role, separate from research results.
-    record_role_status(spec, role, pid)
-    _, status = os.waitpid(pid, 0)
-    record_role_status(spec, role, pid, status)
-    return os.waitstatus_to_exitcode(status)
+    return wait_for_role(spec, role, pid, masked)
 
 
 # 批计划部署：只在管理员启动器内处理角色权限和完成回执。
