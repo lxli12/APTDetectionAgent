@@ -24,6 +24,8 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
+    "APT_RUNTIME_TIMINGS",
+    "APT_DETECTOR_PREFETCH",
     "CUDA_VISIBLE_DEVICES",
     "CUBLAS_WORKSPACE_CONFIG",
     "NLTK_DATA",

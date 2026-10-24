@@ -129,6 +129,8 @@ def query_detector(env, call, call_id):
         visible,
         env.replay.edges,
         call_id,
+        target_refs=a.get("target_refs"),
+        limit=None if a.get("entity_types") else offset + a["top_k"] + 1,
     )
     if a.get("entity_types"):
         cards = [

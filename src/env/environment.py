@@ -442,6 +442,7 @@ class APTStreamEnv:
 
     # 绑定新任务并初始化回放、证据与预算状态。
     def reset(self, task):
+        self._stop_prefetch()
         if (
             task.partition != self.adapter.partition
             or task.partition != self.detectors.partition
@@ -532,6 +533,17 @@ class APTStreamEnv:
 
         started = time.perf_counter()
         self.previous_window_finished_monotonic = started
+        pipeline = getattr(self, "_window_pipeline", None)
+        if pipeline is not None:
+            prepared = pipeline.take()
+            if prepared is None:
+                self.manifest = self.replay.advance()
+                return
+            self.manifest, self.replay, self.detectors, telemetry = prepared
+            self.detector_window_timings.append(telemetry)
+            self.window_started_monotonic = started
+            pipeline.advance()
+            return
         self.manifest = self.replay.advance()
         source_read_seconds = time.perf_counter() - started
         if self.manifest is not None:
@@ -544,6 +556,18 @@ class APTStreamEnv:
                 ready if telemetry["warm_cached"] else started
             )
             self.detector_window_timings.append(telemetry)
+
+    def enable_prefetch(self):
+        if getattr(self, "_window_pipeline", None) is None and not self.done:
+            from env.pipeline import WindowPipeline
+
+            self._window_pipeline = WindowPipeline(self)
+
+    def _stop_prefetch(self):
+        pipeline = getattr(self, "_window_pipeline", None)
+        if pipeline is not None:
+            pipeline.close()
+            self._window_pipeline = None
 
     # 构造当前允许向策略公开的环境观测。
     def observe(self):
@@ -878,6 +902,7 @@ class APTStreamEnv:
                     self.empty_queries += 1
         except Exception as exc:
             if changes_window:
+                self._stop_prefetch()
                 self.replay.restore(replay_before)
                 self.detectors.restore(detectors_before)
             self.detector_window_timings = timings_before
@@ -931,15 +956,13 @@ class APTStreamEnv:
         return self.observe()
 
     # 导出任务、回放、检测器和证据状态。
-    def snapshot(self):
-        return {
+    def snapshot(self, *, include_components=True):
+        state = {
             "released_unique_nodes": len(self.replay.nodes),
             "released_unique_edges": len(self.replay.edges),
             "last_result": self.last_result.model_dump() if self.last_result else None,
             "page_keys": [[list(k), list(v)] for k, v in self.page_keys.items()],
             "task": self.task.model_dump(),
-            "replay": self.replay.snapshot(),
-            "detector_runtime": self.detectors.snapshot(),
             "detector_window_timings": self.detector_window_timings,
             "observed_nodes": sorted(self.observed_nodes),
             "observed_edges": sorted(self.observed_edges),
@@ -968,9 +991,14 @@ class APTStreamEnv:
                 ]
             },
         }
+        if include_components:
+            state["replay"] = self.replay.snapshot()
+            state["detector_runtime"] = self.detectors.snapshot()
+        return state
 
     # 校验资源身份并恢复完整环境快照。
     def restore(self, state, retry_policy_error=False):
+        self._stop_prefetch()
         if state["task"] != self.task.model_dump():
             raise ValueError("resume task mismatch")
         self.replay.restore(state["replay"])
@@ -1006,7 +1034,10 @@ class APTStreamEnv:
         if not task.source_checkpoint_hash:
             raise ValueError("task does not authorize warm start")
         if digest(state) != task.initial_environment_ref:
-            raise ValueError("initial environment state hash mismatch")
+            from env.tools.server import worker_state_digest
+
+            if worker_state_digest(state) != task.initial_environment_ref:
+                raise ValueError("initial environment state hash mismatch")
         old = state["task"]
         if any(
             old[k] != getattr(task, k)
@@ -1069,6 +1100,7 @@ class APTStreamEnv:
 
     def close(self):
         """释放本地数据连接；检查点由 Agent 在执行阶段保存。"""
+        self._stop_prefetch()
         self.adapter.close()
 
 

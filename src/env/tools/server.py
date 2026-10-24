@@ -20,6 +20,7 @@ from env.tools.feedback import (
     public_validation_error,
     is_contract_error,
 )
+from env.performance import measured
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -37,6 +38,19 @@ from storage import atomic_json, canonical, digest, verify_input_manifest
 
 
 MAX_REQUEST = 4 * 1024 * 1024
+
+
+def worker_state_digest(state):
+    references = {
+        field: digest(state[field]) for field in ("replay", "detector_runtime")
+    }
+    return digest(
+        {
+            "format": "shared_worker_state_v2",
+            "state": {k: v for k, v in state.items() if k not in references},
+            "components": references,
+        }
+    )
 
 
 def peer_uid(connection) -> int:
@@ -80,23 +94,18 @@ class ToolWorker:
                 raise ValueError(
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
+        self._component_cache = None
         env.reset(task)
 
-    def _save_state(self, state):
-        key = digest(state)
-        target = self.root / (key[7:] + ".json")
-        if target.exists():
-            return key
-        references = {}
-        for field in ("replay", "detector_runtime"):
-            value = state[field]
+    def _save_component(self, value):
+        with measured("checkpoint.component_hash"):
             component = digest(value)
-            path = self.root / "components" / (component[7:] + ".json.gz")
-            if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
-                try:
-                    # 共享图与评分中的重复结构采用无损压缩，原始内容指纹保持不变。
+        path = self.root / "components" / (component[7:] + ".json.gz")
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+            try:
+                with measured("checkpoint.component_write"):
                     with gzip.open(
                         temporary, "wt", encoding="utf-8", compresslevel=1
                     ) as stream:
@@ -111,18 +120,43 @@ class ToolWorker:
                     with temporary.open("rb") as stream:
                         os.fsync(stream.fileno())
                     os.replace(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
-            references[field] = component
-        atomic_json(
-            target,
-            {
-                "format": "shared_worker_state_v1",
-                "state": {k: v for k, v in state.items() if k not in references},
-                "components": references,
-            },
-        )
+            finally:
+                temporary.unlink(missing_ok=True)
+        return component
+
+    def _save_state(self, state, references=None):
+        # v2 hashes the authenticated component references, not their full content
+        # on every decision. Components are verified independently on restore.
+        if references is None:
+            references = {
+                field: self._save_component(state[field])
+                for field in ("replay", "detector_runtime")
+            }
+        document = {
+            "format": "shared_worker_state_v2",
+            "state": {k: v for k, v in state.items() if k not in references},
+            "components": references,
+        }
+        with measured("checkpoint.manifest_hash"):
+            key = digest(document)
+        with measured("checkpoint.manifest_write"):
+            atomic_json(self.root / (key[7:] + ".json"), document)
         return key
+
+    def _snapshot(self):
+        e = self.env
+        frontier = (e.replay.sequence, e.replay.window_end)
+        if self._component_cache is None or self._component_cache[0] != frontier:
+            with measured("checkpoint.component_snapshot", window=e.replay.sequence):
+                components = {
+                    "replay": e.replay.snapshot(),
+                    "detector_runtime": e.detectors.snapshot(),
+                }
+            references = {k: self._save_component(v) for k, v in components.items()}
+            self._component_cache = (frontier, references)
+        with measured("checkpoint.public_snapshot"):
+            state = e.snapshot(include_components=False)
+        return state, self._save_state(state, self._component_cache[1])
 
     # 重建并校验完整状态，同时继续读取旧版未拆分的 JSON 检查点。
     def _load_state(self, key):
@@ -137,7 +171,10 @@ class ToolWorker:
         if not valid(key):
             raise ValueError("invalid state ref")
         state = json.loads((self.root / (key[7:] + ".json")).read_text())
-        if state.get("format") == "shared_worker_state_v1":
+        merkle = state.get("format") == "shared_worker_state_v2"
+        if merkle and digest(state) != key:
+            raise ValueError("worker checkpoint corrupt")
+        if state.get("format") in {"shared_worker_state_v1", "shared_worker_state_v2"}:
             refs = state["components"]
             state = state["state"]
             if set(refs) != {"replay", "detector_runtime"} or set(refs) & state.keys():
@@ -154,7 +191,7 @@ class ToolWorker:
                 if digest(value) != ref:
                     raise ValueError("worker checkpoint component corrupt")
                 state[field] = value
-        if digest(state) != key:
+        if not merkle and digest(state) != key:
             raise ValueError("worker checkpoint corrupt")
         return state
 
@@ -192,9 +229,11 @@ class ToolWorker:
             if key not in self.allowed_tasks:
                 raise ValueError("task is absent from coordinator episode manifest")
             self.task = self.allowed_tasks[key]
+            self._component_cache = None
             e.reset(self.task)
             result = e.observe()
         elif method == "warm_start":
+            self._component_cache = None
             key = digest(args["task"])
             if key not in self.allowed_tasks:
                 raise ValueError("continuation task not approved")
@@ -207,6 +246,8 @@ class ToolWorker:
         elif method == "observe":
             result = e.observe()
         elif method == "invocation":
+            if os.environ.get("APT_DETECTOR_PREFETCH") == "1":
+                e.enable_prefetch()
             result = e.invocation(args.get("input_tokens", 0))
         elif method == "add_input_tokens":
             e.input_tokens += args["count"]
@@ -248,8 +289,8 @@ class ToolWorker:
             edge = e.adapter.edge(args["edge_id"], e.replay.visible)
             result = edge.model_dump() if edge else None
         elif method == "snapshot":
-            state = e.snapshot()
-            key = self._save_state(state)
+            with measured("checkpoint.total"):
+                state, key = self._snapshot()
             result = {
                 "worker_state_ref": key,
                 "task": self.task.model_dump(),
@@ -264,6 +305,7 @@ class ToolWorker:
             retry = args.get("retry_policy_error", False)
             if type(retry) is not bool:
                 raise ValueError("retry_policy_error must be boolean")
+            self._component_cache = None
             e.restore(state, retry_policy_error=retry)
             result = None
         elif method == "match_triggers":

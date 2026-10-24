@@ -16,6 +16,7 @@ from apt_agent.loop import LoopControl
 from env.tools.feedback import public_validation_error, is_contract_error
 from env.schemas import TERMINAL_CASE_STATUSES, ToolCall
 from env.trace import TraceRecorder, load_checkpoint
+from env.performance import timed
 from runtime_metrics import ResourceMeter
 from storage import digest, file_hash
 
@@ -199,6 +200,19 @@ class APTDetectionAgent:
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
                 raise ValueError("uncommitted trace tail requires explicit recovery")
+            if state["runner_settings"] != settings:
+                recorder.append(
+                    "runtime_upgrade",
+                    {
+                        "from_implementation": state["runner_settings"][
+                            "implementation_hash"
+                        ],
+                        "to_implementation": settings["implementation_hash"],
+                        "prior_trace_sequence": state["trace_sequence"],
+                        "visible_until_exclusive": state["visible_until_exclusive"],
+                        "reason": "authorized compatible runtime performance upgrade",
+                    },
+                )
         elif recorder.sequence:
             raise ValueError("run output exists; use resume")
         initial_decisions = 0
@@ -269,7 +283,10 @@ class APTDetectionAgent:
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
         if state.get("runner_settings") != settings:
-            raise ValueError("resume changes context or memory settings")
+            from env.runtime_compat import compatible_settings
+
+            if not compatible_settings(state.get("runner_settings", {}), settings):
+                raise ValueError("resume changes context or memory settings")
         if state["environment"]["task"] != task.model_dump():
             raise ValueError("resume task mismatch")
         if state.get("ablations") != self.ablations:
@@ -602,6 +619,7 @@ class APTDetectionAgent:
                 parent,
             )
 
+    @timed("checkpoint.agent_total")
     def _save_checkpoint(self, run):
         env, memory, recorder = self.env, run.memory, run.recorder
         settings, initial_decisions = run.settings, run.initial_decisions
@@ -643,6 +661,12 @@ class APTDetectionAgent:
                 else "completed" if env.reason == "stream_exhausted" else "stopped"
             ),
             "termination_reason": env.reason,
+            "runtime_upgrades": [
+                e["payload"] for e in events if e["kind"] == "runtime_upgrade"
+            ],
+            "single_implementation": not any(
+                e["kind"] == "runtime_upgrade" for e in events
+            ),
             "production_data": env.production_data,
             "execution_profile": env.detector_window_timings[-1]["profile"],
             "warm_cached": env.detector_window_timings[-1]["warm_cached"],

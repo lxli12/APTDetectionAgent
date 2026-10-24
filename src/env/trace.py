@@ -435,6 +435,28 @@ def validate_trace(records):
             raise ValueError("trace changes frozen resources")
         kind = row["kind"]
         p = row["payload"]
+        if kind == "runtime_upgrade":
+            if (
+                pending is not None
+                or recovery is not None
+                or row["parent_span_id"] is not None
+                or p.get("prior_trace_sequence") != row["sequence_id"] - 1
+                or (
+                    last_time is not None
+                    and p.get("visible_until_exclusive") != last_time
+                )
+                or p.get("from_implementation") == p.get("to_implementation")
+            ):
+                raise ValueError("invalid runtime upgrade boundary")
+            for key in ("from_implementation", "to_implementation"):
+                value = p.get(key, "")
+                if (
+                    not value.startswith("sha256:")
+                    or len(value) != 71
+                    or any(c not in "0123456789abcdef" for c in value[7:])
+                ):
+                    raise ValueError("invalid runtime implementation identity")
+            continue
         if kind == "initial_state":
             if pending is not None or calls or index != 0:
                 raise ValueError("initial state must precede all decisions")

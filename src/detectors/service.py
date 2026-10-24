@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+import heapq
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -19,9 +21,10 @@ from config import CANDIDATE_METADATA, CORE, STATISTICAL_METADATA
 from detectors.artifacts import compact_score_rows
 from detectors.inference import core_score_rows
 from env.schemas import AnomalyCard
+from env.performance import timed, measured
 from preprocessing.datasets import NativeGraphBuffer
 from runtime_metrics import gpu_memory_usage
-from storage import digest, file_hash, load_tensor_artifact
+from storage import canonical, digest, file_hash, load_tensor_artifact
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
 
@@ -474,6 +477,8 @@ class FrozenDetectorRegistry:
         self.end = None
         self.windows = []
         self.released_edges = set()
+        self._query_index = {}
+        self._published_snapshot = None
         self.rows = {k: [] for k in self.artifacts}
         self.completed_inputs = {k: set() for k in self.artifacts}
         for backend in self.backends.values():
@@ -481,6 +486,8 @@ class FrozenDetectorRegistry:
 
     # 导出评分时共享每批输入事件列表，避免每一评分行重复展开整批事件。
     def snapshot(self):
+        if getattr(self, "_published_snapshot", None) is not None:
+            return self._published_snapshot
         required_sets = {}
         rows = {
             key: list(compact_score_rows(values, required_sets))
@@ -543,6 +550,8 @@ class FrozenDetectorRegistry:
         self.end = state["end"]
         self.windows = deepcopy(state["windows"])
         self.rows = rows
+        self._query_index = {}
+        self._published_snapshot = None
         self.completed_inputs = {
             k: set(v) for k, v in state["completed_inputs"].items()
         }
@@ -593,7 +602,8 @@ class FrozenDetectorRegistry:
         }:
             raise ValueError("source edge released more than once")
         began = time.perf_counter_ns()
-        before = self.snapshot()
+        with measured("detector.rollback_snapshot"):
+            before = self.snapshot()
         new_released = self.released_edges | {e.edge_id for e in edges}
         try:
             ids = self.concurrency_profile["order"]
@@ -629,49 +639,50 @@ class FrozenDetectorRegistry:
                             },
                         )
                     )
-            for key, (rows, _) in zip(ids, results):
-                # No candidate row means no duplicate lookup is needed.
-                # Preserve snapshot/rollback and telemetry for waiting windows.
-                known = (
-                    {digest(r) for r in compact_score_rows(self.rows[key])}
-                    if rows
-                    else set()
-                )
-                validated_input = None
-                for row, compact in zip(rows, compact_score_rows(rows)):
-                    event = row.get("score_event_time", row["event_ns"])
-                    actual_max = row.get("event_time_max", event)
-                    if (
-                        event >= end_ns
-                        or actual_max >= end_ns
-                        or row["available_ns"] > end_ns
-                    ):
-                        raise ValueError(
-                            "detector row requires future/unreleased input"
-                        )
-                    # Native rows share one immutable scorer-input list per batch.
-                    # Check and accumulate that list once, not once per scored node.
-                    required = row["required_edge_ids"]
-                    if required is not validated_input:
-                        if not set(required) <= new_released:
+            with measured("detector.validate_merge_scores"):
+                for key, (rows, _) in zip(ids, results):
+                    # No candidate row means no duplicate lookup is needed.
+                    # Preserve snapshot/rollback and telemetry for waiting windows.
+                    known = (
+                        {digest(r) for r in compact_score_rows(self.rows[key])}
+                        if rows
+                        else set()
+                    )
+                    validated_input = None
+                    for row, compact in zip(rows, compact_score_rows(rows)):
+                        event = row.get("score_event_time", row["event_ns"])
+                        actual_max = row.get("event_time_max", event)
+                        if (
+                            event >= end_ns
+                            or actual_max >= end_ns
+                            or row["available_ns"] > end_ns
+                        ):
                             raise ValueError(
                                 "detector row requires future/unreleased input"
                             )
-                        self.completed_inputs[key].update(required)
-                        validated_input = required
-                    # Native graphs may span Agent windows. Validate first
-                    # availability, not whether the scored event is newly seen.
-                    if (
-                        self.profile == "cold_integrated"
-                        and score_release_end(row) != end_ns
-                    ):
-                        raise ValueError(
-                            "native inference returned a score outside its release window"
-                        )
-                    row_key = digest(compact)
-                    if row_key not in known:
-                        self.rows[key].append(row)
-                        known.add(row_key)
+                        # Native rows share one immutable scorer-input list per batch.
+                        # Check and accumulate that list once, not once per scored node.
+                        required = row["required_edge_ids"]
+                        if required is not validated_input:
+                            if not set(required) <= new_released:
+                                raise ValueError(
+                                    "detector row requires future/unreleased input"
+                                )
+                            self.completed_inputs[key].update(required)
+                            validated_input = required
+                        # Native graphs may span Agent windows. Validate first
+                        # availability, not whether the scored event is newly seen.
+                        if (
+                            self.profile == "cold_integrated"
+                            and score_release_end(row) != end_ns
+                        ):
+                            raise ValueError(
+                                "native inference returned a score outside its release window"
+                            )
+                        row_key = digest(compact)
+                        if row_key not in known:
+                            self.rows[key].append(row)
+                            known.add(row_key)
             telemetry = {
                 "profile": self.profile,
                 "warm_cached": self.profile == "warm_cached",
@@ -697,6 +708,7 @@ class FrozenDetectorRegistry:
                     for key, (rows, _) in zip(ids, results)
                 },
             }
+            self._query_index = {}
             self.end = end_ns
             self.released_edges = new_released
             self.windows.append(telemetry)
@@ -706,7 +718,19 @@ class FrozenDetectorRegistry:
             raise
 
     # 从已释放评分中筛选并分页返回异常卡。
-    def query(self, detector_id, start, end, visible, released_edges, call_id):
+    @timed("detector.query_total")
+    def query(
+        self,
+        detector_id,
+        start,
+        end,
+        visible,
+        released_edges,
+        call_id,
+        *,
+        target_refs=None,
+        limit=None,
+    ):
         if self.qualification_mode:
             raise PermissionError("qualification worker cannot serve Agent queries")
         boundary = visible.event_ns
@@ -716,47 +740,99 @@ class FrozenDetectorRegistry:
             raise FileNotFoundError("detector not deployed")
         meta = self.templates[detector_id]
         artifact = self.artifacts[detector_id]
-        cards = []
-        # 按查询条件筛选已释放评分并组装异常卡。
-        for row in self.rows[detector_id]:
-            event = row.get("score_event_time", row["event_ns"])
-            actual_max = row.get("event_time_max", event)
-            if (
-                not start <= event < end
-                or event >= boundary
-                or actual_max >= boundary
-                or row["available_ns"] > boundary
-            ):
-                continue
-            if not set(row["required_edge_ids"]) <= set(released_edges):
-                continue
-            body = {
-                "detector": detector_id,
-                "artifact": artifact["score_hash"],
-                "row": row,
-            }
-            cards.append(
-                AnomalyCard(
-                    anomaly_id="ANOM-" + digest(body)[7:27],
-                    produced_by_call_id=call_id,
-                    detector_id=detector_id,
-                    template_id=detector_id,
-                    granularity=meta["granularity"],
-                    anomaly_view=meta["anomaly_view"],
-                    event_time_min=row.get("event_time_min", event),
-                    event_time_max=actual_max,
-                    visible_until_exclusive=boundary,
-                    raw_score=row["score"],
-                    calibrated_percentile=row["percentile"],
-                    threshold=artifact["threshold"],
-                    node_uuids=row["node_uuids"],
-                    edge_ids=row["edge_ids"],
-                    raw_refs=row["node_uuids"] + row["edge_ids"],
-                    observation="Observed deviation from the environment's normal reference.",
-                    artifact_hash=artifact["score_hash"],
+        indexes = getattr(self, "_query_index", None)
+        if indexes is None:
+            indexes = self._query_index = {}
+        cached = indexes.get(detector_id)
+        rows = self.rows[detector_id]
+        with measured("detector.query_index"):
+            if cached is None or cached[0] != len(rows):
+                ordered = sorted(
+                    rows, key=lambda r: r.get("score_event_time", r["event_ns"])
                 )
+                times = [r.get("score_event_time", r["event_ns"]) for r in ordered]
+                cached = indexes[detector_id] = (len(rows), times, ordered)
+        _, times, ordered = cached
+        # The released frontier is immutable throughout this synchronous query.
+        released = (
+            released_edges
+            if isinstance(released_edges, (set, frozenset))
+            else set(released_edges)
+        )
+        validated = {}
+        encoded_inputs = {}
+        targets = set(target_refs or ())
+        candidates = []
+        with measured("detector.query_filter_hash"):
+            for row in ordered[bisect_left(times, start) : bisect_left(times, end)]:
+                event = row.get("score_event_time", row["event_ns"])
+                actual_max = row.get("event_time_max", event)
+                if (
+                    event >= boundary
+                    or actual_max >= boundary
+                    or row["available_ns"] > boundary
+                ):
+                    continue
+                if targets and not targets.intersection(row["node_uuids"]):
+                    continue
+                required = row["required_edge_ids"]
+                identity = id(required)
+                if identity not in validated:
+                    validated[identity] = set(required) <= released
+                if not validated[identity]:
+                    continue
+                # Preserve the exact legacy canonical hash without serializing the
+                # same potentially huge native input list once per scored node.
+                if identity not in encoded_inputs:
+                    encoded_inputs[identity] = canonical(required).encode()
+                prefix = canonical(
+                    {"detector": detector_id, "artifact": artifact["score_hash"]}
+                )[:-1]
+                hasher = hashlib.sha256((prefix + ',"row":{').encode())
+                for index, key in enumerate(sorted(row)):
+                    if index:
+                        hasher.update(b",")
+                    hasher.update((canonical(key) + ":").encode())
+                    hasher.update(
+                        encoded_inputs[identity]
+                        if key == "required_edge_ids"
+                        else canonical(row[key]).encode()
+                    )
+                hasher.update(b"}}")
+                anomaly_id = "ANOM-" + hasher.hexdigest()[:20]
+                candidates.append((-row["score"], anomaly_id, row))
+        with measured("detector.query_rank_materialize"):
+            ranked = (
+                heapq.nsmallest(limit, candidates, key=lambda x: x[:2])
+                if limit is not None
+                else sorted(candidates, key=lambda x: x[:2])
             )
-        return sorted(cards, key=lambda c: (-c.raw_score, c.anomaly_id))
+            cards = []
+            for _, anomaly_id, row in ranked:
+                event = row.get("score_event_time", row["event_ns"])
+                actual_max = row.get("event_time_max", event)
+                cards.append(
+                    AnomalyCard(
+                        anomaly_id=anomaly_id,
+                        produced_by_call_id=call_id,
+                        detector_id=detector_id,
+                        template_id=detector_id,
+                        granularity=meta["granularity"],
+                        anomaly_view=meta["anomaly_view"],
+                        event_time_min=row.get("event_time_min", event),
+                        event_time_max=actual_max,
+                        visible_until_exclusive=boundary,
+                        raw_score=row["score"],
+                        calibrated_percentile=row["percentile"],
+                        threshold=artifact["threshold"],
+                        node_uuids=row["node_uuids"],
+                        edge_ids=row["edge_ids"],
+                        raw_refs=row["node_uuids"] + row["edge_ids"],
+                        observation="Observed deviation from the environment's normal reference.",
+                        artifact_hash=artifact["score_hash"],
+                    )
+                )
+        return cards
 
 
 # 声明候选检测器的公开能力描述。
