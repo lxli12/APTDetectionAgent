@@ -60,7 +60,7 @@
     "detectors/models/ocr_apt.py": "sha256:cb77e36241fd157506e9f69657c62374d0893398b838cc9181a387dc9e3129fd",
     "detectors/models/temporal.py": "sha256:29d51e2d6650aadb8d90fcf7fb65a96688006fa4fb4578477ad43c151dee76f8",
     "detectors/preparation.py": "sha256:427db386f928eeb2b0f263a7f5d76a3aca7bb7c3d7c86098586b73a453f0c37c",
-    "detectors/service.py": "sha256:9de98790641d5e3af81e0bf3e148f9ed9fcae562b72a86c77a0f46a3a84f7e71",
+    "detectors/service.py": "sha256:7b85a74d6bc7fdf28c80e7bd89aada0f4dbc62eb16514cbe69815d05bcf3ec10",
     "detectors/training.py": "sha256:1e0a05ba038c7b3b29241c50434de6cc2f9c0bd5e24d0813d7d84c8d1cab88f1",
     "evaluation/__init__.py": "sha256:48a9d17e77da5c20ffe34cab4e922abed85ddbf580552e14c4e85dd1e15f49c5",
     "evaluation/__main__.py": "sha256:16378d80cac265ced250b04d9cf0746e5dcc1be8ee09c19916d6515a687d452b",

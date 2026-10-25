@@ -91,20 +91,27 @@ def _tgn_graph(history, raw, reindexer, device, capacity, loader_cfg, state):
 
     full = _TemporalHistory([*history, raw])
     prefix = history if not state else ()
-    # 沿原顺序重建同一邻居状态；只保留最后一张评分图，不删除任何原始历史。
-    for graph in chain(prefix, (raw,)):
-        datasets = compute_tgn_graphs(
-            [[], [], [[graph.clone()]]],
-            full,
-            reindexer,
-            device,
-            capacity,
-            loader_cfg,
-            raw.x_src.shape[1],
-            raw.node_type_src.shape[1],
-            state=state,
-        )
-    return datasets
+    current = []
+
+    # 生成器沿原顺序逐图克隆；原准备函数只调用一次，避免重复输出阶段日志。
+    # 只保留最后一张评分派生图，完整原始历史与邻居更新顺序均不变。
+    def graphs():
+        for graph in chain(prefix, (raw,)):
+            current[:] = [graph.clone()]
+            yield current[0]
+
+    compute_tgn_graphs(
+        [[], [], [graphs()]],
+        full,
+        reindexer,
+        device,
+        capacity,
+        loader_cfg,
+        raw.x_src.shape[1],
+        raw.node_type_src.shape[1],
+        state=state,
+    )
+    return [[], [], [current]]
 
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
