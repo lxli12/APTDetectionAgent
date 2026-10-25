@@ -212,14 +212,26 @@ class BlockStore:
 
 def visibility_signature(replay, detector):
     # Wall-clock telemetry and opaque tensor serialization are not semantic IDs.
-    return digest(
-        {
-            "replay": replay,
-            "detector": {
-                k: v for k, v in detector.items() if k not in ("backends", "windows")
-            },
-        }
+    value = {
+        "replay": replay,
+        "detector": {
+            k: v for k, v in detector.items() if k not in ("backends", "windows")
+        },
+    }
+    encoder = json.JSONEncoder(
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+    # 保持原规范JSON及哈希；分批编码，避免全量字符串与UTF-8字节同时驻留。
+    checksum, chunks, size = hashlib.sha256(), [], 0
+    for chunk in encoder.iterencode(value):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= 1024 * 1024:
+            checksum.update("".join(chunks).encode())
+            chunks, size = [], 0
+    if chunks:
+        checksum.update("".join(chunks).encode())
+    return "sha256:" + checksum.hexdigest()
 
 
 class WindowWriter:
