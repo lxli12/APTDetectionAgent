@@ -27,6 +27,86 @@ from preprocessing.datasets import NativeGraphBuffer
 from runtime_metrics import gpu_memory_usage
 from storage import canonical, digest, file_hash, load_tensor_artifact
 
+
+class _TemporalColumn:
+    """按原始全局边编号读取分块历史，不分配整列拼接张量。"""
+
+    def __init__(self, history, field):
+        import torch
+
+        self.history, self.field = history, field
+        sample = getattr(history.graphs[0], field)
+        self.dtype = sample.dtype
+        for graph in history.graphs[1:]:
+            value = getattr(graph, field)
+            if value.device != sample.device or value.shape[1:] != sample.shape[1:]:
+                raise ValueError("temporal history column shape/device differs")
+            self.dtype = torch.promote_types(self.dtype, value.dtype)
+
+    def __getitem__(self, index):
+        import torch
+
+        history = self.history
+        sample = getattr(history.graphs[0], self.field)
+        indices = torch.as_tensor(index, dtype=torch.long, device="cpu")
+        shape = indices.shape
+        indices = indices.reshape(-1)
+        indices = torch.where(indices < 0, indices + history.length, indices)
+        if ((indices < 0) | (indices >= history.length)).any():
+            raise IndexError("temporal edge index out of range")
+        result = torch.empty(
+            (indices.numel(), *sample.shape[1:]),
+            dtype=self.dtype,
+            device=sample.device,
+        )
+        chunks = torch.bucketize(indices, history.ends, right=True)
+        for chunk in chunks.unique().tolist():
+            positions = (chunks == chunk).nonzero(as_tuple=True)[0]
+            offset = 0 if chunk == 0 else int(history.ends[chunk - 1])
+            values = getattr(history.graphs[chunk], self.field)
+            result[positions.to(result.device)] = values[
+                (indices[positions] - offset).to(values.device)
+            ].to(dtype=self.dtype)
+        return result.reshape((*shape, *sample.shape[1:]))
+
+
+class _TemporalHistory:
+    """保留全部原始图及其顺序，提供TGN实际使用的逐边字段。"""
+
+    def __init__(self, graphs):
+        import torch
+
+        self.graphs = tuple(graphs)
+        if not self.graphs:
+            raise ValueError("temporal history is empty")
+        self.ends = torch.tensor([len(g.src) for g in self.graphs]).cumsum(0)
+        self.length = int(self.ends[-1])
+        for field in ("src", "dst", "msg", "t", "edge_type"):
+            setattr(self, field, _TemporalColumn(self, field))
+
+
+def _tgn_graph(history, raw, reindexer, device, capacity, loader_cfg, state):
+    from itertools import chain
+    from preprocessing.graph_data import compute_tgn_graphs
+
+    full = _TemporalHistory([*history, raw])
+    prefix = history if not state else ()
+    # 沿原顺序重建同一邻居状态；只保留最后一张评分图，不删除任何原始历史。
+    for graph in chain(prefix, (raw,)):
+        datasets = compute_tgn_graphs(
+            [[], [], [[graph.clone()]]],
+            full,
+            reindexer,
+            device,
+            capacity,
+            loader_cfg,
+            raw.x_src.shape[1],
+            raw.node_type_src.shape[1],
+            state=state,
+        )
+    return datasets
+
+
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
 
 
@@ -298,8 +378,6 @@ class FrozenCoreBackend:
             CollatableTemporalData,
             extract_msg_from_data,
             GraphReindexer,
-            collate_temporal_data,
-            compute_tgn_graphs,
             run_reindexing_preprocessing,
         )
 
@@ -333,29 +411,23 @@ class FrozenCoreBackend:
         )
         extract_msg_from_data([raw], self.cfg)
         use_tgn = "tgn" in self.cfg.training.encoder.used_methods
-        graphs = (
-            [g.clone() for g in self.history]
-            if use_tgn and not self.neighbor_state
-            else []
-        ) + [raw.clone()]
         reindexer = GraphReindexer(
             device=self.device,
             num_nodes=self.capacity,
             fix_buggy_graph_reindexer=self.cfg.batching.fix_buggy_graph_reindexer,
         )
-        datasets = [[], [], [graphs]]
         if use_tgn:
-            datasets = compute_tgn_graphs(
-                datasets,
-                collate_temporal_data(self.history + [raw]),
+            datasets = _tgn_graph(
+                self.history,
+                raw,
                 reindexer,
                 self.device,
                 self.capacity,
                 self.cfg.batching.intra_graph_batching.tgn_last_neighbor,
-                raw.x_src.shape[1],
-                raw.node_type_src.shape[1],
-                state=self.neighbor_state,
+                self.neighbor_state,
             )
+        else:
+            datasets = [[], [], [[raw.clone()]]]
         datasets = run_reindexing_preprocessing(
             datasets, reindexer, self.device, self.cfg
         )
