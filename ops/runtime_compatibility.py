@@ -28,6 +28,7 @@ ALLOWED = {
     "evaluation/system_metrics.py",
     "runtime_metrics.py",
     "apt_agent/agent.py",
+    "apt_agent/loop.py",
     "apt_agent/interfaces.py",
     "apt_agent/checkpoint_journal.py",
     "apt_agent/memory/controller.py",

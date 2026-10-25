@@ -77,6 +77,16 @@ class RPCTransportError(RuntimeError):
         )
 
 
+class RPCExecutionError(RuntimeError):
+    """固定服务端错误码；不把私有请求或响应正文带到策略侧。"""
+
+    def __init__(self, method, code):
+        self.method, self.code = method, code
+        super().__init__(
+            f"Tool worker RPC failed [{method}:{code}]; inspect tool-debug.log."
+        )
+
+
 def read_json_line(stream, max_bytes: int, *, size_error: str):
     line = stream.readline(max_bytes + 1)
     if not line:
@@ -121,6 +131,7 @@ class ToolWorker:
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
         self._component_cache = None
+        self._rpc_failure = None
         self.writer = None
         self._pending_tickets = {}
         self._sealed_states = {}
@@ -385,8 +396,14 @@ class ToolWorker:
     # 校验请求方法与参数并调用受限环境接口。
     def dispatch(self, method, args):
         e = self.env
-        if self.writer is not None:
-            self.writer.check()
+        # 故障后只保留观察与停止入口，不能继续执行或提交不完整状态。
+        if method not in {"observe", "stop"}:
+            if self._rpc_failure is not None:
+                raise RuntimeError(
+                    "tool service requires recovery"
+                ) from self._rpc_failure
+            if self.writer is not None:
+                self.writer.check()
         # 只分派明确允许的远程方法并校验各方法参数。
         if method == "reset":
             key = digest(args["task"])
@@ -438,9 +455,12 @@ class ToolWorker:
             result = e.step(args["call"], args.get("forced_error"))
         elif method == "case_digest":
             case = args["case"]
+            prior_reader = e.memory_reader
             e.memory_reader = lambda cid: case if cid == case["case_id"] else None
-            result = e.step(args["call"])
-            e.memory_reader = None
+            try:
+                result = e.step(args["call"])
+            finally:
+                e.memory_reader = prior_reader
         elif method == "reject":
             result = e.reject(
                 args.get("intended"), args.get("error", "invalid decision")
@@ -553,6 +573,26 @@ class ToolWorker:
                             }
                         try:
                             write_json_line(stream, response)
+                        except (TypeError, ValueError, UnicodeError) as exc:
+                            # 编码失败前没有发送字节；返回固定错误，不重试已执行动作。
+                            self._rpc_failure = exc
+                            logging.getLogger("apt_agent.tool_worker").exception(
+                                "Tool worker response encoding failed"
+                            )
+                            try:
+                                write_json_line(
+                                    stream,
+                                    {
+                                        "error": {
+                                            "kind": "response_encoding_error",
+                                            "message": "Tool response could not be encoded; recovery required.",
+                                        }
+                                    },
+                                )
+                            except OSError:
+                                logging.getLogger("apt_agent.tool_worker").warning(
+                                    "RPC client disconnected after encoding failure"
+                                )
                         except OSError:
                             # A disconnected client must not terminate the tool server.
                             logging.getLogger("apt_agent.tool_worker").warning(
@@ -629,7 +669,10 @@ class RemoteEnvironment:
                 and isinstance(error.get("message"), str)
             ):
                 raise PublicValidationError(error["message"])
-            raise RuntimeError("Tool worker RPC failed; inspect tool-debug.log.")
+            code = error.get("kind") if isinstance(error, dict) else None
+            if code not in {"runtime_error", "response_encoding_error"}:
+                raise RPCTransportError(method, "invalid_response")
+            raise RPCExecutionError(method, code)
         if _update_state:
             self._state = response["state"]
             self._sync()
@@ -870,6 +913,11 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
 # ── 命令入口：解析参数后调用上述公开流程 ──
 # 读取任务与环境配置并启动隔离工具服务。
 def main():
+    # TEMP-DEVELOPMENT：本次原生崩溃定位；正式新实验前按清理清单审查。
+    if os.environ.get("APT_DEBUG_NATIVE_FAULTS") == "1":
+        import faulthandler
+
+        faulthandler.enable(all_threads=True)
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--socket", required=True)
@@ -889,9 +937,22 @@ def main():
     handler = attach_file_handler(Path(a.state_root).parent / "logs/tool-debug.log")
     try:
         ToolWorker(env, task, a.state_root, permitted).serve(a.socket, a.allowed_uid)
+    except BaseException:
+        # 先保存首异常，再等待后台清理；清理失败不能替换故障起点。
+        logging.getLogger("apt_agent.tool_worker").exception("Tool service stopped")
+        try:
+            env.close()
+        except BaseException:
+            logging.getLogger("apt_agent.tool_worker").exception("Tool cleanup failed")
+        raise
+    else:
+        try:
+            env.close()
+        except BaseException:
+            logging.getLogger("apt_agent.tool_worker").exception("Tool cleanup failed")
+            raise
     finally:
         detach_file_handler(handler)
-        env.close()
 
 
 if __name__ == "__main__":

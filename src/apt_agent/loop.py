@@ -1,6 +1,7 @@
 """Episode 生命周期驱动与连续阶段执行限额；两者保持独立类。"""
 
 from dataclasses import dataclass, asdict, field
+import logging
 
 from apt_agent.interfaces import Agent
 
@@ -15,9 +16,18 @@ class AgentRunner:
             while True:
                 result = self.agent.step()
                 if result.done:
-                    return self.agent.finish()
-        finally:
+                    reports = self.agent.finish()
+                    break
+        except BaseException:
+            # 清理失败单独记录，原始执行异常仍向调用方传播。
+            try:
+                self.agent.close()
+            except BaseException:
+                logging.getLogger("apt_agent.loop").exception("Agent cleanup failed")
+            raise
+        else:
             self.agent.close()
+            return reports
 
 
 @dataclass

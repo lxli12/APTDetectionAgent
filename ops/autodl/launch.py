@@ -26,6 +26,8 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
+    # TEMP-DEVELOPMENT：原生退出定位开关，正式新实验前审查迁出。
+    "APT_DEBUG_NATIVE_FAULTS",
     # TEMP-EXPERIMENT: 正式实验统一存储格式后删除此迁移开关。
     "APT_CHECKPOINT_MODE",
     "APT_RUNTIME_TIMINGS",

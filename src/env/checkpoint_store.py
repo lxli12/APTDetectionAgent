@@ -6,6 +6,7 @@ its dependent Agent journal entries eligible for commit.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import json
@@ -159,16 +160,26 @@ class BlockStore:
         return ref, stats
 
     def load(self, ref):
-        # Cache verified raw bytes only within this read, never trust stale files.
-        verified = {}
+        # 仅缓存少量已校验原始块，避免与完整解码状态同时保留整份输入字节。
+        verified = OrderedDict()
+        cached_bytes = 0
+        cache_limit = 16 * 1024 * 1024
 
         def raw(key):
-            if key not in verified:
-                data = self._path(key).read_bytes()
-                if "sha256:" + hashlib.sha256(data).hexdigest() != key:
-                    raise ValueError("checkpoint block corrupt")
+            nonlocal cached_bytes
+            if key in verified:
+                verified.move_to_end(key)
+                return verified[key]
+            data = self._path(key).read_bytes()
+            if "sha256:" + hashlib.sha256(data).hexdigest() != key:
+                raise ValueError("checkpoint block corrupt")
+            if len(data) <= cache_limit:
+                while cached_bytes + len(data) > cache_limit:
+                    _, discarded = verified.popitem(last=False)
+                    cached_bytes -= len(discarded)
                 verified[key] = data
-            return verified[key]
+                cached_bytes += len(data)
+            return data
 
         def visit(key):
             node = json.loads(raw(key))

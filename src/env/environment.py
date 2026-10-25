@@ -594,8 +594,14 @@ class APTStreamEnv:
     def _stop_prefetch(self):
         pipeline = getattr(self, "_window_pipeline", None)
         if pipeline is not None:
-            pipeline.close()
-            self._window_pipeline = None
+            try:
+                pipeline.close()
+            except BaseException:
+                if getattr(pipeline, "stopped", False) is True:
+                    self._window_pipeline = None
+                raise
+            else:
+                self._window_pipeline = None
 
     # 构造当前允许向策略公开的环境观测。
     def observe(self):
@@ -838,24 +844,29 @@ class APTStreamEnv:
         self.categories[category] += 1
         # Advance changes private detector/replay state. Snapshot these
         # so a rejected oversized output cannot invisibly change state.
-        changes_window = name == "advance_time" and not forced_error
-        replay_before = self.replay.snapshot() if changes_window else None
-        detectors_before = self.detectors.snapshot() if changes_window else None
-        timings_before = copy.deepcopy(self.detector_window_timings)
-        clocks_before = (
-            self.window_started_monotonic,
-            self.previous_window_finished_monotonic,
-        )
-        page_keys_before = copy.deepcopy(self.page_keys)
-        manifest_before = copy.deepcopy(self.manifest)
-        done_before = self.done
-        reason_before = self.reason
+        changes_window = False
+        prepared = False
+        executed = False
         execution_phase = "request"
         try:
             if forced_error:
                 raise PublicValidationError(forced_error)
             self.validate(call)
+            execution_phase = "preparation"
+            changes_window = name == "advance_time"
+            replay_before = self.replay.snapshot() if changes_window else None
+            detectors_before = self.detectors.snapshot() if changes_window else None
+            timings_before = copy.deepcopy(self.detector_window_timings)
+            clocks_before = (
+                self.window_started_monotonic,
+                self.previous_window_finished_monotonic,
+            )
+            page_keys_before = copy.deepcopy(self.page_keys)
+            manifest_before = copy.deepcopy(self.manifest)
+            done_before, reason_before = self.done, self.reason
+            prepared = True
             execution_phase = "execution"
+            executed = True
             payload, page, new_evidence, new_anomalies = self.registry.execute(
                 self, call, call_id
             )
@@ -939,38 +950,58 @@ class APTStreamEnv:
                 ):
                     self.empty_queries += 1
         except Exception as exc:
-            if changes_window:
-                self._stop_prefetch()
-                self.replay.restore(replay_before)
-                self.detectors.restore(detectors_before)
-            self.detector_window_timings = timings_before
-            self.window_started_monotonic, self.previous_window_finished_monotonic = (
-                clocks_before
-            )
-            self.page_keys = page_keys_before
-            self.manifest = manifest_before
-            self.done = done_before
-            self.reason = reason_before
+            if execution_phase != "request" or not is_contract_error(exc):
+                logging.getLogger("apt_agent.environment").exception(
+                    "Tool %s failed during %s", name, execution_phase
+                )
+            if changes_window and executed:
+                try:
+                    self._stop_prefetch()
+                except Exception as cleanup:
+                    logging.getLogger("apt_agent.environment").exception(
+                        "Window producer cleanup failed"
+                    )
+                    if getattr(self, "_window_pipeline", None) is not None:
+                        self.stop("runtime_error")
+                        raise exc from cleanup
+                try:
+                    self.replay.restore(replay_before)
+                    self.detectors.restore(detectors_before)
+                except Exception as rollback:
+                    logging.getLogger("apt_agent.environment").exception(
+                        "Window rollback failed"
+                    )
+                    self.stop("runtime_error")
+                    raise exc from rollback
+            if prepared:
+                self.detector_window_timings = timings_before
+                (
+                    self.window_started_monotonic,
+                    self.previous_window_finished_monotonic,
+                ) = clocks_before
+                self.page_keys = page_keys_before
+                self.manifest = manifest_before
+                self.done, self.reason = done_before, reason_before
             if isinstance(exc, OverflowError):
                 status, error = "budget_exceeded", "budget_exceeded"
             elif execution_phase == "result":
                 status, error = "tool_error", "tool returned an invalid result"
             elif isinstance(exc, FileNotFoundError):
                 status, error = "not_ready", "not_ready"
-            elif name == "advance_time" and not forced_error:
-                status, error = "tool_error", "window processing failed"
             elif is_contract_error(exc):
                 status, error = "invalid", public_validation_error(exc)
+            elif name == "advance_time" and not forced_error:
+                status, error = "tool_error", "window processing failed"
             else:
                 status, error = "tool_error", "tool execution failed"
-            if status == "tool_error":
-                logging.getLogger("apt_agent.environment").debug(
-                    "Tool %s failed during %s", name, execution_phase, exc_info=True
-                )
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
-                tool_version="2",
+                tool_version=(
+                    self.registry.specs[name].version
+                    if name in self.registry.specs
+                    else "2"
+                ),
                 status=status,
                 visible_until_exclusive=self.replay.visible.event_ns,
                 state_version_before=before,

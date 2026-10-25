@@ -428,17 +428,17 @@ class APTDetectionAgent:
                     )
             except Exception as exc:
                 logger.exception("Episode stopped during local recovery")
-                if not env.done:
-                    env.stop("runtime_error")
                 recorder.append(
                     "recovery_result",
                     {
                         "result": None,
                         "error_type": type(exc).__name__,
+                        **self._rpc_error_fields(exc),
                         "memory_hash": digest(memory.snapshot()),
                     },
                     parent,
                 )
+                observation = self._error_observation("runtime_error", exc)
             run.observation = observation = env.observe()
             self._save_checkpoint(run)
             return
@@ -558,14 +558,13 @@ class APTDetectionAgent:
                         parent,
                     )
                 logger.exception("Episode stopped in %s", stage)
-                if not env.done:
-                    env.stop("policy_error" if stage == "policy" else "runtime_error")
-                observation = env.observe()
+                # 首错误先落入轨迹，停止RPC失败时不能丢失原始故障。
                 recorder.append(
                     "execution_error",
                     {
                         "stage": stage,
                         "error_type": type(exc).__name__,
+                        **self._rpc_error_fields(exc),
                         **(
                             {"http_status": exc.code}
                             if isinstance(exc, HTTPError)
@@ -575,6 +574,9 @@ class APTDetectionAgent:
                         ),
                     },
                     parent,
+                )
+                observation = self._error_observation(
+                    "policy_error" if stage == "policy" else "runtime_error", exc
                 )
         if policy_seconds is None:
             policy_seconds = time.perf_counter() - policy_started
@@ -595,6 +597,26 @@ class APTDetectionAgent:
             prior_window,
             observation,
         )
+
+    @staticmethod
+    def _rpc_error_fields(error):
+        """只记录接口与固定错误码，首错误定位不依赖另存完整报文。"""
+        method, code = getattr(error, "method", None), getattr(error, "code", None)
+        return (
+            {"rpc_method": method, "rpc_code": code}
+            if isinstance(method, str) and isinstance(code, str)
+            else {}
+        )
+
+    def _error_observation(self, reason, original):
+        """尝试正常停止；远端不可用时保留首异常，不伪造完成或检查点。"""
+        try:
+            if not self.env.done:
+                self.env.stop(reason)
+            return self.env.observe()
+        except Exception as cleanup:
+            logger.exception("Episode error cleanup failed")
+            raise original from cleanup
 
     def _complete_step(
         self,

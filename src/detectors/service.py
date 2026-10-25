@@ -12,6 +12,7 @@ from threading import Lock
 import base64
 import io
 import json
+import logging
 import platform
 import re
 import resource
@@ -780,8 +781,15 @@ class FrozenDetectorRegistry:
             self.released_edges = new_released
             self.windows.append(telemetry)
             return telemetry
-        except BaseException:
-            self.restore(before)
+        except BaseException as original:
+            logging.getLogger("apt_agent.detectors").exception("Detector window failed")
+            try:
+                self.restore(before)
+            except BaseException as rollback:
+                logging.getLogger("apt_agent.detectors").exception(
+                    "Detector rollback failed"
+                )
+                raise original from rollback
             raise
 
     # 从已释放评分中筛选并分页返回异常卡。

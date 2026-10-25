@@ -40,6 +40,7 @@ class WindowPipeline:
             max_workers=1, thread_name_prefix="detector-window"
         )
         self.state = None
+        self.stopped = False
         if self.writer is None:
             # 同步模式保留原恢复语义；分离发布需要异步持久化协议。
             with measured("prefetch.initial_snapshot"):
@@ -157,6 +158,8 @@ class WindowPipeline:
             self.future.cancel()
         # Never restore/reset shared backend state while inference is in flight.
         self.pool.shutdown(wait=True, cancel_futures=True)
+        # 即使生产任务随后抛错，也已经没有线程持有后端修改权。
+        self.stopped = True
         work = getattr(self, "_work", None)
         if work is not None and not work.cancelled():
             work.result()
