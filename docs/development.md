@@ -75,7 +75,7 @@ episode/
 
 ## 5. 可读导出、恢复和训练
 
-工具服务默认采用 `incremental_async` 分块异步持久化。只有窗口状态完整落盘后，相关决策才能进入 `state/checkpoint.json` 的已提交前缀；`state/live-progress.json` 不代表持久完成。恢复旧格式实验时可显式设置 `APT_CHECKPOINT_MODE=legacy_v2`，不要在续跑时直接切换存储格式。
+工具服务默认采用 `incremental_async` 分块异步持久化。只有窗口状态完整落盘后，相关决策才能进入 `state/checkpoint.json` 的已提交前缀；`state/live-progress.json` 不代表持久完成。主运行路径仅支持该格式；旧格式与混合版本实验使用独立归档的原版本读取、恢复，不在新实验中放宽身份校验。
 
 ```bash
 python -m main agent --config prepared/agent.yaml --config override.yaml --output result/run --set context.limits.cards=8

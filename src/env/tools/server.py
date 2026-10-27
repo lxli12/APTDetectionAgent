@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import argparse
-import gzip
 import json
 import logging
 import os
@@ -13,7 +12,6 @@ import socket
 import stat
 import struct
 import sys
-import uuid
 
 from env.tools.feedback import (
     PublicValidationError,
@@ -31,26 +29,13 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
-from storage import atomic_json, canonical, digest, verify_input_manifest
+from storage import canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
 # 通过受限 JSON Unix 套接字隔离工具资源与策略进程。
 
 
 MAX_REQUEST = 4 * 1024 * 1024
-
-
-def worker_state_digest(state):
-    references = {
-        field: digest(state[field]) for field in ("replay", "detector_runtime")
-    }
-    return digest(
-        {
-            "format": "shared_worker_state_v2",
-            "state": {k: v for k, v in state.items() if k not in references},
-            "components": references,
-        }
-    )
 
 
 def peer_uid(connection) -> int:
@@ -130,17 +115,17 @@ class ToolWorker:
                 raise ValueError(
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
-        self._component_cache = None
         self._rpc_failure = None
         self.writer = None
         self._pending_tickets = {}
         self._sealed_states = {}
-        # 默认分块异步持久化；旧实验恢复可显式选择 legacy_v2。
-        mode = os.environ.get("APT_CHECKPOINT_MODE", "incremental_async")
-        if mode not in ("legacy_v2", "incremental_async"):
-            raise ValueError("unsupported checkpoint mode")
-        if mode == "incremental_async":
-            self._reset_writer()
+        # 统一采用分块持久化；显式旧格式请求必须拒绝，不能静默换格式。
+        if (
+            os.environ.get("APT_CHECKPOINT_MODE", "incremental_async")
+            != "incremental_async"
+        ):
+            raise ValueError("only incremental_async checkpoints are supported")
+        self._reset_writer()
         env.reset(task)
 
     def _reset_writer(self):
@@ -152,98 +137,37 @@ class ToolWorker:
         self.writer = WindowWriter(self.root / "v3")
         self.env.checkpoint_writer = self.writer
 
-    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-    def _save_component(self, value):
-        with measured("checkpoint.component_hash"):
-            component = digest(value)
-        path = self.root / "components" / (component[7:] + ".json.gz")
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
-            try:
-                with measured("checkpoint.component_write"):
-                    with gzip.open(
-                        temporary, "wt", encoding="utf-8", compresslevel=1
-                    ) as stream:
-                        json.dump(
-                            value,
-                            stream,
-                            ensure_ascii=False,
-                            allow_nan=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        )
-                    with temporary.open("rb") as stream:
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return component
-
-    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-    def _save_state(self, state, references=None):
-        # v2 hashes the authenticated component references, not their full content
-        # on every decision. Components are verified independently on restore.
-        if references is None:
-            references = {
-                field: self._save_component(state[field])
-                for field in ("replay", "detector_runtime")
-            }
-        document = {
-            "format": "shared_worker_state_v2",
-            "state": {k: v for k, v in state.items() if k not in references},
-            "components": references,
-        }
-        with measured("checkpoint.manifest_hash"):
-            key = digest(document)
-        with measured("checkpoint.manifest_write"):
-            atomic_json(self.root / (key[7:] + ".json"), document)
-        return key
-
     def _snapshot(self):
         e = self.env
         frontier = (e.replay.sequence, e.replay.window_end)
-        if self.writer is not None:
-            from env.checkpoint_store import durable_json
+        from env.checkpoint_store import durable_json
 
-            ticket = self.writer.ticket(frontier)
-            if ticket is None:
-                ticket = self.writer.stage(
-                    frontier, e.replay.snapshot(), e.detectors.snapshot(binary=True)
-                )
-            state = e.snapshot(include_components=False)
-            document = {
-                "format": (
-                    "pending_worker_state_v3"
-                    if ticket.get("pending")
-                    else "shared_worker_state_v3"
-                ),
-                "state": state,
-                "ticket": ticket,
-            }
-            key = digest(document)
-            path = self.root / (key[7:] + ".json")
-            durable_json(path, document)
-            stat = path.stat()
-            self._pending_tickets[key] = (
-                (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size),
-                ticket,
+        ticket = self.writer.ticket(frontier)
+        if ticket is None:
+            ticket = self.writer.stage(
+                frontier, e.replay.snapshot(), e.detectors.snapshot()
             )
-            return state, key
-        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-        if self._component_cache is None or self._component_cache[0] != frontier:
-            with measured("checkpoint.component_snapshot", window=e.replay.sequence):
-                components = {
-                    "replay": e.replay.snapshot(),
-                    "detector_runtime": e.detectors.snapshot(),
-                }
-            references = {k: self._save_component(v) for k, v in components.items()}
-            self._component_cache = (frontier, references)
-        with measured("checkpoint.public_snapshot"):
-            state = e.snapshot(include_components=False)
-        return state, self._save_state(state, self._component_cache[1])
+        state = e.snapshot(include_components=False)
+        document = {
+            "format": (
+                "pending_worker_state_v3"
+                if ticket.get("pending")
+                else "shared_worker_state_v3"
+            ),
+            "state": state,
+            "ticket": ticket,
+        }
+        key = digest(document)
+        path = self.root / (key[7:] + ".json")
+        durable_json(path, document)
+        stat = path.stat()
+        self._pending_tickets[key] = (
+            (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size),
+            ticket,
+        )
+        return state, key
 
-    # 重建并校验完整状态，同时继续读取旧版未拆分的 JSON 检查点。
+    # 只恢复完整落盘且通过哈希校验的分块状态。
     def _load_state(self, key):
         def valid(ref):
             return (
@@ -262,30 +186,9 @@ class ToolWorker:
             if digest(state) != key or self.writer is None:
                 raise ValueError("v3 checkpoint corrupt or mode disabled")
             return {**state["state"], **self.writer.load(state["ticket"])}
-        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-        merkle = state.get("format") == "shared_worker_state_v2"
-        if merkle and digest(state) != key:
-            raise ValueError("worker checkpoint corrupt")
-        if state.get("format") in {"shared_worker_state_v1", "shared_worker_state_v2"}:
-            refs = state["components"]
-            state = state["state"]
-            if set(refs) != {"replay", "detector_runtime"} or set(refs) & state.keys():
-                raise ValueError("worker checkpoint corrupt")
-            for field, ref in refs.items():
-                if not valid(ref):
-                    raise ValueError("invalid state ref")
-                with gzip.open(
-                    self.root / "components" / (ref[7:] + ".json.gz"),
-                    "rt",
-                    encoding="utf-8",
-                ) as stream:
-                    value = json.load(stream)
-                if digest(value) != ref:
-                    raise ValueError("worker checkpoint component corrupt")
-                state[field] = value
-        if not merkle and digest(state) != key:
-            raise ValueError("worker checkpoint corrupt")
-        return state
+        raise ValueError(
+            "unsupported checkpoint format; use the archived runtime for legacy state"
+        )
 
     def _checkpoint_ready(self, key):
         from env.checkpoint_store import valid_ref
@@ -360,7 +263,7 @@ class ToolWorker:
             raise ValueError("checkpoint recovery base is ahead of journal")
         while e.replay.window_end < end:
             e._advance_window()
-        replay, detector = e.replay.snapshot(), e.detectors.snapshot(binary=True)
+        replay, detector = e.replay.snapshot(), e.detectors.snapshot()
         # Recompute data/state, retain the original recorded processing timings.
         # Reconstructed wall-clock values are not new experimental observations.
         detector["windows"] = target["detector_window_timings"]
@@ -410,13 +313,10 @@ class ToolWorker:
             if key not in self.allowed_tasks:
                 raise ValueError("task is absent from coordinator episode manifest")
             self.task = self.allowed_tasks[key]
-            self._component_cache = None
-            if self.writer is not None:
-                self._reset_writer()
+            self._reset_writer()
             e.reset(self.task)
             result = e.observe()
         elif method == "warm_start":
-            self._component_cache = None
             key = digest(args["task"])
             if key not in self.allowed_tasks:
                 raise ValueError("continuation task not approved")
@@ -425,10 +325,7 @@ class ToolWorker:
             if args["state"]["worker_state_ref"] != ref:
                 raise ValueError("continuation state not approved")
             state = self._load_state(ref)
-            if self.writer is not None:
-                result = e.start_from_snapshot(state, self.task, verified_state_ref=ref)
-            else:
-                result = e.start_from_snapshot(state, self.task)
+            result = e.start_from_snapshot(state, self.task, verified_state_ref=ref)
         elif method == "observe":
             result = e.observe()
         elif method == "invocation":
@@ -507,7 +404,6 @@ class ToolWorker:
             retry = args.get("retry_policy_error", False)
             if type(retry) is not bool:
                 raise ValueError("retry_policy_error must be boolean")
-            self._component_cache = None
             e.restore(state, retry_policy_error=retry)
             result = None
         elif method == "match_triggers":
@@ -913,11 +809,6 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
 # ── 命令入口：解析参数后调用上述公开流程 ──
 # 读取任务与环境配置并启动隔离工具服务。
 def main():
-    # TEMP-DEVELOPMENT：本次原生崩溃定位；正式新实验前按清理清单审查。
-    if os.environ.get("APT_DEBUG_NATIVE_FAULTS") == "1":
-        import faulthandler
-
-        faulthandler.enable(all_threads=True)
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--socket", required=True)

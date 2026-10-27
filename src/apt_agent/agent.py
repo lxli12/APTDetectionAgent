@@ -245,24 +245,6 @@ class APTDetectionAgent:
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
                 raise ValueError("uncommitted trace tail requires explicit recovery")
-            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-            if state["runner_settings"] != settings:
-                from env.runtime_compat import contract_upgrade
-
-                upgrade = contract_upgrade(task, env.registry.hash)
-                recorder.append(
-                    "runtime_upgrade",
-                    {
-                        "from_implementation": state["runner_settings"][
-                            "implementation_hash"
-                        ],
-                        "to_implementation": settings["implementation_hash"],
-                        "prior_trace_sequence": state["trace_sequence"],
-                        "visible_until_exclusive": state["visible_until_exclusive"],
-                        "reason": "authorized reviewed runtime upgrade",
-                        **({"contract_upgrade": upgrade} if upgrade else {}),
-                    },
-                )
         elif recorder.sequence:
             raise ValueError("run output exists; use resume")
         initial_decisions = 0
@@ -277,16 +259,6 @@ class APTDetectionAgent:
                 "memory_implementation",
             ):
                 if state.get("runner_settings", {}).get(key) != settings[key]:
-                    if key == "implementation_hash":
-                        from env.runtime_compat import compatible_settings
-
-                        # A verified warm start may change policy/context, but
-                        # runtime code must still match an exact audited upgrade.
-                        if compatible_settings(
-                            {key: state.get("runner_settings", {}).get(key)},
-                            {key: settings[key]},
-                        ):
-                            continue
                     raise ValueError(
                         "source checkpoint uses a different runtime contract"
                     )
@@ -346,12 +318,8 @@ class APTDetectionAgent:
         """在恢复组件前统一核对运行身份，拒绝混用合同或资源。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
-        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
         if state.get("runner_settings") != settings:
-            from env.runtime_compat import compatible_settings
-
-            if not compatible_settings(state.get("runner_settings", {}), settings):
-                raise ValueError("resume changes context or memory settings")
+            raise ValueError("resume changes context or memory settings")
         if state["environment"]["task"] != task.model_dump():
             raise ValueError("resume task mismatch")
         if state.get("ablations") != self.ablations:
@@ -757,14 +725,6 @@ class APTDetectionAgent:
                 else "completed" if env.reason == "stream_exhausted" else "stopped"
             ),
             "termination_reason": env.reason,
-            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-            "runtime_upgrades": [
-                e["payload"] for e in events if e["kind"] == "runtime_upgrade"
-            ],
-            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-            "single_implementation": not any(
-                e["kind"] == "runtime_upgrade" for e in events
-            ),
             "production_data": env.production_data,
             "execution_profile": env.detector_window_timings[-1]["profile"],
             "warm_cached": env.detector_window_timings[-1]["warm_cached"],

@@ -61,7 +61,7 @@ class WindowPipeline:
             with measured("checkpoint.capture_wait_capacity"):
                 self.writer.wait_capacity()
             with measured("checkpoint.capture_encode", window=replay.sequence):
-                state = self.runtime.snapshot(binary=True)
+                state = self.runtime.snapshot()
             self.writer.stage(
                 (replay.sequence, replay.window_end), replay.snapshot(), state
             )

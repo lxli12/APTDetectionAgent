@@ -698,14 +698,8 @@ def verify_artifact(path, expected_manifest_hash=None):
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest.get("status") != "COMPLETE" or manifest.get("schema_version") != 1:
         raise ValueError("knowledge manifest is not COMPLETE")
-    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
     if manifest.get("implementation_hash") != implementation_hash():
-        from env.runtime_compat import compatible_knowledge
-
-        if not compatible_knowledge(
-            manifest.get("implementation_hash"), implementation_hash()
-        ):
-            raise ValueError("knowledge implementation differs from frozen index")
+        raise ValueError("knowledge implementation differs from frozen index")
     RetrievalConfig.model_validate(manifest["retrieval_config"])
     actual = digest(manifest)
     if (root / "READY").read_text().strip() != actual or (

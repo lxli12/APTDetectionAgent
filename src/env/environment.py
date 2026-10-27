@@ -115,10 +115,7 @@ def build_environment(config, task=None):
             registry=default_registry(task.tool_limits),
             knowledge_service=knowledge,
         )
-        # TEMP-EXPERIMENT: 正式实验前移除精确旧合同迁移入口。
-        from env.runtime_compat import registry_matches
-
-        if not registry_matches(task, env.registry.hash):
+        if task.resource_hashes.get("tool_registry") != env.registry.hash:
             raise ValueError("task must pin the actual tool registry hash")
         expected = task.resource_hashes.get("detector_registry")
         if expected != manager.hash:
@@ -413,9 +410,7 @@ class TimeGatedReplayEngine:
                 if sequence
                 else (self.task.start_ns, self.task.start_ns)
             )
-            # TEMP-EXPERIMENT: 正式新实验前删除旧检查点缺省分支；现有续跑仍校验有效窗口序号。
-            or state.get("calendar_hash", self.calendar.identity)
-            != self.calendar.identity
+            or state["calendar_hash"] != self.calendar.identity
             or not self.task.start_ns <= start <= end <= self.task.end_ns
             or start != (end - AGENT_WINDOW_NS if sequence else end)
             or state["visible"] != {"event_ns": end}
@@ -511,10 +506,10 @@ class APTStreamEnv:
             and self._custom_registry.hash != default_registry(task.tool_limits).hash
         ):
             raise ValueError("tool registry differs from frozen task limits")
-        # TEMP-EXPERIMENT: 正式实验前移除精确旧合同迁移入口。
-        from env.runtime_compat import registry_matches
-
-        if self.adapter.production and not registry_matches(task, self.registry.hash):
+        if (
+            self.adapter.production
+            and task.resource_hashes.get("tool_registry") != self.registry.hash
+        ):
             raise ValueError("production task must pin tool registry hash")
         expected = task.resource_hashes.get("knowledge_manifest_hash")
         if (
@@ -1097,18 +1092,6 @@ class APTStreamEnv:
         # 显式恢复仅解除策略服务故障；预算、工具故障和流终点不被绕过。
         if retry_policy_error and self.done and self.reason == "policy_error":
             self.done, self.reason = False, None
-        # TEMP-EXPERIMENT: 正式新实验前删除；精确匹配本次已修复的摘要故障。
-        if retry_policy_error and self.done and self.reason == "runtime_error":
-            from env.runtime_compat import recover_case_digest_error
-
-            if recover_case_digest_error(self.task, state["counters"]):
-                self.done, self.reason = False, None
-        # TEMP-EXPERIMENT: 用户授权修复后恢复这一个已审计的日期枚举故障。
-        if retry_policy_error and self.done and self.reason == "tool_error":
-            from env.runtime_compat import recover_calendar_error
-
-            if recover_calendar_error(self.task, self.registry.hash, state["counters"]):
-                self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。
     def start_from_snapshot(self, state, task, *, verified_state_ref=None):
@@ -1119,10 +1102,7 @@ class APTStreamEnv:
             if verified_state_ref != task.initial_environment_ref:
                 raise ValueError("initial environment state hash mismatch")
         elif digest(state) != task.initial_environment_ref:
-            from env.tools.server import worker_state_digest
-
-            if worker_state_digest(state) != task.initial_environment_ref:
-                raise ValueError("initial environment state hash mismatch")
+            raise ValueError("initial environment state hash mismatch")
         old = state["task"]
         if any(
             old[k] != getattr(task, k)

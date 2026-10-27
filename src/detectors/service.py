@@ -9,7 +9,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock
-import base64
 import io
 import json
 import logging
@@ -222,52 +221,25 @@ class FrozenCoreBackend:
     def memory_usage(self):
         return gpu_memory_usage(self.device)
 
-    # 导出可恢复的后端缓冲与模型状态。
-    # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-    def snapshot(self):
-        import torch
-
-        stream = io.BytesIO()
-        # Weights are immutable, only native feature history/state belongs to a run.
-        torch.save(
-            {
-                "history": self.history[len(self.normal_history) :],
-                "seen_ids": self.seen_ids,
-                "buffer": self.graph_buffer.__dict__,
-                "batch_index": self.batch_index,
-            },
-            stream,
-        )
-        return {
-            "identity": self.identity,
-            "state": base64.b64encode(stream.getvalue()).decode(),
-        }
-
     # 从快照恢复后端状态并校验资源身份。
     def restore(self, state):
 
         if state["identity"] != self.identity:
             raise ValueError("core state identity differs")
-        if state.get("format") == "native_chunks_v3":
-            from env.checkpoint_store import BinaryState
+        if state.get("format") != "native_chunks_v3":
+            raise ValueError("unsupported native checkpoint format")
+        from env.checkpoint_store import BinaryState
 
-            def decode(blob):
-                if not isinstance(blob, BinaryState):
-                    raise ValueError("native checkpoint requires verified binary state")
-                return load_tensor_artifact(
-                    io.BytesIO(blob.data), map_location="cpu", weights_only=False
-                )
-
-            saved = decode(state["control"])
-            saved["history"] = [decode(blob) for blob in state["history"]]
-            saved["seen_ids"] = state["seen_ids"]
-        else:
-            # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-            saved = load_tensor_artifact(
-                io.BytesIO(base64.b64decode(state["state"])),
-                map_location="cpu",
-                weights_only=False,
+        def decode(blob):
+            if not isinstance(blob, BinaryState):
+                raise ValueError("native checkpoint requires verified binary state")
+            return load_tensor_artifact(
+                io.BytesIO(blob.data), map_location="cpu", weights_only=False
             )
+
+        saved = decode(state["control"])
+        saved["history"] = [decode(blob) for blob in state["history"]]
+        saved["seen_ids"] = state["seen_ids"]
         # Rebuild native neighbor state once from the checkpoint's raw prefix.
         self.neighbor_state = {}
         self.history = list(self.normal_history) + saved["history"]
@@ -278,7 +250,7 @@ class FrozenCoreBackend:
         if self.model is not None:
             self.model.reset_state()
 
-    def checkpoint_snapshot(self):
+    def snapshot(self):
         """Freeze append-only raw graphs once; preserve every original state field.
 
         Native feature construction reads clones of history, not these raw graphs.
@@ -626,7 +598,7 @@ class FrozenDetectorRegistry:
             backend.reset()
 
     # 导出评分时共享每批输入事件列表，避免每一评分行重复展开整批事件。
-    def snapshot(self, *, binary=False):
+    def snapshot(self):
         if getattr(self, "_published_snapshot", None) is not None:
             state = self._published_snapshot
             return state.result() if isinstance(state, Future) else state
@@ -652,12 +624,7 @@ class FrozenDetectorRegistry:
                     k: sorted(v) for k, v in self.completed_inputs.items()
                 },
                 "backends": {
-                    key: (
-                        value.checkpoint_snapshot()
-                        if binary and hasattr(value, "checkpoint_snapshot")
-                        else value.snapshot()
-                    )
-                    for key, value in self.backends.items()
+                    key: value.snapshot() for key, value in self.backends.items()
                 },
             }
         )

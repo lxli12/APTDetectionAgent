@@ -26,10 +26,6 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
-    # TEMP-DEVELOPMENT：原生退出定位开关，正式新实验前审查迁出。
-    "APT_DEBUG_NATIVE_FAULTS",
-    # TEMP-EXPERIMENT: 正式实验统一存储格式后删除此迁移开关。
-    "APT_CHECKPOINT_MODE",
     "APT_RUNTIME_TIMINGS",
     "APT_DETECTOR_PREFETCH",
     "CUDA_VISIBLE_DEVICES",
@@ -304,7 +300,7 @@ def prepare_receipt(c, identity):
     return str(receipt), freeze_hash
 
 
-# TEMP-DEVELOPMENT: 退出诊断；正式实验前按 development/release-cleanup.txt 审查迁出。
+# 保存角色进程的真实退出状态，供运行故障诊断。
 def record_role_status(spec, role, pid, status=None, forwarded_signals=()):
     """Record the actual wait status, including signals lost by shell exit codes."""
     row = {"role": role, "pid": pid, "state": "running", "updated_at_unix": time.time()}
@@ -329,7 +325,7 @@ def record_role_status(spec, role, pid, status=None, forwarded_signals=()):
         )
 
 
-# TEMP-DEVELOPMENT: 先转发终止信号并回收子进程，再保存真实 wait status。
+# 先转发终止信号并回收子进程，再保存真实 wait status。
 def wait_for_role(spec, role, pid, signal_mask=None):
     forwarded = []
     watched = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)
@@ -387,7 +383,7 @@ def launch(c, role):
     env = make_environment(spec, identity, receipt, freeze_hash)
     env.update(teacher_credentials(spec, role))
     denied = [] if role == "evaluator" else list(c["private_roots"].values())
-    # TEMP-DEVELOPMENT: 关闭fork至信号处理器安装之间的退出记录空档。
+    # 关闭fork至信号处理器安装之间的退出记录空档。
     masked = signal.pthread_sigmask(
         signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     )
@@ -398,7 +394,7 @@ def launch(c, role):
         raise
     if pid == 0:
         try:
-            # TEMP-DEVELOPMENT: 与父监督进程分组，保证TERM清理后仍能记录退出信号。
+            # 与父监督进程分组，保证TERM清理后仍能记录退出信号。
             os.setsid()
             signal.pthread_sigmask(signal.SIG_SETMASK, masked)
             worker_exec(spec, identity, denied, env, receipt, freeze_hash)
