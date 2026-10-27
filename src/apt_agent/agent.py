@@ -277,6 +277,16 @@ class APTDetectionAgent:
                 "memory_implementation",
             ):
                 if state.get("runner_settings", {}).get(key) != settings[key]:
+                    if key == "implementation_hash":
+                        from env.runtime_compat import compatible_settings
+
+                        # A verified warm start may change policy/context, but
+                        # runtime code must still match an exact audited upgrade.
+                        if compatible_settings(
+                            {key: state.get("runner_settings", {}).get(key)},
+                            {key: settings[key]},
+                        ):
+                            continue
                     raise ValueError(
                         "source checkpoint uses a different runtime contract"
                     )

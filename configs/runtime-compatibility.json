@@ -8,14 +8,15 @@
     "ca5debbe4715d3e908ce29c7e0a68a6efe9c9ed5": "sha256:a2c63efc3508f051961cf9eed9a818fad0766df91be4ca96679b2adb476d1b12",
     "f15b65a0e6def5c976c0137b6b38277b243a8ccf": "sha256:51de25502b2199cfcd68810346405aaebb23cd039e7e7e50cfc856a112129c99",
     "252fcb8926da5272491a04ecbaad0692f3f05a04": "sha256:12e15de1dd7d0c95a27e769ecb49bcd2bfd40027bc672e8a7f9a7631d291ccaa",
-    "5109ce198dbfaf40c52a5fac149551ac17876a76": "sha256:aec804edc93453883d0d16745a8e9983546257f96ce1c4ab99ae22da8a9ebf88"
+    "5109ce198dbfaf40c52a5fac149551ac17876a76": "sha256:aec804edc93453883d0d16745a8e9983546257f96ce1c4ab99ae22da8a9ebf88",
+    "37d92d299706bdefcc8d68439342dcaa41815861": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c"
   },
-  "target_runner_hash": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c",
+  "target_runner_hash": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
-  "target_knowledge_hash": "sha256:ebf9daf6b3eb2c4426bf7e8b8d0d044758462f2ae8bf51d954dc9d9a32e33c0e",
+  "target_knowledge_hash": "sha256:a58b989c66f5e48a98f02915adf17dc7da0930e262664a3a91b475f22562f94c",
   "target_sources": {
     "apt_agent/__init__.py": "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
-    "apt_agent/agent.py": "sha256:f08ff632985e0c1c7e8f1856f17e63ce66e6fe4310161f23bcf09c0fa2dd4402",
+    "apt_agent/agent.py": "sha256:3479b946813a55c11817f27ed3e657d47386a762fa518f22ed3e2599410cffb5",
     "apt_agent/checkpoint_journal.py": "sha256:8a76443a650c308d4769ea7f4ba555fb23fb13cef05de45422e0569ab95574f5",
     "apt_agent/cli.py": "sha256:5e588dede084f1e9b88b8c3430074f9fa06f4cc4078a8f85868875a262aab956",
     "apt_agent/commands.py": "sha256:598fb111ebe1b2e606826a8f15005a98a7f2b84da8698deb50d8115dfb91a3d6",
@@ -40,7 +41,7 @@
     "env/knowledge.py": "sha256:e199d8fd24d2def31e115708a15e7f5a13d92edc28789b23a5ee1bfc3dd7ad97",
     "env/performance.py": "sha256:520c9cdb720cbb1b757c12e5131d6244e93057f8b3a16678b694964c613095f0",
     "env/pipeline.py": "sha256:85a16be6048d2037a0a3c5c786cfe06665217f6b8a4310d282c92a6ce1d2010d",
-    "env/runtime_compat.py": "sha256:cd93644196dd6517b65049e449c56b0bdbceec37f58bdb5fb52d709dde22ce3c",
+    "env/runtime_compat.py": "sha256:8909f2b0e03628d74e7d26f6ac270a6c0f0b06d972cdd7b1e24b17a6c7300a8f",
     "env/schemas.py": "sha256:8e6af542e87e44e8e41ab590ebb0bfe3feee55030dc7f702d0c7f6ae1f8d71bb",
     "env/tools/__init__.py": "sha256:ba9bb7c54bc10a841020f075dfb96691b5351c2e4b1aa3abbadb083d9a4c2ad7",
     "env/tools/executors.py": "sha256:0e734e0f38a10c1285bbeaf67a92a218921946a72c9702464d457bd9933b232b",
@@ -137,7 +138,11 @@
       "Enumerate only official source dates consistently; retain all 96 committed windows",
       "Publish the query view before encoding backend state; recover only the last fully durable prefix"
     ],
-    "target_prompt_hash": "sha256:f8298ec5774f5a72ea402063e0f4a4f8add1cf02d1c5d237a8c636fbade17510"
+    "target_prompt_hash": "sha256:f8298ec5774f5a72ea402063e0f4a4f8add1cf02d1c5d237a8c636fbade17510",
+    "continuation_task_hashes": [
+      "sha256:d1b11510fbadd585f20132da145d5e3817fbdefddce188168679af554d74fad3"
+    ],
+    "continuation_authorization": "2026-10-27 human requested local Qwen3-8B continuation from the complete CADETS checkpoint 4317; same data/resources/rules/budgets."
   },
   "case_digest_error_recovery": {
     "_development_notice": "TEMP-EXPERIMENT: 正式新实验前删除；只恢复2576前缀已复现的案件摘要KeyError。",

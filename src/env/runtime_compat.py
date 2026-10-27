@@ -75,7 +75,13 @@ def contract_upgrade(task, registry_hash):
     value = receipt()
     upgrade = value.get("contract_upgrade", {}) if value else {}
     if (
-        digest(task.model_dump()) == upgrade.get("task_hash")
+        # Cross-policy continuation keeps the original tool resource identity.
+        # Authorize only complete task hashes listed in the reviewed receipt;
+        # changing a budget, source checkpoint, seed or time bound still fails.
+        digest(task.model_dump()) in {
+            upgrade.get("task_hash"),
+            *upgrade.get("continuation_task_hashes", []),
+        }
         and task.resource_hashes.get("tool_registry")
         == upgrade.get("source_tool_registry")
         and registry_hash == upgrade.get("target_tool_registry")
