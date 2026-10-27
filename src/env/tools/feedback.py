@@ -307,6 +307,14 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
                         error["type"],
                         "Match the type and constraints in this field's decision schema.",
                     )
+                    if error["type"] in {"union_tag_invalid", "union_tag_not_found"}:
+                        discriminator = error.get("ctx", {}).get("discriminator", "")
+                        if discriminator != "'op'":
+                            correction = (
+                                "Supply a declared value for discriminator "
+                                + _field_path([discriminator.strip("'\"")])
+                                + "; match that branch's fields."
+                            )
                     messages.append(
                         f"Invalid decision field {_field_path(error['loc'])}. {correction}"
                     )
