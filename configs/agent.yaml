@@ -83,6 +83,8 @@ models:
       device: cuda
       dtype: bfloat16
       temperature: 0.7
+      # 完整输入分块预填充，限制临时显存；null 为整段预填充。
+      prefill_chunk_size: 2048
     context:
       tokenizer: {}  # 使用实际推理模型的tokenizer，不能用另一模型代替计数。
 # 既有Agent-Test矩阵；按项目设计保留输入隔离与冻结要求。
