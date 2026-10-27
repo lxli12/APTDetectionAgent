@@ -237,10 +237,10 @@ class APTDetectionAgent:
                 env.recover_checkpoint(
                     state["environment"],
                     recovery_base["environment"] if recovery_base else None,
-                    retry_policy_error=True,
+                    retry_execution_error=True,
                 )
             else:
-                env.restore(state["environment"], retry_policy_error=True)
+                env.restore(state["environment"], retry_execution_error=True)
             memory.restore(state["memory"])
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
@@ -294,6 +294,16 @@ class APTDetectionAgent:
             raise ValueError("source checkpoint required by task")
         elif resume:
             initial_decisions = state["initial_decisions"]
+            counters = state["environment"]["counters"]
+            if counters["done"] and counters["reason"] in {"policy_error", "tool_error"}:
+                # 保留故障前缀，记录显式恢复的源码身份与原始消耗，便于复核。
+                recorder.append("execution_resume", {
+                    "checkpoint_trace_sequence": state["trace_sequence"],
+                    "termination_reason": counters["reason"],
+                    "previous_implementation_hash": state["runner_settings"]["implementation_hash"],
+                    "implementation_hash": settings["implementation_hash"],
+                    "counters": counters,
+                })
         self._configure_tools(env)
         env.memory_reader = memory.case_digest
         self.policy.reset(task)
@@ -318,7 +328,14 @@ class APTDetectionAgent:
         """在恢复组件前统一核对运行身份，拒绝混用合同或资源。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
-        if state.get("runner_settings") != settings:
+        previous_settings = dict(state.get("runner_settings") or {})
+        current_settings = dict(settings)
+        counters = state["environment"]["counters"]
+        # 已终止的执行故障允许加载修复源码；模型、配置、数据和预算仍须完全一致。
+        if counters["done"] and counters["reason"] in {"policy_error", "tool_error"}:
+            previous_settings.pop("implementation_hash", None)
+            current_settings.pop("implementation_hash", None)
+        if previous_settings != current_settings:
             raise ValueError("resume changes context or memory settings")
         if state["environment"]["task"] != task.model_dump():
             raise ValueError("resume task mismatch")

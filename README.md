@@ -98,7 +98,7 @@ bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run.
+Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. After repairing a policy or tool execution failure, explicit `--resume` retries from the saved state while retaining prior errors, consumed budgets, and the rolled-back window. It does not reopen exhausted budgets, completed streams, or runtime failures with uncertain rollback.
 
 Evaluate a completed run using its saved configuration:
 

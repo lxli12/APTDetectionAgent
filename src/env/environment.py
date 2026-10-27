@@ -1061,7 +1061,7 @@ class APTStreamEnv:
         return state
 
     # 校验资源身份并恢复完整环境快照。
-    def restore(self, state, retry_policy_error=False):
+    def restore(self, state, retry_execution_error=False):
         self._stop_prefetch()
         if state["task"] != self.task.model_dump():
             raise ValueError("resume task mismatch")
@@ -1089,8 +1089,8 @@ class APTStreamEnv:
         }
         for k, v in state["counters"].items():
             setattr(self, k, v)
-        # 显式恢复仅解除策略服务故障；预算、工具故障和流终点不被绕过。
-        if retry_policy_error and self.done and self.reason == "policy_error":
+        # 显式恢复可重试策略或工具故障；保留成本和回滚后的窗口，其他终止原因不变。
+        if retry_execution_error and self.done and self.reason in {"policy_error", "tool_error"}:
             self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。

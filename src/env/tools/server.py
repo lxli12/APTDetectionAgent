@@ -396,15 +396,15 @@ class ToolWorker:
             return {"result": self._checkpoint_ready(args["state_ref"]), "state": {}}
         elif method == "recover_checkpoint":
             state = self._recover_checkpoint(args["state"], args.get("base"))
-            e.restore(state, retry_policy_error=args.get("retry_policy_error", False))
+            e.restore(state, retry_execution_error=args.get("retry_execution_error", False))
             result = None
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
             state = self._load_state(key)
-            retry = args.get("retry_policy_error", False)
+            retry = args.get("retry_execution_error", False)
             if type(retry) is not bool:
-                raise ValueError("retry_policy_error must be boolean")
-            e.restore(state, retry_policy_error=retry)
+                raise ValueError("retry_execution_error must be boolean")
+            e.restore(state, retry_execution_error=retry)
             result = None
         elif method == "match_triggers":
             from apt_agent.memory.triggers import TriggerIndex
@@ -662,19 +662,19 @@ class RemoteEnvironment:
         return self.rpc("snapshot")
 
     # 请求远程环境恢复指定快照。
-    def restore(self, state, retry_policy_error=False):
-        return self.rpc("restore", state=state, retry_policy_error=retry_policy_error)
+    def restore(self, state, retry_execution_error=False):
+        return self.rpc("restore", state=state, retry_execution_error=retry_execution_error)
 
     def checkpoint_ready(self, state_ref):
         # Publisher thread must never overwrite the foreground observation/counters.
         return self.rpc("checkpoint_ready", state_ref=state_ref, _update_state=False)
 
-    def recover_checkpoint(self, state, base, retry_policy_error=False):
+    def recover_checkpoint(self, state, base, retry_execution_error=False):
         return self.rpc(
             "recover_checkpoint",
             state=state,
             base=base,
-            retry_policy_error=retry_policy_error,
+            retry_execution_error=retry_execution_error,
         )
 
     def match_triggers(self, records):
