@@ -363,14 +363,19 @@ class LocalPolicy(StatelessPolicy):
             "policy_hash": self.policy_hash,
         }
         self.calls.append(record)
+        # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
+        del generated, inputs, tokens, old
+        if self.model.device.type == "cuda":
+            with torch.cuda.device(self.model.device):
+                torch.cuda.empty_cache()
         decision = parse_decision(text)
         return ModelResponse(
             decision=decision,
             token_trace=record,
-            raw_response={"text": text, "output_ids": tokens.tolist()},
+            raw_response={"text": text, "output_ids": record["output_ids"]},
             usage={
                 "input_tokens": prefix,
-                "output_tokens": len(tokens),
+                "output_tokens": len(record["output_ids"]),
                 "cached_input_tokens": 0,
                 **gpu_usage,
             },
