@@ -521,12 +521,17 @@ class LocalNeuralRetriever:
 # ── 索引身份和离线构建 ──
 # 计算知识构建相关实现的内容指纹。
 def implementation_hash():
-    return digest(
-        {
-            str(p.relative_to(Path(__file__).parent)): file_hash(p)
-            for p in sorted(Path(__file__).parent.rglob("*.py"))
-        }
-    )
+    # 仅冻结知识构建/检索实际使用的项目实现；环境调度和恢复接口不参与。
+    source = Path(__file__).resolve().parent.parent
+    return digest({
+        name: file_hash(source / name)
+        for name in (
+            "env/knowledge.py",
+            "env/tools/feedback.py",
+            "preprocessing/datasets.py",
+            "storage.py",
+        )
+    })
 
 
 # 汇总知识配置、来源与实现的冻结身份。
