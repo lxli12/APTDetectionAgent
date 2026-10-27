@@ -523,15 +523,17 @@ class LocalNeuralRetriever:
 def implementation_hash():
     # 仅冻结知识构建/检索实际使用的项目实现；环境调度和恢复接口不参与。
     source = Path(__file__).resolve().parent.parent
-    return digest({
-        name: file_hash(source / name)
-        for name in (
-            "env/knowledge.py",
-            "env/tools/feedback.py",
-            "preprocessing/datasets.py",
-            "storage.py",
-        )
-    })
+    return digest(
+        {
+            name: file_hash(source / name)
+            for name in (
+                "env/knowledge.py",
+                "env/tools/feedback.py",
+                "preprocessing/datasets.py",
+                "storage.py",
+            )
+        }
+    )
 
 
 # 汇总知识配置、来源与实现的冻结身份。

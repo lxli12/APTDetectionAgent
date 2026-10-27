@@ -295,15 +295,23 @@ class APTDetectionAgent:
         elif resume:
             initial_decisions = state["initial_decisions"]
             counters = state["environment"]["counters"]
-            if counters["done"] and counters["reason"] in {"policy_error", "tool_error"}:
+            if counters["done"] and counters["reason"] in {
+                "policy_error",
+                "tool_error",
+            }:
                 # 保留故障前缀，记录显式恢复的源码身份与原始消耗，便于复核。
-                recorder.append("execution_resume", {
-                    "checkpoint_trace_sequence": state["trace_sequence"],
-                    "termination_reason": counters["reason"],
-                    "previous_implementation_hash": state["runner_settings"]["implementation_hash"],
-                    "implementation_hash": settings["implementation_hash"],
-                    "counters": counters,
-                })
+                recorder.append(
+                    "execution_resume",
+                    {
+                        "checkpoint_trace_sequence": state["trace_sequence"],
+                        "termination_reason": counters["reason"],
+                        "previous_implementation_hash": state["runner_settings"][
+                            "implementation_hash"
+                        ],
+                        "implementation_hash": settings["implementation_hash"],
+                        "counters": counters,
+                    },
+                )
         self._configure_tools(env)
         env.memory_reader = memory.case_digest
         self.policy.reset(task)

@@ -1090,7 +1090,11 @@ class APTStreamEnv:
         for k, v in state["counters"].items():
             setattr(self, k, v)
         # 显式恢复可重试策略或工具故障；保留成本和回滚后的窗口，其他终止原因不变。
-        if retry_execution_error and self.done and self.reason in {"policy_error", "tool_error"}:
+        if (
+            retry_execution_error
+            and self.done
+            and self.reason in {"policy_error", "tool_error"}
+        ):
             self.done, self.reason = False, None
 
     # 从已验证的公开快照启动后续调查任务。

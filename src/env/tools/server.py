@@ -396,7 +396,9 @@ class ToolWorker:
             return {"result": self._checkpoint_ready(args["state_ref"]), "state": {}}
         elif method == "recover_checkpoint":
             state = self._recover_checkpoint(args["state"], args.get("base"))
-            e.restore(state, retry_execution_error=args.get("retry_execution_error", False))
+            e.restore(
+                state, retry_execution_error=args.get("retry_execution_error", False)
+            )
             result = None
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
@@ -663,7 +665,9 @@ class RemoteEnvironment:
 
     # 请求远程环境恢复指定快照。
     def restore(self, state, retry_execution_error=False):
-        return self.rpc("restore", state=state, retry_execution_error=retry_execution_error)
+        return self.rpc(
+            "restore", state=state, retry_execution_error=retry_execution_error
+        )
 
     def checkpoint_ready(self, state_ref):
         # Publisher thread must never overwrite the foreground observation/counters.

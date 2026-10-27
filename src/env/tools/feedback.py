@@ -178,16 +178,24 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
     if isinstance(exc, PublicValidationError):
         return str(exc)
     if isinstance(exc, jsonschema.ValidationError):
-        # Select the submitted tool's branch, not errors from unrelated tool variants.
+        # 按公开判别字段选择实际操作分支，避免混入其他工具或记忆操作的错误。
         while exc.validator == "oneOf" and isinstance(exc.instance, dict):
             branches = exc.schema.get("oneOf", [])
+            discriminator = exc.schema.get("discriminator", {})
+            tag = discriminator.get("propertyName")
+            reference = discriminator.get("mapping", {}).get(exc.instance.get(tag))
             selected = next(
                 (
                     i
                     for i, branch in enumerate(branches)
-                    if branch.get("properties", {}).get("tool_name", {}).get("const")
-                    == exc.instance.get("tool_name")
-                    and "tool_name" in exc.instance
+                    if (reference is not None and branch.get("$ref") == reference)
+                    or (
+                        "tool_name" in exc.instance
+                        and branch.get("properties", {})
+                        .get("tool_name", {})
+                        .get("const")
+                        == exc.instance["tool_name"]
+                    )
                 ),
                 None,
             )
@@ -203,9 +211,24 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
                 break
             exc = error
         path = _field_path([*prefix, *exc.absolute_path])
+        # anyOf 的各项是可选修正方案，保留路径与约束，不回显模型输入。
+        if exc.validator == "anyOf" and exc.context:
+            alternatives = {}
+            for error in exc.context:
+                branch = error.schema_path[0]
+                alternatives.setdefault(branch, []).append(
+                    public_validation_error(error, prefix=prefix)
+                )
+            return (
+                f"Invalid decision field {path}: satisfy one alternative: "
+                + " OR ".join(
+                    "[" + " ".join(dict.fromkeys(errors)) + "]"
+                    for errors in alternatives.values()
+                )
+            )
         fixes = {
-            "required": "Supply the required fields listed in this tool's parameter contract.",
-            "additionalProperties": "Remove undeclared fields; use only this tool's declared parameters.",
+            "required": "Supply the missing fields at this location.",
+            "additionalProperties": "Remove undeclared fields at this location.",
             "type": "Use the declared JSON type.",
             "enum": "Choose one of the declared values.",
             "minimum": "Use a value at or above the declared minimum.",
@@ -240,7 +263,11 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
         ):
             detail = " Expected: " + str(exc.validator_value) + "."
         return (
-            f"Invalid tool parameter at {path}: {exc.validator}."
+            (
+                f"Invalid decision field {path}: {exc.validator}."
+                if path.startswith("memory_ops")
+                else f"Invalid tool parameter at {path}: {exc.validator}."
+            )
             + detail
             + " "
             + fixes.get(
@@ -274,7 +301,8 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
                         "string_type": "Supply a string.",
                         "list_type": "Supply a JSON array.",
                         "dict_type": "Supply a JSON object.",
-                        "union_tag_invalid": "Choose a declared memory operation and its argument schema.",
+                        "union_tag_invalid": "Use a declared memory op with its arguments object; tool calls belong in next_action, not memory_ops.",
+                        "union_tag_not_found": "Supply op and arguments for each memory operation; put operation parameters inside arguments.",
                     }.get(
                         error["type"],
                         "Match the type and constraints in this field's decision schema.",
