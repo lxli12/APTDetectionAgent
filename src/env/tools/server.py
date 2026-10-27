@@ -135,8 +135,8 @@ class ToolWorker:
         self.writer = None
         self._pending_tickets = {}
         self._sealed_states = {}
-        # TEMP-EXPERIMENT: 正式实验前删除或移出主实现；现有中断续跑保留（development/release-cleanup.txt）。
-        mode = os.environ.get("APT_CHECKPOINT_MODE", "legacy_v2")
+        # 默认分块异步持久化；旧实验恢复可显式选择 legacy_v2。
+        mode = os.environ.get("APT_CHECKPOINT_MODE", "incremental_async")
         if mode not in ("legacy_v2", "incremental_async"):
             raise ValueError("unsupported checkpoint mode")
         if mode == "incremental_async":
