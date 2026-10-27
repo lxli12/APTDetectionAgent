@@ -9,9 +9,10 @@
     "f15b65a0e6def5c976c0137b6b38277b243a8ccf": "sha256:51de25502b2199cfcd68810346405aaebb23cd039e7e7e50cfc856a112129c99",
     "252fcb8926da5272491a04ecbaad0692f3f05a04": "sha256:12e15de1dd7d0c95a27e769ecb49bcd2bfd40027bc672e8a7f9a7631d291ccaa",
     "5109ce198dbfaf40c52a5fac149551ac17876a76": "sha256:aec804edc93453883d0d16745a8e9983546257f96ce1c4ab99ae22da8a9ebf88",
-    "37d92d299706bdefcc8d68439342dcaa41815861": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c"
+    "37d92d299706bdefcc8d68439342dcaa41815861": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c",
+    "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3"
   },
-  "target_runner_hash": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
+  "target_runner_hash": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
   "target_knowledge_hash": "sha256:a58b989c66f5e48a98f02915adf17dc7da0930e262664a3a91b475f22562f94c",
   "target_sources": {
@@ -32,7 +33,7 @@
     "apt_agent/memory/records.py": "sha256:f1639d0fffcfdf0ab09230a8a3c6abe08268a2eeb5f27952f5c34d1ca990efc9",
     "apt_agent/memory/retrieval.py": "sha256:9776bcea5f9c4982479a87c227cd0eed17efdaaab7b6e8c67f468f0bd655c5c8",
     "apt_agent/memory/triggers.py": "sha256:64265263027f097928e93ddd9a551361007fc344557b80da8d260d27f1fa01f4",
-    "apt_agent/policy.py": "sha256:ea95169a0300e92b86eda3ba48dc5ad834a031e3fa292f625b322a5c0cdbb9e4",
+    "apt_agent/policy.py": "sha256:b4ef32e944b3df726cc9e1a9db30cf2789c2c23cb8beb8d8456fa24f4dc8f679",
     "apt_agent/validation.py": "sha256:81ca720dda56dbd578bebe640a6f9e5de50b89c59755d7f27f8f86b5a3880ec0",
     "env/checkpoint_store.py": "sha256:60443146f06bcaafb57154a6c09708e93564b0ec8f6c1f95863bd2810d4d8bbd",
     "env/commands.py": "sha256:1d8f2bc28abbacf93af57b8225bf83ee67096c5c1097c4cf5da71e2ad48dae1f",
@@ -150,5 +151,10 @@
     "failed_counters_hash": "sha256:b619b682ea9f395aabe2b7f39d59c4afb3e038ffbfde405a7273652379ab3824",
     "trace_sequence": 2576,
     "error": "fetch_case_digest / KeyError(arguments)"
+  },
+  "engineering_backport": {
+    "source_fix": "d5bffa152a3d6e89f8c0fa471f42d226e66be090",
+    "scope": "Historical CADETS continuation only; no old compatibility receipts restored to current main",
+    "reason": "Release unused Qwen CUDA allocator cache before independent detector tool execution"
   }
 }
