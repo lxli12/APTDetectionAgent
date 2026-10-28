@@ -34,7 +34,10 @@ def run_agent(config, output, resume=False):
             config, env=env, policy=policy, output=output, builder=builder
         )
         result = AgentRunner(agent=agent).run(
-            task, resume=resume, source_checkpoint=config.get("source_checkpoint")
+            # 首接配置保留来源审计；已有本段检查点时只恢复本段，不能再导入源状态。
+            task,
+            resume=resume,
+            source_checkpoint=None if resume else config.get("source_checkpoint"),
         )
         reason = result["environment"]["counters"]["reason"]
         print(

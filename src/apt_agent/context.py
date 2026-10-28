@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 import json
 import os
 import urllib.request
@@ -522,13 +523,15 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         if getattr(tokenizer, "chat_template", None):
 
             def counter(messages):
+                encoded = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    **kwargs,
+                )
+                # 新版分词器可能返回 BatchEncoding；计数输入 token，不能计数字段数。
                 return len(
-                    tokenizer.apply_chat_template(
-                        messages,
-                        tokenize=True,
-                        add_generation_prompt=True,
-                        **kwargs,
-                    )
+                    encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
                 )
 
             method = "huggingface_chat_template"

@@ -319,8 +319,28 @@ class LocalPolicy(StatelessPolicy):
                 gpu_end = torch.cuda.Event(enable_timing=True)
                 gpu_start.record()
         with torch.no_grad():
+            cache = None
+            chunk_size = self.model.generation_config.prefill_chunk_size
+            if chunk_size:
+                # 按前缀重新计算位置，避开库原生分块路径复用整段 position_ids 的问题。
+                for end in range(chunk_size, inputs.input_ids.shape[1], chunk_size):
+                    prepared = self.model.prepare_inputs_for_generation(
+                        inputs.input_ids[:, :end],
+                        attention_mask=inputs.attention_mask[:, :end],
+                        past_key_values=cache,
+                        cache_position=torch.arange(
+                            end - chunk_size, end, device=inputs.input_ids.device
+                        ),
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    prefilled = self.model(**prepared, return_dict=True)
+                    cache = prefilled.past_key_values
+                    del prepared, prefilled
             generated = self.model.generate(
                 **inputs,
+                past_key_values=cache,
+                prefill_chunk_size=None,
                 max_new_tokens=self.max_new_tokens,
                 do_sample=True,
                 temperature=self.temperature,
@@ -332,10 +352,11 @@ class LocalPolicy(StatelessPolicy):
                 pad_token_id=self.tokenizer.eos_token_id,
             )
             prefix = inputs.input_ids.shape[1]
-            tokens = generated.sequences[0, prefix:]
+            tokens = generated.sequences[0, prefix:].cpu()
+            # 生成已结束；概率归一化在 CPU 逐条完成，避免满显存时再分配词表张量。
             old = torch.stack(
                 [
-                    torch.log_softmax(s[0], dim=-1)[token]
+                    torch.log_softmax(s[0].cpu(), dim=-1)[token]
                     for s, token in zip(generated.scores, tokens)
                 ]
             )
@@ -364,7 +385,7 @@ class LocalPolicy(StatelessPolicy):
         }
         self.calls.append(record)
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
-        del generated, inputs, tokens, old
+        del generated, inputs, tokens, old, cache
         if self.model.device.type == "cuda":
             with torch.cuda.device(self.model.device):
                 torch.cuda.empty_cache()
@@ -377,6 +398,7 @@ class LocalPolicy(StatelessPolicy):
                 "input_tokens": prefix,
                 "output_tokens": len(record["output_ids"]),
                 "cached_input_tokens": 0,
+                "prefill_chunk_size": self.model.generation_config.prefill_chunk_size,
                 **gpu_usage,
             },
         )
@@ -389,6 +411,9 @@ def load_local_policy(config):
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    chunk_size = config.get("prefill_chunk_size", 2048)
+    if chunk_size is not None and (type(chunk_size) is not int or chunk_size <= 0):
+        raise ValueError("prefill_chunk_size must be a positive integer or null")
     base = Path(config["base_model_path"]).resolve()
 
     def fingerprint(root):
@@ -412,6 +437,8 @@ def load_local_policy(config):
         torch_dtype=getattr(torch, config.get("dtype", "bfloat16")),
         local_files_only=True,
     ).to(config.get("device", "cuda"))
+    # 分块处理完整输入并延续同一 KV 缓存，限制预填充前馈层的临时显存峰值。
+    model.generation_config.prefill_chunk_size = chunk_size
     adapter_hash = None
     if config.get("adapter_path"):
         from peft import PeftModel

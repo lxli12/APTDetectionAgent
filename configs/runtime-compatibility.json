@@ -10,9 +10,10 @@
     "252fcb8926da5272491a04ecbaad0692f3f05a04": "sha256:12e15de1dd7d0c95a27e769ecb49bcd2bfd40027bc672e8a7f9a7631d291ccaa",
     "5109ce198dbfaf40c52a5fac149551ac17876a76": "sha256:aec804edc93453883d0d16745a8e9983546257f96ce1c4ab99ae22da8a9ebf88",
     "37d92d299706bdefcc8d68439342dcaa41815861": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c",
-    "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3"
+    "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
+    "5f8470c4e40edde5625d119cfecbf143e1ead417": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f"
   },
-  "target_runner_hash": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f",
+  "target_runner_hash": "sha256:56c81dda4e201ba1842d95104d43dfbc486c1f64d7c20ae29a0ade7d2349430a",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
   "target_knowledge_hash": "sha256:a58b989c66f5e48a98f02915adf17dc7da0930e262664a3a91b475f22562f94c",
   "target_sources": {
@@ -20,9 +21,9 @@
     "apt_agent/agent.py": "sha256:3479b946813a55c11817f27ed3e657d47386a762fa518f22ed3e2599410cffb5",
     "apt_agent/checkpoint_journal.py": "sha256:8a76443a650c308d4769ea7f4ba555fb23fb13cef05de45422e0569ab95574f5",
     "apt_agent/cli.py": "sha256:5e588dede084f1e9b88b8c3430074f9fa06f4cc4078a8f85868875a262aab956",
-    "apt_agent/commands.py": "sha256:598fb111ebe1b2e606826a8f15005a98a7f2b84da8698deb50d8115dfb91a3d6",
+    "apt_agent/commands.py": "sha256:cb30fe434f7514381ff102857c10549a793c3c1192f4ab5143c7b67a49a58072",
     "apt_agent/configuration.py": "sha256:3bc7985bf02fc566117c33869fdde8972c518177e2e54d30272e7c4e43d57b32",
-    "apt_agent/context.py": "sha256:9ead9df1e359ed2038288ec70dcd358c8c35ce66ed080ee3652289274329084e",
+    "apt_agent/context.py": "sha256:5ddc08f67b7062d8577c1a4cdb0adcb20491c4dde66509ae19a21a3d161698a9",
     "apt_agent/factory.py": "sha256:8634cbe9ed61dc5d79bfa330442203734cd3e45de79464259ef86e7ace7eabb8",
     "apt_agent/interfaces.py": "sha256:c5d699e51f67756f09e7706a0618475a2f891b51d9046fabe06dd3056e2ce43f",
     "apt_agent/logging.py": "sha256:3137958c8a9eda2b03ad1b9a650664fc53409cfddca39960a2b18254df3fe9c8",
@@ -33,7 +34,7 @@
     "apt_agent/memory/records.py": "sha256:f1639d0fffcfdf0ab09230a8a3c6abe08268a2eeb5f27952f5c34d1ca990efc9",
     "apt_agent/memory/retrieval.py": "sha256:9776bcea5f9c4982479a87c227cd0eed17efdaaab7b6e8c67f468f0bd655c5c8",
     "apt_agent/memory/triggers.py": "sha256:64265263027f097928e93ddd9a551361007fc344557b80da8d260d27f1fa01f4",
-    "apt_agent/policy.py": "sha256:b4ef32e944b3df726cc9e1a9db30cf2789c2c23cb8beb8d8456fa24f4dc8f679",
+    "apt_agent/policy.py": "sha256:c3baa2356023da1191f2ee0ed4e27d60188d12d317881c8127f4eefebc907003",
     "apt_agent/validation.py": "sha256:81ca720dda56dbd578bebe640a6f9e5de50b89c59755d7f27f8f86b5a3880ec0",
     "env/checkpoint_store.py": "sha256:60443146f06bcaafb57154a6c09708e93564b0ec8f6c1f95863bd2810d4d8bbd",
     "env/commands.py": "sha256:1d8f2bc28abbacf93af57b8225bf83ee67096c5c1097c4cf5da71e2ad48dae1f",
