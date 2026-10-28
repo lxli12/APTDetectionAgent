@@ -180,6 +180,7 @@ class APTDetectionAgent:
             "formatter_version": self.builder.formatter.version,
         }
         recovery_base = None
+        execution_failure = None
         discard_pending = False
         state = (
             json.loads(checkpoint.read_text())
@@ -196,6 +197,12 @@ class APTDetectionAgent:
             state, recovery_base = resume_state(self.output)
         if resume:
             self._validate_resume(state, task, settings)
+            counters = state["environment"]["counters"]
+            if counters["done"] and counters["reason"] in {
+                "policy_error",
+                "tool_error",
+            }:
+                execution_failure = state
             if state["environment"].get("checkpoint_recovery") == "last_durable":
                 # 窗口尚未完整落盘：只恢复持久前缀，不保留这些未提交的模型决策。
                 discard_pending = True
@@ -203,7 +210,12 @@ class APTDetectionAgent:
                 has_journal = False
                 resume = state is not None
                 if resume:
-                    self._validate_resume(state, task, settings)
+                    self._validate_resume(
+                        state,
+                        task,
+                        settings,
+                        allow_repaired_implementation=execution_failure is not None,
+                    )
         meter = ResourceMeter()
         env = self.env
         observation = env.reset(task)
@@ -294,7 +306,8 @@ class APTDetectionAgent:
             raise ValueError("source checkpoint required by task")
         elif resume:
             initial_decisions = state["initial_decisions"]
-            counters = state["environment"]["counters"]
+            failed_state = execution_failure or state
+            counters = failed_state["environment"]["counters"]
             if counters["done"] and counters["reason"] in {
                 "policy_error",
                 "tool_error",
@@ -303,9 +316,10 @@ class APTDetectionAgent:
                 recorder.append(
                     "execution_resume",
                     {
-                        "checkpoint_trace_sequence": state["trace_sequence"],
+                        "checkpoint_trace_sequence": failed_state["trace_sequence"],
+                        "restored_trace_sequence": state["trace_sequence"],
                         "termination_reason": counters["reason"],
-                        "previous_implementation_hash": state["runner_settings"][
+                        "previous_implementation_hash": failed_state["runner_settings"][
                             "implementation_hash"
                         ],
                         "implementation_hash": settings["implementation_hash"],
@@ -332,7 +346,9 @@ class APTDetectionAgent:
             self._checkpoint_journal.flush()
         return run
 
-    def _validate_resume(self, state, task, settings):
+    def _validate_resume(
+        self, state, task, settings, *, allow_repaired_implementation=False
+    ):
         """在恢复组件前统一核对运行身份，拒绝混用合同或资源。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
@@ -340,7 +356,9 @@ class APTDetectionAgent:
         current_settings = dict(settings)
         counters = state["environment"]["counters"]
         # 已终止的执行故障允许加载修复源码；模型、配置、数据和预算仍须完全一致。
-        if counters["done"] and counters["reason"] in {"policy_error", "tool_error"}:
+        if allow_repaired_implementation or (
+            counters["done"] and counters["reason"] in {"policy_error", "tool_error"}
+        ):
             previous_settings.pop("implementation_hash", None)
             current_settings.pop("implementation_hash", None)
         if previous_settings != current_settings:
