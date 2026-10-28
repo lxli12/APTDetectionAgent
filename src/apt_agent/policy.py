@@ -352,10 +352,11 @@ class LocalPolicy(StatelessPolicy):
                 pad_token_id=self.tokenizer.eos_token_id,
             )
             prefix = inputs.input_ids.shape[1]
-            tokens = generated.sequences[0, prefix:]
+            tokens = generated.sequences[0, prefix:].cpu()
+            # 生成已结束；概率归一化在 CPU 逐条完成，避免满显存时再分配词表张量。
             old = torch.stack(
                 [
-                    torch.log_softmax(s[0], dim=-1)[token]
+                    torch.log_softmax(s[0].cpu(), dim=-1)[token]
                     for s, token in zip(generated.scores, tokens)
                 ]
             )
