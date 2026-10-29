@@ -85,7 +85,8 @@ def contract_upgrade(task, registry_hash):
         # Cross-policy continuation keeps the original tool resource identity.
         # Authorize only complete task hashes listed in the reviewed receipt;
         # changing a budget, source checkpoint, seed or time bound still fails.
-        digest(task.model_dump()) in {
+        digest(task.model_dump())
+        in {
             upgrade.get("task_hash"),
             *upgrade.get("continuation_task_hashes", []),
         }
