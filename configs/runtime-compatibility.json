@@ -11,7 +11,8 @@
     "5109ce198dbfaf40c52a5fac149551ac17876a76": "sha256:aec804edc93453883d0d16745a8e9983546257f96ce1c4ab99ae22da8a9ebf88",
     "37d92d299706bdefcc8d68439342dcaa41815861": "sha256:03e1950ee321b39b9b55887e53aedc86572c6f5283acedc58ab05ac877749d7c",
     "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
-    "5f8470c4e40edde5625d119cfecbf143e1ead417": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f"
+    "5f8470c4e40edde5625d119cfecbf143e1ead417": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f",
+    "1571bfedabd102f4a475f3b084531aabb91a7535": "sha256:d9dea59d9c8890e3065fe32c612216bdda855fa24bbef4fd4a551858a8c4b93b"
   },
   "target_runner_hash": "sha256:5d9c5030119afff1035b3bf9438d5526243b3b90ef3fdb55443dcf3cc2be8aea",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
@@ -172,6 +173,7 @@
   "memory_restore_fix": {
     "authorization": "2026-10-29 user explicitly requested diagnosing SIGKILL/120GiB growth, lossless memory repair, tests and CI, then three-window resume from complete checkpoint729.",
     "prior_target_runner_hash": "sha256:d9dea59d9c8890e3065fe32c612216bdda855fa24bbef4fd4a551858a8c4b93b",
-    "change": "Intern immutable decoded string values within one checkpoint load; preserve every container, value, order and content hash. No model/data/evidence/budget change."
+    "change": "Intern immutable decoded string values within one checkpoint load; preserve every container, value, order and content hash. No model/data/evidence/budget change.",
+    "pending_journal_validation": "Validate exact prior unified runner1571bfed/d9dea59d with otherwise identical settings before last_durable rollback to complete729; no resource/model/context changes accepted."
   }
 }

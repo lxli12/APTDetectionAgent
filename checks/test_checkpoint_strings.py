@@ -6,6 +6,7 @@ from pathlib import Path
 
 from env.checkpoint_store import BinaryState, BlockStore
 from storage import digest
+from env.runtime_compat import compatible_settings, receipt
 
 
 class CheckpointStringTests(unittest.TestCase):
@@ -34,6 +35,31 @@ class CheckpointStringTests(unittest.TestCase):
             self.assertIsNot(
                 restored["rows"][0]["required"], restored["rows"][1]["required"]
             )
+
+    def test_prior_unified_journal_settings_validate_before_rollback(self):
+        audited = receipt()
+        self.assertIsNotNone(audited)
+        previous = audited["compatible_runner_commits"][
+            "1571bfedabd102f4a475f3b084531aabb91a7535"
+        ]
+        old = {
+            "implementation_hash": previous,
+            "formatter_version": "json-tool-calls-v1",
+            "model_context": {"max_input_tokens": 23552, "max_output_tokens": 16384},
+        }
+        new = {**old, "implementation_hash": audited["target_runner_hash"]}
+        self.assertTrue(compatible_settings(old, new))
+        self.assertFalse(
+            compatible_settings({**old, "implementation_hash": "unreviewed"}, new)
+        )
+        self.assertFalse(
+            compatible_settings(
+                old, {**new, "model_context": {"max_input_tokens": 20000}}
+            )
+        )
+        self.assertFalse(
+            compatible_settings(old, {**new, "formatter_version": "other"})
+        )
 
     def test_binary_unicode_and_independent_loads(self):
         value = {"ids": ["边\u0000é", "边\u0000é"], "blob": BinaryState(b"raw\0bytes")}
