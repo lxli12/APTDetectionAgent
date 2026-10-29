@@ -1,11 +1,12 @@
 # Tool：能力合同、执行职责与环境反馈
 
-核对日期：2026-10-22。以下内容对应新版实现。工具目录以 `default_registry()` 为准，不从旧设计文档复制接口。
+核对日期：2026-10-29。查询工具目录以 `default_registry()` 为准；模型工具空间还包含由同一领域合同生成的8项案件/告警工具。
 
 ## 1. 当前调用链
 
 ```text
-LLM 返回 DecisionEnvelope
+LLM 返回 {decision_summary, tool_calls: [{name, arguments, basis_refs?}]}
+→ tool_protocol：统一查询/记忆调用，转换为后端领域事务
 → ActionValidator：联合校验记忆、引用、阶段和范围
 → ToolRegistry.validate：工具名及参数 JSON Schema
 → APTStreamEnv.step：预算、可见性、状态与执行管理
@@ -17,6 +18,10 @@ LLM 返回 DecisionEnvelope
 Registry 持有 ToolSpec 与执行器映射，execute 按工具名调用执行器。tool_executors.py 实现查询与证据生成，同类查询共用分页函数；Environment 管理 Episode、时间和预算。
 
 APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封装选择工具；没有发送原生 API `tools` 字段。工具输入 schema 当前由 `env/tools/registry.py` 构造，ToolSpec 自身使用 Pydantic，不能写成“每个工具参数已经由 Pydantic 参数模型统一生成”。
+
+模型不再生成独立的 `memory_ops` 与 `next_action`。例如 `open_case` 和 `fetch_evidence` 都使用 `name`、`arguments`；记忆工具的证据引用放在 arguments 内，update_case 的引用仍分别放在 changes 项内。允许只提交记忆调用，也允许先提交记忆调用再执行一个查询；查询必须最后执行，新证据只能用于下一次提议。原子校验、记忆先提交及后续查询失败不撤销记忆的语义不变。纯记忆提交由协调器产生 `memory_commit` 回执，计入调用预算但不推进数据时间，也不计为证据查询。
+
+模型只接收名称、说明和输入参数；完整返回Schema、路由枚举保留在后端。阶段、目标和时间范围由运行时依据调用推导；知识查询的解释层级仍是模型选择，放在 arguments.knowledge_level。工具名称、枚举和记录ID由已有空间约束，引用是否实际呈现、时间是否可见以及领域状态转换仍在执行前验证。默认格式是跨模型JSON；解析器也接受Qwen/Hermes的tool_call标签和供应商返回的function调用，不代表已经对所有供应商原生工具API完成验证。
 
 ## 2. 已实现的 17 项工具
 

@@ -8,18 +8,19 @@ import os
 import urllib.request
 from apt_agent.interfaces import ModelResponse
 from storage import canonical, digest, file_hash
+from apt_agent.tool_protocol import parse_model_output
 
 
 # ── 远程模型：配置、传输与响应解析 ──
 def parse_decision(text):
     try:
-        value = json.loads(text)
+        value = parse_model_output(text)
         if not isinstance(value, dict):
             return {"invalid_raw_response": text}
-        if "decision_summary" in value:
+        if "decision_summary" in value and "tool_calls" not in value:
             return {"schema_version": "4", **value}
         return value
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError):
         return {"invalid_raw_response": text}
 
 
@@ -194,7 +195,22 @@ class APIClient(StatelessPolicy):
 
     def _parse_response(self, body, payload, request_started_at_utc):
         usage = body.get("usage", {})
-        text = body["choices"][0]["message"]["content"]
+        message = body["choices"][0]["message"]
+        if message.get("tool_calls"):
+            text = canonical(
+                {
+                    "decision_summary": message.get("content") or "",
+                    "tool_calls": [
+                        {
+                            "name": c["function"]["name"],
+                            "arguments": json.loads(c["function"]["arguments"]),
+                        }
+                        for c in message["tool_calls"]
+                    ],
+                }
+            )
+        else:
+            text = message["content"]
         self.last_response = {
             "request_started_at_utc": request_started_at_utc,
             "provider_created_at": body.get("created"),

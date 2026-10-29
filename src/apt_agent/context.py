@@ -17,13 +17,12 @@ from apt_agent.memory.retrieval import CaseRetriever
 from apt_agent.memory.retrieval import Scheduler
 from config import resource_root
 from env.schemas import (
-    OP_ARGS,
-    PHASE_REQUIREMENTS,
     TEMPORAL_SCOPE_RULES,
     decision_schema,
     card_view,
 )
 from storage import canonical, digest
+from apt_agent.tool_protocol import model_tools, response_schema
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
 
@@ -47,7 +46,7 @@ def resolve_limits(overrides=None):
 
 
 class JSONFormatter:
-    version = "json-messages-v2"
+    version = "json-tool-calls-v1"
 
     def format(self, context, tools, system):
         return [
@@ -269,8 +268,6 @@ class ContextBuilder:
                 payload.pop("profile_hash", None)
         body = {
             "L0": {
-                "memory_operations": sorted(OP_ARGS),
-                "phase_requirements": PHASE_REQUIREMENTS,
                 "memory_capabilities": memory.capabilities(),
                 "short_horizon_ns": observation.get("short_horizon_ns"),
                 "temporal_scope_rules": TEMPORAL_SCOPE_RULES,
@@ -292,13 +289,11 @@ class ContextBuilder:
         cards, case = working["cards"], working["focus_case"]
         system = (
             load_policy_prompt()
-            + "\nDecision schema: "
-            + canonical(compact_schema(model_decision_schema(registry)))
+            + "\nResponse schema: "
+            + canonical(response_schema([t["name"] for t in model_tools(registry)]))
         )
 
-        tools = [
-            compact_schema(spec.model_descriptor()) for spec in registry.specs.values()
-        ]
+        tools = [compact_schema(tool) for tool in model_tools(registry)]
 
         def messages():
             # Recompute after each trim so displayed references equal validator scope.
@@ -390,8 +385,10 @@ class ContextBuilder:
         included, addressable = self._reference_scope(body)
         cards, index = body["L1"]["cards"], body["L2"]
         context = {
-            "available_tool_names": sorted(registry.specs),
-            "decision_schema": decision_schema(registry),
+            "available_tool_names": sorted(t["name"] for t in model_tools(registry)),
+            "decision_schema": response_schema(
+                sorted(t["name"] for t in model_tools(registry))
+            ),
             "memory_version": memory.version,
             "visible_until_exclusive": observation["visible_until_exclusive"],
             "focus_case_id": focus,

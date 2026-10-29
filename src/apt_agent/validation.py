@@ -5,6 +5,7 @@ from __future__ import annotations
 from apt_agent.memory.operations import compile_decision
 from env.schemas import PHASE_REQUIREMENTS, INVESTIGATION_BASIS_TOOLS
 from env.tools.feedback import ContractError, validate_references
+from apt_agent.tool_protocol import MEMORY_COMMIT, normalize_calls
 
 
 class ActionValidator:
@@ -12,7 +13,8 @@ class ActionValidator:
 
     # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
     def resolve(self, response, context, env):
-        decision = compile_decision(response, env.registry)
+        response, memory_only = normalize_calls(response, context, env.registry)
+        decision = compile_decision(response, None if memory_only else env.registry)
         if not decision.decision_id:
             decision.decision_id = f"DECISION-{env.decisions:06}"
         cases = {
@@ -23,6 +25,12 @@ class ActionValidator:
                 next(iter(cases)) if len(cases) == 1 else context.get("focus_case_id")
             )
         action = decision.next_action
+        if memory_only:
+            action.workflow_phase = "decide"
+            action.target_level = "case"
+            action.temporal_scope = "current_window"
+            action.knowledge_level = "none"
+            return decision
         if action.tool_name not in env.registry.specs:
             raise ContractError("unknown_tool")
         if action.tool_name not in context.get(
@@ -116,6 +124,11 @@ class ActionValidator:
             cid = getattr(op.arguments, "case_id", None)
             if cid and decision.focus_case_id != cid:
                 raise ContractError("focus_case_mismatch")
+        if decision.next_action.tool_name == MEMORY_COMMIT:
+            # Domain preview enforces the same reference, hypothesis, closure,
+            # alert and lifecycle rules as a transaction followed by a query.
+            memory.preview(decision.memory_ops, env, ids, decision.decision_id)
+            return decision
         if decision.next_action.tool_name == "fetch_case_digest":
             target = decision.next_action.arguments["case_id"]
             if (
