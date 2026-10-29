@@ -168,7 +168,7 @@ class ActionValidator:
         if (
             action.target_level == "case"
             and case is None
-            and action.tool_name not in ("describe_detector",)
+            and action.tool_name not in ("describe_detector", "fetch_case_digest")
         ):
             raise ContractError("case_target_requires_focus_case")
         if action.tool_name in (
