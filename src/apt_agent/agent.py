@@ -536,7 +536,10 @@ class APTDetectionAgent:
                 parent,
             )
             stage = "tool"
-            observation = env.step(decision.next_action)
+            if decision.next_action.tool_name == "memory_commit":
+                observation = env.record_memory_commit(len(decision.memory_ops))
+            else:
+                observation = env.step(decision.next_action)
             result = env.last_result
             if result.status == "ok":
                 run.loop_control.record_success(decision, phase_prefix)
@@ -551,6 +554,13 @@ class APTDetectionAgent:
                 intended = (
                     response.get("next_action") if isinstance(response, dict) else None
                 )
+                if isinstance(response, dict) and response.get("tool_calls"):
+                    call = response["tool_calls"][-1]
+                    if isinstance(call, dict):
+                        intended = {
+                            "tool_name": call.get("name", "invalid"),
+                            "arguments": call.get("arguments", {}),
+                        }
                 error = public_validation_error(exc) + (
                     " No proposed memory updates were committed and the tool was not executed. "
                     "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."

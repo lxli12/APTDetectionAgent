@@ -705,6 +705,32 @@ class APTStreamEnv:
         )
         return self.observe()
 
+    def record_memory_commit(self, operation_count):
+        """Account for a coordinator-owned transaction, without advancing data."""
+        if self.done or type(operation_count) is not int or operation_count < 1:
+            raise ValueError("invalid memory transaction receipt")
+        self.calls += 1
+        self.categories["control"] += 1
+        before = self.version
+        self.version += 1
+        self.successful += 1
+        self.invalid_streak = 0
+        self.last_result = ToolResult(
+            call_id=f"CALL-{self.calls:06}",
+            tool_name="memory_commit",
+            tool_version="1",
+            status="ok",
+            visible_until_exclusive=self.visible_until,
+            state_version_before=before,
+            state_version_after=self.version,
+            payload={"committed_operations": operation_count},
+        )
+        size = len(canonical(self.last_result.payload).encode())
+        self.last_result.usage = {"output_bytes": size, "nodes": 0, "edges": 0}
+        self.output_bytes += size
+        self._end_limits()
+        return self.observe()
+
     # 检查是否达到调查终止条件或资源上限。
     def _end_limits(self):
         if self.decisions >= self.task.budgets.max_policy_decisions:

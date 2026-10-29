@@ -362,6 +362,8 @@ class ToolWorker:
             result = e.reject(
                 args.get("intended"), args.get("error", "invalid decision")
             )
+        elif method == "record_memory_commit":
+            result = e.record_memory_commit(args["operation_count"])
         elif method == "stop":
             e.stop(args["reason"], args.get("kind"))
             result = None
@@ -654,6 +656,10 @@ class RemoteEnvironment:
         if hasattr(intended, "model_dump"):
             intended = intended.model_dump()
         return self.rpc("reject", intended=intended, error=error)
+
+    # 请求远程环境终止调查。
+    def record_memory_commit(self, operation_count):
+        return self.rpc("record_memory_commit", operation_count=operation_count)
 
     # 请求远程环境终止调查。
     def stop(self, reason, kind=None):
