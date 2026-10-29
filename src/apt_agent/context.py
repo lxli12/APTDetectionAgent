@@ -46,7 +46,7 @@ def resolve_limits(overrides=None):
 
 
 class JSONFormatter:
-    version = "json-tool-calls-v1"
+    version = "json-tool-calls-v2"
 
     def format(self, context, tools, system):
         return [
@@ -70,7 +70,7 @@ class ContextBudgetExceeded(ValueError):
 def compact_schema(value):
     """去掉 schema 自动生成的展示标题；保留类型、说明和所有校验约束。"""
     if isinstance(value, dict):
-        return {
+        result = {
             k: (
                 {name: compact_schema(schema) for name, schema in v.items()}
                 if k in ("properties", "$defs")
@@ -79,6 +79,16 @@ def compact_schema(value):
             for k, v in value.items()
             if k != "title"
         }
+        # A nonempty string enum already excludes every non-string value.
+        # Remove only this provably redundant constraint, never enum members.
+        if (
+            result.get("type") == "string"
+            and isinstance(result.get("enum"), list)
+            and result["enum"]
+            and all(isinstance(item, str) for item in result["enum"])
+        ):
+            result.pop("type")
+        return result
     if isinstance(value, list):
         return [compact_schema(v) for v in value]
     return value

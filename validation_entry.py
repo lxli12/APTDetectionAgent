@@ -12,6 +12,7 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--window-goal", type=int, required=True)
     a = p.parse_args()
     config = yaml.safe_load(pathlib.Path(a.config).read_text())
     task = EpisodeTask.model_validate(config["task"])
@@ -25,7 +26,9 @@ def main():
     try:
         agent.reset(task, resume=True)
         initial = env.observe()["window"]["release_sequence"]
-        goal = initial + 3
+        goal = a.window_goal
+        if goal < initial:
+            raise ValueError("validation goal precedes the durable frontier")
         while not env.done:
             obs = env.observe()
             window = obs.get("window")
@@ -44,7 +47,8 @@ def main():
             "context_budget": builder.token_budget,
             "note": "Diagnostic limit is not stream_exhausted. Original frozen task, resources and budgets retained.",
         }
-        pathlib.Path(a.config).with_name("validation-result.json").write_text(
+        pathlib.Path(a.output).mkdir(parents=True, exist_ok=True)
+        pathlib.Path(a.output).joinpath("validation-result.json").write_text(
             json.dumps(summary, indent=2)
         )
         print(json.dumps(summary))

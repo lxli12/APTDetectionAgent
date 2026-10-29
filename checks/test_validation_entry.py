@@ -17,13 +17,19 @@ class EntryPointChecks(unittest.TestCase):
             root = pathlib.Path(folder)
             config = root / "agent.yaml"
             config.write_text(json.dumps({"task": {}, "environment": {}}))
+            frontier = {"window": 238}
             env = SimpleNamespace(
                 done=False,
-                reason="smoke_only",
-                observe=lambda: {"window": {"release_sequence": 236}},
+                reason=None,
+                observe=lambda: {"window": {"release_sequence": frontier["window"]}},
             )
+
+            def stop(reason):
+                env.done, env.reason = True, reason
+
+            env.stop = stop
             agent = Mock()
-            agent.step.side_effect = lambda: setattr(env, "done", True)
+            agent.step.side_effect = lambda: frontier.update(window=239)
             agent.finish.return_value = {}
 
             def get_agent(*args, **kwargs):
@@ -41,6 +47,8 @@ class EntryPointChecks(unittest.TestCase):
                         str(config),
                         "--output",
                         str(root / "out"),
+                        "--window-goal",
+                        "239",
                     ],
                 ),
                 patch.multiple(
@@ -59,12 +67,17 @@ class EntryPointChecks(unittest.TestCase):
             agent.reset.assert_called_once()
             self.assertTrue(agent.reset.call_args.kwargs["resume"])
             self.assertEqual(
-                json.loads((root / "validation-result.json").read_text())[
+                json.loads((root / "out/validation-result.json").read_text())[
                     "termination_reason"
                 ],
-                "smoke_only",
+                "validation_window_limit",
             )
             agent.close.assert_called_once()
+            result = json.loads((root / "out/validation-result.json").read_text())
+            self.assertEqual(result["window_advance_goal"], 239)
+            self.assertFalse((root / "validation-result.json").exists())
+            agent.step.assert_called_once()
+            agent._save_checkpoint.assert_called_once_with(agent.state)
 
 
 if __name__ == "__main__":
