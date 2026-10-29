@@ -288,9 +288,7 @@ class ContextBuilder:
         working, index = body["L1"], body["L2"]
         cards, case = working["cards"], working["focus_case"]
         system = (
-            load_policy_prompt()
-            + "\nResponse schema: "
-            + canonical(response_schema())
+            load_policy_prompt() + "\nResponse schema: " + canonical(response_schema())
         )
 
         tools = [compact_schema(tool) for tool in model_tools(registry)]
