@@ -13,19 +13,19 @@
     "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
     "5f8470c4e40edde5625d119cfecbf143e1ead417": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f"
   },
-  "target_runner_hash": "sha256:56c81dda4e201ba1842d95104d43dfbc486c1f64d7c20ae29a0ade7d2349430a",
+  "target_runner_hash": "sha256:3ffe69caf1b0e0f2e0695eb30ee657105bcf1dcec960a0b54e98864fb47a0d9a",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
-  "target_knowledge_hash": "sha256:a58b989c66f5e48a98f02915adf17dc7da0930e262664a3a91b475f22562f94c",
+  "target_knowledge_hash": "sha256:abf110277af0135c87dea72591ebd3a927ffe19435d31f8a81d7fe78dc151b4f",
   "target_sources": {
     "apt_agent/__init__.py": "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
-    "apt_agent/agent.py": "sha256:3479b946813a55c11817f27ed3e657d47386a762fa518f22ed3e2599410cffb5",
+    "apt_agent/agent.py": "sha256:20f631c2670541d98201e38d83ba53e846444f49b5786066697eedf3d980c1f2",
     "apt_agent/checkpoint_journal.py": "sha256:8a76443a650c308d4769ea7f4ba555fb23fb13cef05de45422e0569ab95574f5",
     "apt_agent/cli.py": "sha256:5e588dede084f1e9b88b8c3430074f9fa06f4cc4078a8f85868875a262aab956",
     "apt_agent/commands.py": "sha256:cb30fe434f7514381ff102857c10549a793c3c1192f4ab5143c7b67a49a58072",
     "apt_agent/configuration.py": "sha256:3bc7985bf02fc566117c33869fdde8972c518177e2e54d30272e7c4e43d57b32",
-    "apt_agent/context.py": "sha256:5ddc08f67b7062d8577c1a4cdb0adcb20491c4dde66509ae19a21a3d161698a9",
+    "apt_agent/context.py": "sha256:218b3e6e5e5ab9a74aa27c83d41a87641b0581ee6eff0cec9bef83f0a2206309",
     "apt_agent/factory.py": "sha256:8634cbe9ed61dc5d79bfa330442203734cd3e45de79464259ef86e7ace7eabb8",
-    "apt_agent/interfaces.py": "sha256:c5d699e51f67756f09e7706a0618475a2f891b51d9046fabe06dd3056e2ce43f",
+    "apt_agent/interfaces.py": "sha256:16391eb306d859b749a29b4c6816b0b975845d2c927c4722b0d86779f7f7cf3c",
     "apt_agent/logging.py": "sha256:3137958c8a9eda2b03ad1b9a650664fc53409cfddca39960a2b18254df3fe9c8",
     "apt_agent/loop.py": "sha256:b4ed9252c2b232b45ddf4a719cb620129c4616bdc5b1a199598269e9ae121259",
     "apt_agent/memory/__init__.py": "sha256:12c5f444b09b3da77e5420a1cbe22765c365456c6d710989f577db1119e5689a",
@@ -34,22 +34,23 @@
     "apt_agent/memory/records.py": "sha256:f1639d0fffcfdf0ab09230a8a3c6abe08268a2eeb5f27952f5c34d1ca990efc9",
     "apt_agent/memory/retrieval.py": "sha256:9776bcea5f9c4982479a87c227cd0eed17efdaaab7b6e8c67f468f0bd655c5c8",
     "apt_agent/memory/triggers.py": "sha256:64265263027f097928e93ddd9a551361007fc344557b80da8d260d27f1fa01f4",
-    "apt_agent/policy.py": "sha256:c3baa2356023da1191f2ee0ed4e27d60188d12d317881c8127f4eefebc907003",
-    "apt_agent/validation.py": "sha256:81ca720dda56dbd578bebe640a6f9e5de50b89c59755d7f27f8f86b5a3880ec0",
+    "apt_agent/policy.py": "sha256:30b4370a2047302eff12888ba23ec5204022b72842cf001aae095d28b4105e5b",
+    "apt_agent/tool_protocol.py": "sha256:f8e478a74c80109763872d279656f458ae8378f7fc9849aa75d2fc78fd9d3555",
+    "apt_agent/validation.py": "sha256:ef2ee02a5a14d3ec971f88dea66e075716cc44d44e47d438dfe60bf06efdaa29",
     "env/checkpoint_store.py": "sha256:60443146f06bcaafb57154a6c09708e93564b0ec8f6c1f95863bd2810d4d8bbd",
     "env/commands.py": "sha256:1d8f2bc28abbacf93af57b8225bf83ee67096c5c1097c4cf5da71e2ad48dae1f",
-    "env/environment.py": "sha256:b6c9f83e2585d1ed64c32be0d12aeeeb753ad903fb0a7608f58eae96ffead145",
+    "env/environment.py": "sha256:52519be96b01efc8afd2372db457f1e523d5b85dd4b1a30e40ab2b0965d4566c",
     "env/event_store.py": "sha256:2929cab051a198588385605bf46bb3e038f42fab1c312db795956046c37e73ec",
     "env/knowledge.py": "sha256:e199d8fd24d2def31e115708a15e7f5a13d92edc28789b23a5ee1bfc3dd7ad97",
     "env/performance.py": "sha256:520c9cdb720cbb1b757c12e5131d6244e93057f8b3a16678b694964c613095f0",
     "env/pipeline.py": "sha256:85a16be6048d2037a0a3c5c786cfe06665217f6b8a4310d282c92a6ce1d2010d",
-    "env/runtime_compat.py": "sha256:8909f2b0e03628d74e7d26f6ac270a6c0f0b06d972cdd7b1e24b17a6c7300a8f",
+    "env/runtime_compat.py": "sha256:bdd689ff5cfa6f14b610020e4c83e8a8e6a2cd0ce622fbfea45f00e5f193222f",
     "env/schemas.py": "sha256:8e6af542e87e44e8e41ab590ebb0bfe3feee55030dc7f702d0c7f6ae1f8d71bb",
     "env/tools/__init__.py": "sha256:ba9bb7c54bc10a841020f075dfb96691b5351c2e4b1aa3abbadb083d9a4c2ad7",
     "env/tools/executors.py": "sha256:0e734e0f38a10c1285bbeaf67a92a218921946a72c9702464d457bd9933b232b",
     "env/tools/feedback.py": "sha256:32bd156c118f01d5168535b51cfe34f674bba676140d03c6517b0ce4e6d3f1e2",
     "env/tools/registry.py": "sha256:9cf5c51767fc81cd40c11c48b19bcafab3b6e513a4e4ca911f60556551602d1b",
-    "env/tools/server.py": "sha256:7ce70ac9951c610d771b69f9d05e451b218ef7f493ce05052b0a4e7dde442d74",
+    "env/tools/server.py": "sha256:04e460e5af8de1907a91d107fbbea887a754266d3e72922b2520006aaba740cc",
     "env/trace.py": "sha256:5b077dcefa4b0dec4e5fc0cb5e15562b84a4a6140a60b20ede5348d4611ea9b2"
   },
   "target_auxiliary_sources": {
@@ -99,7 +100,7 @@
     "runtime_metrics.py": "sha256:a661215b1aeac7a33c019a3c49b025b3106123dad949954dcb9be574c49bb9d9",
     "storage.py": "sha256:acd5ead221a10fe212d39e7095453327eb37b937eae8a3458836840a6a8867bb"
   },
-  "target_prompt_hash": "sha256:f8298ec5774f5a72ea402063e0f4a4f8add1cf02d1c5d237a8c636fbade17510",
+  "target_prompt_hash": "sha256:6ce9f7bbfaa52d2d039dbca98fbe65e14f6ad3e4b42c0bc15081293b1810cf8c",
   "changed_paths": [
     "apt_agent/agent.py",
     "apt_agent/checkpoint_journal.py",
@@ -157,5 +158,15 @@
     "source_fix": "d5bffa152a3d6e89f8c0fa471f42d226e66be090",
     "scope": "Historical CADETS continuation only; no old compatibility receipts restored to current main",
     "reason": "Release unused Qwen CUDA allocator cache before independent detector tool execution"
+  },
+  "settings_migration": {
+    "source_settings_hash": "sha256:fdcdeddcd71490cf40b0339231985fb363609185d64b9327a5fbf6033ab1136e",
+    "target_settings_hash": "sha256:61b43c14889790e225c6825d082308c8448d25d76b4d64439d46c92af6549553",
+    "source_trace_sequence": 729,
+    "changed_fields": [
+      "implementation_hash",
+      "formatter_version"
+    ],
+    "authorization": "2026-10-29 user requested simplified unified memory/query tools and three-window diagnostic validation; preserve model, resources, data, budgets and isolation."
   }
 }
