@@ -31,20 +31,29 @@ class EntryPointChecks(unittest.TestCase):
                 return agent
 
             task_type = Mock()
-            with patch.object(
-                sys,
-                "argv",
-                ["validate", "--config", str(config), "--output", str(root / "out")],
-            ), patch.multiple(
-                validation_entry,
-                get_model=Mock(
-                    return_value=(None, SimpleNamespace(token_budget=23552))
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "validate",
+                        "--config",
+                        str(config),
+                        "--output",
+                        str(root / "out"),
+                    ],
                 ),
-                get_environment=Mock(return_value=env),
-                get_agent=get_agent,
-                EpisodeTask=task_type,
-                attach_file_handler=Mock(),
-                detach_file_handler=Mock(),
+                patch.multiple(
+                    validation_entry,
+                    get_model=Mock(
+                        return_value=(None, SimpleNamespace(token_budget=23552))
+                    ),
+                    get_environment=Mock(return_value=env),
+                    get_agent=get_agent,
+                    EpisodeTask=task_type,
+                    attach_file_handler=Mock(),
+                    detach_file_handler=Mock(),
+                ),
             ):
                 validation_entry.main()
             agent.reset.assert_called_once()
