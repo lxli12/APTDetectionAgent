@@ -36,7 +36,9 @@ def _flatten_arguments(schema):
     if "arguments" in props:
         args = props.pop("arguments")
         props.pop("op", None)
-        result["required"] = [x for x in result.get("required", []) if x not in {"op", "arguments"}]
+        result["required"] = [
+            x for x in result.get("required", []) if x not in {"op", "arguments"}
+        ]
         # Argument unions are lifted below, before this transformation.
         for key, value in args.items():
             if key == "properties":
@@ -59,8 +61,16 @@ def _resolve_local_refs(value, definitions, stack=()):
         name = value["$ref"].split("/")[-1]
         if name in stack:
             raise ValueError("recursive memory tool schema")
-        return _resolve_local_refs({**definitions[name], **{k: v for k, v in value.items() if k != "$ref"}}, definitions, (*stack, name))
-    return {k: _resolve_local_refs(v, definitions, stack) for k, v in value.items() if k not in {"title", "$defs", "default", "discriminator"}}
+        return _resolve_local_refs(
+            {**definitions[name], **{k: v for k, v in value.items() if k != "$ref"}},
+            definitions,
+            (*stack, name),
+        )
+    return {
+        k: _resolve_local_refs(v, definitions, stack)
+        for k, v in value.items()
+        if k not in {"title", "$defs", "default", "discriminator"}
+    }
 
 
 def memory_tools():
@@ -84,29 +94,63 @@ def memory_tools():
             parameters = {union: alternatives}
         else:
             parameters = _flatten_arguments(op)
-        tools.append({"name": name, "description": MEMORY_HELP[name], "parameters": parameters})
+        tools.append(
+            {"name": name, "description": MEMORY_HELP[name], "parameters": parameters}
+        )
     return tools
 
 
 def model_tools(registry):
     """Present input contracts once; result schemas and routing stay private."""
-    return memory_tools() + [
-        {"name": spec.name, "description": spec.description, "parameters": copy.deepcopy(spec.input_schema)}
-        for spec in registry.specs.values()
-    ]
+    tools = memory_tools()
+    for spec in registry.specs.values():
+        parameters = copy.deepcopy(spec.input_schema)
+        if spec.category == "knowledge":
+            # Desired abstraction is an investigation choice, not bookkeeping.
+            parameters["properties"]["knowledge_level"] = {
+                "type": "string",
+                "enum": [
+                    "tactic",
+                    "technique",
+                    "sub_technique",
+                    "data_component",
+                    "observable",
+                ],
+                "description": "Desired explanation level; choose from this enum.",
+            }
+            parameters["required"].append("knowledge_level")
+        tools.append(
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": parameters,
+            }
+        )
+    return tools
 
 
 def response_schema(names):
     return {
-        "type": "object", "additionalProperties": False,
+        "type": "object",
+        "additionalProperties": False,
         "properties": {
             "decision_summary": {"type": "string"},
-            "tool_calls": {"type": "array", "minItems": 1, "items": {
-                "type": "object", "additionalProperties": False,
-                "properties": {"name": {"type": "string", "enum": names}, "arguments": {"type": "object"}, "basis_refs": {"type": "array", "items": {"type": "string"}}},
-                "required": ["name", "arguments"],
-            }},
-        }, "required": ["decision_summary", "tool_calls"],
+            "tool_calls": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "name": {"type": "string", "enum": names},
+                        "arguments": {"type": "object"},
+                        "basis_refs": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "arguments"],
+                },
+            },
+        },
+        "required": ["decision_summary", "tool_calls"],
     }
 
 
@@ -118,7 +162,10 @@ def parse_model_output(text):
             if "</tool_call>" not in part:
                 raise ValueError("incomplete tool_call tag")
             calls.append(json.loads(part.split("</tool_call>", 1)[0]))
-        return {"decision_summary": text.split("<tool_call>", 1)[0].strip(), "tool_calls": calls}
+        return {
+            "decision_summary": text.split("<tool_call>", 1)[0].strip(),
+            "tool_calls": calls,
+        }
     value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError("response must be an object")
@@ -130,30 +177,71 @@ def parse_model_output(text):
 def normalize_calls(response, context, registry):
     """Map the unified wire protocol onto validated domain transactions."""
     if not isinstance(response, dict) or "tool_calls" not in response:
-        return response, False  # Internal fixtures/review transactions use the domain envelope.
+        return (
+            response,
+            False,
+        )  # Internal fixtures/review transactions use the domain envelope.
     if set(response) - {"decision_summary", "tool_calls"}:
-        raise PublicValidationError("Use decision_summary and tool_calls only; memory tools use the same name/arguments call format.")
+        raise PublicValidationError(
+            "Use decision_summary and tool_calls only; memory tools use the same name/arguments call format."
+        )
     calls = response["tool_calls"]
     if not isinstance(calls, list) or not calls:
         raise PublicValidationError("tool_calls must contain at least one named call")
     operations, action = [], None
     available = set(context.get("available_tool_names", registry.specs))
     for call in calls:
-        if not isinstance(call, dict) or set(call) - {"name", "arguments", "basis_refs"}:
-            raise PublicValidationError("Each tool call uses name, arguments, and optional basis_refs")
+        if not isinstance(call, dict) or set(call) - {
+            "name",
+            "arguments",
+            "basis_refs",
+        }:
+            raise PublicValidationError(
+                "Each tool call uses name, arguments, and optional basis_refs"
+            )
         name, args = call.get("name"), call.get("arguments")
-        if name not in available or not isinstance(args, dict):
-            raise PublicValidationError("Choose a tool name from the current tools and supply an arguments object")
+        if (
+            not isinstance(name, str)
+            or name not in available
+            or not isinstance(args, dict)
+        ):
+            raise PublicValidationError(
+                "Choose a tool name from the current tools and supply an arguments object"
+            )
         if action is not None:
-            raise PublicValidationError("An observation-producing call must be last; use its result in the next decision")
+            raise PublicValidationError(
+                "An observation-producing call must be last; use its result in the next decision"
+            )
         if name in OP_ARGS:
             args = copy.deepcopy(args)
-            refs = {} if name == "update_case" else {k: args.pop(k, []) for k in REF_FIELDS}
+            refs = (
+                {}
+                if name == "update_case"
+                else {k: args.pop(k, []) for k in REF_FIELDS}
+            )
             if call.get("basis_refs"):
-                raise PublicValidationError("For memory tools, put evidence_refs/anomaly_refs/knowledge_refs in arguments; references support each proposed change")
+                raise PublicValidationError(
+                    "For memory tools, put evidence_refs/anomaly_refs/knowledge_refs in arguments; references support each proposed change"
+                )
             operations.append({"op": name, "arguments": args, **refs})
         else:
-            action = {"tool_name": name, "arguments": args, "basis_refs": call.get("basis_refs", [])}
+            args = copy.deepcopy(args)
+            level = (
+                args.pop("knowledge_level", None)
+                if registry.specs[name].category == "knowledge"
+                else None
+            )
+            action = {
+                "tool_name": name,
+                "arguments": args,
+                "basis_refs": call.get("basis_refs", []),
+            }
+            if level is not None:
+                action["knowledge_level"] = level
     memory_only = action is None
-    return {"schema_version": "4", "decision_summary": response.get("decision_summary", ""), "memory_ops": operations,
-            "next_action": action or {"tool_name": MEMORY_COMMIT, "arguments": {}}}, memory_only
+    return {
+        "schema_version": "4",
+        "decision_summary": response.get("decision_summary", ""),
+        "memory_ops": operations,
+        "next_action": action or {"tool_name": MEMORY_COMMIT, "arguments": {}},
+    }, memory_only
