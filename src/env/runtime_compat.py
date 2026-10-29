@@ -49,8 +49,11 @@ def receipt():
 def compatible_settings(old, new):
     value = receipt()
     migration = value.get("settings_migration", {}) if value else {}
-    if (value and digest(old) == migration.get("source_settings_hash")
-            and digest(new) == migration.get("target_settings_hash")):
+    if (
+        value
+        and digest(old) == migration.get("source_settings_hash")
+        and digest(new) == migration.get("target_settings_hash")
+    ):
         return True
     return bool(
         value
