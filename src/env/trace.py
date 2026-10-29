@@ -235,6 +235,17 @@ def _trace_decision(value):
     from apt_agent.memory.operations import compile_decision
 
     value = copy.deepcopy(value)
+    if "tool_calls" in value:
+        from apt_agent.tool_protocol import normalize_calls
+        from env.schemas import OP_ARGS
+        from env.tools.registry import default_registry
+
+        registry = default_registry()
+        value, _ = normalize_calls(
+            value,
+            {"available_tool_names": [*registry.specs, *OP_ARGS]},
+            registry,
+        )
     if value.get("schema_version", "2") == "2":
         for op in value.get("memory_ops", []):
             if op["op"] == "close_case":
@@ -576,7 +587,7 @@ def validate_trace(records):
             if (
                 current["valid"]
                 and p["tool_name"]
-                != current["llm"]["response"]["next_action"]["tool_name"]
+                != _trace_decision(current["llm"]["response"]).next_action.tool_name
             ):
                 raise ValueError("executed tool differs from policy")
         elif kind == "cards":

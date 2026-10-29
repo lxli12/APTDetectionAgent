@@ -159,7 +159,12 @@ def semantic_signature(calls):
             normalize(
                 {
                     # 字段 action：记录 c中键'llm'的值或默认值中键'response'的值或默认值中键'next_action'的值或默认值。
-                    "action": c.get("llm", {}).get("response", {}).get("next_action"),
+                    "action": c.get("llm", {})
+                    .get("response", {})
+                    .get(
+                        "tool_calls",
+                        c.get("llm", {}).get("response", {}).get("next_action"),
+                    ),
                     # 字段 ops：记录 c['operations']。
                     "ops": c["operations"],
                     # 字段 knowledge：记录 按以下迭代与筛选条件收集的结果。
@@ -225,7 +230,9 @@ def assess(records):
             # 满足以下条件时处理该分支：c中键'result'的值或默认值中键'status'的值或默认值 等于 'ok'。
             if c.get("result", {}).get("status") == "ok":
                 # 合并当前状态；目标为 已被后续动作使用的记录。
-                used.update(c["llm"]["response"]["next_action"].get("basis_refs", []))
+                used.update(
+                    c["end"]["decision"].get("next_action", {}).get("basis_refs", [])
+                )
     # 将有效决策掩码设为空列表。
     effective = []
     # 将此前已有的卡片标识设为空去重集合。
