@@ -7,7 +7,7 @@ import jsonschema
 
 from apt_agent.memory.operations import compile_decision
 from apt_agent.policy import parse_decision
-from apt_agent.tool_protocol import model_tools, normalize_calls
+from apt_agent.tool_protocol import model_tools, normalize_calls, validation_feedback
 from env.tools.feedback import PublicValidationError
 from env.tools.registry import default_registry
 
@@ -94,6 +94,14 @@ class ToolProtocolChecks(unittest.TestCase):
         tagged = parse_decision("<tool_call>" + json.dumps(call) + "</tool_call>")
         self.assertEqual(plain["tool_calls"], tagged["tool_calls"])
         self.assertIn("invalid_raw_response", parse_decision("<tool_call>{}"))
+
+    def test_feedback_uses_model_field_names(self):
+        raw = {"tool_calls": [{"name": "open_case", "arguments": {}}]}
+        message = validation_feedback(
+            PublicValidationError("Invalid field memory_ops.0.evidence_refs"), raw
+        )
+        self.assertIn("tool_calls.0.arguments.evidence_refs", message)
+        self.assertNotIn("memory_ops", message)
 
 
 if __name__ == "__main__":

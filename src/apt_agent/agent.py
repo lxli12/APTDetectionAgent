@@ -13,7 +13,8 @@ import time
 from apt_agent.context import ContextBudgetExceeded
 from apt_agent.interfaces import Memory, MemoryFactory, StepResult, Environment, Model
 from apt_agent.loop import LoopControl
-from env.tools.feedback import public_validation_error, is_contract_error
+from apt_agent.tool_protocol import validation_feedback
+from env.tools.feedback import is_contract_error
 from env.schemas import TERMINAL_CASE_STATUSES, ToolCall
 from env.trace import TraceRecorder, load_checkpoint
 from env.performance import timed
@@ -561,7 +562,7 @@ class APTDetectionAgent:
                             "tool_name": call.get("name", "invalid"),
                             "arguments": call.get("arguments", {}),
                         }
-                error = public_validation_error(exc) + (
+                error = validation_feedback(exc, response) + (
                     " No proposed memory updates were committed and the tool was not executed. "
                     "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."
                 )
@@ -574,7 +575,7 @@ class APTDetectionAgent:
                     "validation_error",
                     {
                         "error_type": type(exc).__name__,
-                        "error": public_validation_error(exc),
+                        "error": validation_feedback(exc, response),
                     },
                     parent,
                 )

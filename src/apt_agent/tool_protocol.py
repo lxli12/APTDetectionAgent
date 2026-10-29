@@ -7,9 +7,10 @@ is allowed, last, so its new evidence cannot support preceding memory writes.
 
 import copy
 import json
+import re
 
 from env.schemas import DecisionEnvelope, OP_ARGS
-from env.tools.feedback import PublicValidationError
+from env.tools.feedback import PublicValidationError, public_validation_error
 
 MEMORY_COMMIT = "memory_commit"
 REF_FIELDS = ("evidence_refs", "anomaly_refs", "knowledge_refs")
@@ -23,6 +24,25 @@ MEMORY_HELP = {
     "update_alert": "Revise a supported alert with nonempty evidence_refs and predicted_malicious_nodes.",
     "retract_alert": "Retract an alert with presented evidence_refs and a reason in summary.",
 }
+
+
+def validation_feedback(error, response):
+    """Report field paths in the submitted wire format, not private envelopes."""
+    message = public_validation_error(error)
+    if not isinstance(response, dict) or not response.get("tool_calls"):
+        return message
+    message = re.sub(
+        r"memory_ops\.(\d+)\.arguments", r"tool_calls.\1.arguments", message
+    )
+    message = re.sub(
+        r"memory_ops\.(\d+)\.(evidence_refs|anomaly_refs|knowledge_refs)",
+        r"tool_calls.\1.arguments.\2",
+        message,
+    )
+    message = re.sub(r"memory_ops\.(\d+)(?![\d.])", r"tool_calls.\1.arguments", message)
+    return message.replace(
+        "next_action", f"tool_calls.{len(response['tool_calls']) - 1}"
+    )
 
 
 def _flatten_arguments(schema):
