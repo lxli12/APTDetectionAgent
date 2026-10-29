@@ -10,6 +10,7 @@ from apt_agent.policy import parse_decision
 from apt_agent.tool_protocol import model_tools, normalize_calls, validation_feedback
 from env.tools.feedback import PublicValidationError
 from env.tools.registry import default_registry
+from env.trace import _trace_decision
 
 
 class ToolProtocolChecks(unittest.TestCase):
@@ -57,6 +58,7 @@ class ToolProtocolChecks(unittest.TestCase):
         self.assertEqual(
             compile_decision(domain).next_action.tool_name, "memory_commit"
         )
+        self.assertEqual(_trace_decision(raw).next_action.tool_name, "memory_commit")
 
     def test_new_observations_cannot_support_same_response_memory(self):
         raw = {
