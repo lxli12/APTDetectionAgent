@@ -290,7 +290,7 @@ class ContextBuilder:
         system = (
             load_policy_prompt()
             + "\nResponse schema: "
-            + canonical(response_schema([t["name"] for t in model_tools(registry)]))
+            + canonical(response_schema())
         )
 
         tools = [compact_schema(tool) for tool in model_tools(registry)]

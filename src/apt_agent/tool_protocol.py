@@ -125,6 +125,18 @@ def model_tools(registry):
     tools = memory_tools()
     for spec in registry.specs.values():
         parameters = copy.deepcopy(spec.input_schema)
+        # For these tools the selected ID already identifies the target. Keep
+        # target_refs for detector/search selection, where it adds information.
+        if set(parameters["properties"]) & {
+            "node_uuid",
+            "seed_uuid",
+            "case_id",
+            "attack_id",
+            "evidence_ids",
+            "anomaly_ids",
+            "knowledge_ids",
+        }:
+            parameters["properties"].pop("target_refs", None)
         if spec.category == "knowledge":
             # Desired abstraction is an investigation choice, not bookkeeping.
             parameters["properties"]["knowledge_level"] = {
@@ -149,7 +161,7 @@ def model_tools(registry):
     return tools
 
 
-def response_schema(names):
+def response_schema(names=None):
     return {
         "type": "object",
         "additionalProperties": False,
@@ -162,7 +174,10 @@ def response_schema(names):
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {
-                        "name": {"type": "string", "enum": names},
+                        "name": {
+                            "type": "string",
+                            **({"enum": names} if names is not None else {}),
+                        },
                         "arguments": {"type": "object"},
                         "basis_refs": {"type": "array", "items": {"type": "string"}},
                     },
