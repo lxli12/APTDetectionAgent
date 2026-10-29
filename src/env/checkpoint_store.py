@@ -164,6 +164,22 @@ class BlockStore:
         verified = OrderedDict()
         cached_bytes = 0
         cache_limit = 16 * 1024 * 1024
+        # Many historical scorer-input lists contain the same edge IDs. JSON
+        # decoding otherwise allocates a new string for every occurrence, even
+        # though the strings are immutable. Scope sharing to this load: retain
+        # neither a process-global intern table nor aliased mutable containers.
+        strings = {}
+
+        def share_strings(value):
+            if isinstance(value, str):
+                return strings.setdefault(value, value)
+            if isinstance(value, list):
+                for index, child in enumerate(value):
+                    value[index] = share_strings(child)
+            elif isinstance(value, dict):
+                for name, child in value.items():
+                    value[name] = share_strings(child)
+            return value
 
         def raw(key):
             nonlocal cached_bytes
@@ -185,7 +201,7 @@ class BlockStore:
             node = json.loads(raw(key))
             kind = node[0]
             if kind == "json" and len(node) == 2:
-                return node[1]
+                return share_strings(node[1])
             if kind == "dict" and len(node) == 2:
                 pairs = node[1]
                 if len({p[0] for p in pairs}) != len(pairs):

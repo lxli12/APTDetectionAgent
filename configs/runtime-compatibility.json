@@ -13,9 +13,9 @@
     "e28d65c4e214cdfdc1d016896782f74e73c9b9e3": "sha256:e09c73484e62fc01048035505c4daf5ce77e883b460a64e9195f518926e3a3b3",
     "5f8470c4e40edde5625d119cfecbf143e1ead417": "sha256:e377477baf9fb4196799aee60e130fbb29a408871c4af3c141e051c04aa1972f"
   },
-  "target_runner_hash": "sha256:d9dea59d9c8890e3065fe32c612216bdda855fa24bbef4fd4a551858a8c4b93b",
+  "target_runner_hash": "sha256:5d9c5030119afff1035b3bf9438d5526243b3b90ef3fdb55443dcf3cc2be8aea",
   "source_knowledge_hash": "sha256:70b3a97c0357faec4c3d3e8f0167d5f1849749c55ca884d77aae9eeb67a1e9fc",
-  "target_knowledge_hash": "sha256:dc8fb5c5db493eb22677f2281d64b5b6ea7666f44c1c6820b15ed1b8608e198d",
+  "target_knowledge_hash": "sha256:6e716c6564e62723db5e240212bb75c9770e3f58e2ad9900a3d1bf40ffd91c21",
   "target_sources": {
     "apt_agent/__init__.py": "sha256:01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
     "apt_agent/agent.py": "sha256:9cbb882ef8a92fda3468bdc4cd018844d2e56cfa4f8df343d3edd47b5533bb1e",
@@ -37,7 +37,7 @@
     "apt_agent/policy.py": "sha256:30b4370a2047302eff12888ba23ec5204022b72842cf001aae095d28b4105e5b",
     "apt_agent/tool_protocol.py": "sha256:f1288f963b0477d99bbdc46682b2eb22e6bdcf626770e12cb22934668d62c6e6",
     "apt_agent/validation.py": "sha256:3d21ede6751934401b3a812a9886f7ec297308460a74401761f9475a64a61fde",
-    "env/checkpoint_store.py": "sha256:60443146f06bcaafb57154a6c09708e93564b0ec8f6c1f95863bd2810d4d8bbd",
+    "env/checkpoint_store.py": "sha256:a088fdc13dfa000c748bccc1130f5cf0bed4ce388566292786dfdf7ead2a2027",
     "env/commands.py": "sha256:1d8f2bc28abbacf93af57b8225bf83ee67096c5c1097c4cf5da71e2ad48dae1f",
     "env/environment.py": "sha256:52519be96b01efc8afd2372db457f1e523d5b85dd4b1a30e40ab2b0965d4566c",
     "env/event_store.py": "sha256:2929cab051a198588385605bf46bb3e038f42fab1c312db795956046c37e73ec",
@@ -161,12 +161,17 @@
   },
   "settings_migration": {
     "source_settings_hash": "sha256:fdcdeddcd71490cf40b0339231985fb363609185d64b9327a5fbf6033ab1136e",
-    "target_settings_hash": "sha256:87c973d0c6f97233543f2e87a1cbf6860e4c952a683cd333def93e197ba15611",
+    "target_settings_hash": "sha256:4e88339ff2e215c59a7787c59634cb496eb822905380ac4e660b57264cd902f0",
     "source_trace_sequence": 729,
     "changed_fields": [
       "implementation_hash",
       "formatter_version"
     ],
     "authorization": "2026-10-29 user requested simplified unified memory/query tools and three-window diagnostic validation; preserve model, resources, data, budgets and isolation."
+  },
+  "memory_restore_fix": {
+    "authorization": "2026-10-29 user explicitly requested diagnosing SIGKILL/120GiB growth, lossless memory repair, tests and CI, then three-window resume from complete checkpoint729.",
+    "prior_target_runner_hash": "sha256:d9dea59d9c8890e3065fe32c612216bdda855fa24bbef4fd4a551858a8c4b93b",
+    "change": "Intern immutable decoded string values within one checkpoint load; preserve every container, value, order and content hash. No model/data/evidence/budget change."
   }
 }
