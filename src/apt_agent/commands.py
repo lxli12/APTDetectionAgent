@@ -22,8 +22,15 @@ from preprocessing.datasets import source_TRAIN
 from storage import canonical
 
 
-def run_agent(config, output, resume=False):
+def run_agent(config, output, resume=False, resume_repair_from=None):
     """执行已验证的运行配置；入口负责保存最终配置。"""
+    if resume_repair_from is not None:
+        from env.checkpoint_store import valid_ref
+
+        if not resume or not valid_ref(resume_repair_from):
+            raise ValueError(
+                "resume repair requires --resume and a sha256 implementation hash"
+            )
     task = EpisodeTask.model_validate(config["task"])
     # 模型和上下文在环境初始化前解析，运行器仅接收已构造的 Agent。
     policy, builder = get_model(config)
@@ -33,6 +40,7 @@ def run_agent(config, output, resume=False):
         agent = get_agent(
             config, env=env, policy=policy, output=output, builder=builder
         )
+        agent.resume_repair_from = resume_repair_from
         result = AgentRunner(agent=agent).run(
             task, resume=resume, source_checkpoint=config.get("source_checkpoint")
         )

@@ -52,11 +52,13 @@ class APTDetectionAgent:
         memory_lifecycle=None,
         retain_checkpoints=False,
         component_config=None,
+        resume_repair_from=None,
     ):
         self.env, self.policy, self.output = env, policy, output
         self.memory_factory = memory_factory
         self.validator = validator
         self.component_config = component_config or {}
+        self.resume_repair_from = resume_repair_from
         self.state = None
         self._recorder = None
         self._checkpoint_journal = None
@@ -308,10 +310,10 @@ class APTDetectionAgent:
             initial_decisions = state["initial_decisions"]
             failed_state = execution_failure or state
             counters = failed_state["environment"]["counters"]
-            if counters["done"] and counters["reason"] in {
-                "policy_error",
-                "tool_error",
-            }:
+            if self.resume_repair_from or (
+                counters["done"]
+                and counters["reason"] in {"policy_error", "tool_error"}
+            ):
                 # 保留故障前缀，记录显式恢复的源码身份与原始消耗，便于复核。
                 recorder.append(
                     "execution_resume",
@@ -319,6 +321,7 @@ class APTDetectionAgent:
                         "checkpoint_trace_sequence": failed_state["trace_sequence"],
                         "restored_trace_sequence": state["trace_sequence"],
                         "termination_reason": counters["reason"],
+                        "repair_from": self.resume_repair_from,
                         "previous_implementation_hash": failed_state["runner_settings"][
                             "implementation_hash"
                         ],
@@ -355,6 +358,11 @@ class APTDetectionAgent:
         previous_settings = dict(state.get("runner_settings") or {})
         current_settings = dict(settings)
         counters = state["environment"]["counters"]
+        repair_from = getattr(self, "resume_repair_from", None)
+        if repair_from:
+            if previous_settings.get("implementation_hash") != repair_from:
+                raise ValueError("resume repair source implementation differs")
+            allow_repaired_implementation = True
         # 已终止的执行故障允许加载修复源码；模型、配置、数据和预算仍须完全一致。
         if allow_repaired_implementation or (
             counters["done"] and counters["reason"] in {"policy_error", "tool_error"}

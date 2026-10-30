@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from threading import Lock
 import time
@@ -56,6 +57,31 @@ class BinaryState:
 @dataclass(frozen=True)
 class _StoredBlock:
     ref: str
+
+
+def _decode_json(raw):
+    # Graph IDs recur across independently decoded leaves. Intern only short
+    # immutable strings, leaving every mutable container independently owned.
+    # The interpreter's intern table releases dynamically interned strings when
+    # their owners are gone; a separate cache would retain unused IDs or thrash.
+    def string(value):
+        return sys.intern(value) if len(value) <= 256 else value
+
+    def value(item):
+        if isinstance(item, str):
+            return string(item)
+        if isinstance(item, list):
+            for index, child in enumerate(item):
+                item[index] = value(child)
+        # Nested dictionaries have already passed through object_hook.
+        return item
+
+    def object_hook(item):
+        for key, child in item.items():
+            item[key] = value(child)
+        return item
+
+    return value(json.loads(raw, object_hook=object_hook))
 
 
 class BlockStore:
@@ -182,7 +208,7 @@ class BlockStore:
             return data
 
         def visit(key):
-            node = json.loads(raw(key))
+            node = _decode_json(raw(key))
             kind = node[0]
             if kind == "json" and len(node) == 2:
                 return node[1]
