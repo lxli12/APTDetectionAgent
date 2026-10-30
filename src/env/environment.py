@@ -12,6 +12,7 @@ import os
 import platform
 import subprocess
 import time
+from env.performance import measured
 
 import jsonschema
 import yaml
@@ -850,7 +851,8 @@ class APTStreamEnv:
             execution_phase = "preparation"
             changes_window = name == "advance_time"
             replay_before = self.replay.snapshot() if changes_window else None
-            detectors_before = self.detectors.snapshot() if changes_window else None
+            with measured("advance.rollback_capture", changes_window=changes_window):
+                detectors_before = self.detectors.snapshot() if changes_window else None
             timings_before = copy.deepcopy(self.detector_window_timings)
             clocks_before = (
                 self.window_started_monotonic,

@@ -90,6 +90,10 @@ Checkpoint 保存环境、Memory、Trigger、预算、循环计数、策略状�
 
 ## 6. 调试日志
 
+Linux 工具服务支持向实际工具进程发送 `SIGUSR1`，将所有 Python 线程栈写入该角色的标准错误日志；信号不终止服务。私有阶段计时分别记录检查点加载、状态还原、回滚捕获、可见性签名及各检测器原生批次阶段，不能只用 PID 或 CPU 占用判断恢复完成。
+
+启用 `APT_DETECTOR_PREFETCH=1` 时，恢复结束即重建预取流水线，包括尚未发起模型调用、先执行本地窗口恢复的路径。只有已经逐块及签名校验的当前窗口票据才能复用；其私有快照用于原前缀回滚，后台推进在完成后才发布新窗口，不能把预取或未落盘状态当作持久完成。
+
 apt_agent/logging.py 统一配置 named logger。控制台 INFO，文件 DEBUG；动态添加文件 Handler 时按路径去重，结束时关闭。文件使用 QueueHandler/QueueListener 和 RotatingFileHandler；脱敏覆盖凭据字段，业务函数不重复 basicConfig。
 
 每个进程/实验使用独立文件，RL 多 Worker 不共写一个 JSONL。当前没有新增并行 RL 调度算法。共享文件的多进程日志聚合须由明确的协调进程提供，不能将本进程队列当成跨进程锁。

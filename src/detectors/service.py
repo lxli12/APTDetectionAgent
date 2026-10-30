@@ -718,6 +718,7 @@ class FrozenDetectorRegistry:
         began = time.perf_counter_ns()
         with measured("detector.rollback_snapshot"):
             before = rollback_state if rollback_state is not None else self.snapshot()
+        self._published_snapshot = None
         new_released = self.released_edges | {e.edge_id for e in edges}
         try:
             ids = self.concurrency_profile["order"]
@@ -1037,7 +1038,7 @@ def measure_window(backend, detector_id, start, end, edges):
     rows = []
     # Native batches retain event/short-batch clocks inside the agent's full window.
     # 逐个处理已完整释放的原生批次并记录各阶段耗时。
-    for batch in backend.native_batches(start, end, edges):
+    for batch_index, batch in enumerate(backend.native_batches(start, end, edges)):
         results = {}
         for key, function in (
             ("feature_update_ms", lambda: backend.feature_update(batch)),
@@ -1057,8 +1058,11 @@ def measure_window(backend, detector_id, start, end, edges):
         ):
             backend.synchronize()
             t = time.perf_counter_ns()
-            results[key] = function()
-            backend.synchronize()
+            with measured(
+                "detector." + key, detector_id=detector_id, batch=batch_index
+            ):
+                results[key] = function()
+                backend.synchronize()
             phases[key] += (time.perf_counter_ns() - t) / 1e6
         rows.extend(results["materialization_ms"])
     # Empty windows still execute the backend's empty native batch and publish state.

@@ -281,6 +281,7 @@ class WindowWriter:
         self._future = None
         self._tickets = {}
         self._captures = {}
+        self._verified_load = None
         self._tokens = {}
         self._lock = Lock()
 
@@ -310,6 +311,20 @@ class WindowWriter:
             self._tokens[ticket["token"]] = frontier
             return ticket
 
+    def adopt_loaded(self, frontier):
+        """Reuse only a fully hash-verified load after its producer was stopped."""
+        with self._lock:
+            loaded = self._verified_load
+            if loaded is None or loaded[0] != frontier:
+                return False
+            ticket = loaded[1]
+            if not self.ready(ticket):
+                raise ValueError("restored checkpoint window disappeared")
+            self._tickets[frontier] = dict(ticket)
+            self._captures.pop(frontier, None)
+            self._verified_load = None
+            return True
+
     def wait_capacity(self):
         # 编码前等待上一份落盘，限制大对象保留量；查询已公开视图不受此等待阻塞。
         if self._future is not None:
@@ -336,7 +351,8 @@ class WindowWriter:
                 return prior
             self.wait_capacity()
             token = prior["token"] if prior else uuid.uuid4().hex
-            signature = visibility_signature(replay, detector)
+            with measured("checkpoint.visibility_signature", window=frontier[0]):
+                signature = visibility_signature(replay, detector)
             ticket = {"token": token, "signature": signature}
             self._future = self.pool.submit(self._write, token, replay, detector)
             self._tickets[frontier] = ticket
@@ -415,6 +431,8 @@ class WindowWriter:
         self._tickets[(replay["sequence"], replay["window_end"])] = ticket
 
     def load(self, ticket):
+        with self._lock:
+            self._verified_load = None
         if not self.ready(ticket):
             raise FileNotFoundError("pending checkpoint window is not durable")
         value = json.loads((self.windows / (ticket["token"] + ".json")).read_text())
@@ -432,6 +450,12 @@ class WindowWriter:
             != ticket["signature"]
         ):
             raise ValueError("checkpoint visibility signature differs")
+        if {"sequence", "window_end"} <= parts["replay"].keys():
+            with self._lock:
+                self._verified_load = (
+                    (parts["replay"]["sequence"], parts["replay"]["window_end"]),
+                    dict(ticket),
+                )
         return parts
 
     def close(self):

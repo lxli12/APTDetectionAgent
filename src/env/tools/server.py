@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import argparse
+import faulthandler
+import signal
 import json
 import logging
 import os
@@ -399,14 +401,18 @@ class ToolWorker:
             e.restore(
                 state, retry_execution_error=args.get("retry_execution_error", False)
             )
+            self._resume_prefetch(state)
             result = None
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
-            state = self._load_state(key)
+            with measured("checkpoint.restore_load"):
+                state = self._load_state(key)
             retry = args.get("retry_execution_error", False)
             if type(retry) is not bool:
                 raise ValueError("retry_execution_error must be boolean")
-            e.restore(state, retry_execution_error=retry)
+            with measured("checkpoint.restore_apply"):
+                e.restore(state, retry_execution_error=retry)
+            self._resume_prefetch(state)
             result = None
         elif method == "match_triggers":
             from apt_agent.memory.triggers import TriggerIndex
@@ -423,6 +429,17 @@ class ToolWorker:
         else:
             raise ValueError("RPC method is not allowed")
         return {"result": result, "state": self.public_state()}
+
+    def _resume_prefetch(self, state):
+        if os.environ.get("APT_DETECTOR_PREFETCH") != "1" or self.env.done:
+            return
+        e = self.env
+        frontier = (e.replay.sequence, e.replay.window_end)
+        # load verified every block and the visibility signature. Its privately
+        # owned snapshot can seed rollback without recopying the entire history.
+        if self.writer.adopt_loaded(frontier):
+            e.detectors._published_snapshot = state["detector_runtime"]
+        e.enable_prefetch()
 
     # 验证对端身份后循环处理工具进程请求。
     def serve(self, path, allowed_uid):
@@ -813,6 +830,8 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
 # ── 命令入口：解析参数后调用上述公开流程 ──
 # 读取任务与环境配置并启动隔离工具服务。
 def main():
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--socket", required=True)
