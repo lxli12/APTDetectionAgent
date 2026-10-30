@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import BoundedSemaphore, Lock
 import argparse
 import faulthandler
 import signal
@@ -38,6 +40,7 @@ from storage import canonical, digest, verify_input_manifest
 
 
 MAX_REQUEST = 4 * 1024 * 1024
+RPC_PROGRESS_INTERVAL = 10.0
 
 
 def peer_uid(connection) -> int:
@@ -118,6 +121,7 @@ class ToolWorker:
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
         self._rpc_failure = None
+        self._checkpoint_lock = Lock()
         self.writer = None
         self._pending_tickets = {}
         self._sealed_states = {}
@@ -131,6 +135,10 @@ class ToolWorker:
         env.reset(task)
 
     def _reset_writer(self):
+        with self._checkpoint_lock:
+            self._reset_writer_locked()
+
+    def _reset_writer_locked(self):
         from env.checkpoint_store import WindowWriter
 
         if self.writer is not None:
@@ -193,6 +201,10 @@ class ToolWorker:
         )
 
     def _checkpoint_ready(self, key):
+        with self._checkpoint_lock:
+            return self._checkpoint_ready_locked(key)
+
+    def _checkpoint_ready_locked(self, key):
         from env.checkpoint_store import valid_ref
 
         if self.writer is None or not valid_ref(key):
@@ -455,64 +467,113 @@ class ToolWorker:
         path = Path(path)
         if path.exists():
             raise FileExistsError("worker socket already exists")
-        # 监听受限套接字并在处理请求前核验对端 UID。
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        # Only the single mutation executor may touch the live environment.
+        # Readiness queries inspect sealed checkpoints on a separate connection.
+        slots = BoundedSemaphore(4)
+        with (
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
+            ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="tool-mutation"
+            ) as mutations,
+            ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="tool-connection"
+            ) as clients,
+        ):
             server.bind(str(path))
             os.chmod(path, 0o660)
             server.listen(4)
             while True:
-                conn, _ = server.accept()
-                with conn:
+                slots.acquire()
+                try:
+                    conn, _ = server.accept()
                     conn.settimeout(300)
-                    if hasattr(socket, "SO_PEERCRED"):
-                        uid = peer_uid(conn)
-                        if uid != allowed_uid:
-                            continue
-                    with conn.makefile("rwb") as stream:
+                    if hasattr(socket, "SO_PEERCRED") and peer_uid(conn) != allowed_uid:
+                        conn.close()
+                        slots.release()
+                        continue
+                    future = clients.submit(self._serve_connection, conn, mutations)
+                    future.add_done_callback(lambda _: slots.release())
+                except BaseException:
+                    slots.release()
+                    raise
+
+    def _rpc_response(self, method, arguments):
+        try:
+            response = self.dispatch(method, arguments)
+        except Exception:
+            logging.getLogger("apt_agent.tool_worker").exception(
+                "Tool worker RPC failed"
+            )
+            return {
+                "error": {
+                    "kind": "runtime_error",
+                    "message": "Tool worker RPC failed; inspect tool-debug.log.",
+                }
+            }
+        try:
+            # Fail closed before the next mutating request can start.
+            canonical(response)
+        except (TypeError, ValueError, UnicodeError) as exc:
+            self._rpc_failure = exc
+            logging.getLogger("apt_agent.tool_worker").exception(
+                "Tool worker response encoding failed"
+            )
+            return {
+                "error": {
+                    "kind": "response_encoding_error",
+                    "message": "Tool response could not be encoded; recovery required.",
+                }
+            }
+        return response
+
+    def _serve_connection(self, conn, mutations):
+        with conn, conn.makefile("rwb") as stream:
+            try:
+                request = read_json_line(
+                    stream, MAX_REQUEST, size_error="RPC message size"
+                )
+                method, arguments = request["method"], request.get("arguments", {})
+                interval = request.get("progress_interval", RPC_PROGRESS_INTERVAL)
+                if (
+                    type(interval) not in (int, float)
+                    or not 0.001 <= interval <= RPC_PROGRESS_INTERVAL
+                ):
+                    raise ValueError("invalid RPC progress interval")
+                if method == "checkpoint_ready":
+                    response = self._rpc_response(method, arguments)
+                else:
+                    future = mutations.submit(self._rpc_response, method, arguments)
+                    while True:
                         try:
-                            request = read_json_line(
-                                stream, MAX_REQUEST, size_error="RPC message size"
-                            )
-                            response = self.dispatch(
-                                request["method"], request.get("arguments", {})
-                            )
-                        except Exception:
-                            logging.getLogger("apt_agent.tool_worker").exception(
-                                "Tool worker RPC failed"
-                            )
-                            response = {
-                                "error": {
-                                    "kind": "runtime_error",
-                                    "message": "Tool worker RPC failed; inspect tool-debug.log.",
-                                }
+                            response = future.result(timeout=interval)
+                            break
+                        except FutureTimeout:
+                            if request.get("progress") is True:
+                                # Transport liveness only; no model observation or
+                                # assertion that the operation has completed.
+                                write_json_line(stream, {"rpc_progress": method})
+                write_json_line(stream, response)
+            except OSError:
+                # Never retry an action whose execution may already have started.
+                logging.getLogger("apt_agent.tool_worker").warning(
+                    "RPC client disconnected while sending response"
+                )
+            except Exception:
+                logging.getLogger("apt_agent.tool_worker").exception(
+                    "Tool worker request framing failed"
+                )
+                try:
+                    write_json_line(
+                        stream,
+                        {
+                            "error": {
+                                "kind": "runtime_error",
+                                "message": "Tool worker RPC failed; inspect tool-debug.log.",
                             }
-                        try:
-                            write_json_line(stream, response)
-                        except (TypeError, ValueError, UnicodeError) as exc:
-                            # 编码失败前没有发送字节；返回固定错误，不重试已执行动作。
-                            self._rpc_failure = exc
-                            logging.getLogger("apt_agent.tool_worker").exception(
-                                "Tool worker response encoding failed"
-                            )
-                            try:
-                                write_json_line(
-                                    stream,
-                                    {
-                                        "error": {
-                                            "kind": "response_encoding_error",
-                                            "message": "Tool response could not be encoded; recovery required.",
-                                        }
-                                    },
-                                )
-                            except OSError:
-                                logging.getLogger("apt_agent.tool_worker").warning(
-                                    "RPC client disconnected after encoding failure"
-                                )
-                        except OSError:
-                            # A disconnected client must not terminate the tool server.
-                            logging.getLogger("apt_agent.tool_worker").warning(
-                                "RPC client disconnected while sending response"
-                            )
+                        },
+                    )
+                except OSError:
+                    pass
 
 
 # ── 策略侧远程环境接口 ──
@@ -551,12 +612,33 @@ class RemoteEnvironment:
                     if uid != self.expected_uid or uid in (0, os.geteuid()):
                         raise ValueError("tool server UID mismatch")
                 with conn.makefile("rwb") as stream:
-                    write_json_line(stream, {"method": method, "arguments": arguments})
-                    response = read_json_line(
+                    write_json_line(
                         stream,
-                        self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
-                        size_error="RPC response size",
+                        {
+                            "method": method,
+                            "arguments": arguments,
+                            "progress": True,
+                            "progress_interval": max(
+                                0.001,
+                                min(RPC_PROGRESS_INTERVAL, self.timeout_seconds / 3),
+                            ),
+                        },
                     )
+                    while True:
+                        response = read_json_line(
+                            stream,
+                            self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
+                            size_error="RPC response size",
+                        )
+                        if isinstance(response, dict) and set(response) == {
+                            "rpc_progress"
+                        }:
+                            if response["rpc_progress"] != method:
+                                raise RPCProtocolError(
+                                    "invalid_response", "RPC progress method differs"
+                                )
+                            continue
+                        break
         except RPCProtocolError as exc:
             raise RPCTransportError(
                 method,

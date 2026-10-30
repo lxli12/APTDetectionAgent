@@ -289,8 +289,9 @@ class WindowWriter:
         for capture in list(self._captures.values()):
             if capture.done():
                 capture.result()
-        if self._future is not None and self._future.done():
-            self._future.result()
+        future = self._future
+        if future is not None and future.done():
+            future.result()
 
     def ticket(self, frontier):
         self.check()
@@ -411,8 +412,9 @@ class WindowWriter:
             or any(c not in "0123456789abcdef" for c in token)
         ):
             raise ValueError("invalid window ticket")
-        if self._future is not None and self._future.done():
-            self._future.result()  # Surface disk errors, never silently report pending.
+        future = self._future
+        if future is not None and future.done():
+            future.result()  # Surface disk errors, never silently report pending.
         path = self.windows / (token + ".json")
         if not path.is_file():
             return False
