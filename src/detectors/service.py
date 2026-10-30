@@ -1057,13 +1057,13 @@ def measure_window(backend, detector_id, start, end, edges):
             ),
         ):
             backend.synchronize()
-            t = time.perf_counter_ns()
             with measured(
                 "detector." + key, detector_id=detector_id, batch=batch_index
             ):
+                t = time.perf_counter_ns()
                 results[key] = function()
                 backend.synchronize()
-            phases[key] += (time.perf_counter_ns() - t) / 1e6
+                phases[key] += (time.perf_counter_ns() - t) / 1e6
         rows.extend(results["materialization_ms"])
     # Empty windows still execute the backend's empty native batch and publish state.
     backend.synchronize()
