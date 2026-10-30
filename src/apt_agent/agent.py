@@ -183,6 +183,7 @@ class APTDetectionAgent:
         }
         recovery_base = None
         execution_failure = None
+        repair_source = None
         discard_pending = False
         state = (
             json.loads(checkpoint.read_text())
@@ -199,6 +200,8 @@ class APTDetectionAgent:
             state, recovery_base = resume_state(self.output)
         if resume:
             self._validate_resume(state, task, settings)
+            if self.resume_repair_from:
+                repair_source = state
             counters = state["environment"]["counters"]
             if counters["done"] and counters["reason"] in {
                 "policy_error",
@@ -216,7 +219,9 @@ class APTDetectionAgent:
                         state,
                         task,
                         settings,
-                        allow_repaired_implementation=execution_failure is not None,
+                        allow_repaired_implementation=(
+                            execution_failure is not None or repair_source is not None
+                        ),
                     )
         meter = ResourceMeter()
         env = self.env
@@ -308,7 +313,7 @@ class APTDetectionAgent:
             raise ValueError("source checkpoint required by task")
         elif resume:
             initial_decisions = state["initial_decisions"]
-            failed_state = execution_failure or state
+            failed_state = execution_failure or repair_source or state
             counters = failed_state["environment"]["counters"]
             if self.resume_repair_from or (
                 counters["done"]
@@ -359,7 +364,7 @@ class APTDetectionAgent:
         current_settings = dict(settings)
         counters = state["environment"]["counters"]
         repair_from = getattr(self, "resume_repair_from", None)
-        if repair_from:
+        if repair_from and not allow_repaired_implementation:
             if previous_settings.get("implementation_hash") != repair_from:
                 raise ValueError("resume repair source implementation differs")
             allow_repaired_implementation = True
