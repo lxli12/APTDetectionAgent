@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from env.tools.feedback import ContractError
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
+from typing_extensions import TypedDict
 import copy
+
+from resources import agent_defaults
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
@@ -66,32 +69,47 @@ class Strict(BaseModel):
 
 
 class Budgets(Contract):
-    max_policy_decisions: int = Field(default=200, gt=0)
-    max_total_tool_calls: int = Field(default=300, gt=0)
-    max_input_tokens: int = Field(default=200000, gt=0)
-    max_tool_output_bytes: int = Field(default=50000000, gt=0)
-    max_unique_nodes_retrieved: int = Field(default=20000, gt=0)
-    max_unique_edges_retrieved: int = Field(default=50000, gt=0)
-    max_consecutive_invalid: int = Field(default=3, gt=0)
-    max_consecutive_phase_steps: int = Field(default=3, gt=0)
+    max_policy_decisions: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["max_policy_decisions"],
+        gt=0,
+    )
+    max_total_tool_calls: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["max_total_tool_calls"],
+        gt=0,
+    )
+    max_input_tokens: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["max_input_tokens"], gt=0
+    )
+    max_tool_output_bytes: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["max_tool_output_bytes"],
+        gt=0,
+    )
+    max_unique_nodes_retrieved: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"][
+            "max_unique_nodes_retrieved"
+        ],
+        gt=0,
+    )
+    max_unique_edges_retrieved: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"][
+            "max_unique_edges_retrieved"
+        ],
+        gt=0,
+    )
+    max_consecutive_invalid: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["max_consecutive_invalid"],
+        gt=0,
+    )
+    max_consecutive_phase_steps: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"][
+            "max_consecutive_phase_steps"
+        ],
+        gt=0,
+    )
 
 
 def default_tool_limits():
-    return {
-        "query_detector": {"top_k": 100},
-        "scan_statistical_anomalies": {"top_k": 100},
-        "sample_background": {"sample_size": 100},
-        "inspect_entity": {"limit": 100},
-        "get_entity_timeline": {"limit": 100},
-        "trace_provenance": {"max_depth": 1, "node_limit": 200, "edge_limit": 100},
-        "compare_baseline": {"limit": 100},
-        "search_observed_entities": {"limit": 100},
-        "search_attack_knowledge": {"top_k": 10},
-        "expand_attack_relations": {"depth": 1, "limit": 20},
-        "fetch_evidence": {"limit": 100},
-        "fetch_anomalies": {"limit": 100},
-        "fetch_knowledge": {"limit": 100},
-    }
+    return agent_defaults()["tool_limits"]
 
 
 AGENT_WINDOW_NS = 900_000_000_000
@@ -107,7 +125,9 @@ class EpisodeTask(Contract):
     split_role: Literal["agent_train", "agent_test"]
     start_ns: int
     end_ns: int
-    short_horizon_ns: int = Field(default=3_600_000_000_000, gt=0)
+    short_horizon_ns: int = Field(
+        default_factory=lambda: agent_defaults()["short_horizon_ns"], gt=0
+    )
     interval_ns: Literal[900_000_000_000] = AGENT_WINDOW_NS
     tool_limits: dict[str, dict[str, int]] = Field(default_factory=default_tool_limits)
     budgets: Budgets = Field(default_factory=Budgets)
@@ -314,7 +334,20 @@ class IncidentAlert(Contract):
     version: int = 1
 
 
+class ToolFeedback(TypedDict):
+    """所有新调用的执行事实；历史产物可缺失，不能补造。"""
+
+    code: str
+    field: str | None
+    message: str
+    requested_action: Any
+    visible_until_exclusive: int
+    tool_executed: bool
+    memory_committed: bool
+
+
 class ToolResult(Contract):
+    feedback: ToolFeedback | None = None
     call_id: str
     tool_name: str
     tool_version: str

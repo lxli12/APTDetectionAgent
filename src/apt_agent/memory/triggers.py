@@ -9,12 +9,23 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from env.schemas import Trigger
 from storage import digest
+from resources import agent_defaults
 
 
 class TriggerLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    per_case: int = Field(default=32, gt=0)
-    per_run: int = Field(default=4096, gt=0)
+    per_case: int = Field(
+        default_factory=lambda: agent_defaults()["components"]["memory"]["options"][
+            "trigger_limits"
+        ]["per_case"],
+        gt=0,
+    )
+    per_run: int = Field(
+        default_factory=lambda: agent_defaults()["components"]["memory"]["options"][
+            "trigger_limits"
+        ]["per_run"],
+        gt=0,
+    )
     attribute_fields: list[str] = Field(
         default_factory=lambda: [
             "path",

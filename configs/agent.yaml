@@ -10,9 +10,30 @@ defaults:
   # 同一张 GPU 上先按确定顺序推理，四种方法均执行；不把并发时间相加。
   detector_workers: 1
   tool_timeout_seconds: 3600
+  generation: {temperature: 0.7, max_output_tokens: 4096, prefill_chunk_size: 2048}
+  short_horizon_ns: 3600000000000
+  # 工具限额由任务冻结；单跳关系是接口语义，调用可减小页面大小。
+  tool_limits:
+    query_detector: {top_k: 100}
+    scan_statistical_anomalies: {top_k: 100}
+    sample_background: {sample_size: 100}
+    inspect_entity: {limit: 100}
+    get_entity_timeline: {limit: 100}
+    trace_provenance: {max_depth: 1, node_limit: 200, edge_limit: 100}
+    compare_baseline: {limit: 100}
+    search_observed_entities: {limit: 100}
+    search_attack_knowledge: {top_k: 10}
+    expand_attack_relations: {depth: 1, limit: 20}
+    fetch_evidence: {limit: 100}
+    fetch_anomalies: {limit: 100}
+    fetch_knowledge: {limit: 100}
   # context_window 默认读取 API /models；无容量信息的服务需显式填写 model_info。
   # 输入/输出单位均为 token；不是 UTF-8 字节。null 表示根据模型容量自动计算。
   context:
+    # 阶段入口属于实验配置；保留取证和时间推进出口，案件解释按前置条件开放。
+    tool_exposure:
+      monitor: [query_detector, read_audit_events, query_entity_events, compare_baseline, search_observed_entities, read_records, fetch_case_digest, advance_time]
+      focused: [query_detector, read_audit_events, query_entity_events, compare_baseline, search_observed_entities, read_records, query_attack_knowledge, fetch_case_digest, advance_time]
     max_input_tokens: null
     max_output_tokens: 16384  # 单次生成预算；不得超过模型公布的输出上限。
     model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。

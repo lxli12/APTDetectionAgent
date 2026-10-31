@@ -131,6 +131,25 @@ class PublicValidationError(ValueError):
     """已由合同校验生成的公开提示；跨 RPC 保留而不再次压缩。"""
 
 
+def rejection_feedback(error, requested, visible_until):
+    """保留拒绝的原请求和稳定规则，明确事务与工具均未执行。"""
+    head, _, detail = error.partition(":")
+    code = head if re.fullmatch(r"[a-z_]+", head) else "invalid_request"
+    location = re.search(
+        r"Invalid (?:decision field |tool parameter at )([^:]*):", detail
+    )
+    field = location.group(1) if location else None
+    return {
+        "code": code,
+        "field": field,
+        "message": error,
+        "requested_action": requested,
+        "visible_until_exclusive": visible_until,
+        "tool_executed": False,
+        "memory_committed": False,
+    }
+
+
 class ContractError(PublicValidationError):
     """稳定错误码决定反馈；提示文字不参与错误分类。"""
 
@@ -190,11 +209,18 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
                     for i, branch in enumerate(branches)
                     if (reference is not None and branch.get("$ref") == reference)
                     or (
-                        "tool_name" in exc.instance
-                        and branch.get("properties", {})
-                        .get("tool_name", {})
-                        .get("const")
-                        == exc.instance["tool_name"]
+                        any(
+                            key in exc.instance
+                            and branch.get("properties", {}).get(key, {}).get("const")
+                            == exc.instance[key]
+                            for key in (
+                                "tool_name",
+                                "operation",
+                                "view",
+                                "record_type",
+                                "action",
+                            )
+                        )
                     )
                 ),
                 None,

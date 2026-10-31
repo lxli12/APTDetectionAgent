@@ -1,0 +1,51 @@
+# 轨迹筛选的科研超参数；修改后必须生成新的语料清单。
+quotas:
+  monitor_benign: 0.2
+  detector_triage: 0.15
+  causal_investigation: 0.2
+  competing_hypotheses: 0.1
+  long_horizon_memory: 0.1
+  multi_case_scheduling: 0.1
+  error_recovery: 0.05
+  alert_lifecycle: 0.1
+minimum:
+  monitor_benign:
+  - 4
+  - 0.6
+  detector_triage:
+  - 4
+  - 0.6
+  causal_investigation:
+  - 8
+  - 0.6
+  competing_hypotheses:
+  - 8
+  - 0.6
+  long_horizon_memory:
+  - 12
+  - 0.55
+  multi_case_scheduling:
+  - 12
+  - 0.55
+  error_recovery:
+  - 6
+  - 0.55
+  alert_lifecycle:
+  - 8
+  - 0.6
+stages:
+  pilot-500:
+  - 500
+  - 250
+  - 2
+  - 4000
+  scale-1000:
+  - 1000
+  - 400
+  - 3
+  - 8000
+  full-1500:
+  - 1500
+  - 500
+  - 3
+  - 12000

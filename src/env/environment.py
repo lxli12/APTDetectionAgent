@@ -23,6 +23,7 @@ from env.tools.feedback import (
     public_validation_error,
     is_contract_error,
     PublicValidationError,
+    rejection_feedback,
 )
 from env.knowledge import verify_artifact
 from env.schemas import (
@@ -691,7 +692,11 @@ class APTStreamEnv:
         if intended is not None:
             if isinstance(intended, list):
                 self.calls += max(0, len(intended) - 1)
-            return self.step(intended, forced_error=error)
+            self.step(intended, forced_error=error)
+            self.last_result.feedback = rejection_feedback(
+                error, intended, self.replay.visible.event_ns
+            )
+            return self.observe()
         self.invalid_streak += 1
         self._end_limits()
         self.last_result = ToolResult(
@@ -703,6 +708,7 @@ class APTStreamEnv:
             state_version_before=self.version,
             state_version_after=self.version,
             error=error,
+            feedback=rejection_feedback(error, intended, self.replay.visible.event_ns),
         )
         return self.observe()
 
@@ -811,7 +817,7 @@ class APTStreamEnv:
                 raise ContractError("seed_not_observed")
 
     # 执行单次工具动作并更新预算、结果与终止状态。
-    def step(self, call, forced_error=None):
+    def step(self, call, forced_error=None, *, memory_committed=False):
         if self.done:
             raise ValueError("run has ended")
         raw = call.model_dump() if hasattr(call, "model_dump") else call
@@ -1009,6 +1015,13 @@ class APTStreamEnv:
             self.invalid_streak += 1
             if status == "budget_exceeded":
                 self.stop("evidence_budget", "evidence")
+        result.feedback = rejection_feedback(
+            result.error or "ok", raw, result.visible_until_exclusive
+        )
+        result.feedback.update(
+            tool_executed=executed,
+            memory_committed=memory_committed,
+        )
         size = len(
             canonical(
                 result.payload if result.status == "ok" else {"error": result.error}
@@ -1265,6 +1278,8 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         start_ns=min(a for a, b in intervals),
         end_ns=max(b for a, b in intervals),
         budgets=settings["budgets"],
+        tool_limits=settings["tool_limits"],
+        short_horizon_ns=settings["short_horizon_ns"],
         resource_hashes={},
     )
     task.resource_hashes.update(

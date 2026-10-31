@@ -514,9 +514,40 @@ def validate_trace(records):
         elif kind == "memory_transaction":
             if "transaction" in current:
                 raise ValueError("multiple transactions")
-            if _decision_operations(current["llm"]["response"]) != p["operations"]:
-                raise ValueError("transaction differs from policy output")
             context = current["start"].get("context", current["llm"].get("context"))
+            raw = current["llm"]["response"]
+            if raw.get("schema_version") == "5":
+                from types import SimpleNamespace
+                from apt_agent.validation import ActionValidator
+                from env.tools.registry import default_registry
+
+                inputs = p["harness_inputs"]
+                limits = inputs["tool_limits"]
+                l0 = context["body"]["L0"]
+                if limits != l0["tool_limits"]:
+                    raise ValueError("harness limits differ from serialized context")
+                replay_env = SimpleNamespace(
+                    decisions=inputs["decision_number"],
+                    registry=default_registry(limits),
+                    task=SimpleNamespace(
+                        tool_limits=limits,
+                        start_ns=l0["history_start_ns"],
+                        short_horizon_ns=l0["short_horizon_ns"],
+                    ),
+                )
+                supplied = (
+                    ActionValidator().resolve(raw, context, replay_env).model_dump()
+                )
+                if supplied != p["resolved_decision"]:
+                    raise ValueError(
+                        "harness resolution differs from policy and context"
+                    )
+                current["resolved_decision"] = supplied
+                operations = supplied["memory_ops"]
+            else:
+                operations = _decision_operations(raw)
+            if operations != p["operations"]:
+                raise ValueError("transaction differs from policy output")
             context_ids = set(context["included_record_ids"])
             for op in p["operations"]:
                 if (
@@ -553,7 +584,9 @@ def validate_trace(records):
             if (
                 current["valid"]
                 and p["tool_name"]
-                != current["llm"]["response"]["next_action"]["tool_name"]
+                != current.get("resolved_decision", current["llm"]["response"])[
+                    "next_action"
+                ]["tool_name"]
             ):
                 raise ValueError("executed tool differs from policy")
         elif kind == "cards":
@@ -627,7 +660,10 @@ def validate_trace(records):
                 and p["decision"] != current["llm"]["response"]
                 and current["valid"]
             ):
-                supplied = _trace_decision(current["llm"]["response"]).model_dump()
+                supplied = (
+                    current.get("resolved_decision")
+                    or _trace_decision(current["llm"]["response"]).model_dump()
+                )
                 executed = _trace_decision(p["decision"]).model_dump()
                 for key in ("decision_id", "focus_case_id"):
                     if not supplied[key]:

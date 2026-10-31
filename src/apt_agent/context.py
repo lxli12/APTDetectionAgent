@@ -15,15 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
 from apt_agent.memory.retrieval import Scheduler
-from config import resource_root
+from resources import resource_root, agent_defaults
 from env.schemas import (
     OP_ARGS,
     PHASE_REQUIREMENTS,
     TEMPORAL_SCOPE_RULES,
-    decision_schema,
     card_view,
 )
 from storage import canonical, digest
+from apt_agent.harness import model_tools, model_schema, TOOL_GROUPS
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
 
@@ -85,22 +85,10 @@ def compact_schema(value):
     return value
 
 
-def model_decision_schema(registry):
-    """工具参数只在 tools.parameters 展示一次，其余决策约束完整保留。"""
-    schema = decision_schema(registry)
-    branches = schema["properties"]["next_action"]["allOf"][1]["oneOf"]
-    for branch in branches:
-        branch["properties"].pop("arguments")
-    schema["$defs"]["StructuredAction"]["properties"]["arguments"][
-        "description"
-    ] = "Match the selected tool's parameters in tools."
-    return schema
-
-
 class ContextBuilder:
     def __init__(
         self,
-        token_budget=16384,
+        token_budget=None,
         token_counter=None,
         limits=None,
         message_counter=None,
@@ -109,8 +97,22 @@ class ContextBuilder:
         scheduler=None,
         formatter: Formatter | None = None,
         disable_memory=False,
+        tool_exposure=None,
     ):
         self.disable_memory = disable_memory
+        if token_budget is None:
+            token_budget = agent_defaults()["context"]["max_output_tokens"]
+        configured = yaml.safe_load(
+            (resource_root() / "configs/agent.yaml").read_text()
+        )
+        self.tool_exposure = (
+            tool_exposure or configured["defaults"]["context"]["tool_exposure"]
+        )
+        if set(self.tool_exposure) != {"monitor", "focused"} or any(
+            not names or set(names) - set(TOOL_GROUPS)
+            for names in self.tool_exposure.values()
+        ):
+            raise ValueError("tool_exposure must declare legal monitor/focused tools")
         self.retriever = retriever or CaseRetriever()
         self.scheduler = scheduler or Scheduler()
         self.formatter = formatter or JSONFormatter()
@@ -133,6 +135,13 @@ class ContextBuilder:
             observation["visible_until_exclusive"],
             excluded=observation.get("loop_control", {}).get("yielded_cases", ()),
         )
+        # 模型目录与响应 Schema 共用同一筛选结果，保留底层执行器身份。
+        has_basis = bool(memory.evidence) or any(
+            gap["case_id"] == focus and gap["status"] == "open"
+            for gap in memory.gaps.values()
+        )
+        exposed = model_tools(registry, self.tool_exposure, focus, has_basis)
+        registry.model_tools = exposed
         case = copy.deepcopy(memory.cases.get(focus))
         selected = self.retriever.retrieve(observation, memory, case, self.limits)
         cards, refs = selected.cards, selected.refs
@@ -240,7 +249,22 @@ class ContextBuilder:
                 }
                 for alert in memory.active_alerts()
             ],
-            "recent_actions": memory.queries[-self.limits["recent_actions"] :],
+            "recent_actions": [
+                {
+                    **{
+                        k: v
+                        for k, v in query.items()
+                        if k not in {"requested_decision", "resolved_action"}
+                    },
+                    "decision_summary": (query.get("requested_decision") or {}).get(
+                        "decision_summary"
+                    ),
+                    "memory_ops": (query.get("requested_decision") or {}).get(
+                        "memory_ops", []
+                    ),
+                }
+                for query in memory.queries[-self.limits["recent_actions"] :]
+            ],
             "query_summary": memory.query_summary(
                 focus,
                 observation["visible_until_exclusive"],
@@ -248,6 +272,17 @@ class ContextBuilder:
             ),
         }
         last = working["observation"].get("last_result")
+        if (
+            last
+            and memory.queries
+            and memory.queries[-1].get("call_id") == last["call_id"]
+        ):
+            query = memory.queries[-1]
+            last["tool_name"] = query["tool"]
+            if last.get("feedback"):
+                last["feedback"]["requested_action"] = (
+                    query.get("requested_decision") or {}
+                ).get("next_action")
         if last:
             for key in (
                 "artifact_refs",
@@ -271,7 +306,11 @@ class ContextBuilder:
             "L0": {
                 "memory_operations": sorted(OP_ARGS),
                 "phase_requirements": PHASE_REQUIREMENTS,
-                "memory_capabilities": memory.capabilities(),
+                "memory_capabilities": {
+                    key: value
+                    for key, value in memory.capabilities().items()
+                    if key != "schema_version"
+                },
                 "short_horizon_ns": observation.get("short_horizon_ns"),
                 "temporal_scope_rules": TEMPORAL_SCOPE_RULES,
                 "history_start_ns": observation.get("history_start_ns"),
@@ -290,15 +329,14 @@ class ContextBuilder:
     ):
         working, index = body["L1"], body["L2"]
         cards, case = working["cards"], working["focus_case"]
+        tools = registry.model_tools
         system = (
             load_policy_prompt()
             + "\nDecision schema: "
-            + canonical(compact_schema(model_decision_schema(registry)))
+            + canonical(compact_schema(model_schema(tools, prompt_view=True)))
+            + "\nDetector capabilities: "
+            + canonical(body["L0"]["detector_catalog"])
         )
-
-        tools = [
-            compact_schema(spec.model_descriptor()) for spec in registry.specs.values()
-        ]
 
         def messages():
             # Recompute after each trim so displayed references equal validator scope.
@@ -391,7 +429,7 @@ class ContextBuilder:
         cards, index = body["L1"]["cards"], body["L2"]
         context = {
             "available_tool_names": sorted(registry.specs),
-            "decision_schema": decision_schema(registry),
+            "decision_schema": model_schema(registry.model_tools),
             "memory_version": memory.version,
             "visible_until_exclusive": observation["visible_until_exclusive"],
             "focus_case_id": focus,
@@ -471,7 +509,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         output = policy_config.get("max_tokens", policy_config.get("max_new_tokens"))
     if output is None:
         output = info.get("max_output_tokens")
-    margin = options.get("safety_margin_tokens", 256)
+    margin = options.get(
+        "safety_margin_tokens", agent_defaults()["context"]["safety_margin_tokens"]
+    )
     if type(capacity) is not int or capacity <= 0:
         raise ValueError(
             "model context window unavailable; configure context.model_info.context_window"
@@ -588,6 +628,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         ContextBuilder(
             input_limit,
             limits=options.get("limits"),
+            tool_exposure=options.get("tool_exposure"),
             message_counter=counter,
             model_context=resolved,
             **components,

@@ -8,6 +8,7 @@ from env.schemas import EpisodeTask
 from apt_agent.factory import Components
 from apt_agent.context import resolve_limits
 from storage import atomic_json, digest
+from resources import agent_defaults
 
 
 class Artifacts(BaseModel):
@@ -52,6 +53,7 @@ def load_runtime(paths, overrides=()):
             layer = {part: layer}
         combined = merge(combined, layer)
     resolved = RuntimeConfig.model_validate(combined)
+    resolved.context = merge(agent_defaults()["context"], resolved.context)
     resolved.context["limits"] = resolve_limits(resolved.context.get("limits"))
     return resolved
 

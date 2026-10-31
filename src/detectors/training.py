@@ -39,7 +39,8 @@ class DetectorTrainer:
         feature_view=None,
         adapter_version=None,
     ):
-        from config import build_config, bundled_identity, ROOT
+        from config import build_config, bundled_identity
+        from resources import ROOT
 
         if not Path(work_root).is_absolute():
             raise ValueError("absolute artifact root required")

@@ -13,6 +13,7 @@ from apt_agent.memory.retrieval import Scheduler
 from apt_agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_agent.validation import ActionValidator
 from env.environment import create_environment
+from resources import agent_defaults
 
 
 class ComponentChoice(BaseModel):
@@ -89,7 +90,9 @@ def _local_model(config, context_components, resources=None):
                 tokenizer,
                 policy_hash,
                 seed=options.get("seed", 0),
-                temperature=options.get("temperature", 0.7),
+                temperature=options.get(
+                    "temperature", agent_defaults()["generation"]["temperature"]
+                ),
                 max_new_tokens=output_limit,
             ),
             builder,

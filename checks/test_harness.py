@@ -1,0 +1,100 @@
+"""模型合同回归：只使用合成上下文，不加载数据、权重或正式实验目录。"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from apt_agent.harness import model_schema, model_tools, resolve_proposal
+from env.tools.feedback import PublicValidationError
+from env.tools.registry import default_registry
+from resources import agent_defaults
+
+
+def context_and_environment():
+    """固定合成可见窗口，用于检验格式边界及机械补全。"""
+    defaults = agent_defaults()
+    registry = default_registry(defaults["tool_limits"])
+    tools = model_tools(registry, defaults["context"]["tool_exposure"], None, False)
+    context = {
+        "decision_schema": model_schema(tools),
+        "body": {
+            "L1": {"observation": {"window": {"window_start": 10, "window_end": 20}}}
+        },
+    }
+    env = SimpleNamespace(
+        decisions=1,
+        registry=registry,
+        task=SimpleNamespace(tool_limits=defaults["tool_limits"]),
+    )
+    return context, env, tools
+
+
+def test_original_proposal_is_preserved_and_only_mechanical_fields_are_filled():
+    context, env, _ = context_and_environment()
+    proposal = {
+        "schema_version": "5",
+        "decision_summary": "读取合成窗口",
+        "memory_ops": [
+            {
+                "operation": "open_case",
+                "arguments": {
+                    "seed_entities": ["node:test"],
+                    "question": "核查事件",
+                    "anomaly_refs": ["ANOM-test"],
+                },
+            }
+        ],
+        "next_action": {"tool_name": "read_audit_events", "arguments": {}},
+    }
+    original = deepcopy(proposal)
+    resolved = resolve_proposal(proposal, context, None, env)
+    assert proposal == original
+    assert resolved["memory_ops"][0]["arguments"]["case_id"] == "CASE-000001-0"
+    assert resolved["memory_ops"][0]["anomaly_refs"] == ["ANOM-test"]
+    assert resolved["next_action"]["tool_name"] == "sample_background"
+    assert resolved["next_action"]["arguments"] == {
+        "time_range": {"start": 10, "end": 20},
+        "sample_size": env.task.tool_limits["sample_background"]["sample_size"],
+    }
+
+
+def test_hidden_tools_and_old_reference_shape_are_rejected():
+    context, env, tools = context_and_environment()
+    assert "query_attack_knowledge" not in {tool["name"] for tool in tools}
+    proposal = {
+        "schema_version": "5",
+        "decision_summary": "错误格式",
+        "memory_ops": [
+            {
+                "operation": "open_case",
+                "arguments": {"seed_entities": ["node:test"], "question": "核查事件"},
+                "anomaly_refs": ["ANOM-test"],
+            }
+        ],
+        "next_action": {
+            "tool_name": "describe_detector",
+            "arguments": {"template_id": "test"},
+        },
+    }
+    with pytest.raises(PublicValidationError):
+        resolve_proposal(proposal, context, None, env)
+
+
+def test_historical_scope_cannot_silently_default_to_current_window():
+    context, env, _ = context_and_environment()
+    proposal = {
+        "schema_version": "5",
+        "decision_summary": "历史查询缺少边界",
+        "memory_ops": [],
+        "next_action": {
+            "tool_name": "query_entity_events",
+            "arguments": {
+                "view": "attributes",
+                "node_uuid": "node:test",
+                "time_scope": "released_history",
+            },
+        },
+    }
+    with pytest.raises(PublicValidationError, match="time_range_required"):
+        resolve_proposal(proposal, context, None, env)

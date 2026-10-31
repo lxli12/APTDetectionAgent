@@ -201,18 +201,30 @@ class MemoryController:
         for card in data["knowledge"].values():
             self.knowledge.add(card)
 
-    def record_query(self, decision, result, context, visible_until):
+    def record_query(self, decision, result, context, visible_until, requested=None):
         self.version += 1
+        action = (requested or {}).get("next_action") or {}
+        if not isinstance(action, dict):
+            action = {}
         self.queries.append(
             {
                 "decision_id": decision.decision_id if decision else None,
+                "call_id": result.call_id if result else None,
                 "case_id": (
                     decision.focus_case_id if decision else context.get("focus_case_id")
                 ),
-                "tool": result.tool_name if result else None,
+                "tool": action.get("tool_name")
+                or (result.tool_name if result else None),
                 "status": result.status if result else None,
-                "arguments": decision.next_action.arguments if decision else {},
+                "arguments": action.get(
+                    "arguments", decision.next_action.arguments if decision else {}
+                ),
+                "requested_decision": requested,
+                "resolved_action": (
+                    decision.next_action.model_dump() if decision else None
+                ),
                 "error": result.error if result else None,
+                "feedback": result.feedback if result else None,
                 "card_refs": (
                     (
                         result.evidence_card_ids
@@ -237,7 +249,11 @@ class MemoryController:
         )
 
     # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
-    def query_summary(self, case_id, visible_until, limit=12):
+    def query_summary(self, case_id, visible_until, limit=None):
+        if limit is None:
+            from resources import agent_defaults
+
+            limit = agent_defaults()["context"]["limits"]["recent_actions"]
         groups = {}
         for row in self.queries:
             if (

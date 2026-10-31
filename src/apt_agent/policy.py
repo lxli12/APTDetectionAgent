@@ -8,6 +8,7 @@ import os
 import urllib.request
 from apt_agent.interfaces import ModelResponse
 from storage import canonical, digest, file_hash
+from resources import agent_defaults
 
 
 # ── 远程模型：配置、传输与响应解析 ──
@@ -17,7 +18,7 @@ def parse_decision(text):
         if not isinstance(value, dict):
             return {"invalid_raw_response": text}
         if "decision_summary" in value:
-            return {"schema_version": "4", **value}
+            return {"schema_version": "5", **value}
         return value
     except (json.JSONDecodeError, TypeError):
         return {"invalid_raw_response": text}
@@ -50,8 +51,8 @@ class APIClient(StatelessPolicy):
         snapshot,
         api_key_env,
         seed=0,
-        temperature=0.7,
-        max_tokens=4096,
+        temperature=None,
+        max_tokens=None,
         response_mode="json_object",
         wire_model=None,
         reported_model=None,
@@ -61,6 +62,9 @@ class APIClient(StatelessPolicy):
         request_timeout_seconds=180,
         version_evidence=None,
     ):
+        defaults = agent_defaults()["generation"]
+        temperature = defaults["temperature"] if temperature is None else temperature
+        max_tokens = defaults["max_output_tokens"] if max_tokens is None else max_tokens
         if version_kind not in {"provider_snapshot", "rolling_api"}:
             raise ValueError("unknown provider version kind")
         if version_kind == "provider_snapshot" and not snapshot:
@@ -250,9 +254,14 @@ class LocalPolicy(StatelessPolicy):
         tokenizer,
         policy_hash,
         seed=0,
-        max_new_tokens=4096,
-        temperature=0.7,
+        max_new_tokens=None,
+        temperature=None,
     ):
+        defaults = agent_defaults()["generation"]
+        temperature = defaults["temperature"] if temperature is None else temperature
+        max_new_tokens = (
+            defaults["max_output_tokens"] if max_new_tokens is None else max_new_tokens
+        )
         self.model, self.tokenizer, self.policy_hash = model, tokenizer, policy_hash
         self.seed, self.max_new_tokens, self.temperature = (
             seed,
@@ -411,7 +420,9 @@ def load_local_policy(config):
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    chunk_size = config.get("prefill_chunk_size", 2048)
+    chunk_size = config.get(
+        "prefill_chunk_size", agent_defaults()["generation"]["prefill_chunk_size"]
+    )
     if chunk_size is not None and (type(chunk_size) is not int or chunk_size <= 0):
         raise ValueError("prefill_chunk_size must be a positive integer or null")
     base = Path(config["base_model_path"]).resolve()
@@ -459,7 +470,11 @@ def load_local_policy(config):
         tokenizer,
         policy_hash,
         seed=config.get("seed", 0),
-        max_new_tokens=config.get("max_new_tokens", 4096),
-        temperature=config.get("temperature", 0.7),
+        max_new_tokens=config.get(
+            "max_new_tokens", agent_defaults()["generation"]["max_output_tokens"]
+        ),
+        temperature=config.get(
+            "temperature", agent_defaults()["generation"]["temperature"]
+        ),
     )
     return policy, tokenizer

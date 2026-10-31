@@ -363,13 +363,19 @@ class ToolWorker:
                 }
             result = None
         elif method == "step":
-            result = e.step(args["call"], args.get("forced_error"))
+            result = e.step(
+                args["call"],
+                args.get("forced_error"),
+                memory_committed=args.get("memory_committed", False),
+            )
         elif method == "case_digest":
             case = args["case"]
             prior_reader = e.memory_reader
             e.memory_reader = lambda cid: case if cid == case["case_id"] else None
             try:
-                result = e.step(args["call"])
+                result = e.step(
+                    args["call"], memory_committed=args.get("memory_committed", False)
+                )
             finally:
                 e.memory_reader = prior_reader
         elif method == "reject":
@@ -735,7 +741,7 @@ class RemoteEnvironment:
         return self.rpc("validate", call=call.model_dump())
 
     # 远程执行工具动作并更新公开状态。
-    def step(self, call, forced_error=None):
+    def step(self, call, forced_error=None, *, memory_committed=False):
         call = call.model_dump() if hasattr(call, "model_dump") else call
         # Memory read is resolved against the current local structured state, never
         # served by the DB worker which intentionally does not own case memory.
@@ -745,8 +751,15 @@ class RemoteEnvironment:
             case = self.memory_reader(call["arguments"]["case_id"])
             # Worker counts the attempt via its regular method; case payload is
             # provided in a bounded, typed public request, no database access.
-            return self.rpc("case_digest", call=call, case=case)
-        return self.rpc("step", call=call, forced_error=forced_error)
+            return self.rpc(
+                "case_digest", call=call, case=case, memory_committed=memory_committed
+            )
+        return self.rpc(
+            "step",
+            call=call,
+            forced_error=forced_error,
+            memory_committed=memory_committed,
+        )
 
     # 向远程环境记录无效动作。
     def reject(self, intended=None, error="invalid decision"):

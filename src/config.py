@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 import copy
-import sys
 
 from pydantic import Field, field_validator, model_validator
 import yaml
 
+from resources import resource_root
 from env.schemas import Strict
 from preprocessing.datasets import (
     public_dataset,
@@ -157,9 +157,6 @@ def load_config(path):
     return DetectorConfig.model_validate(yaml.safe_load(Path(path).read_text()))
 
 
-ROOT = Path(__file__).resolve().parent
-
-
 class Config(dict):
     # 按属性名读取配置并处理缺失字段。
     def __getattr__(self, key):
@@ -190,24 +187,6 @@ def merge(base, overlay):
             else copy.deepcopy(value)
         )
     return result
-
-
-def resource_root():
-    """源码运行和安装包运行共用同一配置/来源清单，不依赖当前工作目录。"""
-    candidates = (
-        ROOT.parent,
-        ROOT / "share/apt_agent",
-        ROOT.parent / "share/apt_agent",
-        Path(sys.prefix) / "share/apt_agent",
-    )
-    for root in candidates:
-        if (root / "configs/detectors/profiles/default.yml").is_file() and (
-            root / "docs/detector-source-manifest.json"
-        ).is_file():
-            return root
-    raise FileNotFoundError(
-        "installed detector profiles and source manifest are missing"
-    )
 
 
 def load_profile(name):

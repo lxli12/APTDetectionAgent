@@ -17,7 +17,6 @@ from apt_agent.loop import AgentRunner
 from apt_agent.memory import MemoryController
 from env.schemas import (
     AGENT_WINDOW_NS,
-    DecisionEnvelope,
     EpisodeTask,
     TERMINAL_CASE_STATUSES,
 )
@@ -131,7 +130,8 @@ class FirstDecisionPolicy:
 def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
     """从完整性检查通过的决策前快照分支，并重新执行后续全部动作。"""
 
-    DecisionEnvelope.model_validate(corrected_action)
+    if corrected_action.get("schema_version") != "5":
+        raise ValueError("review proposals require model interface 5")
     bundle = json.loads(Path(checkpoint).read_text())
     state = bundle["state"]
     prefix = bundle["source_spans"]

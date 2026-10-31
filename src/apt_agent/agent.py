@@ -159,7 +159,7 @@ class APTDetectionAgent:
             raise ValueError("run output exists; use resume")
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
-            "decision_schema_version": "4",
+            "decision_schema_version": "5",
             "implementation_hash": digest(
                 {
                     str(path.relative_to(Path(__file__).parent.parent)): file_hash(path)
@@ -171,6 +171,7 @@ class APTDetectionAgent:
             ),
             "context_budget": self.builder.token_budget,
             "context_limits": self.builder.limits,
+            "tool_exposure": self.builder.tool_exposure,
             "model_context": self.builder.model_context,
             "memory_lifecycle": self.memory_lifecycle,
             "trajectory_schema_version": 3,
@@ -516,6 +517,12 @@ class APTDetectionAgent:
                 env.stop("token_budget", "token")
                 raise ValueError("input token budget exceeded")
             stage = "validation"
+            if response.get("schema_version") != "5":
+                from env.tools.feedback import PublicValidationError
+
+                raise PublicValidationError(
+                    "decision_schema_version: model output must use interface 5"
+                )
             decision = self.validator.validate(response, context, memory, env)
             phase_prefix = env.observe()["visible_until_exclusive"]
             if decision.focus_case_id in run.loop_control.yielded_cases:
@@ -540,6 +547,11 @@ class APTDetectionAgent:
                     "before": prior,
                     "after": memory.version,
                     "operations": [o.model_dump() for o in decision.memory_ops],
+                    "resolved_decision": decision.model_dump(),
+                    "harness_inputs": {
+                        "decision_number": env.decisions,
+                        "tool_limits": env.task.tool_limits,
+                    },
                     "provisional": (
                         memory.provisional_snapshots[-1]
                         if decision.memory_ops
@@ -549,7 +561,9 @@ class APTDetectionAgent:
                 parent,
             )
             stage = "tool"
-            observation = env.step(decision.next_action)
+            observation = env.step(
+                decision.next_action, memory_committed=bool(decision.memory_ops)
+            )
             result = env.last_result
             if result.status == "ok":
                 run.loop_control.record_success(decision, phase_prefix)
@@ -616,7 +630,11 @@ class APTDetectionAgent:
             policy_seconds = time.perf_counter() - policy_started
         self._ingest_result(run, result, parent)
         memory.record_query(
-            decision, result, context, env.observe()["visible_until_exclusive"]
+            decision,
+            result,
+            context,
+            env.observe()["visible_until_exclusive"],
+            requested=response,
         )
         self._complete_step(
             run,
@@ -670,6 +688,7 @@ class APTDetectionAgent:
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
             "context_ref": parent,
+            "requested_decision": response,
             "decision": decision.model_dump() if decision else response,
             "result": result.model_dump() if result else None,
             "memory_version": memory.version,
