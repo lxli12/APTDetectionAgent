@@ -44,7 +44,7 @@ harness 生成决策和新建记录 ID；仅当唯一明确时推导 focus/case_
 
 ## 阶段暴露与前置条件
 
-[agent.yaml](../configs/agent.yaml) 中 context.tool_exposure 明确配置 monitor / focused 两类入口。无案件阶段保留取得开案依据、取回保存记录和推进时间的工具；案件解释阶段允许 ATT&CK 查询，实际知识服务和依据仍须满足运行时约束。每轮结合真实已部署能力筛选，未部署工具不会出现在 schema 中。工具门控不代替案件状态、引用或可见性检查。
+[agent.yaml](../configs/agent.yaml) 中 context.tool_exposure 明确配置 monitor / focused 两类入口。无案件阶段保留取得开案依据、取回保存记录和推进时间的工具；案件解释阶段允许 ATT&CK 查询，实际知识服务和依据仍须满足运行时约束。每轮结合真实已部署能力与已观察目标筛选，未部署工具不会出现在 schema 中；没有实体或保存记录时不暴露实体查询、保存记录取回与案件摘要。messages 中示例使用当前实际 ID，空状态不展示虚构卡片或实体占位符。未知取回目标在执行前拒绝，不能成为 KeyError。工具门控不代替案件状态、引用或可见性检查。
 
 ## 结构化返回与失败
 

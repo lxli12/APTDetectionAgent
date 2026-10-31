@@ -116,3 +116,43 @@ def test_published_context_configuration_reaches_model_factory():
     builder, limit = resolve_context({"context": options}, {}, Tokenizer(), model)
     assert builder.tool_exposure == options["tool_exposure"]
     assert limit == options["max_output_tokens"]
+
+
+def test_unknown_saved_id_is_a_request_error_before_any_execution():
+    # 不存在的示例 ID 必须在执行前拒绝，不能流入字典索引成为工程 KeyError。
+    from env.environment import APTStreamEnv
+    from env.schemas import ToolCall
+
+    env = object.__new__(APTStreamEnv)
+    env.registry = default_registry()
+    env.replay = SimpleNamespace(visible=SimpleNamespace(event_ns=20))
+    env.evidence, env.anomalies, env.knowledge = {}, {}, {}
+    with pytest.raises(PublicValidationError, match="unknown_retrieval_record"):
+        env.validate(
+            ToolCall(
+                tool_name="fetch_anomalies", arguments={"anomaly_ids": ["<anomaly_id>"]}
+            )
+        )
+
+
+def test_empty_state_exposes_no_entity_or_saved_record_tools():
+    # 空状态保留初始取证与推进出口，不展示尚无目标的取回/实体查询。
+    defaults = agent_defaults()
+    tools = model_tools(
+        default_registry(),
+        defaults["context"]["tool_exposure"],
+        None,
+        False,
+        {
+            "query_entity_events": False,
+            "compare_baseline": False,
+            "search_observed_entities": False,
+            "read_records": False,
+            "fetch_case_digest": False,
+        },
+    )
+    assert {tool["name"] for tool in tools} == {
+        "query_detector",
+        "read_audit_events",
+        "advance_time",
+    }

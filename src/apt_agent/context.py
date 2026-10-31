@@ -140,7 +140,19 @@ class ContextBuilder:
             gap["case_id"] == focus and gap["status"] == "open"
             for gap in memory.gaps.values()
         )
-        exposed = model_tools(registry, self.tool_exposure, focus, has_basis)
+        exposed = model_tools(
+            registry,
+            self.tool_exposure,
+            focus,
+            has_basis,
+            {
+                "query_entity_events": bool(memory.entities),
+                "compare_baseline": bool(memory.entities),
+                "search_observed_entities": bool(memory.entities),
+                "read_records": bool(memory.evidence or memory.anomalies),
+                "fetch_case_digest": bool(memory.cases),
+            },
+        )
         registry.model_tools = exposed
         case = copy.deepcopy(memory.cases.get(focus))
         selected = self.retriever.retrieve(observation, memory, case, self.limits)
@@ -342,6 +354,38 @@ class ContextBuilder:
             # Recompute after each trim so displayed references equal validator scope.
             included, _ = self._reference_scope(body)
             body["references"] = {"basis_refs": sorted(included)}
+            # 仅使用本轮真实值提供格式示例，空状态不展示虚构实体或卡片占位符。
+            examples = {
+                "read_audit_events": {"time_scope": "current_window"},
+                "advance_time": {},
+            }
+            catalog = body["L0"]["detector_catalog"]
+            if catalog:
+                examples["query_detector"] = {
+                    "detector_id": catalog[0].get("detector_id")
+                    or catalog[0]["template_id"],
+                    "time_scope": "current_window",
+                }
+            index = body["L2"]
+            for kind in ("evidence", "anomaly"):
+                records = index.get(kind + "_ids", [])
+                if records:
+                    examples["read_records"] = {
+                        "record_type": kind,
+                        "record_ids": records[:1],
+                    }
+                    break
+            entities = index.get("entity_ids", [])
+            if entities:
+                examples["query_entity_events"] = {
+                    "view": "attributes",
+                    "node_uuid": entities[0],
+                    "time_scope": "current_window",
+                }
+            for tool in tools:
+                tool.pop("example_arguments", None)
+                if tool["name"] in examples:
+                    tool["example_arguments"] = examples[tool["name"]]
             return self.formatter.format(body, tools, system)
 
         def count():

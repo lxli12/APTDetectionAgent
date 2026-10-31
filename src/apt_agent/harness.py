@@ -59,13 +59,15 @@ DESCRIPTIONS = {
 }
 
 
-def model_tools(registry, exposure, focus, has_basis):
+def model_tools(registry, exposure, focus, has_basis, availability=None):
     """按配置阶段和真实前置条件选择入口，同时保留基础取证出口。"""
     stage = "focused" if focus else "monitor"
     allowed = set(exposure[stage])
     tools = []
     for name, backends in TOOL_GROUPS.items():
-        if name not in allowed:
+        if name not in allowed or (
+            availability is not None and not availability.get(name, True)
+        ):
             continue
         options = []
         selector = SELECTORS.get(name)

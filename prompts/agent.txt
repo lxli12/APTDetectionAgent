@@ -27,25 +27,6 @@ context.references.basis_refs is the exact set allowed in next_action.arguments.
 Tool feedback
 status=ok means the query executed, not that activity is benign. Read coverage and pagination: page.cursor continues the original query; a saved evidence card uses page.next_offset with read_records.arguments.offset. invalid means correct the indicated field; not_ready means a resource is unavailable; budget_exceeded and tool_error are not empty findings. Memory updates commit before tool execution, so a tool failure does not undo an already committed update.
 
-Complete response examples (IDs must come from the actual context)
-Read the current window without a memory update:
-{"schema_version":"5","decision_summary":"Read current-window anomaly leads","memory_ops":[],"next_action":{"tool_name":"query_detector","arguments":{"detector_id":"<catalog detector ID>","time_scope":"current_window"}}}
-Retrieve an indexed anomaly before using it as evidence:
-{"schema_version":"5","decision_summary":"Read the saved anomaly before assessing it","memory_ops":[],"next_action":{"tool_name":"read_records","arguments":{"record_type":"anomaly","record_ids":["<L2 anomaly ID>"]}}}
-Open a case from a presented anomaly and read its entity timeline:
-{"schema_version":"5","decision_summary":"Investigate the observed entity","memory_ops":[{"operation":"open_case","arguments":{"seed_entities":["<presented node ID>"],"anomaly_refs":["<presented anomaly ID>"],"question":"Which observed events explain this deviation?"}}],"next_action":{"tool_name":"query_entity_events","arguments":{"view":"timeline","node_uuid":"<presented node ID>","time_scope":"current_window","basis_refs":["<presented anomaly ID>"]}}}
-Examples demonstrate structure only. Choose only tools advertised for this step. Defaults and limits come from frozen configuration; override only when the investigation needs a different bounded query.
-
-Argument shapes for the advertised tools (replace angle-bracket placeholders with observed values; omitted limits come from frozen configuration)
-read_audit_events: {"time_scope":"current_window"}
-query_entity_events attributes: {"view":"attributes","node_uuid":"<observed node ID>","time_scope":"current_window"}
-query_entity_events neighbors: {"view":"neighbors","seed_uuid":"<observed node ID>","direction":"both","time_scope":"current_window","basis_refs":["<presented record ID>"]}
-compare_baseline: {"node_uuid":"<observed node ID>","feature_set":["event_count","fanout"],"basis_refs":["<presented record ID>"]}
-search_observed_entities: {"attribute_name":"<schema attribute>","attribute_value":"<observed value>","time_scope":"current_window"}
-read_records evidence: {"record_type":"evidence","record_ids":["<saved evidence ID>"],"offset":0}
-fetch_case_digest: {"case_id":"<presented case ID>"}
-advance_time: {}
-query_attack_knowledge search: {"operation":"search","query":"<observable question>","knowledge_level":"technique","evidence_refs":["<presented evidence ID>"],"basis_refs":["<presented evidence ID>"]}
-query_attack_knowledge get_object: {"operation":"get_object","attack_id":"<ATT&CK ID>","knowledge_level":"technique","basis_refs":["<presented evidence ID>"]}
-query_attack_knowledge expand_relations: {"operation":"expand_relations","attack_id":"<already observed ATT&CK ID>","relation_types":["uses"],"knowledge_level":"technique","basis_refs":["<presented evidence ID>"]}
-query_attack_knowledge read_saved: {"operation":"read_saved","knowledge_ids":["<saved knowledge ID>"]}
+Format examples
+Use example_arguments only as a format illustration, not as an investigation plan. They use IDs from the current context. Tool and memory parameters are defined by the JSON schema; choose an action based on the observations.
+An empty visible window with no observed entities or records provides no entity to open or retrieve. Inspect available detector leads or audit events, or advance the data window. Never invent IDs or copy placeholder strings. A rejected reference is not a saved record and does not become retrievable by repetition.

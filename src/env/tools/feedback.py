@@ -105,7 +105,7 @@ _CONTRACT_ERRORS = {
     "gap_requires_question": "Provide the observable question this causal gap represents.",
     "gap_resolution_requires_raw_evidence": "Cite observed evidence that resolves the gap.",
     "unsupported_memory_operation": "Choose a memory operation from the decision schema.",
-    "investigation_basis_required": "set next_action.basis_refs to evidence or anomaly IDs in the current context that motivate this query.",
+    "investigation_basis_required": "set next_action.arguments.basis_refs to evidence or anomaly IDs in the current context that motivate this query.",
     "baseline_feature_unsupported": "choose event_count, fanout, rarity or destination_novelty.",
     "comparison_incomplete": "record this comparison as unresolved; use complete observations for supporting or refuting claims.",
     "benign_closure_requires_support": "establish an evidence-backed supported benign hypothesis, or select outcome=inconclusive with its evidence boundary.",
@@ -187,7 +187,7 @@ def validate_references(refs, available, *, field, addressable=()):
     raise PublicValidationError(
         f"{code}: {field}: {'; '.join(details)}. "
         "Use context.references.basis_refs for justification. "
-        "Keep index-only retrieval targets in arguments.evidence_ids/anomaly_ids/knowledge_ids, "
+        "Keep index-only retrieval targets in the selected read tool's arguments (record_ids or knowledge_ids), "
         "not in basis_refs or memory updates; fetch first, then interpret."
     )
 

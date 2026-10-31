@@ -92,7 +92,7 @@ class ActionValidator:
         validate_references(
             decision.next_action.basis_refs,
             ids,
-            field="next_action.basis_refs",
+            field="next_action.arguments.basis_refs",
             addressable=context["addressable_record_ids"],
         )
         if (
@@ -129,6 +129,16 @@ class ActionValidator:
         env.validate(decision.next_action)
 
         action = decision.next_action
+        for field in ("evidence_ids", "anomaly_ids", "knowledge_ids"):
+            if field in action.arguments and not set(action.arguments[field]) <= set(
+                context["addressable_record_ids"]
+            ):
+                from env.tools.feedback import PublicValidationError
+
+                raise PublicValidationError(
+                    "retrieval_target_not_presented: Copy saved record IDs from context.L2 or presented cards. "
+                    "If none exist, read detector leads or audit events first. Never copy example placeholders."
+                )
         selected = action.workflow_phase.upper()
         if selected not in env.registry.specs[action.tool_name].allowed_phases:
             raise ContractError("tool_phase_mismatch")

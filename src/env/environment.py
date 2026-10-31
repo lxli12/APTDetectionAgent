@@ -760,6 +760,16 @@ class APTStreamEnv:
         self.registry.validate(call)
         a = call.arguments
         now = self.replay.visible.event_ns
+        for field, records in (
+            ("evidence_ids", self.evidence),
+            ("anomaly_ids", self.anomalies),
+            ("knowledge_ids", self.knowledge),
+        ):
+            if field in a and not set(a[field]) <= records.keys():
+                raise PublicValidationError(
+                    "unknown_retrieval_record: Requested saved records do not exist in this run. "
+                    "Use actual presented or indexed IDs; obtain detector leads or audit evidence when the index is empty."
+                )
         # 校验显式目标引用是否属于当前可见调查上下文。
         if "target_refs" in a:
             targets = set(a["target_refs"])
