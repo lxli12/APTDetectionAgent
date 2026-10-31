@@ -1,124 +1,73 @@
-# Tool：能力合同、执行职责与环境反馈
+# 工具合同与模型接口
 
-核对日期：2026-10-22。以下内容对应新版实现。工具目录以 `default_registry()` 为准，不从旧设计文档复制接口。
+核对日期：2026-10-31。模型接口版本为 5；执行器使用规范化的内部合同，事件格式版本为 3。历史产物只读，不重写旧实验请求。
 
-## 1. 当前调用链
+## 模型可见的 9 个入口
 
-```text
-LLM 返回 DecisionEnvelope
-→ ActionValidator：联合校验记忆、引用、阶段和范围
-→ ToolRegistry.validate：工具名及参数 JSON Schema
-→ APTStreamEnv.step：预算、可见性、状态与执行管理
-→ ToolRegistry.execute：直接分派到对应查询实现
-→ ToolResult：状态、业务正文、卡片 ID、分页、用量和错误
-→ Memory 收录 → ContextBuilder 选择并提供下一轮消息
+| 入口 | 模型选择 | 返回与边界 |
+|---|---|---|
+| `query_detector` | detector_id、可选 entity_types、时间范围、分页 | 冻结检测器已经释放的异常评分及 AnomalyCard。异常分数不等于恶意结论。 |
+| `read_audit_events` | 可选 node_types、时间范围、分页 | 按时间读取一页原始审计事件并形成 EvidenceCard，不做随机抽样。 |
+| `query_entity_events` | view=attributes / timeline / neighbors、实体、时间范围 | 分别读取属性及相邻事件、按时间排序的事件、一跳因果邻居；neighbors 还选择 direction。 |
+| `compare_baseline` | node_uuid、feature_set、可选时间范围 | 将当前出向活动与冻结正常训练参考比较，返回 event_count、fanout、rarity、destination_novelty 等实际选择的统计。须检查 reference 样本量、comparison_complete 和截断。 |
+| `search_observed_entities` | attribute_name、attribute_value、时间范围 | 只搜索本次调查已观察实体；不是任意数据库全局搜索。 |
+| `read_records` | record_type=evidence / anomaly、record_ids、分页 | 重新取回已保存记录。索引身份不等于已经读过记录。 |
+| `query_attack_knowledge` | operation=search / get_object / expand_relations / read_saved；对应 query / attack_id / knowledge_ids | 统一冻结 ATT&CK 检索、对象读取、一跳关系与知识卡取回；知识不是事故行为证据。 |
+| `fetch_case_digest` | case_id | 读取已呈现案件的当前状态，不自动取回其所有事实。 |
+| `advance_time` | 无 | 推进到下一完整 15 分钟数据窗；最终窗后返回 window=null。 |
+
+实体入口的三个视图都可能覆盖同一事件：用 edge_id 去重，不能将重复返回算成多份独立证据。原始事件页和检测器卡也可能指向相同事件，但前者提供观察，后者提供冻结模型评分。正常参考比较回答“与正常训练参考有何差异”，检测器查询回答“冻结模型给哪些对象什么分数”，两者不互相替代。
+
+`describe_detector` 不向模型暴露，能力随 system 上下文提供。底层旧执行器名称保留用于领域实现与历史读取：sample_background；inspect_entity / get_entity_timeline / trace_provenance；fetch_evidence / fetch_anomalies；search_attack_knowledge / get_attack_object / expand_attack_relations / fetch_knowledge。scan_statistical_anomalies 是内部可选能力，不在当前模型目录内。不要把内部注册表数量当成模型可选工具数量。
+
+## 请求格式与 harness 职责
+
+```json
+{
+  "schema_version": "5",
+  "decision_summary": "本次选择的目的与依据",
+  "memory_ops": [],
+  "next_action": {
+    "tool_name": "query_detector",
+    "arguments": {"detector_id": "实际目录中的ID", "time_scope": "current_window"}
+  }
+}
 ```
 
-Registry 持有 ToolSpec 与执行器映射，execute 按工具名调用执行器。tool_executors.py 实现查询与证据生成，同类查询共用分页函数；Environment 管理 Episode、时间和预算。
+记忆操作使用 `{"operation":"open_case","arguments":{...}}`。工具与记忆的引用均位于各自 arguments：basis_refs 只为工具选择提供依据；evidence_refs / anomaly_refs / knowledge_refs 为对应记忆判断提供依据。update_case 的引用在 arguments.changes 的各项内，不能在外层笼统附加。
 
-APIClient 当前接收 ContextBuilder 生成的 messages，通过 JSON 决策封装选择工具；没有发送原生 API `tools` 字段。工具输入 schema 当前由 `env/tools/registry.py` 构造，ToolSpec 自身使用 Pydantic，不能写成“每个工具参数已经由 Pydantic 参数模型统一生成”。
+harness 生成决策和新建记录 ID；仅当唯一明确时推导 focus/case_id；根据入口和实体推导执行阶段、目标层级及默认时间语义；从冻结任务补全分页限额。省略 time_range 只表示当前窗，历史范围必须显式给出，不能通过省略字段查询全部历史。已有 gap / alert / hypothesis 的更新必须提供实际 ID，不能自动生成另一个 ID 代替更新。
 
-## 2. 已实现的 17 项工具
+模型仍负责实体、detector、历史范围、方向、引用和判断。harness 不编造证据、不自动开案、不把失败请求改成另一项调查。显式参数原意保留，并按合同拒绝非法值。
 
-时间参数均为整数纳秒，区间采用 `[start, end)`。下表只列必填参数；实际可选参数、限额由注册合同验证。
+模型目录及响应 schema 共用 [harness.py](../src/apt_agent/harness.py) 的同一生成结果；底层输入/输出合同见 [registry.py](../src/env/tools/registry.py)，领域类型见 [schemas.py](../src/env/schemas.py)。messages 包含目录与 schema；APIClient 不另发另一套原生 tools 参数。
 
-| 工具 | 必填参数 | 实际返回与用途 |
-|---|---|---|
-| describe_detector | template_id | 冻结 detector 能力描述，位于 payload.capability。 |
-| query_detector | detector_id, target_scope, time_range, top_k | 已释放评分对应的 AnomalyCard 和处理信息；支持实体类型、目标和游标过滤。模型推理由窗口处理路径推进。 |
-| scan_statistical_anomalies | profile_id, time_range, top_k | profile_id 取 statistical_profile；经检测查询路径返回异常线索与处理信息。 |
-| sample_background | time_range, sample_size | 当前已释放事件的有界页面，形成 EvidenceCard，可按端点类型过滤。用于观察背景活动，结果质量由覆盖范围决定。 |
-| inspect_entity | node_uuid, time_range | 已观察节点的属性与相邻事件 EvidenceCard；可用 limit/cursor 分页。 |
-| get_entity_timeline | node_uuid, time_range, limit | 按事件时间升序的节点事件，可按关系过滤并分页。order 当前仅支持 asc。 |
-| trace_provenance | seed_uuid, direction, time_range, max_depth, node_limit, edge_limit | forward/backward/both 方向的一跳邻接节点和事件；max_depth 当前为 1。 |
-| compare_baseline | node_uuid, feature_set, reference_scope | 当前出向活动与冻结正常参考的逐特征比较，包括样本量、完整性、覆盖和原始事件。 |
-| search_observed_entities | attribute_name, attribute_value, time_range, limit | 在本 Episode 已观察实体中按属性字符串匹配，返回有可见活动的节点。 |
-| search_attack_knowledge | query, top_k | 冻结 ATT&CK KnowledgeCard、关系及覆盖信息；可按平台、可观测类型、战术和对象层级筛选。 |
-| get_attack_object | attack_id | 读取指定 ATT&CK 对象，返回 KnowledgeCard 与相关元数据。 |
-| expand_attack_relations | attack_id, relation_types, depth, limit | 冻结知识图的一跳关系展开；depth 当前为 1，支持游标。 |
-| fetch_knowledge | knowledge_ids | 重新读取已记录知识卡。 |
-| fetch_anomalies | anomaly_ids | 重新读取异常卡及其节点、边引用。 |
-| fetch_evidence | evidence_ids | 读取已保存证据卡；offset/limit 对卡内事件分页，默认事件页大小为 20。 |
-| fetch_case_digest | case_id | 经 memory_reader 返回当前案件记录，位于 payload.case。 |
-| advance_time | 无 | 推进下一个完整 15 分钟窗口并返回 detector_processing；流耗尽时 window 为 null。 |
+## 阶段暴露与前置条件
 
-对应实现：[工具合同和执行](../src/env/tools/registry.py)、[数据类型和默认限额](../src/env/schemas.py)、[环境门控](../src/env/environment.py)。
+[agent.yaml](../configs/agent.yaml) 中 context.tool_exposure 明确配置 monitor / focused 两类入口。无案件阶段保留取得开案依据、取回保存记录和推进时间的工具；案件解释阶段允许 ATT&CK 查询，实际知识服务和依据仍须满足运行时约束。每轮结合真实已部署能力筛选，未部署工具不会出现在 schema 中。工具门控不代替案件状态、引用或可见性检查。
 
-### 2.1 需要纠正的旧文档细节
+## 结构化返回与失败
 
-- 当前名称为 `compare_baseline`，不是 `compare_normal_profile`。
-- `inspect_entity` 已移除未使用的 facets 参数。
-- `basis_refs` 统一放在 `next_action`，不再在 arguments 内重复声明。
-- `query_detector` 和 `compare_baseline` 的数据与正常基线由环境固定绑定；模型不传 `target_scope` 或 `reference_scope`。跨分区隔离由环境初始化、资源校验及查询适配器保证。
-- 原始事件字段是 src_uuid、dst_uuid、relation、event_ns、edge_id、source_row_key。证据说明应精炼描述记录了什么。
-- `sample_background` 是可选查询；按决策次数强制执行的周期采样规则已停用。
-- 基础比较特征为 event_count、fanout、rarity、destination_novelty；路径/命令是实体属性。
-- `comparison_complete` 表示比较材料的可用性；通过该检查不证明模型解释正确。
+ToolSpec.output_schema 验证实际 payload；每个模型入口列出其各视图的 returns schema。统一 ToolResult 包含 status、payload、page、卡片 ID、usage、error 与 feedback。EvidenceCard 是观察；AnomalyCard 是线索；KnowledgeCard 是知识；Hypothesis / Assessment 是模型解释，走记忆事务。
 
-### 2.2 限额与分页
+feedback 包含稳定 code、可定位时的 field、message、requested_action、visible_until_exclusive、tool_executed、memory_committed。格式或状态拒绝不会执行工具或提交记忆；通过验证后记忆先提交，随后工具错误不能写成记忆未提交。未知内部异常仅返回安全错误，详细堆栈进入工程日志。
 
-多数调查/异常工具默认返回上限为 100；trace_provenance 默认 node_limit=200、edge_limit=100，深度 1；知识搜索 top_k 默认上限 10，关系展开 limit 默认上限 20。实际配置以 EpisodeTask.tool_limits 为准。
-
-| 要继续读取的内容 | 使用字段 | 约束 |
-|---|---|---|
-| 同一个源查询的下一页 | ToolResult.page.cursor → arguments.cursor | 游标绑定原查询、运行和可见前缀，不能移作另一查询。 |
-| 已保存 EvidenceCard 的下一批事件 | card.page.next_offset → fetch_evidence.arguments.offset | 对保存的卡片分页；重复取回保持原始生产者身份。 |
-| 正常参考比较 | compare_baseline 的时间范围和 limit | 当前分支没有源查询 cursor；不能承诺所有截断结果都能用同一种游标补全。 |
-
-空页面要结合 truncated/cursor 判断。截断、空结果、参考不足和执行错误具有不同含义，不能统一解释为“正常”。
-
-## 3. 原始结果、解释与模型消息
-
-ToolResult 是模型无关的环境结果，含 call_id、tool_name/version、status、visible_until_exclusive、state_version_before/after、payload、三类卡片 ID、page、usage、artifact_refs 和 error。
-
-- AnomalyCard：异常线索与来源。
-- EvidenceCard：实际观察、原始 UUID/edge lineage、查询范围和覆盖状态。
-- KnowledgeCard：冻结知识及出处。
-- Assessment / Hypothesis：Agent 对已有材料的解释，走 Memory 事务。
-
-实际 ToolResult 保存在 observations 的内容寻址 JSON 对象中，events.jsonl 保存 path/hash/bytes/schema 引用。相同内容复用对象，每次调用仍有独立事件身份。contexts 保留模型实际看到的消息，read_trace_document 验证并还原原始结果。
-
-当前先持久化本次工具**实际返回的完整结果**，再生成模型视图。大型结果可保存在独立文件或表，轨迹记录 URI、hash、字节数、schema 版本、调用和可见性身份。这里的完整是该查询实际返回页面的完整正文，不代表突破查询限额导出整个数据库。原始结果与模型看到的裁剪视图都必须能定位。
-
-## 4. 校验与错误边界
-
-| 层 | 负责检查 |
+| 状态 | 含义 |
 |---|---|
-| Parser / 决策 schema | 响应可解析，memory_ops 与 next_action 类型正确。 |
-| ActionValidator | focus、当前引用、Memory 操作前置条件、阶段/范围/知识语义。 |
-| ToolRegistry | 名称、参数类型、必填字段、范围约束。 |
-| Environment | Episode 可见性、预算、执行与状态发布。 |
-| 具体 Tool | 业务查询条件及查询结果的完整性。 |
-| 反馈模块 | 将已知合同失败转为安全、具体的纠正说明；保留经 RPC 传回的已净化提示。 |
+| ok | 实际执行成功，不代表良性或历史覆盖完整。 |
+| invalid | 具体请求违反合同或状态约束。 |
+| not_ready | 依赖资源不可用。 |
+| budget_exceeded | 预算触限。 |
+| tool_error | 工程执行失败，不是空调查结果。 |
 
-当前反馈实现见 [feedback.py](../src/env/tools/feedback.py)。例如缺少 template_id 会指出缺失字段；arguments.basis_refs 会指出正确位置。未知底层异常仍存在通用兜底，不能宣称所有失败都已获得完整定位。
+时间为整数纳秒 `[start,end)`，右端不含。page.cursor 绑定原查询与可见前缀；保存证据用 next_offset / offset 分页。truncated=true 不能当成完整历史；空页也不能自动当成无活动。限额来自冻结的 EpisodeTask.tool_limits，单跳关系展开是合同语义。
 
-Environment 捕获异常后构造统一 ToolResult。声明的合同错误归为 invalid；资源缺失归为 not_ready；预算耗尽归为 budget_exceeded；未声明的内部 ValueError/KeyError 等归为 tool_error。公开反馈描述请求能如何修正；内部堆栈进入脱敏调试日志，不向模型暴露 SQL、凭据或 GT。
+## 执行与审计链
 
-**工具失败不是检测结论，也不天然等于整个任务失败。** 当前 Runner 对 tool_error 采取停止策略；未来恢复策略必须配置化、有限次、保留每次尝试，不把失败伪装成空结果。
+模型原始 JSON → schema 5 → harness 确定性解析 → 规范化事务与工具动作 → ActionValidator → Memory 事务 → ToolRegistry / Environment → 实际结果 → 记忆取回与下一轮上下文。
 
-## 5. 执行职责
+原始模型输出、完整请求、规范化动作、实际反馈分别保留。轨迹校验依据序列化上下文重算 harness 解析，核对事务及实际工具，不能直接信任已保存的补全字段。失败请求也进入 query_summary，原 arguments 不因校验未返回 decision 而丢失。
 
-ToolRegistry 注册 `(ToolSpec, executor)` 并按名称查找；各具体 Tool 接收已注入的查询服务并返回业务结果；Environment 包装统一 ToolResult、推进预算和发布可见状态。Tool 不创建模型客户端，Registry 不复制业务逻辑，Parser 不调用数据库。
+contexts 保存模型实际消息；observations 保存实际返回页的完整内容寻址对象；events.jsonl 用 hash/bytes/schema 引用。完整指查询实际返回页，不代表导出整个数据集。报告逐 decision_summary、原请求、实际反馈说明成功与失败；不得推测未保存的模型内部思维。
 
-工具描述与验证必须来自同一合同，并实际进入模型上下文。名称、参数、分页和返回字段变化应改变合同版本与资源 hash；训练、推理、恢复使用一致合同。只声明而未消费的参数必须移除或完成执行链，不能以注释掩盖。
-
-## 模型可见合同与引用纠错
-
-`ToolSpec.model_descriptor()` 从校验使用的 input_schema/output_schema、阶段和范围生成精简工具说明；参数描述就在同一输入 schema 内。模型只收到名称、用途、参数、返回 payload 结构和可用范围，版本身份不进入工具说明；未参与执行的 cache_policy/cost_model/read_only/preconditions/truncation_policy/failure_modes 占位字段已删除。通用状态及分页语义在 prompts/agent.txt 中说明。scan_statistical_anomalies 归入 MONITOR，注册时禁止没有允许阶段的工具。
-
-`context.references.basis_refs` 与后台 `included_record_ids` 共用同一计算函数，预算裁剪后重新计算，并计入真实消息 token。L2 仍是取回索引：取回目标放 arguments，不能自动用作 basis_refs 或 Memory 判断依据。保持原可见性校验，不扩大引用权限。
-
-引用错误指出字段、已知索引中的无效依据及修正方式；未知字符串仅报告数量，不回显任意输入。Memory 引用错误沿用原错误代码；公开动态消息通过 PublicValidationError 保留，不能把任意 ValueError 字符串当可信公开反馈。参数错误报告 next_action.arguments 下的字段路径、类型/边界和修正建议。
-
-写法参考：AgentDojo 的类型/schema 与执行前校验（https://github.com/ethz-spylab/agentdojo/blob/main/src/agentdojo/functions_runtime.py），SWE-agent 编辑工具的具体字段、失败原因和修正提示（https://github.com/SWE-agent/SWE-agent/blob/main/tools/edit_anthropic/bin/str_replace_editor）。这里采用简短公开错误文本，保留现有 ToolResult/RPC 合同，不复制其完整框架。
-
-错误目录只保存在 env/tools/feedback.py 的 `_CONTRACT_ERRORS` 中，以稳定错误码查找本次纠错提示。校验处显式抛出 `ContractError(code)`，分类依赖异常类型，不匹配普通 `ValueError` 的文字；Pydantic 包装的自定义校验也检查原始异常类型。RPC 仅在动作 validate 入口将请求错误返回为 `invalid`，状态读取、封装或内部执行异常返回 `runtime_error`，客户端保留为运行故障，不计为模型协议拒绝。它不会被完整写入 context；策略仅看到实际失败对应的反馈。模型适配器只接收 `act(context)`，工具合同随 context.messages 传递，不再生成另一份未使用的 tools 参数。
-
-模型输入与工程状态分离：context 的 observation 使用显式字段清单；数据集/分区名、run_id、检测器支持的数据集清单、产物与查询哈希不进入模型消息。活动告警的 dataset/affected_host 是评估归属字段，不进入模型视图。原始卡片、告警、检查点与审计记录保留这些元数据；模型生成的 memory 操作不负责填写它们。证据时间、节点与事件 ID、ATT&CK 来源/版本、基线覆盖及检测器等待输入状态仍是调查信息，需要保留。
-
-决策格式现在统一由 `decision_schema(registry)` 生成，供模型消息、结构化响应和编译入口共用。它嵌入同一工具参数 schema、允许阶段/范围和知识级别；必需引用、条件字段及子类型字段限制也在其中。`update_case` 的引用属于各条 `changes`，外层不再声明或接受引用。假设结论、证据/异常评价、告警、结案、延期及唤醒条件使用相应的字段约束。
-
-格式检查与状态检查职责不同：schema 检查请求形状和静态组合；ActionValidator/Memory 检查当前可见性、已有记录、证据支撑及状态转换。`PHASE_REQUIREMENTS` 同时用于模型上下文和阶段校验。通过 schema 不代表已经具备作出判断的证据，但不能再以另一套隐含格式拒绝它。搜索知识的证据/缺口参数、非空查询、关系类型和部署检索上限与服务一致。
-
-局部限制达到后，框架记录 `local_recovery` 和 `recovery_result`，先选择未让出的可调查案件，否则执行 `advance_time`。本窗口让出的案件保留到后续窗口，未解决的问题不会自动结案。恢复步骤不是模型决策，不增加 policy decision 数；实际推进仍消耗工具预算。恢复后的 memory 哈希和调度状态进入检查点，可导出校验及续跑。全局预算、流结束及运行故障仍保留独立的终止语义。
+局部纠错/阶段预算触限时，local_recovery 选择其他案件或推进窗口，保留案件与未解问题；它不是模型决策。只有持久检查点提交前缀计为持久进展。全流结束仍须独立 evaluate，不能只凭进程退出成功宣称检测完成。

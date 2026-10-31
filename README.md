@@ -23,6 +23,8 @@ flowchart LR
 
 文档以中文为主：[核心方案](docs/流式_APT_Detection_Agent_完整实现方案_Memory修订版.md)、[项目架构](docs/architecture.md)、[Memory](docs/memory.md)、[工具合同](docs/tools.md)、[SFT/RL](docs/sft-rl.md)和[开发实验流程](docs/development.md)。
 
+当前模型接口使用 schema 5：9 个调查入口、阶段目录、`operation` 与 arguments 内引用；harness 负责确定性字段补全。升级必须新建实验，旧产物使用归档源码读取，不能跨合同续接检查点。详情见[工具合同](docs/tools.md)。
+
 ## Installation
 
 Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.3 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.
