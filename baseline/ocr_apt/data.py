@@ -16,6 +16,7 @@ from sklearn.model_selection import train_test_split
 from torch_geometric.data import Data
 
 from preprocessing.features.ocr_apt import ocr_feature_engineering
+from preprocessing.datasets import public_dataset
 from storage import file_hash, atomic_json
 
 TYPE_NAMES = {
@@ -27,7 +28,7 @@ TYPE_NAMES = {
 }
 
 
-def source_index(run_path):
+def source_index(run_path, partition):
     """引用已生成的公开事件，不复制旧权重或评分。"""
     run = json.loads(Path(run_path).read_text())
     candidates = []
@@ -35,6 +36,10 @@ def source_index(run_path):
         path = Path(item["path"]) / "feature_views.json"
         if item["kind"] == "feature_source_views" and path.exists():
             index = json.loads(path.read_text())
+            if index.get("partition") != partition:
+                raise ValueError(
+                    "Source graph partition differs from requested dataset"
+                )
             if index.get("graph_mode") == "fixed" and all(
                 index["views"].get(s) for s in ("train", "validation", "test")
             ):
@@ -111,8 +116,9 @@ def build_graph_store(index_path, destination):
     )
 
 
-def read_graph(store, roles, feature_config, columns=None):
+def read_graph(store, roles, feature_config, columns=None, *, partition):
     """官方关系度数/时间特征、类型关系及反向边；图输入沿用项目关系白名单。"""
+    public_dataset(partition)
     with sqlite3.connect(store) as db:
         mask = sum(roles)
         nodes = pd.read_sql_query(
@@ -139,7 +145,8 @@ def read_graph(store, roles, feature_config, columns=None):
     relations = feature_config["relations"]
     args = SimpleNamespace(
         dataset="tc3",
-        host="cadets",
+        # Public event exports normalize every partition's timestamps to ns.
+        host=partition,
         get_timestamps_features=True,
         get_idle_time=True,
         get_cumulative_active_time=False,

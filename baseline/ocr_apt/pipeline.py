@@ -89,7 +89,12 @@ def completion_status(out, protocol, seed):
 def run(args, config):
     seed_all(args.seed)
     torch.set_num_threads(config.get("cpu_threads", 8))
-    root = args.data_root / "result/baseline" / args.dataset / args.system
+    output_root = (
+        getattr(args, "output_root", None)
+        or config.get("output_root")
+        or args.data_root / "result/baseline"
+    )
+    root = Path(output_root).expanduser().resolve() / args.dataset / args.system
     out = root / f"seed-{args.seed}" / args.protocol
     out.mkdir(parents=True, exist_ok=True)
     with (out / "run.lock").open("a") as lock:
@@ -100,6 +105,7 @@ def run(args, config):
             "seed": args.seed,
             "protocol": args.protocol,
             "dataset": args.dataset,
+            "output_root": str(root.parent.parent),
         }
         snapshot_file = out / "configuration.yaml"
         if (
@@ -144,7 +150,7 @@ def _run(args, config, root, out):
         store.parent.mkdir(parents=True, exist_ok=True)
         with (store.parent / "prepare.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            index = source_index(args.source_run)
+            index = source_index(args.source_run, args.dataset)
             if not store.exists():
                 pending = store.with_suffix(".pending")
                 if pending.exists():
@@ -166,7 +172,7 @@ def _run(args, config, root, out):
             if args.protocol == "official":
                 _, truth, _ = labels(args.data_root, args.dataset)
                 graph, nodes, columns, relations = read_graph(
-                    store, [1, 2, 4], config["features"]
+                    store, [1, 2, 4], config["features"], partition=args.dataset
                 )
                 graph.train_mask, graph.val_mask, graph.test_mask = masks(
                     nodes,
@@ -185,13 +191,13 @@ def _run(args, config, root, out):
             else:
                 # 正常验证协议在拟合阶段不读取任何评价标签，也不包含测试边。
                 graph, nodes, columns, relations = read_graph(
-                    store, [1, 2], config["features"]
+                    store, [1, 2], config["features"], partition=args.dataset
                 )
                 graph.train_mask, graph.val_mask, graph.test_mask = masks(
                     nodes, "normal_validation", args.seed
                 )
                 testing, test_nodes, _, _ = read_graph(
-                    store, [4], config["features"], columns
+                    store, [4], config["features"], columns, partition=args.dataset
                 )
                 testing.test_mask = torch.ones(len(test_nodes), dtype=torch.bool)
                 train_models(

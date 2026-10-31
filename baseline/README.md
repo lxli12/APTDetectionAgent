@@ -11,6 +11,8 @@ bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 \
 
 Configuration is in `configs/baselines.yaml`. Chat and embedding models are separately configurable; credentials are read from the configured environment or protected file. `--stage detect` performs detection, `--stage investigate` continues from saved subgraphs, and `all` runs both.
 
+`--dataset` accepts the project's public dataset partitions. `--source-run` must contain fixed-window public graphs for that same partition. Set `--output-root /path/to/data-disk/baseline` (or `ocr_apt.output_root` in the YAML) to choose the products root; the default remains `<data-root>/result/baseline`. Dataset, system, seed and protocol subdirectories are retained under that root.
+
 ## Validation protocols
 
 - `official`: sample 15% of evaluation nodes per type for validation and use their malicious fraction for contamination. Graph training is transductive. Validation nodes are excluded from reported evaluation, with population counts retained.
