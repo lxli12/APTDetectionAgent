@@ -21,3 +21,11 @@ Both protocols share the same implementation. The selected seed controls split, 
 ## Products
 
 `result/baseline/<dataset>/ocr_apt/input/` holds shared public graph inputs. Results under `seed-N/<protocol>/` contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
+
+## Imported original source snapshots
+
+- `orthrus`: original ORTHRUS repository source.
+- `velox`: authors' PIDSMaker package containing VELOX.
+- `nodlink`: original NODLINK source.
+
+Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. These three source snapshots are not yet integrated into the project baseline CLI or evaluated on THEIA_E3.
