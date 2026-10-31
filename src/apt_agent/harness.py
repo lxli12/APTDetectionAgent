@@ -288,7 +288,7 @@ def model_schema(tools, *, prompt_view=False):
     return schema
 
 
-def resolve_proposal(response, context, memory, env):
+def resolve_proposal(response, context, env):
     """只补机械字段；明确给出的时间范围、引用和判断均保持原意。"""
     proposed = deepcopy(response)
     if proposed.get("schema_version") != "5":

@@ -133,8 +133,6 @@ class EpisodeTask(Contract):
     budgets: Budgets = Field(default_factory=Budgets)
     resource_hashes: dict[str, str]
     seed: int = 0
-    # Historical task/checkpoint compatibility only; sampling is explicitly selected by the agent.
-    background_interval_decisions: int = Field(default=10, ge=2)
     frozen_config_hash: str | None = None
     frozen_inventory_path: str | None = None
     public_freeze_receipt: str | None = None

@@ -48,7 +48,7 @@ def test_original_proposal_is_preserved_and_only_mechanical_fields_are_filled():
         "next_action": {"tool_name": "read_audit_events", "arguments": {}},
     }
     original = deepcopy(proposal)
-    resolved = resolve_proposal(proposal, context, None, env)
+    resolved = resolve_proposal(proposal, context, env)
     assert proposal == original
     assert resolved["memory_ops"][0]["arguments"]["case_id"] == "CASE-000001-0"
     assert resolved["memory_ops"][0]["anomaly_refs"] == ["ANOM-test"]
@@ -78,7 +78,7 @@ def test_hidden_tools_and_old_reference_shape_are_rejected():
         },
     }
     with pytest.raises(PublicValidationError):
-        resolve_proposal(proposal, context, None, env)
+        resolve_proposal(proposal, context, env)
 
 
 def test_historical_scope_cannot_silently_default_to_current_window():
@@ -97,7 +97,7 @@ def test_historical_scope_cannot_silently_default_to_current_window():
         },
     }
     with pytest.raises(PublicValidationError, match="time_range_required"):
-        resolve_proposal(proposal, context, None, env)
+        resolve_proposal(proposal, context, env)
 
 
 def test_published_context_configuration_reaches_model_factory():

@@ -14,7 +14,7 @@ class ActionValidator:
     # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
     def resolve(self, response, context, env):
         if response.get("schema_version") == "5":
-            response = resolve_proposal(response, context, None, env)
+            response = resolve_proposal(response, context, env)
         decision = compile_decision(response, env.registry)
         if not decision.decision_id:
             decision.decision_id = f"DECISION-{env.decisions:06}"
