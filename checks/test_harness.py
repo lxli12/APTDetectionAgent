@@ -98,3 +98,21 @@ def test_historical_scope_cannot_silently_default_to_current_window():
     }
     with pytest.raises(PublicValidationError, match="time_range_required"):
         resolve_proposal(proposal, context, None, env)
+
+
+def test_published_context_configuration_reaches_model_factory():
+    # 使用实际发布配置验证装配入口；合成分词器不加载任何模型权重。
+    from apt_agent.context import resolve_context
+
+    class Tokenizer:
+        name_or_path = "synthetic-contract-tokenizer"
+        chat_template = "synthetic"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return [1]
+
+    options = agent_defaults()["context"]
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=65536))
+    builder, limit = resolve_context({"context": options}, {}, Tokenizer(), model)
+    assert builder.tool_exposure == options["tool_exposure"]
+    assert limit == options["max_output_tokens"]

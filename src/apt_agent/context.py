@@ -472,6 +472,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         "tokenizer",
         "safety_margin_tokens",
         "limits",
+        "tool_exposure",
     }
     if set(options) - allowed:
         raise ValueError("unknown context configuration fields")
