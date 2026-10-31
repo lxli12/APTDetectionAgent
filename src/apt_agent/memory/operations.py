@@ -1,7 +1,12 @@
 """将高层语义操作编译为确定性领域事务；不生成模型未提出的判断。"""
 
 import jsonschema
-from env.schemas import DecisionEnvelope, InternalDecisionEnvelope, decision_schema
+from env.schemas import (
+    DecisionEnvelope,
+    InternalDecisionEnvelope,
+    decision_schema,
+    REFERENCE_FIELDS,
+)
 from env.tools.feedback import PublicValidationError, public_validation_error
 from storage import digest
 
@@ -68,3 +73,41 @@ def compile_decision(response, registry=None):
     return InternalDecisionEnvelope.model_validate(
         {**proposed, "schema_version": "3", "memory_ops": operations}
     )
+
+
+def resolve_memory_operations(operations, context, decision_number):
+    """补全已提出的记忆操作身份和唯一案件归属，不添加调查判断。"""
+    new_cases = []
+    for index, item in enumerate(operations):
+        operation, values = item.pop("operation"), item["arguments"]
+        item["op"] = operation
+        if operation == "open_case":
+            values.setdefault("case_id", f"CASE-{decision_number:06}-{index}")
+            new_cases.append(values["case_id"])
+        for field, prefix in (("gap_id", "GAP"), ("alert_id", "ALERT")):
+            if (
+                operation == "add_or_resolve_gap"
+                and values.get("action") == "add"
+                and field == "gap_id"
+            ) or (operation == "emit_alert" and field == "alert_id"):
+                values.setdefault(field, f"{prefix}-{decision_number:06}-{index}")
+        for key in REFERENCE_FIELDS:
+            if key in values and operation != "update_case":
+                item[key] = values.pop(key)
+    targets = {
+        item["arguments"]["case_id"]
+        for item in operations
+        if item["arguments"].get("case_id")
+    }
+    focus = next(iter(targets)) if len(targets) == 1 else context.get("focus_case_id")
+    if len(new_cases) == 1 and not targets - set(new_cases):
+        focus = new_cases[0]
+    for index, item in enumerate(operations):
+        values = item["arguments"]
+        if "case_id" not in values and focus:
+            values["case_id"] = focus
+        for change_index, change in enumerate(values.get("changes", [])):
+            if change.get("kind") == "hypothesis" and change.get("action") == "create":
+                change.setdefault(
+                    "hypothesis_id", f"HYP-{decision_number:06}-{index}-{change_index}"
+                )

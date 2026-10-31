@@ -16,7 +16,7 @@ from apt_agent.loop import LoopControl
 from env.tools.feedback import public_validation_error, is_contract_error
 from env.schemas import TERMINAL_CASE_STATUSES, ToolCall
 from env.trace import TraceRecorder, load_checkpoint
-from env.performance import timed
+from runtime_metrics import timed
 from runtime_metrics import ResourceMeter
 from storage import digest, file_hash
 
@@ -196,7 +196,7 @@ class APTDetectionAgent:
                 raise ValueError(
                     "pending checkpoint journal requires incremental_async mode; journal retained"
                 )
-            from apt_agent.checkpoint_journal import resume_state
+            from env.event_store import resume_state
 
             state, recovery_base = resume_state(self.output)
         if resume:
@@ -245,7 +245,7 @@ class APTDetectionAgent:
         )
         self._recorder = recorder
         if discard_pending:
-            from apt_agent.checkpoint_journal import archive_pending
+            from env.event_store import archive_pending
 
             archive_pending(self.output, recorder.attempt_id, recover_sequence)
             logger.info(
@@ -766,7 +766,7 @@ class APTDetectionAgent:
             "policy_state": self.policy.snapshot(),
         }
         if getattr(env, "async_checkpoints", False):
-            from apt_agent.checkpoint_journal import CheckpointJournal
+            from env.event_store import CheckpointJournal
 
             if self._checkpoint_journal is None:
                 self._checkpoint_journal = CheckpointJournal(

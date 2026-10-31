@@ -362,7 +362,7 @@ def measure_main(argv=None):
         raise ValueError(
             "time every admitted real detector, without dropping slow ones"
         )
-    from preprocessing.calendar import SourceCalendar
+    from preprocessing.datasets import SourceCalendar
 
     calendar = SourceCalendar.for_partition(partition)
     bounds = list(calendar.intervals)

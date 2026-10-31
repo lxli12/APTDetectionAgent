@@ -15,15 +15,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from apt_agent.interfaces import Retriever, Formatter
 from apt_agent.memory.retrieval import CaseRetriever
 from apt_agent.memory.retrieval import Scheduler
-from resources import resource_root, agent_defaults
+from storage import resource_root, agent_defaults
 from env.schemas import (
+    model_schema,
     OP_ARGS,
     PHASE_REQUIREMENTS,
     TEMPORAL_SCOPE_RULES,
     card_view,
 )
 from storage import canonical, digest
-from apt_agent.harness import model_tools, model_schema, TOOL_GROUPS
+from env.tools.registry import model_tools, TOOL_GROUPS
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
 

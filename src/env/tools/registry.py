@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import jsonschema
 from env.tools.feedback import ContractError, PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
 from env.knowledge import normalize_RELATION_TYPES
-from env.schemas import HISTORY_QUERY_TOOLS, ToolSpec, default_tool_limits
+from env.schemas import (
+    HISTORY_QUERY_TOOLS,
+    INVESTIGATION_BASIS_TOOLS,
+    ToolSpec,
+    default_tool_limits,
+)
 from storage import digest
 
 PHASE_TOOLS = {
@@ -534,3 +541,149 @@ def default_registry(limits=None):
     from env.tools.executors import DEFAULT_EXECUTORS
 
     return ToolRegistry(specs, DEFAULT_EXECUTORS)
+
+
+TOOL_GROUPS = {
+    "query_detector": ("query_detector",),
+    "read_audit_events": ("sample_background",),
+    "query_entity_events": (
+        "inspect_entity",
+        "get_entity_timeline",
+        "trace_provenance",
+    ),
+    "compare_baseline": ("compare_baseline",),
+    "search_observed_entities": ("search_observed_entities",),
+    "read_records": ("fetch_evidence", "fetch_anomalies"),
+    "query_attack_knowledge": (
+        "search_attack_knowledge",
+        "get_attack_object",
+        "expand_attack_relations",
+        "fetch_knowledge",
+    ),
+    "fetch_case_digest": ("fetch_case_digest",),
+    "advance_time": ("advance_time",),
+}
+SELECTORS = {
+    "query_entity_events": (
+        "view",
+        {
+            "attributes": "inspect_entity",
+            "timeline": "get_entity_timeline",
+            "neighbors": "trace_provenance",
+        },
+    ),
+    "read_records": (
+        "record_type",
+        {"evidence": "fetch_evidence", "anomaly": "fetch_anomalies"},
+    ),
+    "query_attack_knowledge": (
+        "operation",
+        {
+            "search": "search_attack_knowledge",
+            "get_object": "get_attack_object",
+            "expand_relations": "expand_attack_relations",
+            "read_saved": "fetch_knowledge",
+        },
+    ),
+}
+DESCRIPTIONS = {
+    "read_audit_events": "Read a bounded chronological page of released audit events, optionally filtered by node type. Not random sampling or an anomaly ranking.",
+    "query_entity_events": "Read an observed entity: attributes and adjacent events, an ordered timeline, or one-hop neighbors. Shared event IDs are the same facts, not independent evidence.",
+    "read_records": "Read saved evidence or anomaly records by ID and declared record_type. An index is a retrieval target, not evidence already presented.",
+    "query_attack_knowledge": "Search frozen ATT&CK knowledge, read an object, expand one-hop relations, or read saved knowledge cards. This does not retrieve incident events.",
+}
+
+
+def model_tools(registry, exposure, focus, has_basis, availability=None):
+    """按配置阶段和真实前置条件选择入口，同时保留基础取证出口。"""
+    stage = "focused" if focus else "monitor"
+    allowed = set(exposure[stage])
+    tools = []
+    for name, backends in TOOL_GROUPS.items():
+        if name not in allowed or (
+            availability is not None and not availability.get(name, True)
+        ):
+            continue
+        options = []
+        selector = SELECTORS.get(name)
+        for backend in backends:
+            if backend not in registry.specs:
+                continue
+            spec = registry.specs[backend]
+            if spec.category == "knowledge" and not (focus and has_basis):
+                continue
+            descriptor = spec.model_descriptor()
+            parameters = deepcopy(descriptor["parameters"])
+            parameters["properties"].pop("target_refs", None)
+            for field in (
+                "time_range",
+                "top_k",
+                "limit",
+                "sample_size",
+                "max_depth",
+                "node_limit",
+                "edge_limit",
+                "depth",
+            ):
+                if field in parameters.get("required", []):
+                    parameters["required"].remove(field)
+            parameters["properties"]["basis_refs"] = {
+                "type": "array",
+                "items": {"type": "string"},
+            }
+            if backend in INVESTIGATION_BASIS_TOOLS:
+                parameters["properties"]["basis_refs"]["minItems"] = 1
+                parameters["required"].append("basis_refs")
+            if spec.category == "knowledge":
+                parameters["properties"]["knowledge_level"] = {
+                    "enum": [
+                        "tactic",
+                        "technique",
+                        "sub_technique",
+                        "data_component",
+                        "observable",
+                    ]
+                }
+                parameters["required"].append("knowledge_level")
+            if "time_range" in parameters["properties"]:
+                parameters["properties"]["time_scope"] = {"enum": spec.temporal_scopes}
+            if selector:
+                field, choices = selector
+                value = next(k for k, v in choices.items() if v == backend)
+                parameters["properties"][field] = {"const": value}
+                parameters["required"].append(field)
+                if name == "read_records":
+                    original = {
+                        "evidence": "evidence_ids",
+                        "anomaly": "anomaly_ids",
+                        "knowledge": "knowledge_ids",
+                    }[value]
+                    parameters["properties"]["record_ids"] = parameters[
+                        "properties"
+                    ].pop(original)
+                    parameters["required"] = [
+                        "record_ids" if k == original else k
+                        for k in parameters["required"]
+                    ]
+            options.append(parameters)
+        if options:
+            description = (
+                DESCRIPTIONS[name]
+                if name in DESCRIPTIONS
+                else registry.specs[backends[0]].description
+            )
+            tools.append(
+                {
+                    "name": name,
+                    "description": description,
+                    "returns": {
+                        backend: registry.specs[backend].output_schema
+                        for backend in backends
+                        if backend in registry.specs
+                    },
+                    "parameters": (
+                        options[0] if len(options) == 1 else {"oneOf": options}
+                    ),
+                }
+            )
+    return tools

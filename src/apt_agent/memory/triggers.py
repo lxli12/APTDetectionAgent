@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from env.schemas import Trigger
 from storage import digest
-from resources import agent_defaults
+from storage import agent_defaults
 
 
 class TriggerLimits(BaseModel):

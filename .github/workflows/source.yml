@@ -9,9 +9,10 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -e '.[dev]'
-      - run: python -m black --check src baseline ops checks
+      # 上游源码快照保留原格式；其身份由 SOURCE.json 中的哈希核对。
+      - run: python -m black --check src baseline ops checks --force-exclude 'baseline/(nodlink|orthrus|velox)/'
       - run: python -m pytest -q checks
-      - run: python -m pyflakes src/apt_agent src/env src/learning src/evaluation src/preprocessing src/main.py src/config.py src/experiments.py src/storage.py src/resources.py src/artifacts.py src/detectors/artifacts.py src/detectors/preparation.py src/detectors/training.py src/detectors/commands.py src/detectors/models/temporal.py src/detectors/models/nodlink.py
+      - run: python -m pyflakes src/apt_agent src/env src/learning src/evaluation src/preprocessing src/main.py src/config.py src/experiments.py src/storage.py src/runtime_metrics.py src/artifacts.py src/detectors/artifacts.py src/detectors/preparation.py src/detectors/training.py src/detectors/commands.py src/detectors/models/temporal.py src/detectors/models/nodlink.py
       - run: python -m compileall -q src baseline ops
       - run: for script in scripts/*.sh; do bash -n "$script"; done
       - run: apt-agent --help

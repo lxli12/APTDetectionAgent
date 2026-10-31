@@ -5,10 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from apt_agent.harness import model_schema, model_tools, resolve_proposal
+from env.schemas import model_schema
+from env.tools.registry import model_tools
+from apt_agent.validation import resolve_proposal
 from env.tools.feedback import PublicValidationError
 from env.tools.registry import default_registry
-from resources import agent_defaults
+from storage import agent_defaults
 
 
 def context_and_environment():

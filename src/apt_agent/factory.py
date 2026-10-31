@@ -13,7 +13,7 @@ from apt_agent.memory.retrieval import Scheduler
 from apt_agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_agent.validation import ActionValidator
 from env.environment import create_environment
-from resources import agent_defaults
+from storage import agent_defaults
 
 
 class ComponentChoice(BaseModel):

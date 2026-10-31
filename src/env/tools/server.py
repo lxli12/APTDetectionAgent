@@ -22,7 +22,7 @@ from env.tools.feedback import (
     public_validation_error,
     is_contract_error,
 )
-from env.performance import measured
+from runtime_metrics import measured
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -139,7 +139,7 @@ class ToolWorker:
             self._reset_writer_locked()
 
     def _reset_writer_locked(self):
-        from env.checkpoint_store import WindowWriter
+        from env.event_store import WindowWriter
 
         if self.writer is not None:
             self.env._stop_prefetch()
@@ -150,7 +150,7 @@ class ToolWorker:
     def _snapshot(self):
         e = self.env
         frontier = (e.replay.sequence, e.replay.window_end)
-        from env.checkpoint_store import durable_json
+        from env.event_store import durable_json
 
         ticket = self.writer.ticket(frontier)
         if ticket is None:
@@ -205,7 +205,7 @@ class ToolWorker:
             return self._checkpoint_ready_locked(key)
 
     def _checkpoint_ready_locked(self, key):
-        from env.checkpoint_store import valid_ref
+        from env.event_store import valid_ref
 
         if self.writer is None or not valid_ref(key):
             raise ValueError("invalid asynchronous checkpoint ref")
@@ -234,7 +234,7 @@ class ToolWorker:
         if actual is None:
             return False
         # 仅在完整窗口落盘后生成带签名的恢复引用。临时引用从不进入持久检查点。
-        from env.checkpoint_store import durable_json, sync_directory
+        from env.event_store import durable_json, sync_directory
 
         document = json.loads(path.read_text())
         if digest(document) != key:

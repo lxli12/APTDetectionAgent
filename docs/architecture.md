@@ -1,16 +1,6 @@
 # 项目架构与组件边界
 
-实现核对：2026-10-31。新实验采用 Decision schema 5 与增量事件 schema 3；旧轨迹只读，旧检查点不跨合同恢复。本页说明代码组织，工程测试不代表真实检测效果。
-
-## 模型接口与确定性 harness
-
-模型提出调查目的、实体、证据引用和判断；harness 负责新记录 ID、唯一案件归属、路由、已选择窗口的边界及配置中的默认查询限额。存在歧义时拒绝并说明缺失信息，不替模型选择证据、修改明确给出的时间范围或作恶意判断。
-
-公开记忆操作采用 `{operation, arguments}`，所有引用都在 arguments 内；工具同样采用 `{tool_name, arguments}`。编译层将模型接口转换为内部领域事务，原始提议、解析动作和真实结果分别留存。新建案件 ID 可以省略，harness 生成后可供本轮唯一案件操作引用；多案件更新必须明确目标。
-
-上下文只暴露当前服务可用且满足阶段前置条件的工具，同时保留取证、查阅案件和推进时间的合法出口。模型消息、响应 Schema 与调用校验使用同一份筛选结果。检测器能力随系统目录提供，不要求模型先调用说明工具。
-
-拒绝反馈保留稳定错误码、字段、实际请求与执行状态。拒绝的原请求必须进入查询历史，不能因校验尚未返回而变成空参数。格式示例与合同一起维护；测试或调试用代码仅位于独立开发目录，采用中文说明，不在正式实验中加载。
+实现核对：2026-10-22。新实验采用 模型公开 Decision schema 5、内部联合提议 schema 4 与增量事件 schema 3；旧轨迹只读，旧检查点不跨合同恢复。本页说明代码组织，工程测试不代表真实检测效果。
 
 ## 1. 执行链
 
@@ -49,7 +39,7 @@ Runner 只驱动 Agent 生命周期；`APTDetectionAgent.step()` 执行一次模
 | apt_agent/memory/retrieval.py | 选择已有材料和可处理案件；不构造供应商消息。 |
 | apt_agent/context.py | 证据表示、预算裁剪、Context 身份与模型消息转换。 |
 | env/tools/registry.py、executors.py | 工具合同注册、执行器查找、具体查询及证据生成。 |
-| env/environment.py、tool_server.py | Episode 时间/预算/状态；本地和隔离 RPC 执行。 |
+| env/environment.py、env/tools/server.py | Episode 时间/预算/状态；本地和隔离 RPC 执行。 |
 | env/event_store.py、trace.py | 增量写入、原始对象存储、只读历史适配、可读导出和验证。 |
 | apt_agent/logging.py | 独立调试日志、脱敏、文件队列、轮转与 Handler 生命周期。 |
 | preprocessing/、detectors/、evaluation/ | 数据库读取；基础 detector；独立 GT 评价。 |
@@ -93,7 +83,7 @@ Environment 统一返回 ToolResult。已声明请求错误返回具体纠正提
 
 主运行、教师生成与 RL 在线采样均使用 `get_model / get_environment / get_agent`，最后交给 `AgentRunner(agent=agent)`。Runner 只持有 Agent，不创建默认实现、不转导出 Validator。RL 将已经加载的训练模型与分词器显式交给模型工厂，避免重新加载或覆盖已构造策略的属性。上下文组件在构造时注入。
 
-模型的 `act(context)` 直接使用已组装的 messages（包含唯一工具合同），返回 `ModelResponse(decision, raw_response, usage, provider_metadata, token_trace)`；JSON 解析和缺省 schema 版本由适配器处理，动作合法性仍由 Validator 判断。所有策略具有 reset/snapshot/restore/close：无状态策略的 snapshot 返回 None，并拒绝恢复非空状态；本地策略保存、恢复采样状态。Agent 不猜测这些能力。教师首次动作替换由 FirstDecisionPolicy 包装器处理，消费标记随检查点保存，其余调用委托原策略。
+模型的 `act()` 返回 `ModelResponse(decision, raw_response, usage, provider_metadata, token_trace)`；JSON 解析和缺省 schema 版本由适配器处理，动作合法性仍由 Validator 判断。所有策略具有 reset/snapshot/restore/close：无状态策略的 snapshot 返回 None，并拒绝恢复非空状态；本地策略保存、恢复采样状态。Agent 不猜测这些能力。教师首次动作替换由 FirstDecisionPolicy 包装器处理，消费标记随检查点保存，其余调用委托原策略。
 
 Environment 明确暴露可见时间、计数、公开结果和资源关闭方法。Agent 与 Memory 通过 node/edge/match_triggers 访问当前允许读取的数据，不接触 adapter/replay。Agent 在退出时调用 env.close；本地环境释放连接，远程环境的单次 RPC 连接自行关闭，worker 生命周期仍归启动器。
 

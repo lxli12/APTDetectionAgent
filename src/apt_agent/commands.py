@@ -25,7 +25,7 @@ from storage import canonical
 def run_agent(config, output, resume=False, resume_repair_from=None):
     """执行已验证的运行配置；入口负责保存最终配置。"""
     if resume_repair_from is not None:
-        from env.checkpoint_store import valid_ref
+        from env.event_store import valid_ref
 
         if not resume or not valid_ref(resume_repair_from):
             raise ValueError(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+
 from collections import Counter
 from pathlib import Path
 import base64
@@ -12,7 +14,7 @@ import os
 import platform
 import subprocess
 import time
-from env.performance import measured
+from runtime_metrics import measured
 
 import jsonschema
 import yaml
@@ -42,7 +44,7 @@ from preprocessing.datasets import (
     source_TRAIN,
     source_relations,
 )
-from preprocessing.calendar import SourceCalendar
+from preprocessing.datasets import SourceCalendar
 from storage import atomic_json, canonical, digest, read_json
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
@@ -321,15 +323,26 @@ class TimeGatedReplayEngine:
         self.windows = self.calendar.windows(task.start_ns, task.end_ns)
         if not self.windows:
             raise ValueError("episode contains no selected source windows")
-        self.window_start = task.start_ns
-        self.window_end = task.start_ns
-        self.visible = Visibility(task.start_ns)
+        # 只定位首条可回放事件；不发布其内容，也不把无记录前缀交给策略。
+        for lo, hi in self.calendar.intervals:
+            start, end = max(lo, task.start_ns), min(hi, task.end_ns)
+            if start >= end:
+                continue
+            first = adapter.scan(start, end, limit=1)
+            if first:
+                origin = first[0].event_ns // AGENT_WINDOW_NS * AGENT_WINDOW_NS
+                self.windows = self.calendar.windows(origin, task.end_ns)
+                break
+        else:
+            raise ValueError("episode contains no replayable events")
+        self.window_start = self.window_end = self.windows[0][0]
+        self.visible = Visibility(self.window_start)
         self.nodes, self.edges = set(), set()
         self.batch = []
         self.done = False
         self.sequence = 0
 
-    # 只释放选定日期的完整窗口；有效日期内的空窗口仍推进。
+    # 从首条事件所在窗口开始；流内空窗口仍保留真实时间间隔。
     def advance(self):
         if self.done:
             return None
@@ -410,7 +423,7 @@ class TimeGatedReplayEngine:
             != (
                 self.windows[sequence - 1]
                 if sequence
-                else (self.task.start_ns, self.task.start_ns)
+                else (self.windows[0][0], self.windows[0][0])
             )
             or state["calendar_hash"] != self.calendar.identity
             or not self.task.start_ns <= start <= end <= self.task.end_ns
@@ -584,8 +597,6 @@ class APTStreamEnv:
 
     def enable_prefetch(self):
         if getattr(self, "_window_pipeline", None) is None and not self.done:
-            from env.pipeline import WindowPipeline
-
             self._window_pipeline = WindowPipeline(self)
 
     def _stop_prefetch(self):
@@ -1348,3 +1359,156 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         yaml.safe_dump(agent, allow_unicode=True, sort_keys=False)
     )
     return task
+
+
+def replay_view(replay):
+    view = copy.copy(replay)
+    view.nodes = set(replay.nodes)
+    view.edges = set(replay.edges)
+    view.batch = list(replay.batch)
+    return view
+
+
+def score_view(runtime, snapshot):
+    view = copy.copy(runtime)
+    view.rows = {k: list(v) for k, v in runtime.rows.items()}
+    view.released_edges = set(runtime.released_edges)
+    view.completed_inputs = {k: set(v) for k, v in runtime.completed_inputs.items()}
+    view.windows = list(runtime.windows)
+    view._query_index = {}
+    view._published_snapshot = snapshot
+    return view
+
+
+class WindowPipeline:
+    def __init__(self, env):
+        self.replay = replay_view(env.replay)
+        self.runtime = env.detectors
+        self.writer = getattr(env, "checkpoint_writer", None)
+        self.pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="detector-window"
+        )
+        self.state = None
+        self.stopped = False
+        if self.writer is None:
+            # 同步模式保留原恢复语义；分离发布需要异步持久化协议。
+            with measured("prefetch.initial_snapshot"):
+                self.state = self.runtime.snapshot()
+            env.detectors = score_view(self.runtime, self.state)
+            self.future = self.pool.submit(self._prepare_sync)
+        else:
+            captured = Future()
+            frontier = (self.replay.sequence, self.replay.window_end)
+            self.writer.reserve(frontier, captured)
+            env.detectors = score_view(self.runtime, captured)
+            self.future = Future()
+            self._work = self.pool.submit(self._start, captured, self.future)
+
+    def _capture(self, replay, captured):
+        """推理与捕获由同一线程持有；编码期间不会修改后端状态。"""
+        try:
+            with measured("checkpoint.capture_wait_capacity"):
+                self.writer.wait_capacity()
+            with measured("checkpoint.capture_encode", window=replay.sequence):
+                state = self.runtime.snapshot()
+            self.writer.stage(
+                (replay.sequence, replay.window_end), replay.snapshot(), state
+            )
+            self.state = state
+            captured.set_result(state)
+        except BaseException as error:
+            captured.set_exception(error)
+            raise
+
+    def _start(self, captured, publication):
+        try:
+            self._capture(self.replay, captured)
+            self._prepare_async(publication)
+        except BaseException as error:
+            if not publication.done():
+                publication.set_exception(error)
+            raise
+
+    def _compute(self):
+        if self.writer is not None:
+            self.writer.check()
+        began = time.perf_counter()
+        manifest = self.replay.advance()
+        if manifest is None:
+            return None
+        source_ms = (time.perf_counter() - began) * 1000
+        telemetry = self.runtime.advance_window(
+            self.replay.window_start,
+            self.replay.window_end,
+            self.replay.batch,
+            rollback_state=self.state,
+        )
+        telemetry["source_read_ms"] = source_ms
+        return manifest, telemetry
+
+    def _prepare_sync(self):
+        with measured("prefetch.prepare", window=self.replay.sequence + 1):
+            computed = self._compute()
+            if computed is None:
+                return None
+            manifest, telemetry = computed
+            with measured("prefetch.publish_snapshot"):
+                self.state = self.runtime.snapshot()
+            return (
+                manifest,
+                replay_view(self.replay),
+                score_view(self.runtime, self.state),
+                telemetry,
+            )
+
+    def _prepare_async(self, publication):
+        captured = None
+        try:
+            with measured(
+                "prefetch.prepare",
+                window=self.replay.sequence + 1,
+                state_capture="after_publication",
+            ):
+                computed = self._compute()
+                if computed is None:
+                    publication.set_result(None)
+                    return
+                manifest, telemetry = computed
+                # 这里只复制查询容器；原评分记录不可变，后端编码留在发布之后。
+                with measured("prefetch.publish_view", window=self.replay.sequence):
+                    replay = replay_view(self.replay)
+                    captured = Future()
+                    self.writer.reserve((replay.sequence, replay.window_end), captured)
+                    view = score_view(self.runtime, captured)
+                publication.set_result((manifest, replay, view, telemetry))
+            self._capture(replay, captured)
+        except BaseException as error:
+            if not publication.done():
+                publication.set_exception(error)
+            if captured is not None and not captured.done():
+                captured.set_exception(error)
+            raise
+
+    def take(self):
+        # No next task is submitted until the previous result is promoted.
+        with measured("prefetch.wait"):
+            return self.future.result()
+
+    def advance(self):
+        if self.writer is None:
+            self.future = self.pool.submit(self._prepare_sync)
+        else:
+            # 队列顺序保证上一窗捕获完成后才开始修改下一窗后端状态。
+            self.future = Future()
+            self._work = self.pool.submit(self._prepare_async, self.future)
+
+    def close(self):
+        if self.writer is None:
+            self.future.cancel()
+        # Never restore/reset shared backend state while inference is in flight.
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        # 即使生产任务随后抛错，也已经没有线程持有后端修改权。
+        self.stopped = True
+        work = getattr(self, "_work", None)
+        if work is not None and not work.cancelled():
+            work.result()

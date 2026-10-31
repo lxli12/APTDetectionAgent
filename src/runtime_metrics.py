@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+from functools import wraps
+from contextlib import contextmanager
+from threading import Lock
+
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from math import ceil, isfinite
@@ -336,7 +341,7 @@ def verify_timing_evidence(
         raise ValueError("timing coverage requires ordered aligned full 900s windows")
     # 正式准入额外要求生产来源与完整公开窗口证据。
     if require_production:
-        from preprocessing.calendar import SourceCalendar
+        from preprocessing.datasets import SourceCalendar
 
         calendar = SourceCalendar.for_partition(partition)
         expected = [
@@ -468,3 +473,40 @@ def gpu_memory_usage(device):
             "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device),
         }
     return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
+
+
+_timing_lock = Lock()
+
+
+@contextmanager
+def measured(stage, **metadata):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        destination = os.environ.get("APT_RUNTIME_TIMINGS")
+        if destination:
+            row = {
+                "stage": stage,
+                "seconds": time.perf_counter() - start,
+                "unix_time": time.time(),
+                **metadata,
+            }
+            try:
+                with _timing_lock:
+                    with Path(destination).open("a") as stream:
+                        stream.write(json.dumps(row, sort_keys=True) + "\n")
+            except OSError:
+                logging.getLogger(__name__).exception("Runtime timing output failed")
+
+
+def timed(stage):
+    def decorate(function):
+        @wraps(function)
+        def wrapper(*args, **kwargs):
+            with measured(stage):
+                return function(*args, **kwargs)
+
+        return wrapper
+
+    return decorate

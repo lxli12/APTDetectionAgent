@@ -9,7 +9,7 @@ import copy
 from pydantic import Field, field_validator, model_validator
 import yaml
 
-from resources import resource_root
+from storage import resource_root
 from env.schemas import Strict
 from preprocessing.datasets import (
     public_dataset,

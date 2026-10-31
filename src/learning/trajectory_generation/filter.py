@@ -8,7 +8,7 @@ from pathlib import Path
 import json
 
 import yaml
-from resources import resource_root
+from storage import resource_root
 
 from env.trace import validate_trace
 from storage import digest

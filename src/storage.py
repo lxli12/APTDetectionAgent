@@ -1,14 +1,19 @@
-"""通用序列化、身份校验、资源清单与历史 Tensor 读取。"""
+"""通用序列化、身份校验、配置资源清单与历史 Tensor 读取。"""
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
+import copy
 import hashlib
 import json
 import os
 import pickle
+import sys
 import types
 import uuid
+
+import yaml
 
 
 def read_json(path):
@@ -183,3 +188,36 @@ def require_test_inputs(path, expected_hash=None):
     if expected_hash is not None and actual != expected_hash:
         raise ValueError("requested test input identity differs from manifest")
     return actual
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def resource_root():
+    """源码运行和安装包运行共用同一配置/来源清单，不依赖当前工作目录。"""
+    candidates = (
+        ROOT.parent,
+        ROOT / "share/apt_agent",
+        ROOT.parent / "share/apt_agent",
+        Path(sys.prefix) / "share/apt_agent",
+    )
+    for root in candidates:
+        if (root / "configs/detectors/profiles/default.yml").is_file() and (
+            root / "docs/detector-source-manifest.json"
+        ).is_file():
+            return root
+    raise FileNotFoundError(
+        "installed detector profiles and source manifest are missing"
+    )
+
+
+@lru_cache(maxsize=1)
+def _agent_defaults():
+    return yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())[
+        "defaults"
+    ]
+
+
+def agent_defaults():
+    """返回独立副本；运行配置仍须冻结并记录实际覆盖值。"""
+    return copy.deepcopy(_agent_defaults())

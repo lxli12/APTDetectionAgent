@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal, Union
 from typing_extensions import TypedDict
 import copy
 
-from resources import agent_defaults
+from storage import agent_defaults
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
@@ -1066,3 +1066,142 @@ def card_view(card, offset=0, limit=20):
             ),
         }
     return view
+
+
+REFERENCE_FIELDS = ("evidence_refs", "anomaly_refs", "knowledge_refs")
+
+
+def model_schema(tools, *, prompt_view=False):
+    """公开 schema 5；内部 schema 4/领域事务不作为模型输出格式。"""
+    schema = copy.deepcopy(decision_schema())
+    definitions = schema["$defs"]
+    for definition in definitions.values():
+        if "hypothesis_id" in definition.get("required", []):
+            definition["required"].remove("hypothesis_id")
+            definition.setdefault("allOf", []).append(
+                {
+                    "if": {
+                        "properties": {"action": {"const": "revise"}},
+                        "required": ["action"],
+                    },
+                    "then": {"required": ["hypothesis_id"]},
+                }
+            )
+    for name, definition in definitions.items():
+        if not name.startswith("Public") or "op" not in definition.get(
+            "properties", {}
+        ):
+            continue
+        props = definition["properties"]
+        operation = props.pop("op")
+        refs = {key: props.pop(key) for key in REFERENCE_FIELDS if key in props}
+
+        def arguments(value):
+            value = copy.deepcopy(value)
+            if "$ref" in value:
+                value = copy.deepcopy(definitions[value["$ref"].split("/")[-1]])
+            if "oneOf" in value:
+                value["oneOf"] = [arguments(v) for v in value["oneOf"]]
+            else:
+                value.setdefault("properties", {}).update(refs)
+                value["required"] = [
+                    k
+                    for k in value.get("required", [])
+                    if k != "case_id"
+                    and not (
+                        k == "gap_id"
+                        and value.get("properties", {}).get("action", {}).get("const")
+                        == "add"
+                    )
+                    and not (k == "alert_id" and operation["const"] == "emit_alert")
+                ]
+            return value
+
+        props["operation"] = operation
+        props["arguments"] = arguments(props["arguments"])
+        definition["required"] = ["operation", "arguments"]
+        definition.pop("allOf", None)
+        name_value = operation["const"]
+        if name_value in {"emit_alert", "update_alert", "retract_alert"}:
+            args = props["arguments"]
+            args.setdefault("required", []).append("evidence_refs")
+            args["properties"]["evidence_refs"]["minItems"] = 1
+            if name_value != "retract_alert":
+                args["required"].append("predicted_malicious_nodes")
+                args["properties"]["predicted_malicious_nodes"]["minItems"] = 1
+        if name_value == "add_or_resolve_gap":
+            props["arguments"].setdefault("allOf", []).append(
+                {
+                    "if": {
+                        "properties": {"action": {"const": "resolve"}},
+                        "required": ["action"],
+                    },
+                    "then": {
+                        "required": ["evidence_refs"],
+                        "properties": {"evidence_refs": {"minItems": 1}},
+                    },
+                }
+            )
+        if name_value == "open_case":
+            props["arguments"]["properties"]["seed_entities"]["minItems"] = 1
+            props["arguments"].update(
+                anyOf=[
+                    {"required": [key], "properties": {key: {"minItems": 1}}}
+                    for key in ("evidence_refs", "anomaly_refs")
+                ]
+                + [
+                    {
+                        "required": ["candidate_id"],
+                        "properties": {"candidate_id": {"type": "string"}},
+                    }
+                ]
+            )
+    schema["properties"]["memory_ops"]["items"]["discriminator"][
+        "propertyName"
+    ] = "operation"
+    schema["properties"]["schema_version"]["const"] = "5"
+    schema["properties"]["schema_version"]["default"] = "5"
+    for name in ("decision_id", "focus_case_id"):
+        schema["properties"].pop(name, None)
+    schema["properties"]["next_action"] = {
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "tool_name": {"const": tool["name"]},
+                    "arguments": tool["parameters"],
+                },
+                "required": ["tool_name", "arguments"],
+                "additionalProperties": False,
+            }
+            for tool in tools
+        ]
+    }
+    # 只保留根合同实际引用的定义，避免发送已隐藏的路由和旧工具结构。
+    needed = set()
+
+    def references(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                name = value["$ref"].split("/")[-1]
+                if name not in needed:
+                    needed.add(name)
+                    references(definitions[name])
+            for key, item in value.items():
+                if key != "$defs":
+                    references(item)
+        elif isinstance(value, list):
+            for item in value:
+                references(item)
+
+    references(schema)
+    schema["$defs"] = {
+        name: value for name, value in definitions.items() if name in needed
+    }
+    if prompt_view:
+        for branch in schema["properties"]["next_action"]["oneOf"]:
+            branch["properties"]["arguments"] = {
+                "type": "object",
+                "description": "Use the selected tool's parameters in the tools catalog.",
+            }
+    return schema

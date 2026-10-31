@@ -23,6 +23,8 @@ Agent 面向单主机、单 partition 的流式溯源图。在有限查询与 to
 
 数据底座采用固定版本 PIDSMaker 的规范化 PostgreSQL 图与划分。保持上游 UUID、事件关系、日期和 GT 口径；不重写原始日志解析或补造标签。仅查询 `event_time < visible_until_exclusive`，按 15 分钟窗口推进。Agent 不知道测试期攻击总数。
 
+新回放从任务所选源日期内首条实际可回放事件所在的 UTC 对齐 15 分钟窗口开始，不生成此前的无记录窗口，也不向 Agent 提前公开首事件内容。流开始后的空窗口继续保留；它只表示源数据中没有可回放记录，不证明主机无活动。整个任务没有可回放事件时初始化失败。窗口序号从实际首窗重新计数，旧窗口序号检查点不得与新运行混用。
+
 固定 Agent-Train partition：CADETS_E3、THEIA_E3、CLEARSCOPE_E3、FIVEDIRECTIONS_E3、TRACE_E3、FIVEDIRECTIONS_E5、optc_h201、optc_h501。Agent-Test：CADETS_E5、THEIA_E5、CLEARSCOPE_E5、optc_h051。实际数据可用性、campaign 和标签文件身份由准备阶段 manifest 验证；本页不把协议名单当作已完成数据核验。
 
 Agent 层不设独立 validation 集；基础 detector 的正常训练/验证另按冻结协议执行。四个测试环境各自从空调查 Memory 开始，不跨主机拼流或共享 Case/Alert/Trigger。GT 仅独立训练奖励/评价路径读取，不进入模型、工具观察、Memory 或提示。

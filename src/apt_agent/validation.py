@@ -1,11 +1,19 @@
-"""联合决策校验：路由解析、引用范围与调查状态约束。"""
+"""联合决策校验：请求补全、路由解析、引用范围与调查状态约束。"""
 
 from __future__ import annotations
 
-from apt_agent.memory.operations import compile_decision
+from copy import deepcopy
+import jsonschema
+
+from apt_agent.memory.operations import compile_decision, resolve_memory_operations
 from env.schemas import PHASE_REQUIREMENTS, INVESTIGATION_BASIS_TOOLS
-from env.tools.feedback import ContractError, validate_references
-from apt_agent.harness import resolve_proposal
+from env.tools.feedback import (
+    ContractError,
+    PublicValidationError,
+    public_validation_error,
+    validate_references,
+)
+from env.tools.registry import TOOL_GROUPS, SELECTORS
 
 
 class ActionValidator:
@@ -307,3 +315,62 @@ class ActionValidator:
                     and c["case_id"] not in changed
                 ):
                     raise ContractError("urgent_actionable_gap_before_time_advance")
+
+
+def resolve_proposal(response, context, env):
+    """只补机械字段；明确给出的时间范围、引用和判断均保持原意。"""
+    proposed = deepcopy(response)
+    if proposed.get("schema_version") != "5":
+        raise PublicValidationError(
+            "decision_schema_version: new runs require model interface 5"
+        )
+    try:
+        jsonschema.Draft202012Validator(context["decision_schema"]).validate(proposed)
+    except jsonschema.ValidationError as exc:
+        raise PublicValidationError(
+            "invalid_model_field: " + public_validation_error(exc, prefix=())
+        ) from exc
+    action = proposed["next_action"]
+    name, args = action["tool_name"], action["arguments"]
+    selector = SELECTORS.get(name)
+    if selector:
+        field, choices = selector
+        value = args.pop(field)
+        backend = choices[value]
+        if name == "read_records":
+            args[
+                {
+                    "evidence": "evidence_ids",
+                    "anomaly": "anomaly_ids",
+                    "knowledge": "knowledge_ids",
+                }[value]
+            ] = args.pop("record_ids")
+    else:
+        backend = TOOL_GROUPS[name][0]
+    action["tool_name"] = backend
+    action["basis_refs"] = args.pop("basis_refs", [])
+    if "knowledge_level" in args:
+        action["knowledge_level"] = args.pop("knowledge_level")
+    scope = args.pop("time_scope", None)
+    if scope:
+        action["temporal_scope"] = scope
+    window = context["body"]["L1"]["observation"].get("window") or {}
+    if (
+        "time_range" not in args
+        and "time_range" in env.registry.specs[backend].input_schema["properties"]
+    ):
+        if scope not in (None, "current_window"):
+            raise PublicValidationError(
+                "time_range_required: historical scope needs explicit start/end"
+            )
+        args["time_range"] = {
+            "start": window["window_start"],
+            "end": window["window_end"],
+        }
+    limits = env.task.tool_limits.get(backend, {})
+    for field, value in limits.items():
+        if field in env.registry.specs[backend].input_schema["properties"]:
+            args.setdefault(field, value)
+    resolve_memory_operations(proposed.get("memory_ops", []), context, env.decisions)
+    proposed["schema_version"] = "4"
+    return proposed

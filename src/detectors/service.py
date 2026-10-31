@@ -21,7 +21,7 @@ from config import CANDIDATE_METADATA, CORE, STATISTICAL_METADATA
 from detectors.artifacts import compact_score_rows
 from detectors.inference import core_score_rows
 from env.schemas import AnomalyCard
-from env.performance import timed, measured
+from runtime_metrics import timed, measured
 from preprocessing.datasets import NativeGraphBuffer
 from runtime_metrics import gpu_memory_usage
 from storage import canonical, digest, file_hash, load_tensor_artifact
@@ -228,7 +228,7 @@ class FrozenCoreBackend:
             raise ValueError("core state identity differs")
         if state.get("format") != "native_chunks_v3":
             raise ValueError("unsupported native checkpoint format")
-        from env.checkpoint_store import BinaryState
+        from env.event_store import BinaryState
 
         def decode(blob):
             if not isinstance(blob, BinaryState):
@@ -258,7 +258,7 @@ class FrozenCoreBackend:
         Immutable weights and rebuildable neighbor_state remain excluded, as in v2.
         """
         import torch
-        from env.checkpoint_store import BinaryState
+        from env.event_store import BinaryState
 
         def encode(value):
             stream = io.BytesIO()

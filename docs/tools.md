@@ -40,7 +40,7 @@ harness 生成决策和新建记录 ID；仅当唯一明确时推导 focus/case_
 
 模型仍负责实体、detector、历史范围、方向、引用和判断。harness 不编造证据、不自动开案、不把失败请求改成另一项调查。显式参数原意保留，并按合同拒绝非法值。
 
-模型目录及响应 schema 共用 [harness.py](../src/apt_agent/harness.py) 的同一生成结果；底层输入/输出合同见 [registry.py](../src/env/tools/registry.py)，领域类型见 [schemas.py](../src/env/schemas.py)。messages 包含目录与 schema；APIClient 不另发另一套原生 tools 参数。
+模型目录由 [registry.py](../src/env/tools/registry.py) 呈现，响应 schema 由 [schemas.py](../src/env/schemas.py) 根据同一目录构造；底层输入/输出合同见 [registry.py](../src/env/tools/registry.py)，领域类型见 [schemas.py](../src/env/schemas.py)。messages 包含目录与 schema；APIClient 不另发另一套原生 tools 参数。
 
 ## 阶段暴露与前置条件
 

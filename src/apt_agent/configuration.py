@@ -8,7 +8,7 @@ from env.schemas import EpisodeTask
 from apt_agent.factory import Components
 from apt_agent.context import resolve_limits
 from storage import atomic_json, digest
-from resources import agent_defaults
+from storage import agent_defaults
 
 
 class Artifacts(BaseModel):

@@ -8,7 +8,7 @@ import os
 import urllib.request
 from apt_agent.interfaces import ModelResponse
 from storage import canonical, digest, file_hash
-from resources import agent_defaults
+from storage import agent_defaults
 
 
 # ── 远程模型：配置、传输与响应解析 ──

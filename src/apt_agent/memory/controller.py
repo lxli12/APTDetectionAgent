@@ -251,7 +251,7 @@ class MemoryController:
     # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
     def query_summary(self, case_id, visible_until, limit=None):
         if limit is None:
-            from resources import agent_defaults
+            from storage import agent_defaults
 
             limit = agent_defaults()["context"]["limits"]["recent_actions"]
         groups = {}

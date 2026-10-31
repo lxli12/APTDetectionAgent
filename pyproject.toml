@@ -44,7 +44,7 @@ apt-trajectories = "learning.trajectory_generation.generate:main"
 preprocessing = ["metadata/*.json"]
 
 [tool.setuptools]
-py-modules = ["main", "config", "resources", "storage", "runtime_metrics", "artifacts", "experiments"]
+py-modules = ["main", "config", "storage", "runtime_metrics", "artifacts", "experiments"]
 package-dir = {"" = "src"}
 
 [tool.setuptools.data-files]
