@@ -1094,17 +1094,23 @@ def get_split2nodes(cfg, gather_multi_dataset=False):
 # ── 训练与在线推理共用的固定窗口构图 ──
 
 
-def fuse_window(edges, fuse=True):
-    """窗口内按节点对融合连续同关系边，保留稳定的图遍历顺序。"""
+def fuse_window(edges, fuse=True, *, endpoints=None):
+    """窗口内按节点对融合连续同关系边，保留稳定的图遍历顺序。
+
+    默认使用公开 UUID；原生训练可显式提供索引键，不将索引冒充公开 UUID。
+    """
     import networkx as nx
 
     graph = nx.MultiDiGraph()
+    if endpoints is None:
+        endpoints = lambda edge: (edge.src_uuid, edge.dst_uuid)
     for edge in edges:
-        graph.add_node(edge.src_uuid)
-        graph.add_node(edge.dst_uuid)
+        source, target = endpoints(edge)
+        graph.add_node(source)
+        graph.add_node(target)
     last = {}
     for edge in edges:
-        pair = edge.src_uuid, edge.dst_uuid
+        pair = endpoints(edge)
         if not fuse or last.get(pair) != edge.relation:
             graph.add_edge(*pair, source=edge)
         last[pair] = edge.relation

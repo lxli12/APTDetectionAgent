@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import groupby
 import os
@@ -11,7 +12,7 @@ import networkx as nx
 import torch
 
 from config import get_darpa_tc_node_feats_from_cfg, get_dates_from_cfg
-from env.schemas import AGENT_WINDOW_NS, Edge
+from env.schemas import AGENT_WINDOW_NS
 from preprocessing.datasets import (
     datetime_to_ns_time_US,
     fuse_window,
@@ -23,6 +24,18 @@ from preprocessing.datasets import (
 )
 from runtime_metrics import log, log_start, log_tqdm
 from storage import load_tensor_artifact
+
+
+@dataclass(frozen=True)
+class IndexedEvent:
+    """仅用于原生训练图；端点是原始 index_id，不是公开节点 UUID。"""
+
+    edge_id: str
+    src_index_id: str
+    dst_index_id: str
+    relation: str
+    event_ns: int
+    source_row_key: str
 
 
 def compute_indexid2msg(cfg):
@@ -266,27 +279,31 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                     raw = list(records)
                     start_time = bucket * AGENT_WINDOW_NS
                     stop_time = start_time + AGENT_WINDOW_NS
-                    public = [
-                        Edge(
+                    indexed = [
+                        IndexedEvent(
                             edge_id="edge:" + str(row[5]) + ":" + str(row[7]).zfill(20),
-                            src_uuid=str(row[1]),
-                            dst_uuid=str(row[4]),
+                            src_index_id=str(row[1]),
+                            dst_index_id=str(row[4]),
                             relation=row[2],
                             event_ns=row[6],
                             source_row_key=str(row[5]),
                         )
                         for row in raw
                     ]
-                    selected = fuse_window(public, cfg.construction.fuse_edge)
+                    selected = fuse_window(
+                        indexed,
+                        cfg.construction.fuse_edge,
+                        endpoints=lambda edge: (edge.src_index_id, edge.dst_index_id),
+                    )
                     graph = nx.MultiDiGraph()
-                    for edge in public:
-                        for node in (edge.src_uuid, edge.dst_uuid):
+                    for edge in indexed:
+                        for node in (edge.src_index_id, edge.dst_index_id):
                             kind, label = indexid2msg[node]
                             graph.add_node(node, node_type=kind, label=label)
                     for edge in selected:
                         graph.add_edge(
-                            edge.src_uuid,
-                            edge.dst_uuid,
+                            edge.src_index_id,
+                            edge.dst_index_id,
                             event_uuid=edge.source_row_key,
                             time=edge.event_ns,
                             label=edge.relation,
@@ -297,12 +314,12 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                         "end_ns": stop_time,
                         "available_ns": stop_time,
                         "event_time_max": raw[-1][6],
-                        "required_edge_ids": [e.edge_id for e in public],
+                        "required_edge_ids": [e.edge_id for e in indexed],
                         "retained_edges": [
                             dict(
                                 edge_id=e.edge_id,
-                                src=e.src_uuid,
-                                dst=e.dst_uuid,
+                                src=e.src_index_id,
+                                dst=e.dst_index_id,
                                 relation=e.relation,
                                 event_ns=e.event_ns,
                             )
