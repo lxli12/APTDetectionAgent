@@ -11,7 +11,7 @@
     "run.sh"
   ],
   "upstream_modified": false,
-  "status": "source_vendored_not_integrated",
+  "status": "cadets_adapter_experimental_not_full_dataset_qualified",
   "files_sha256": {
     "Dockerfile": "61916f6375061cc8cfd08f575e4f9b70bc75146966b60709d5b62789e8f7a298",
     "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",

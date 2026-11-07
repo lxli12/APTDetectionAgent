@@ -7,7 +7,7 @@
     "README.md"
   ],
   "upstream_modified": false,
-  "status": "source_vendored_not_integrated",
+  "status": "cadets_adapter_experimental_not_full_dataset_qualified",
   "files_sha256": {
     "LICENSE": "8f895fd7f1474257516ac53e1a5fabdae8fef0f00e9fb878597eb853a170b69c",
     "README.md": "7f0c4c5f9b169bca4d81d83c847ca79dcf5e28389db0b7e6a8c7a49b6d83557e",

@@ -1,0 +1,236 @@
+"""原始 Sysdig NODLINK：双 FastText、稳定性、VAE 与原生图告警。"""
+
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import sys
+
+from baseline.native_io import native_nodes
+from baseline.native_runtime import (
+    export_node_predictions,
+    freeze_checkpoint,
+    native_bare_config,
+)
+from baseline.nodlink_io import coverage_dict, projected_events, training_prefix
+from storage import atomic_json
+
+
+def native_script(path, arguments, *, train_only=False):
+    previous = sys.argv
+    sys.argv = [str(path), *arguments]
+    try:
+        if train_only:
+            namespace = {"__name__": "__main__", "__file__": str(path)}
+            exec(
+                compile(training_prefix(path.read_text()), str(path), "exec"), namespace
+            )
+            return namespace
+        return runpy.run_path(str(path), run_name="__main__")
+    finally:
+        sys.argv = previous
+
+
+def run(context):
+    import scipy.sparse.linalg
+    from gensim.models import FastText
+    import torch
+
+    if context.device != "cuda" or not torch.cuda.is_available():
+        raise ValueError(
+            "Original NODLINK training requires CUDA; CPU substitution is unsupported"
+        )
+    source = context.source / "src/Sysdig"
+    sys.path.insert(0, str(source))
+    native_bare_config(source / "config.py")
+    # 旧版 SciPy 路径只作导入兼容；原脚本并未使用导入的 eigsh。
+    sys.modules["scipy.sparse.linalg.eigen.arpack"] = scipy.sparse.linalg
+    work = context.output / "native/Sysdig"
+    data = work / context.dataset
+    data.mkdir(parents=True, exist_ok=True)
+    previous_directory = Path.cwd()
+    original_fasttext = FastText.__init__
+
+    def seeded_fasttext(self, *args, **kwargs):
+        kwargs["seed"] = context.seed
+        kwargs["workers"] = min(kwargs.get("workers", 30), context.cpu_threads)
+        return original_fasttext(self, *args, **kwargs)
+
+    FastText.__init__ = seeded_fasttext
+    try:
+        os.chdir(work)
+        nodes = native_nodes(context.store)
+        train_coverage, train_aliases = coverage_dict()
+        with (data / "benign.json").open("w") as stream:
+            for _, _, row, _ in projected_events(
+                context.store, 1, nodes, train_coverage, train_aliases
+            ):
+                stream.write(json.dumps(row) + "\n")
+        if not train_coverage["included_events"]:
+            raise ValueError(
+                "No observed CADETS events are representable by native NODLINK"
+            )
+        native_script(
+            source / "process_behavior.py",
+            ["--d", context.dataset, "--file", "benign.json"],
+        )
+        for name in (
+            "filename-embedding.py",
+            "cmdline-embedding.py",
+            "caculate-weight.py",
+        ):
+            native_script(source / name, ["--d", context.dataset])
+        result = native_script(
+            source / "train.py", ["--d", context.dataset], train_only=True
+        )
+        cutoff = float(result["anomaly_cutoff"])
+        if not math.isfinite(cutoff):
+            raise ValueError(
+                "Native NODLINK produced a nonfinite calibration threshold"
+            )
+        losses = result["metrics"]["train_loss"]
+        selected_epoch = min(range(len(losses)), key=losses.__getitem__) + 1
+        fitted = [
+            *data.glob("filepath-embedding.model*"),
+            *data.glob("cmdline-embedding.model*"),
+            data / "tfidf.json",
+            data / "stability-embedding.json",
+        ]
+        freeze_checkpoint(
+            context.output,
+            data / "AE.model",
+            rule="native_min_training_loss",
+            epoch=selected_epoch,
+            additional=fitted,
+        )
+        atomic_json(
+            context.output / "training/loss.json",
+            {"train_loss": losses, "epochs": len(losses)},
+            indent=2,
+        )
+
+        runtime = work / "real-time"
+        runtime.mkdir(exist_ok=True)
+        os.chdir(runtime)
+        sys.path.insert(0, str(source / "real-time"))
+        module = importlib.import_module("ProvGraph")
+        original_projection = module.RandomBinaryProjections
+        module.RandomBinaryProjections = lambda name, count: original_projection(
+            name, count, rand_seed=context.seed
+        )
+        alarm_nodes = set()
+        alarm_records = []
+
+        class ObservedGraph(module.ProvGraph):
+            def __init__(self, dataset):
+                self.attack_process = (
+                    set()
+                )  # 原始 hw17 专用 GT 调试字段，不给模型真实标签。
+                super().__init__(dataset)
+
+            def attack_node(self, node_list):
+                # 上游只在 Grubbs 确认告警后调用本诊断钩子；不改变告警判据。
+                selected = set(node_list)
+                alarm_nodes.update(selected)
+                alarm_records.append({"native_nodes": sorted(selected)})
+                return []
+
+        graph = ObservedGraph(context.dataset)
+        measured = {}
+        infer = graph.AS.VAEInfer
+
+        def observe_scores(*args, **kwargs):
+            values = infer(*args, **kwargs)
+            for node, value in values.items():
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError("Native NODLINK returned a nonfinite score")
+                measured[node] = max(measured.get(node, value), value)
+            return values
+
+        graph.AS.VAEInfer = observe_scores
+        coverage, aliases = coverage_dict()
+        bucket = None
+        updates = 0
+        for ns, key, row, _ in projected_events(
+            context.store, 4, nodes, coverage, aliases
+        ):
+            current = ns // 10_000_000_000
+            if bucket is not None and current != bucket:
+                graph.thread_lock.acquire()
+                graph.update(cutoff)
+                updates += 1
+            graph.graph_add_node_mgr(row, key, row["evt.type"])
+            bucket = current
+        if bucket is not None:
+            graph.thread_lock.acquire()
+            graph.update(cutoff)
+            updates += 1
+
+        def representative_of(hashed):
+            representative = hashed
+            visited = set()
+            while representative in graph.taylor_map:
+                if representative in visited:
+                    raise ValueError("Native NODLINK Taylor identity cycle")
+                visited.add(representative)
+                representative = graph.taylor_map[representative]
+            return representative
+
+        normalized_alarms = {representative_of(n) for n in alarm_nodes}
+        predictions, final = {}, set()
+        for hashed, ids in aliases.items():
+            representative = representative_of(hashed)
+            if representative in normalized_alarms:
+                final.update(ids)
+            if hashed in measured:
+                for native_id in ids:
+                    predictions[native_id] = {
+                        "score": measured[hashed],
+                        "y_hat": hashed in graph.filtered
+                        or representative in graph.filtered,
+                    }
+        atomic_json(
+            context.output / "subgraphs/native-alerts.json",
+            {
+                "ground_truth_supplied": False,
+                "alarms": alarm_records,
+                "taylor_map": graph.taylor_map,
+            },
+            indent=2,
+        )
+        atomic_json(
+            context.output / "scores/input-coverage.json",
+            {
+                "train": dict(train_coverage),
+                "test": dict(coverage),
+                "test_native_label_count": len(aliases),
+                "test_uuid_alias_count": sum(len(v) for v in aliases.values()),
+                "identity": "Original MD5(text); expand alarms to all observed UUID aliases",
+                "clock": "10-second event-time replay; empty intervals omitted",
+                "event_time_updates": updates,
+                "process_label": "Observed cmd, falling back to observed executable path",
+                "netflow_label": "Observed source/destination addresses and available ports",
+            },
+            indent=2,
+        )
+        export_node_predictions(
+            context,
+            predictions,
+            final,
+            calibration={
+                "source": "upstream_nodlink_sysdig",
+                "seed": context.seed,
+                "threshold": cutoff,
+                "threshold_source": "native_train_Q80",
+                "selection_rule": "native_min_training_loss",
+                "selected_epoch": selected_epoch,
+                "decision_rule": "native_VAE_propagation_Taylor_cache_Grubbs_alert",
+                "test_metrics_used_for_selection": False,
+            },
+        )
+    finally:
+        FastText.__init__ = original_fasttext
+        os.chdir(previous_directory)

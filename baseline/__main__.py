@@ -10,7 +10,9 @@ from preprocessing.datasets import source_TRAIN, source_TEST
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run a full-system baseline")
-    parser.add_argument("--system", choices=["ocr_apt"], required=True)
+    parser.add_argument(
+        "--system", choices=["ocr_apt", "orthrus", "velox", "nodlink"], required=True
+    )
     parser.add_argument(
         "--dataset", choices=sorted(set(source_TRAIN) | set(source_TEST)), required=True
     )
@@ -33,8 +35,21 @@ def main(argv=None):
     parser.add_argument(
         "--stage", choices=["all", "detect", "investigate"], default="all"
     )
+    parser.add_argument(
+        "--device", choices=["cpu", "cuda"], help="Native baseline device"
+    )
+    parser.add_argument(
+        "--cpu-threads", type=int, help="Native baseline CPU thread limit"
+    )
     args = parser.parse_args(argv)
-    from baseline.ocr_apt.pipeline import run
+    if args.cpu_threads is not None and args.cpu_threads < 1:
+        parser.error("--cpu-threads must be positive")
+    if args.system == "ocr_apt":
+        if args.device or args.cpu_threads:
+            parser.error("Configure OCR-APT model.gpu and cpu_threads in the YAML")
+        from baseline.ocr_apt.pipeline import run
+    else:
+        from baseline.native_pipeline import run
 
     run(args, yaml.safe_load(args.config.read_text())[args.system])
 

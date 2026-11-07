@@ -11,7 +11,7 @@
     "Dockerfile"
   ],
   "upstream_modified": false,
-  "status": "source_vendored_not_integrated",
+  "status": "cadets_adapter_experimental_not_full_dataset_qualified",
   "files_sha256": {
     "Dockerfile": "4837ddb0c20c7cccccbf431a132af6666ffc3d5025484d229bc9871289da9462",
     "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",

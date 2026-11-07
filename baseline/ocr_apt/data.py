@@ -1,12 +1,10 @@
 """将项目公开溯源图接入 OCR-APT；不重新解析原始日志，不改 UUID。
 
 SQLite 仅作本次完整系统的图查询后端，代替官方 GraphDB 存储；
-模型仍读取完整类型图，事件边不按 detector 的五分钟窗口分别训练。
+模型仍读取完整类型图，事件边不按来源窗口分别训练。
 """
 
-from pathlib import Path
 from types import SimpleNamespace
-import json
 import sqlite3
 
 import numpy as np
@@ -17,103 +15,13 @@ from torch_geometric.data import Data
 
 from preprocessing.features.ocr_apt import ocr_feature_engineering
 from preprocessing.datasets import public_dataset
-from storage import file_hash, atomic_json
+from baseline.common import (
+    TYPE_NAMES as TYPE_NAMES,
+    source_index as source_index,
+    build_graph_store as build_graph_store,
+)
 
-TYPE_NAMES = {
-    "process": "SUBJECT_PROCESS",
-    "subject": "SUBJECT_PROCESS",
-    "file": "FILE_OBJECT_FILE",
-    "netflow": "NetFlowObject",
-    "network": "NetFlowObject",
-}
-
-
-def source_index(run_path, partition):
-    """引用已生成的公开事件，不复制旧权重或评分。"""
-    run = json.loads(Path(run_path).read_text())
-    candidates = []
-    for item in run["artifacts"].values():
-        path = Path(item["path"]) / "feature_views.json"
-        if item["kind"] == "feature_source_views" and path.exists():
-            index = json.loads(path.read_text())
-            if index.get("partition") != partition:
-                raise ValueError(
-                    "Source graph partition differs from requested dataset"
-                )
-            if index.get("graph_mode") == "fixed" and all(
-                index["views"].get(s) for s in ("train", "validation", "test")
-            ):
-                candidates.append(path)
-    if len(candidates) != 1:
-        raise ValueError(
-            f"Expected one complete public fixed-window source, got {len(candidates)}"
-        )
-    return candidates[0]
-
-
-def build_graph_store(index_path, destination):
-    """逐窗写入同一图；相同 UUID 跨日期共用节点，角色作为独立位标记。"""
-    index_path, destination = Path(index_path), Path(destination)
-    if destination.exists():
-        raise FileExistsError(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    index = json.loads(index_path.read_text())
-    db = sqlite3.connect(destination)
-    db.executescript("""
-    CREATE TABLE nodes(uuid TEXT PRIMARY KEY, type TEXT NOT NULL, attrs TEXT NOT NULL, roles INTEGER NOT NULL);
-    CREATE TABLE edges(id TEXT PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL, relation TEXT NOT NULL, ns INTEGER NOT NULL, role INTEGER NOT NULL);
-    """)
-    for role, bit in [("train", 1), ("validation", 2), ("test", 4)]:
-        for i, ref in enumerate(index["views"][role]):
-            path = Path(ref["path"])
-            if not path.is_absolute():
-                path = index_path.parent / path
-            if file_hash(path) != ref["hash"]:
-                raise ValueError(f"Changed source graph: {path.name}")
-            view = json.loads(path.read_text())
-            db.executemany(
-                """INSERT INTO nodes VALUES(?,?,?,?) ON CONFLICT(uuid)
-                DO UPDATE SET roles=nodes.roles | excluded.roles""",
-                [
-                    (
-                        n["node_uuid"],
-                        TYPE_NAMES.get(n["node_type"].lower(), n["node_type"]),
-                        json.dumps(n.get("attributes", {})),
-                        bit,
-                    )
-                    for n in view["nodes"]
-                ],
-            )
-            db.executemany(
-                "INSERT INTO edges VALUES(?,?,?,?,?,?)",
-                [
-                    (
-                        e["edge_id"],
-                        e["src_uuid"],
-                        e["dst_uuid"],
-                        e["relation"],
-                        e["event_ns"],
-                        bit,
-                    )
-                    for e in view["edges"]
-                ],
-            )
-            db.commit()
-            if i % 100 == 0:
-                print(f'graph {role}: {i+1}/{len(index["views"][role])}', flush=True)
-    db.executescript(
-        "CREATE INDEX edges_src ON edges(src); CREATE INDEX edges_dst ON edges(dst); CREATE INDEX edges_role ON edges(role);"
-    )
-    db.close()
-    atomic_json(
-        destination.parent / "source.json",
-        {
-            "source_index": str(index_path),
-            "source_index_hash": file_hash(index_path),
-            "partition": index["partition"],
-        },
-        indent=2,
-    )
+__all__ = ["TYPE_NAMES", "source_index", "build_graph_store", "read_graph", "masks"]
 
 
 def read_graph(store, roles, feature_config, columns=None, *, partition):

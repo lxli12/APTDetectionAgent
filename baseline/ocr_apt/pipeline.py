@@ -12,60 +12,12 @@ import pandas as pd
 import torch
 import yaml
 
-from baseline.ocr_apt.data import source_index, build_graph_store, read_graph, masks
+from baseline.ocr_apt.data import read_graph, masks
+from baseline.common import baseline_root, prepare_shared_store
 from baseline.ocr_apt.training import seed_all, train_models
 from baseline.ocr_apt.subgraphs import SubgraphDetector
-from evaluation.ground_truth import load_ground_truth
-from evaluation.detection_metrics import node_metrics
-from storage import atomic_json, file_hash
-
-
-def labels(base, dataset):
-    source = base / "data/evaluation/source-metadata"
-    attacks, _ = load_ground_truth(
-        source, dataset, json.loads((source / "source_manifest.json").read_text())
-    )
-    ref = json.loads(
-        (base / "data/evaluation/universes" / f"{dataset}.json").read_text()
-    )
-    if file_hash(ref["path"]) != ref["hash"]:
-        raise ValueError("Evaluation universe changed")
-    return (
-        set(json.loads(Path(ref["path"]).read_text())),
-        set().union(*attacks.values()),
-        attacks,
-    )
-
-
-def evaluate(out, universe, truth, attacks, predictions, protocol, validation):
-    heldout = universe - validation if protocol == "official" else universe
-    predictions &= heldout
-    report = {
-        "status": "complete",
-        "protocol": protocol,
-        "scope": (
-            "held_out_evaluation_nodes"
-            if protocol == "official"
-            else "project_evaluation_universe"
-        ),
-        "universe_count": len(heldout),
-        "project_universe_count": len(universe),
-        "original_gt_count": len(truth),
-        "in_graph_gt_count": len(truth & universe),
-        "outside_graph_gt_count": len(truth - universe),
-        "validation_removed_count": len(validation & universe),
-        "validation_removed_malicious": len(validation & truth),
-        "metrics": node_metrics(heldout, truth & heldout, predictions),
-        "campaigns": {
-            k: {"gt_in_scope": len(v & heldout), "detected": len(v & predictions)}
-            for k, v in attacks.items()
-        },
-    }
-    (out / "evaluation").mkdir(exist_ok=True)
-    atomic_json(out / "evaluation/metrics.json", report, indent=2)
-    pd.DataFrame({"node_uuid": sorted(predictions - truth)}).to_csv(
-        out / "evaluation/false-positive-nodes.csv", index=False
-    )
+from baseline.evaluation import labels, evaluate
+from storage import atomic_json
 
 
 def completion_status(out, protocol, seed):
@@ -89,12 +41,7 @@ def completion_status(out, protocol, seed):
 def run(args, config):
     seed_all(args.seed)
     torch.set_num_threads(config.get("cpu_threads", 8))
-    output_root = (
-        getattr(args, "output_root", None)
-        or config.get("output_root")
-        or args.data_root / "result/baseline"
-    )
-    root = Path(output_root).expanduser().resolve() / args.dataset / args.system
+    root = baseline_root(args, config)
     out = root / f"seed-{args.seed}" / args.protocol
     out.mkdir(parents=True, exist_ok=True)
     with (out / "run.lock").open("a") as lock:
@@ -145,24 +92,9 @@ def run(args, config):
 
 
 def _run(args, config, root, out):
-    store = root / "input/graph.sqlite"
+    store = root.parent / "input/graph.sqlite"
     if args.stage != "investigate":
-        store.parent.mkdir(parents=True, exist_ok=True)
-        with (store.parent / "prepare.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            index = source_index(args.source_run, args.dataset)
-            if not store.exists():
-                pending = store.with_suffix(".pending")
-                if pending.exists():
-                    raise RuntimeError(
-                        "Incomplete graph preparation requires inspection"
-                    )
-                build_graph_store(index, pending)
-                pending.rename(store)
-            elif json.loads((store.parent / "source.json").read_text())[
-                "source_index_hash"
-            ] != file_hash(index):
-                raise ValueError("Shared baseline input differs from requested source")
+        store = prepare_shared_store(args.source_run, args.dataset, root.parent)
         if not (out / "scores/nodes.csv").exists():
             atomic_json(
                 out / "status.json",

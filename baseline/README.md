@@ -22,7 +22,28 @@ Both protocols share the same implementation. The selected seed controls split, 
 
 ## Products
 
-`result/baseline/<dataset>/ocr_apt/input/` holds shared public graph inputs. Results under `seed-N/<protocol>/` contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
+`result/baseline/<dataset>/input/` holds shared public graph inputs. Method results live under `<dataset>/<system>/seed-N/<protocol>/`. OCR-APT results contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
+
+## Native CADETS adapters
+
+ORTHRUS, VELOX and NODLINK have experimental native adapters. They invoke the vendored original models in separate processes, use the shared fixed UTC 900-second public source graphs, and retain their native feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
+
+Install `baseline/requirements-native.txt` alongside the project's supported PyTorch/PyG environment; do not replace the detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
+
+```bash
+PYTHON=/path/to/runtime/python-isolated bash scripts/run_baseline.sh \
+  --system velox --dataset CADETS_E3 --seed 42 \
+  --protocol normal_validation --source-run /path/to/prepared/run.json \
+  --data-root /path/to/data-disk --device cuda --cpu-threads 8
+```
+
+Replace `velox` with `orthrus` or `nodlink` for those original systems. NODLINK requires CUDA because its original VAE constructor allocates CUDA tensors. These adapters currently require `--stage all` and `normal_validation`. They use upstream default YAML parameters, with seed 42 supplied explicitly in this example; they do not claim to reproduce separately tuned paper hyperparameters. `native_args` in `configs/baselines.yaml` are recorded in the frozen configuration.
+
+The primary comparison forbids selecting an epoch from test metrics. ORTHRUS and VELOX preregister the final native epoch, freeze and hash its weights, then publish predictions. An independent evaluation process reads project labels only after the model process exits. VELOX retains its train-only embedding corpus and validation threshold. Original ORTHRUS retains its public-node embedding corpus and top-K KMeans rule followed by DEPIMPACT; its validation reference threshold is reported but is not used for KMeans labels. The original GT-dependent best-test-epoch reporting entry points are not invoked.
+
+The SQLite bridge supplies read-only native table shapes. Its integer node IDs are a bijection over public UUIDs; its `hash_id` field is the public UUID without the `node:` namespace, rather than the upstream database hash. Labels still come from actual public attributes. Graph manifests preserve source windows, event IDs, hashes and fused edge counts. Missing measurements remain absent, and nodes recovered only by tracing have no invented anomaly score.
+
+Native outputs include `native-config.yaml`, `native-runtime.json`, `training/model-selection.json`, `scores/nodes.csv`, `scores/calibration.json`, and independently generated `evaluation/metrics.json`. A successful native process alone does not mark the public run complete; independent evaluation must also succeed and verify the exact test population.
 
 ## Imported original source snapshots
 
@@ -30,4 +51,12 @@ Both protocols share the same implementation. The selected seed controls split, 
 - `velox`: authors' PIDSMaker package containing VELOX.
 - `nodlink`: original NODLINK source.
 
-Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. These three source snapshots are not yet integrated into the project baseline CLI or evaluated on THEIA_E3.
+Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Upstream source files remain unchanged and are checked against that inventory. The adapters above are currently scoped to CADETS_E3; these snapshots have not been evaluated on THEIA_E3 through these adapters.
+
+## NODLINK integration boundary
+
+The adapter runs the original Sysdig preprocessing, both FastText scripts, IDF/stability calculation, VAE training and online graph algorithms. It retains native minimum-training-loss model selection and train-Q80 calibration. The GT-dependent test-analysis suffix of `train.py` is excluded at a checked AST boundary; model training and calibration are unchanged. FastText and NearPy receive the requested seed explicitly. Thread counts are resource settings.
+
+CADETS process labels use observed command text, falling back to observed executable path. File labels use observed paths, and network labels use observed addresses and available ports. Unsupported operations, missing parents/attributes and multiline labels are counted in `scores/input-coverage.json`; attributes are not invented. Original MD5(text) identity merging is retained and native alarms are expanded to all observed matching UUID aliases. Original 10-second wall-clock updates are replayed every 10 seconds of event time; empty intervals are omitted. This clock adaptation and text-identity mapping must be disclosed with results.
+
+Predictions include only original graph alerts after propagation, Taylor merging, cache filtering and the original Grubbs rule. VAE candidates alone are not final alerts. An observer records the original alert hook without providing GT. Objects recovered by graph alerts receive no invented VAE score. All fitted FastText sidecars, IDF/stability files and VAE weights are hashed before replay.

@@ -1,0 +1,126 @@
+"""冻结 baseline 预测后的独立项目评价；标签不传给原生模型进程。"""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+from evaluation.ground_truth import load_ground_truth
+from evaluation.detection_metrics import node_metrics
+from storage import atomic_json, file_hash
+
+
+def labels(base, dataset):
+    source = Path(base) / "data/evaluation/source-metadata"
+    attacks, _ = load_ground_truth(
+        source, dataset, json.loads((source / "source_manifest.json").read_text())
+    )
+    ref = json.loads(
+        (Path(base) / "data/evaluation/universes" / f"{dataset}.json").read_text()
+    )
+    if file_hash(ref["path"]) != ref["hash"]:
+        raise ValueError("Evaluation universe changed")
+    return (
+        set(json.loads(Path(ref["path"]).read_text())),
+        set().union(*attacks.values()),
+        attacks,
+    )
+
+
+def evaluate(out, universe, truth, attacks, predictions, protocol, validation):
+    out = Path(out)
+    heldout = universe - validation if protocol == "official" else universe
+    predictions = set(predictions) & heldout
+    report = {
+        "status": "complete",
+        "protocol": protocol,
+        "scope": (
+            "held_out_evaluation_nodes"
+            if protocol == "official"
+            else "project_evaluation_universe"
+        ),
+        "universe_count": len(heldout),
+        "project_universe_count": len(universe),
+        "original_gt_count": len(truth),
+        "in_graph_gt_count": len(truth & universe),
+        "outside_graph_gt_count": len(truth - universe),
+        "validation_removed_count": len(validation & universe),
+        "validation_removed_malicious": len(validation & truth),
+        "metrics": node_metrics(heldout, truth & heldout, predictions),
+        "campaigns": {
+            k: {"gt_in_scope": len(v & heldout), "detected": len(v & predictions)}
+            for k, v in attacks.items()
+        },
+    }
+    atomic_json(out / "evaluation/metrics.json", report, indent=2)
+    with (out / "evaluation/false-positive-nodes.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["node_uuid"])
+        writer.writerows((u,) for u in sorted(predictions - truth))
+    return report
+
+
+def read_predictions(path):
+    positive, seen = set(), set()
+    with Path(path).open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            uuid, decision = row["node_uuid"], row["predicted"]
+            if uuid in seen or decision not in {
+                "True",
+                "False",
+                "true",
+                "false",
+                "1",
+                "0",
+            }:
+                raise ValueError("Duplicate UUID or nonboolean baseline prediction")
+            seen.add(uuid)
+            if decision in {"True", "true", "1"}:
+                positive.add(uuid)
+    return positive, seen
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Evaluate frozen baseline predictions")
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--store", type=Path, required=True)
+    args = parser.parse_args(argv)
+    from baseline.common import readonly_store
+    from baseline.native_runtime import check_frozen_checkpoint
+
+    check_frozen_checkpoint(args.output)
+    universe, truth, attacks = labels(args.data_root, args.dataset)
+    with readonly_store(args.store) as db:
+        source_nodes = {
+            r[0] for r in db.execute("SELECT uuid FROM nodes WHERE (roles & 4)!=0")
+        }
+    if source_nodes != universe:
+        raise ValueError(
+            "Baseline public test population differs from detector evaluation universe"
+        )
+    prediction_file = args.output / "scores/nodes.csv"
+    predictions, seen = read_predictions(prediction_file)
+    report = evaluate(
+        args.output, universe, truth, attacks, predictions, "normal_validation", set()
+    )
+    reference = json.loads(
+        (
+            args.data_root / "data/evaluation/universes" / f"{args.dataset}.json"
+        ).read_text()
+    )
+    report.update(
+        {
+            "prediction_hash": file_hash(prediction_file),
+            "universe_hash": reference["hash"],
+            "reported_node_count": len(seen),
+            "test_metrics_used_for_selection": False,
+        }
+    )
+    atomic_json(args.output / "evaluation/metrics.json", report, indent=2)
+    print(json.dumps(report["metrics"], sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

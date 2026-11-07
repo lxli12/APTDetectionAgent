@@ -69,6 +69,16 @@ Commands below are interfaces, not claims that a complete paper matrix has been 
 
 ### Detectors
 
+After restoring and verifying the raw database snapshot, export the shared evaluation population. The source receipt must contain its verified dump hash and the pinned dataset/date identity; credentials are a protected JSON file containing `user` and `password`. This command reads public provenance events, not attack labels.
+
+```bash
+PYTHONPATH=src python -m preprocessing.source_cli \
+  --source /path/to/verified-source-receipt.json \
+  --credentials /path/to/protected-readonly-credentials.json \
+  --data-root /root/autodl-tmp --artifact-store /root/autodl-tmp/data/processed \
+  --output /root/autodl-tmp/data/evaluation/universes/CADETS_E3.json
+```
+
 Prepare one configured task:
 
 ```bash
