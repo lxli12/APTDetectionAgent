@@ -17,7 +17,17 @@ from env.knowledge import (
     normalize_to_disk,
     verify_artifact,
 )
-from storage import atomic_json, canonical, digest, require_test_inputs, read_json
+from env.tools.registry import default_registry
+from preprocessing.datasets import build_split_manifest, public_partition
+from storage import (
+    atomic_json,
+    canonical,
+    digest,
+    read_json,
+    require_test_inputs,
+    resource_inventory,
+    verify_input_manifest,
+)
 
 
 def build_knowledge_main():
@@ -99,10 +109,6 @@ def control_main(argv=None):
     args = parser.parse_args(argv)
     # 分派公开数据准备、预检和输入管理命令。
     if args.command == "split":
-        from preprocessing.datasets import (
-            build_split_manifest,
-            public_partition,
-        )
 
         manifest = build_split_manifest(args.upstream)
         atomic_json(args.output, manifest)
@@ -132,7 +138,6 @@ def control_main(argv=None):
         finally:
             env.close()
     elif args.command == "prepare-inputs":
-        from storage import resource_inventory, verify_input_manifest
 
         if args.output.exists():
             raise FileExistsError("use a new input manifest path")
@@ -151,7 +156,6 @@ def control_main(argv=None):
 
         print(require_test_inputs(args.inventory))
     elif args.command == "tool-registry":
-        from env.tools.registry import default_registry
 
         registry = default_registry()
         atomic_json(

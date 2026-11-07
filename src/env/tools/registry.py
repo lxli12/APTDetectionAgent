@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 
 import jsonschema
-from env.tools.feedback import ContractError, PublicValidationError
 
 from detectors.inference import BASELINE_FEATURES
 from env.knowledge import normalize_RELATION_TYPES
@@ -15,6 +14,8 @@ from env.schemas import (
     ToolSpec,
     default_tool_limits,
 )
+from env.tools.executors import DEFAULT_EXECUTORS
+from env.tools.feedback import ContractError, PublicValidationError
 from storage import digest
 
 PHASE_TOOLS = {
@@ -171,6 +172,23 @@ class ToolRegistry:
         if executor is None:
             raise RuntimeError(f"tool executor unavailable: {call.tool_name}")
         return executor(env, call, call_id)
+
+    def for_investigation(self, ablations):
+        disabled = set()
+        if ablations.get("disable_knowledge"):
+            disabled.update(("knowledge", "knowledge_read"))
+        if ablations.get("disable_detector"):
+            disabled.add("detector")
+        if ablations.get("disable_memory"):
+            disabled.add("memory_read")
+        return self.filtered(
+            spec.name
+            for spec in self.specs.values()
+            if spec.category not in disabled
+            and not (
+                ablations.get("disable_knowledge") and spec.name == "fetch_knowledge"
+            )
+        )
 
     def filtered(self, names):
         names = set(names)
@@ -430,7 +448,7 @@ def default_registry(limits=None):
         "fetch_anomalies": "Read saved AnomalyCards by ID, retaining the original producer and anomaly view. Retrieval revisits existing leads.",
         "fetch_evidence": "Read saved EvidenceCard events by evidence_ids, offset and limit. Continue with card.page.next_offset. Preserves recorded facts, producer and source-query coverage.",
         "fetch_case_digest": "Read any saved case by case_id, including another case in L2: status, event_time_start, evidence_ids/anomaly_ids/knowledge_ids, storyline and review conditions. Fetch referenced evidence before citing it.",
-        "advance_time": "Release the next selected source-date, UTC-aligned 15-minute window; skipped_intervals are outside replay coverage, not evidence of inactivity. Proceed with workflow_phase=wait and compatible memory_ops. Settle urgent current questions or record their future review conditions before advancing.",
+        "advance_time": "Complete the current investigation window. The runner commits it, then releases the next selected source-date, UTC-aligned 15-minute window; skipped_intervals are outside replay coverage, not evidence of inactivity. Proceed with workflow_phase=wait and compatible memory_ops. Settle urgent current questions or record their future review conditions before advancing.",
     }
     processing = {
         "type": "object",
@@ -461,6 +479,7 @@ def default_registry(limits=None):
         },
         "fetch_case_digest": {"case": {"type": "object"}},
         "advance_time": {
+            "advance_pending": {"type": "boolean"},
             "window": {"type": ["object", "null"]},
             "detector_processing": {
                 "type": "object",
@@ -496,12 +515,6 @@ def default_registry(limits=None):
         specs.append(
             ToolSpec(
                 name=name,
-                version=(
-                    "3"
-                    if name
-                    in HISTORY_QUERY_TOOLS | {"fetch_case_digest", "advance_time"}
-                    else "2"
-                ),
                 category=category,
                 target_levels=TARGET_LEVELS[name],
                 temporal_scopes=temporal_scopes(name),
@@ -538,7 +551,6 @@ def default_registry(limits=None):
                 },
             )
         )
-    from env.tools.executors import DEFAULT_EXECUTORS
 
     return ToolRegistry(specs, DEFAULT_EXECUTORS)
 

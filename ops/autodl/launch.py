@@ -6,17 +6,17 @@ Install this file and apt_agent in an administrator-owned environment. Do not ru
 this coordinator from a runtime-writable checkout. No privilege changes on import.
 """
 
+from pathlib import Path
 import argparse
 import ctypes
 import json
 import os
-from pathlib import Path
 import pwd
-import stat
 import signal
-import time
-import sys
+import stat
 import subprocess
+import sys
+import time
 
 import yaml
 
@@ -27,7 +27,6 @@ ROLES = {"agent", "tool", "teacher", "trainer", "evaluator"}
 # 限定协调进程允许传入角色环境的变量名称。
 ENV_ALLOWED = {
     "APT_RUNTIME_TIMINGS",
-    "APT_DETECTOR_PREFETCH",
     "CUDA_VISIBLE_DEVICES",
     "CUBLAS_WORKSPACE_CONFIG",
     "PYTORCH_CUDA_ALLOC_CONF",

@@ -1,18 +1,18 @@
 # 支持官方数据库转储的断点下载、来源校验与下载互斥。
 """Resumable official PIDSMaker Drive dumps; credentials read only from a file."""
 
+from pathlib import Path
 import argparse
 import datetime as dt
+import email.parser
 import fcntl
 import hashlib
+import io
 import json
 import os
-import io
-import email.parser
+import re
 import subprocess
 import tempfile
-from pathlib import Path
-import re
 import time
 import urllib.error
 import urllib.request

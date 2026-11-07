@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from env.tools.feedback import ContractError
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from math import isfinite
@@ -10,7 +9,8 @@ from pathlib import Path
 import json
 import math
 
-from storage import digest
+from env.tools.feedback import ContractError
+from storage import digest, load_tensor_artifact
 
 
 # ── 原生批次评分转换 ──
@@ -262,7 +262,6 @@ class StatisticalProfile:
         }
 
 
-PROFILE_SCHEMA_VERSION = 1
 FEATURE_ALIASES = {"burst": "event_count"}
 
 
@@ -270,7 +269,6 @@ FEATURE_ALIASES = {"burst": "event_count"}
 # 构建可供查询工具使用的冻结统计参考。
 def reference_profile(profile, source, seed, feature_distributions):
     body = {
-        "schema_version": PROFILE_SCHEMA_VERSION,
         "profile_kind": "auxiliary_outgoing_entity_window_statistics",
         "partition": profile["partition"],
         "fit_split": "train",
@@ -299,11 +297,12 @@ def reference_profile(profile, source, seed, feature_distributions):
 # 校验统计参考的身份与适用范围。
 def validate_reference(body, partition):
     if (
-        body.get("schema_version") != PROFILE_SCHEMA_VERSION
-        or body.get("fit_split") != "train"
+        body.get("fit_split") != "train"
         or body.get("calibration_split") != "validation"
     ):
-        raise ValueError("versioned train-only normal profile required")
+        raise ValueError(
+            "train-only normal profile with validation calibration required"
+        )
     if (
         body.get("partition") != partition
         or body.get("profile", {}).get("partition") != partition
@@ -363,9 +362,7 @@ def compare_reference(edges, reference, requested, coverage):
         FEATURE_ALIASES.get(x, x) not in BASELINE_FEATURES for x in requested
     ):
         raise ContractError("baseline_feature_unsupported")
-    valid = bool(
-        reference and reference.get("schema_version") == PROFILE_SCHEMA_VERSION
-    )
+    valid = bool(reference)
     measured = (
         current_features(edges, reference["profile"])
         if valid
@@ -446,29 +443,35 @@ def reconstruction_rows(values, metadata, calibration):
         isfinite(v) for v in values
     ):
         raise ValueError("invalid reconstruction scores/lineage")
-    return [
-        {
-            "node_uuids": [node],
-            "edge_ids": metadata["edge_ids_by_node"][node],
-            "required_edge_ids": metadata["input_edge_ids"],
-            "event_ns": metadata["event_time_max"],
-            "score_event_time": metadata["event_time_max"],
-            "event_time_min": metadata["event_time_min"],
-            "event_time_max": metadata["event_time_max"],
-            "available_ns": metadata["available_ns"],
-            "score": value,
-            "percentile": bisect_right(calibration, value) / len(calibration),
-        }
-        for node, value in zip(metadata["node_uuids"], values)
-    ]
+    rows = []
+    for index, (node, value) in enumerate(zip(metadata["node_uuids"], values)):
+        kind = metadata.get("node_types", [None] * len(values))[index]
+        reference = calibration[kind] if isinstance(calibration, dict) else calibration
+        rows.append(
+            {
+                "node_uuids": [node],
+                "node_type": kind,
+                "edge_ids": metadata["edge_ids_by_node"][node],
+                "required_edge_ids": metadata["input_edge_ids"],
+                "event_ns": metadata["event_time_max"],
+                "score_event_time": metadata["event_time_max"],
+                "event_time_min": metadata["event_time_min"],
+                "event_time_max": metadata["event_time_max"],
+                "available_ns": metadata["available_ns"],
+                "score": value,
+                "percentile": bisect_right(reference, value) / len(reference),
+            }
+        )
+    return rows
 
 
 def load_reconstruction_model(descriptor):
     """只加载冻结资源；训练代码不属于工具进程的依赖。"""
     import torch
-    from storage import load_tensor_artifact
-    from detectors.models.ocr_apt import OCRAPTModel
+
+    # 神经网络依赖只在装载模型时引入；统计工具与监督启动器不加载 PyTorch。
     from detectors.models.nodlink import NODLINKModel
+    from detectors.models.ocr_apt import TypedOCRAPTModel
 
     weights = load_tensor_artifact(
         descriptor["resources"]["weights"]["path"],
@@ -477,14 +480,8 @@ def load_reconstruction_model(descriptor):
     )
     profile = descriptor["profile"]
     if descriptor["template_id"] == "ocrapt_local_subgraph":
-        model = OCRAPTModel(**profile)
-        model.num_nodes, model.in_dim = weights["num_nodes"], weights["in_dim"]
-        model.batch_size = model.batch_size or model.num_nodes
-        model.model = model.init_model(**model.kwargs)
-        model.model.load_state_dict(weights["state_dict"])
-        model.model.c = weights["center"].to(model.device)
-        radius = weights["radius"]
-        model.model.r = radius.to(model.device) if torch.is_tensor(radius) else radius
+        model = TypedOCRAPTModel(**profile)
+        model.restore(weights)
     else:
         device = profile.get("device", "cuda" if torch.cuda.is_available() else "cpu")
         model = NODLINKModel(device=device).to(device)

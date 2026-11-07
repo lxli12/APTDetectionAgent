@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import random
 
+import numpy as np
+import torch
+
 from runtime_metrics import log
 
 # 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
@@ -11,7 +14,6 @@ from runtime_metrics import log
 
 
 def get_device(cfg):
-    import torch
 
     if cfg._use_cpu:
         return torch.device("cpu")
@@ -23,8 +25,6 @@ def get_device(cfg):
 
 
 def set_seed(cfg, seed=None):
-    import numpy as np
-    import torch
 
     seed = cfg.training.seed if seed is None else seed
     random.seed(seed)

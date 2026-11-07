@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
-
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import base64
 import copy
 import json
@@ -14,37 +14,43 @@ import os
 import platform
 import subprocess
 import time
-from runtime_metrics import measured
 
 import jsonschema
 import yaml
 
+from apt_agent.memory.triggers import TriggerIndex
 from config import CANDIDATE_METADATA, CORE
-from env.tools.feedback import (
-    ContractError,
-    public_validation_error,
-    is_contract_error,
-    PublicValidationError,
-    rejection_feedback,
-)
+from detectors.artifacts import iter_visible_rows
+from detectors.inference import validate_reference
+from env.event_store import DetectorWindowStore
 from env.knowledge import verify_artifact
 from env.schemas import (
     AGENT_WINDOW_NS,
-    Edge,
+    AnomalyCard,
     EpisodeTask,
     EvidenceCard,
     KnowledgeCard,
     ToolCall,
     ToolResult,
 )
+from env.tools.feedback import (
+    ContractError,
+    PublicValidationError,
+    is_contract_error,
+    public_validation_error,
+    rejection_feedback,
+)
 from env.tools.registry import default_registry
+from env.tools.server import RemoteEnvironment, verify_public_receipt
 from preprocessing.datasets import (
+    DatasetAdapter,
+    SourceCalendar,
     Visibility,
     public_platform,
     source_TRAIN,
     source_relations,
 )
-from preprocessing.datasets import SourceCalendar
+from runtime_metrics import verify_timing_evidence
 from storage import atomic_json, canonical, digest, read_json
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
@@ -58,9 +64,9 @@ def build_environment(config, task=None):
     A DSN is resolved from an environment variable and is never serialized into
     a task, trace or manifest. Complete upstream checkout/GT is not required.
     """
-    from preprocessing.datasets import DatasetAdapter
-    from detectors.service import FrozenDetectorRegistry
-    from env.tools.server import verify_public_receipt
+
+    # 本地工具运行才需要神经图模型；远程 Agent 与 CLI 不加载 core 依赖。
+    from detectors.service import FrozenDetectorRegistry, load_backends
 
     task = EpisodeTask.model_validate(config["task"]) if task is None else task
     if task.split_role == "agent_test":
@@ -87,7 +93,6 @@ def build_environment(config, task=None):
         database["dump_hash"],
     )
     try:
-        from detectors.service import load_backends
 
         manager = FrozenDetectorRegistry(
             task.partition,
@@ -118,6 +123,7 @@ def build_environment(config, task=None):
             profiles,
             registry=default_registry(task.tool_limits),
             knowledge_service=knowledge,
+            prefetch=execution.get("detector_prefetch", True),
         )
         if task.resource_hashes.get("tool_registry") != env.registry.hash:
             raise ValueError("task must pin the actual tool registry hash")
@@ -133,15 +139,12 @@ def build_environment(config, task=None):
 # 在建立数据库连接前验证部署资源身份。
 def execution_resources(config, task):
     """Validate all pinned deployment inputs before opening a database connection."""
-    from detectors.service import load_public_registry
-    from runtime_metrics import verify_timing_evidence
 
     execution = dict(config["execution"])
     diagnostic = execution.get("training_diagnostic", False)
     if type(diagnostic) is not bool:
         raise ValueError("training_diagnostic must be boolean")
     if diagnostic:
-        from preprocessing.datasets import source_TRAIN
 
         if task.split_role != "agent_train" or task.partition not in source_TRAIN:
             raise ValueError("training diagnostic is restricted to Agent-Train")
@@ -163,6 +166,8 @@ def execution_resources(config, task):
         )
     if execution["profile"] not in {"cold_integrated", "warm_cached"}:
         raise ValueError("invalid execution profile")
+    from detectors.service import load_public_registry
+
     templates = load_public_registry(
         config["detector_registry"], task.resource_hashes.get("detector_registry")
     )
@@ -261,7 +266,6 @@ def data_preflight(env, task, universe_output=None):
     if not count:
         raise ValueError("declared partition has no loadable edges")
     for name, artifact in env.detectors.artifacts.items():
-        from detectors.artifacts import iter_visible_rows
 
         identity = artifact["rows"] if "rows" in artifact else artifact["shards"]
         if artifact["partition"] != task.partition or artifact["score_hash"] != digest(
@@ -337,7 +341,9 @@ class TimeGatedReplayEngine:
             raise ValueError("episode contains no replayable events")
         self.window_start = self.window_end = self.windows[0][0]
         self.visible = Visibility(self.window_start)
-        self.nodes, self.edges = set(), set()
+        self.nodes = set()
+        self.node_count = 0
+        self.edge_count = 0
         self.batch = []
         self.done = False
         self.sequence = 0
@@ -364,7 +370,6 @@ class TimeGatedReplayEngine:
                     or after is not None
                     and key <= after
                     or edge.edge_id in seen
-                    or edge.edge_id in self.edges
                 ):
                     raise ValueError("source violates ordered half-open window lineage")
                 after = key
@@ -380,7 +385,9 @@ class TimeGatedReplayEngine:
         self.visible = visible
         self.batch = batch
         self.nodes.update(new_nodes)
-        self.edges.update(seen)
+        self.node_count = len(self.nodes)
+        self.new_node_ids = sorted(new_nodes)
+        self.edge_count += len(batch)
         self.sequence += 1
         return {
             "window_start": start,
@@ -394,56 +401,48 @@ class TimeGatedReplayEngine:
             "node_type_counts": dict(types),
         }
 
-    # 保存回放位置与已释放窗口状态。
     def snapshot(self):
+        """只保存游标和计数；当前事件可从不可变数据源重新读取。"""
         return {
             "calendar_hash": self.calendar.identity,
-            "batch": [e.model_dump() for e in self.batch],
+            "sequence": self.sequence,
             "window_start": self.window_start,
             "window_end": self.window_end,
             "visible": vars(self.visible),
-            "nodes": sorted(self.nodes),
-            "edges": sorted(self.edges),
             "done": self.done,
-            "sequence": self.sequence,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
         }
 
-    # 从快照恢复回放边界和游标。
     def restore(self, state):
-        start, end, sequence = (
+        sequence = state["sequence"]
+        expected = (
+            self.windows[sequence - 1]
+            if sequence
+            else (self.windows[0][0], self.windows[0][0])
+        )
+        if state["calendar_hash"] != self.calendar.identity or expected != (
             state["window_start"],
             state["window_end"],
-            state["sequence"],
-        )
-        if (
-            type(sequence) is not int
-            or sequence < 0
-            or sequence > len(self.windows)
-            or (start, end)
-            != (
-                self.windows[sequence - 1]
-                if sequence
-                else (self.windows[0][0], self.windows[0][0])
+        ):
+            raise ValueError("invalid replay checkpoint frontier")
+        self.sequence = sequence
+        self.window_start, self.window_end = expected
+        self.visible = Visibility(self.window_end)
+        self.done, self.edge_count = state["done"], state["edge_count"]
+        self.node_count = state["node_count"]
+        self.batch = []
+        after = None
+        while sequence:
+            rows = self.adapter.scan(
+                self.window_start, self.window_end, after, self.page_size
             )
-            or state["calendar_hash"] != self.calendar.identity
-            or not self.task.start_ns <= start <= end <= self.task.end_ns
-            or start != (end - AGENT_WINDOW_NS if sequence else end)
-            or state["visible"] != {"event_ns": end}
-        ):
-            raise ValueError("invalid checkpoint window frontier")
-        batch = [Edge.model_validate(e) for e in state["batch"]]
-        if any(not start <= e.event_ns < end for e in batch):
-            raise ValueError("checkpoint contains an edge outside the released window")
-        edges, nodes = set(state["edges"]), set(state["nodes"])
-        if any(
-            e.edge_id not in edges or not {e.src_uuid, e.dst_uuid} <= nodes
-            for e in batch
-        ):
-            raise ValueError("checkpoint batch lineage missing from released graph")
-        self.window_start, self.window_end, self.sequence = start, end, sequence
-        self.visible = Visibility(end)
-        self.nodes, self.edges, self.batch = nodes, edges, batch
-        self.done = state["done"]
+            if not rows:
+                break
+            self.batch.extend(rows)
+            after = rows[-1].event_ns, rows[-1].edge_id
+            if len(rows) < self.page_size:
+                break
 
 
 # 实现时间门控的 APT 调查环境、工具执行、预算扣减与快照恢复。
@@ -453,15 +452,26 @@ class TimeGatedReplayEngine:
 # 协调事件回放、检测器、证据检索和调查预算。
 class APTStreamEnv:
     def __init__(
-        self, adapter, detectors, profiles=None, registry=None, knowledge_service=None
+        self,
+        adapter,
+        detectors,
+        profiles=None,
+        registry=None,
+        knowledge_service=None,
+        *,
+        prefetch=True,
     ):
         self.knowledge_service = knowledge_service
-        self.async_checkpoints = False
+        if type(prefetch) is not bool:
+            raise ValueError("detector_prefetch must be boolean")
+        self.prefetch = prefetch
+        self._storage_root = None
+        self.pending_advance = False
         self._custom_registry = registry
         self.adapter, self.detectors = adapter, detectors
+        self._detector_runtime = detectors
         self.profiles = profiles or {}
-        if self.profiles and (adapter.production or "schema_version" in self.profiles):
-            from detectors.inference import validate_reference
+        if self.profiles:
 
             validate_reference(self.profiles, adapter.partition)
             if adapter.production and not self.profiles["source"].get(
@@ -478,16 +488,28 @@ class APTStreamEnv:
         self.memory_reader = None
         self.ablations = {}
 
+    def configure_investigation(self, ablations, memory_reader=None):
+        self.ablations = dict(ablations)
+        self.registry = self.registry.for_investigation(ablations)
+        self.memory_reader = memory_reader
+
+    def record_input_tokens(self, count):
+        self.input_tokens += count
+        if self.input_tokens >= self.task.budgets.max_input_tokens:
+            self.stop("token_budget", "token")
+            return False
+        return True
+
     # 绑定新任务并初始化回放、证据与预算状态。
-    def reset(self, task):
+    def reset(self, task, *, defer_window=False):
         self._stop_prefetch()
+        self.detectors = self._detector_runtime
         if (
             task.partition != self.adapter.partition
             or task.partition != self.detectors.partition
         ):
             raise ValueError("partition mismatch")
         if task.split_role == "agent_test":
-            from env.tools.server import verify_public_receipt
 
             verify_public_receipt(
                 task.public_freeze_receipt
@@ -535,7 +557,6 @@ class APTStreamEnv:
         if self.adapter.production and self.knowledge_service is None:
             raise FileNotFoundError("frozen knowledge artifact required")
         if self.adapter.production:
-            from preprocessing.datasets import public_platform
 
             if task.platform != public_platform(task.partition):
                 raise ValueError("task platform differs from official public dataset")
@@ -548,10 +569,6 @@ class APTStreamEnv:
         self.calls = self.decisions = self.input_tokens = self.output_bytes = (
             self.invalid_streak
         ) = 0
-        # 旧快照兼容字段；不再参与调度或更新。
-        self.last_background_decision = (
-            0  # Historical checkpoint field; no scheduling effect.
-        )
         self.successful = self.failed = self.empty_queries = self.successful_queries = 0
         self.categories = {
             k: 0
@@ -563,41 +580,46 @@ class APTStreamEnv:
         self.reason = None
         self.last_result = None
         self.exhaustion = {k: False for k in ["decision", "tool", "token", "evidence"]}
-        self._advance_window()
+        self.pending_advance = False
+        self.manifest = None
+        self.window_started_monotonic = time.perf_counter()
+        self.previous_window_finished_monotonic = self.window_started_monotonic
+        if not defer_window:
+            self._window_pipeline = WindowPipeline(self)
+            self._advance_window()
         return self.observe()
 
-    # 释放下一完整时间窗并同步后台检测器。
+    def configure_storage(self, root):
+        self._storage_root = Path(root)
+
     def _advance_window(self):
-
         started = time.perf_counter()
+        prepared = self._window_pipeline.take(self.replay.sequence + 1)
         self.previous_window_finished_monotonic = started
-        pipeline = getattr(self, "_window_pipeline", None)
-        if pipeline is not None:
-            prepared = pipeline.take()
-            if prepared is None:
-                self.manifest = self.replay.advance()
-                return
-            self.manifest, self.replay, self.detectors, telemetry = prepared
-            self.detector_window_timings.append(telemetry)
-            self.window_started_monotonic = started
-            pipeline.advance()
+        if prepared is None:
+            self.manifest = None
+            self.replay.done = True
             return
-        self.manifest = self.replay.advance()
-        source_read_seconds = time.perf_counter() - started
-        if self.manifest is not None:
-            telemetry = self.detectors.advance_window(
-                self.replay.window_start, self.replay.window_end, self.replay.batch
-            )
-            telemetry["source_read_ms"] = source_read_seconds * 1000
-            ready = time.perf_counter()
-            self.window_started_monotonic = (
-                ready if telemetry["warm_cached"] else started
-            )
-            self.detector_window_timings.append(telemetry)
+        self.manifest, self.replay, self.detectors, telemetry = prepared
+        self.window_started_monotonic = time.perf_counter()
+        self.detector_window_timings.append(
+            {
+                **telemetry,
+                "publication_wait_ms": (self.window_started_monotonic - started) * 1000,
+            }
+        )
+        if self.prefetch:
+            self._window_pipeline.advance(self.replay.sequence + 1)
 
-    def enable_prefetch(self):
-        if getattr(self, "_window_pipeline", None) is None and not self.done:
-            self._window_pipeline = WindowPipeline(self)
+    def open_next_window(self):
+        """Agent 提交当前调查后才打开下一窗，后台完成位置不直接对外发布。"""
+        if not self.pending_advance:
+            return self.observe()
+        self.pending_advance = False
+        self._advance_window()
+        if self.manifest is None:
+            self.stop("stream_exhausted")
+        return self.observe()
 
     def _stop_prefetch(self):
         pipeline = getattr(self, "_window_pipeline", None)
@@ -713,7 +735,6 @@ class APTStreamEnv:
         self.last_result = ToolResult(
             call_id=f"CALL-{self.calls:06}",
             tool_name="unparsed",
-            tool_version="2",
             status="invalid",
             visible_until_exclusive=self.replay.visible.event_ns,
             state_version_before=self.version,
@@ -865,10 +886,8 @@ class APTStreamEnv:
             else "provenance"
         )
         self.categories[category] += 1
-        # Advance changes private detector/replay state. Snapshot these
-        # so a rejected oversized output cannot invisibly change state.
+        # 先验证推进请求，窗口只由驱动器在 Agent 提交后开放。
         changes_window = False
-        prepared = False
         executed = False
         execution_phase = "request"
         try:
@@ -877,18 +896,9 @@ class APTStreamEnv:
             self.validate(call)
             execution_phase = "preparation"
             changes_window = name == "advance_time"
-            replay_before = self.replay.snapshot() if changes_window else None
-            with measured("advance.rollback_capture", changes_window=changes_window):
-                detectors_before = self.detectors.snapshot() if changes_window else None
-            timings_before = copy.deepcopy(self.detector_window_timings)
-            clocks_before = (
-                self.window_started_monotonic,
-                self.previous_window_finished_monotonic,
-            )
-            page_keys_before = copy.deepcopy(self.page_keys)
+            pending_before = self.pending_advance
             manifest_before = copy.deepcopy(self.manifest)
             done_before, reason_before = self.done, self.reason
-            prepared = True
             execution_phase = "execution"
             executed = True
             payload, page, new_evidence, new_anomalies = self.registry.execute(
@@ -932,7 +942,6 @@ class APTStreamEnv:
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
-                tool_version=self.registry.specs[name].version,
                 status="ok",
                 visible_until_exclusive=self.replay.visible.event_ns,
                 state_version_before=before,
@@ -979,31 +988,7 @@ class APTStreamEnv:
                     "Tool %s failed during %s", name, execution_phase
                 )
             if changes_window and executed:
-                try:
-                    self._stop_prefetch()
-                except Exception as cleanup:
-                    logging.getLogger("apt_agent.environment").exception(
-                        "Window producer cleanup failed"
-                    )
-                    if getattr(self, "_window_pipeline", None) is not None:
-                        self.stop("runtime_error")
-                        raise exc from cleanup
-                try:
-                    self.replay.restore(replay_before)
-                    self.detectors.restore(detectors_before)
-                except Exception as rollback:
-                    logging.getLogger("apt_agent.environment").exception(
-                        "Window rollback failed"
-                    )
-                    self.stop("runtime_error")
-                    raise exc from rollback
-            if prepared:
-                self.detector_window_timings = timings_before
-                (
-                    self.window_started_monotonic,
-                    self.previous_window_finished_monotonic,
-                ) = clocks_before
-                self.page_keys = page_keys_before
+                self.pending_advance = pending_before
                 self.manifest = manifest_before
                 self.done, self.reason = done_before, reason_before
             if isinstance(exc, OverflowError):
@@ -1021,11 +1006,6 @@ class APTStreamEnv:
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
-                tool_version=(
-                    self.registry.specs[name].version
-                    if name in self.registry.specs
-                    else "2"
-                ),
                 status=status,
                 visible_until_exclusive=self.replay.visible.event_ns,
                 state_version_before=before,
@@ -1058,8 +1038,8 @@ class APTStreamEnv:
     # 导出任务、回放、检测器和证据状态。
     def snapshot(self, *, include_components=True):
         state = {
-            "released_unique_nodes": len(self.replay.nodes),
-            "released_unique_edges": len(self.replay.edges),
+            "released_unique_nodes": self.replay.node_count,
+            "released_unique_edges": self.replay.edge_count,
             "last_result": self.last_result.model_dump() if self.last_result else None,
             "page_keys": [[list(k), list(v)] for k, v in self.page_keys.items()],
             "task": self.task.model_dump(),
@@ -1072,7 +1052,6 @@ class APTStreamEnv:
             "counters": {
                 k: getattr(self, k)
                 for k in [
-                    "last_background_decision",
                     "calls",
                     "decisions",
                     "input_tokens",
@@ -1093,7 +1072,8 @@ class APTStreamEnv:
         }
         if include_components:
             state["replay"] = self.replay.snapshot()
-            state["detector_runtime"] = self.detectors.snapshot()
+            state["detector_store"] = str(self._window_pipeline.store.root)
+            state["pending_advance"] = self.pending_advance
         return state
 
     # 校验资源身份并恢复完整环境快照。
@@ -1101,15 +1081,35 @@ class APTStreamEnv:
         self._stop_prefetch()
         if state["task"] != self.task.model_dump():
             raise ValueError("resume task mismatch")
-        self.replay.restore(state["replay"])
-        self.detectors.restore(state["detector_runtime"])
+        self.detectors = self._detector_runtime
+        self.replay = TimeGatedReplayEngine(self.adapter, self.task)
+        source_root = Path(state["detector_store"])
+        destination = self._storage_root
+        if destination is not None and destination.resolve() != source_root.resolve():
+            # 审阅重执行使用新运行目录，不能推进来源运行的 detector 状态。
+
+            identity = WindowPipeline.identity(self.task, self._detector_runtime)
+            source = DetectorWindowStore(source_root, identity)
+            try:
+                source.fork(destination, identity).close()
+            finally:
+                source.close()
+            source_root = destination
+        self._window_pipeline = WindowPipeline(self, store_root=source_root)
+        sequence = state["replay"]["sequence"]
+        prepared = self._window_pipeline.take(sequence)
+        if prepared is not None:
+            self.manifest, self.replay, self.detectors, _ = prepared
+        self.pending_advance = state["pending_advance"]
+        if self.prefetch and not state["counters"]["done"]:
+            self._window_pipeline.advance(sequence + 1)
         self.detector_window_timings = copy.deepcopy(state["detector_window_timings"])
         self.last_result = (
             ToolResult.model_validate(state["last_result"])
             if state.get("last_result")
             else None
         )
-        self.page_keys = {tuple(k): tuple(v) for k, v in state.get("page_keys", [])}
+        self.page_keys = {tuple(k): tuple(v) for k, v in state["page_keys"]}
         self.observed_nodes = set(state["observed_nodes"])
         self.observed_edges = set(state["observed_edges"])
         self.knowledge = {
@@ -1118,7 +1118,6 @@ class APTStreamEnv:
         self.evidence = {
             k: EvidenceCard.model_validate(v) for k, v in state["evidence"].items()
         }
-        from env.schemas import AnomalyCard
 
         self.anomalies = {
             k: AnomalyCard.model_validate(v) for k, v in state["anomalies"].items()
@@ -1137,7 +1136,7 @@ class APTStreamEnv:
     def start_from_snapshot(self, state, task, *, verified_state_ref=None):
         if not task.source_checkpoint_hash:
             raise ValueError("task does not authorize warm start")
-        # The worker supplies this only after validating the v3 manifest and blocks.
+        # 工具进程已验证私有状态引用，策略侧只持有该引用。
         if verified_state_ref is not None:
             if verified_state_ref != task.initial_environment_ref:
                 raise ValueError("initial environment state hash mismatch")
@@ -1177,7 +1176,34 @@ class APTStreamEnv:
         state["counters"]["done"] = False
         state["counters"]["reason"] = None
         state["replay"]["done"] = False
-        self.reset(task)
+        # 后续任务使用独立存储，不能写回来源运行的 detector 状态。
+
+        self._stop_prefetch()
+        source_root = Path(state["detector_store"])
+        destination = self._storage_root
+        if destination is None:
+            self._continuation_directory = TemporaryDirectory(
+                prefix="apt-continuation-"
+            )
+            destination = Path(self._continuation_directory.name) / "detector"
+        if (
+            destination.resolve() == source_root.resolve()
+            or (destination / "latest.json").exists()
+        ):
+            destination = destination / digest(task.model_dump())[7:]
+        identity = WindowPipeline.identity(task, self._detector_runtime)
+        source_identity = read_json(source_root / "identity.json")
+        source = DetectorWindowStore(source_root, source_identity)
+        resume_window = state["replay"]["sequence"] + int(state["pending_advance"])
+        if source.latest["sequence"] > resume_window + 1:
+            raise ValueError("continuation requires the current detector frontier")
+        try:
+            source.fork(destination, identity).close()
+        finally:
+            source.close()
+        self._storage_root = destination
+        state["detector_store"] = str(destination)
+        self.task = task
         self.restore(state)
         return self.observe()
 
@@ -1197,30 +1223,22 @@ class APTStreamEnv:
         return self.adapter.edge(edge_id, self.replay.visible)
 
     def match_triggers(self, records):
-        from apt_agent.memory.triggers import TriggerIndex
 
         index = TriggerIndex(records)
         matches = index.match(self.replay.batch, self.visible_until, self.node)
         return {"records": index.records, "matches": matches}
 
     def close(self):
-        """释放本地数据连接；检查点由 Agent 在执行阶段保存。"""
         try:
             self._stop_prefetch()
         finally:
-            try:
-                writer = getattr(self, "checkpoint_writer", None)
-                if writer is not None:
-                    writer.close()
-            finally:
-                self.adapter.close()
+            self.adapter.close()
 
 
 # ── 本地或远程环境入口 ──
 # 根据配置创建本地或隔离工具环境。
 def create_environment(config, task):
     if config.get("worker_socket"):
-        from env.tools.server import RemoteEnvironment
 
         return RemoteEnvironment(
             config["worker_socket"],
@@ -1274,6 +1292,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
     ).strip()
     execution = {
         "profile": "cold_integrated",
+        "detector_prefetch": settings.get("detector_prefetch", True),
         "training_diagnostic": True,
         "timing_evidence": None,
         "hardware_profile": {
@@ -1313,7 +1332,6 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
     atomic_json(
         job / "detectors.json",
         {
-            "schema_version": 1,
             "templates": templates,
             "registry_hash": digest(templates),
         },
@@ -1361,154 +1379,98 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
     return task
 
 
-def replay_view(replay):
-    view = copy.copy(replay)
-    view.nodes = set(replay.nodes)
-    view.edges = set(replay.edges)
-    view.batch = list(replay.batch)
-    return view
-
-
-def score_view(runtime, snapshot):
-    view = copy.copy(runtime)
-    view.rows = {k: list(v) for k, v in runtime.rows.items()}
-    view.released_edges = set(runtime.released_edges)
-    view.completed_inputs = {k: set(v) for k, v in runtime.completed_inputs.items()}
-    view.windows = list(runtime.windows)
-    view._query_index = {}
-    view._published_snapshot = snapshot
-    return view
-
-
 class WindowPipeline:
-    def __init__(self, env):
-        self.replay = replay_view(env.replay)
-        self.runtime = env.detectors
-        self.writer = getattr(env, "checkpoint_writer", None)
+    """独占 detector 状态，最多计算调用方请求的下一个窗口。"""
+
+    def __init__(self, env, store_root=None):
+
+        self.env = env
+        self.runtime = env._detector_runtime
+        self.replay = TimeGatedReplayEngine(env.adapter, env.task)
+        root = store_root or env._storage_root
+        if root is None:
+            self.temporary = TemporaryDirectory(prefix="apt-windows-")
+            root = self.temporary.name
+        identity = self.identity(env.task, self.runtime)
+        self.store = DetectorWindowStore(root, identity)
         self.pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="detector-window"
         )
-        self.state = None
+        self.future = None
+        self.requested = None
         self.stopped = False
-        if self.writer is None:
-            # 同步模式保留原恢复语义；分离发布需要异步持久化协议。
-            with measured("prefetch.initial_snapshot"):
-                self.state = self.runtime.snapshot()
-            env.detectors = score_view(self.runtime, self.state)
-            self.future = self.pool.submit(self._prepare_sync)
+        saved = self.store.restore()
+        if saved:
+            self.runtime.restore(saved["detector"])
+            self.replay.restore(saved["replay"])
+            for index in range(1, self.store.latest["sequence"] + 1):
+                self.replay.nodes.update(self.store.window(index)["new_node_ids"])
         else:
-            captured = Future()
-            frontier = (self.replay.sequence, self.replay.window_end)
-            self.writer.reserve(frontier, captured)
-            env.detectors = score_view(self.runtime, captured)
-            self.future = Future()
-            self._work = self.pool.submit(self._start, captured, self.future)
+            self.runtime.reset()
 
-    def _capture(self, replay, captured):
-        """推理与捕获由同一线程持有；编码期间不会修改后端状态。"""
-        try:
-            with measured("checkpoint.capture_wait_capacity"):
-                self.writer.wait_capacity()
-            with measured("checkpoint.capture_encode", window=replay.sequence):
-                state = self.runtime.snapshot()
-            self.writer.stage(
-                (replay.sequence, replay.window_end), replay.snapshot(), state
-            )
-            self.state = state
-            captured.set_result(state)
-        except BaseException as error:
-            captured.set_exception(error)
-            raise
-
-    def _start(self, captured, publication):
-        try:
-            self._capture(self.replay, captured)
-            self._prepare_async(publication)
-        except BaseException as error:
-            if not publication.done():
-                publication.set_exception(error)
-            raise
+    @staticmethod
+    def identity(task, runtime):
+        return {
+            "task": task.model_dump(),
+            "registry": runtime.hash,
+            "profile": runtime.profile_hash,
+        }
 
     def _compute(self):
-        if self.writer is not None:
-            self.writer.check()
         began = time.perf_counter()
         manifest = self.replay.advance()
         if manifest is None:
-            return None
+            return
         source_ms = (time.perf_counter() - began) * 1000
         telemetry = self.runtime.advance_window(
-            self.replay.window_start,
-            self.replay.window_end,
-            self.replay.batch,
-            rollback_state=self.state,
+            self.replay.window_start, self.replay.window_end, self.replay.batch
         )
         telemetry["source_read_ms"] = source_ms
-        return manifest, telemetry
+        window = {
+            "manifest": manifest,
+            "replay": self.replay.snapshot(),
+            "new_node_ids": self.replay.new_node_ids,
+            "scores": self.runtime.rows,
+            "telemetry": telemetry,
+            "input_edge_ids": [edge.edge_id for edge in self.replay.batch],
+        }
+        self.store.commit(
+            self.replay.sequence,
+            window,
+            {"replay": self.replay.snapshot(), "detector": self.runtime.snapshot()},
+        )
 
-    def _prepare_sync(self):
-        with measured("prefetch.prepare", window=self.replay.sequence + 1):
-            computed = self._compute()
-            if computed is None:
-                return None
-            manifest, telemetry = computed
-            with measured("prefetch.publish_snapshot"):
-                self.state = self.runtime.snapshot()
-            return (
-                manifest,
-                replay_view(self.replay),
-                score_view(self.runtime, self.state),
-                telemetry,
-            )
+    def advance(self, sequence):
+        if sequence > len(self.replay.windows) or (
+            self.store.latest and sequence <= self.store.latest["sequence"]
+        ):
+            return
+        if self.requested == sequence:
+            return
+        if self.future is not None:
+            self.future.result()
+        self.requested = sequence
+        self.future = self.pool.submit(self._compute)
 
-    def _prepare_async(self, publication):
-        captured = None
-        try:
-            with measured(
-                "prefetch.prepare",
-                window=self.replay.sequence + 1,
-                state_capture="after_publication",
-            ):
-                computed = self._compute()
-                if computed is None:
-                    publication.set_result(None)
-                    return
-                manifest, telemetry = computed
-                # 这里只复制查询容器；原评分记录不可变，后端编码留在发布之后。
-                with measured("prefetch.publish_view", window=self.replay.sequence):
-                    replay = replay_view(self.replay)
-                    captured = Future()
-                    self.writer.reserve((replay.sequence, replay.window_end), captured)
-                    view = score_view(self.runtime, captured)
-                publication.set_result((manifest, replay, view, telemetry))
-            self._capture(replay, captured)
-        except BaseException as error:
-            if not publication.done():
-                publication.set_exception(error)
-            if captured is not None and not captured.done():
-                captured.set_exception(error)
-            raise
-
-    def take(self):
-        # No next task is submitted until the previous result is promoted.
-        with measured("prefetch.wait"):
-            return self.future.result()
-
-    def advance(self):
-        if self.writer is None:
-            self.future = self.pool.submit(self._prepare_sync)
-        else:
-            # 队列顺序保证上一窗捕获完成后才开始修改下一窗后端状态。
-            self.future = Future()
-            self._work = self.pool.submit(self._prepare_async, self.future)
+    def take(self, sequence):
+        if sequence > len(self.replay.windows):
+            return None
+        self.advance(sequence)
+        if self.requested == sequence:
+            self.future.result()
+        window = self.store.window(sequence)
+        replay = copy.copy(self.replay)
+        replay.nodes = set()
+        if sequence != self.replay.sequence:
+            replay.restore(window["replay"])
+        view = copy.copy(self.runtime)
+        view.end = replay.window_end
+        view.rows = window["scores"]
+        view.score_store = self.store
+        view.backends = {}
+        return window["manifest"], replay, view, window["telemetry"]
 
     def close(self):
-        if self.writer is None:
-            self.future.cancel()
-        # Never restore/reset shared backend state while inference is in flight.
         self.pool.shutdown(wait=True, cancel_futures=True)
-        # 即使生产任务随后抛错，也已经没有线程持有后端修改权。
         self.stopped = True
-        work = getattr(self, "_work", None)
-        if work is not None and not work.cancelled():
-            work.result()
+        self.store.close()

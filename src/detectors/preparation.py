@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,10 +20,13 @@ import sys
 import tempfile
 import time
 
+from gensim.models import FastText
+from torch_geometric.data import Batch
+import torch
 import yaml
 
 from artifacts import ArtifactStore, ResultStore, update_run
-from config import load_config, resource_root
+from config import bind_work_paths, build_config, load_config, resource_root
 from detectors.artifacts import (
     detector_result_root,
     load_deployment,
@@ -34,15 +38,17 @@ from detectors.inference import (
     reference_profile,
     validate_reference,
 )
+from detectors.models.temporal import build_model
+from detectors.service import _neighbor_snapshot, _tgn_graph
 from detectors.training import (
-    _TRAIN_LOCK,
-    organize_training_output,
     DetectorTrainer,
+    NODLINKTrainer,
+    OCRAPTTrainer,
     SourceLineageResolver,
+    _TRAIN_LOCK,
     early_stopping_config,
     models_PINS,
-    OCRAPTTrainer,
-    NODLINKTrainer,
+    organize_training_output,
 )
 from preprocessing.datasets import (
     DatasetAdapter,
@@ -56,8 +62,34 @@ from preprocessing.datasets import (
 )
 from preprocessing.features.ocr_apt import ocr_features
 from preprocessing.features.text import fit_nodlink_text, nodlink_features
-from preprocessing.features.views import validate_view
-from storage import atomic_json, digest, file_hash, load_tensor_artifact
+from preprocessing.features.views import input_identity, prepare_source
+from preprocessing.graph_data import (
+    GraphReindexer,
+    custom_temporal_data_loader,
+    load_data_set,
+)
+from preprocessing.runtime import get_device
+from runtime_metrics import log, log_tqdm, record_run
+from storage import (
+    atomic_json,
+    digest,
+    file_hash,
+    load_tensor_artifact,
+    require_test_inputs,
+)
+
+
+def materialize_stage(store, kind, parameters, dependencies, builder):
+    """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
+    began = time.perf_counter()
+    log(f"Preparing: {kind}")
+    try:
+        result = store.materialize(kind, parameters, dependencies, builder)
+    except Exception as exc:
+        log(f"Failed: {kind} ({type(exc).__name__})")
+        raise
+    log(f"Completed: {kind} ({time.perf_counter() - began:.1f}s)")
+    return result
 
 
 def runtime_versions():
@@ -120,12 +152,8 @@ def jobs(config, split):
             plugin = getattr(importlib.import_module(module), name)
             for partition in spec.supported_partitions:
                 if partition in allowed:
-                    inputs = (
-                        plugin.input_identity(
-                            spec, partition, config.partitions[partition]
-                        )
-                        if hasattr(plugin, "input_identity")
-                        else {}
+                    inputs = plugin.input_identity(
+                        spec, partition, config.partitions[partition]
                     )
                     for seed in spec.seeds:
                         body = spec.model_dump(
@@ -157,7 +185,6 @@ def gate(config, split):
     if split not in ("agent_train", "agent_test"):
         raise ValueError("invalid Agent split")
     if split == "agent_test":
-        from storage import require_test_inputs
 
         if not config.frozen_inventory or not config.frozen_config_hash:
             raise ValueError("test preparation requires a verified input manifest")
@@ -251,8 +278,7 @@ def prepare_one(config, job):
         if implementation_identity(spec) != identity["implementation"]:
             raise ValueError("implementation changed after job selection")
         if (
-            hasattr(plugin, "input_identity")
-            and plugin.input_identity(spec, partition, config.partitions[partition])
+            plugin.input_identity(spec, partition, config.partitions[partition])
             != identity["inputs"]
         ):
             raise ValueError("plugin inputs changed after job selection")
@@ -273,20 +299,9 @@ def prepare_one(config, job):
         with tempfile.TemporaryDirectory(prefix=".prepare-", dir=root) as scratch:
             started = time.perf_counter()
             try:
-                effective = spec.model_copy(
-                    update={
-                        "adapter_version": spec.adapter_version
-                        + "@"
-                        + digest(
-                            {
-                                "implementation": identity["implementation"]["hash"],
-                                "inputs": identity["inputs"],
-                            }
-                        )
-                    }
-                )
+
                 artifact = plugin().prepare(
-                    effective,
+                    spec,
                     partition,
                     seed,
                     config.partitions[partition],
@@ -302,10 +317,7 @@ def prepare_one(config, job):
                 if implementation_identity(spec) != identity["implementation"]:
                     raise ValueError("implementation changed during preparation")
                 if (
-                    hasattr(plugin, "input_identity")
-                    and plugin.input_identity(
-                        spec, partition, config.partitions[partition]
-                    )
+                    plugin.input_identity(spec, partition, config.partitions[partition])
                     != identity["inputs"]
                 ):
                     raise ValueError("plugin inputs changed during preparation")
@@ -320,7 +332,6 @@ def prepare_one(config, job):
                     "artifact": artifact,
                     "artifact_store": str(config.artifact_store),
                     "parents": artifact.get("dependency_hashes", {}),
-                    "adapter_version": spec.adapter_version,
                     "runtime": runtime_versions(),
                     "preparation_cost": {
                         "wall_seconds": time.perf_counter() - started,
@@ -367,17 +378,18 @@ def _parameters(spec, partition, source):
 
 
 class CoreAdapter:
+    @staticmethod
+    def input_identity(spec, partition, source):
+        return {"snapshot_id": source.snapshot_id, "dump_hash": source.dump_hash}
+
     # 调用核心检测器缓存流水线构建部署产物。
     def prepare(self, spec, partition, seed, source, config, work):
-        BaseDetectorAdapter = DetectorTrainer
-        cached_prepare = prepare_temporal_detector
-
         params = _parameters(spec, partition, source)
         if set(params) - {"db", "use_cpu"}:
             raise ValueError("unsupported core adapter parameters")
         # 在训练锁内调用核心模型准备，避免共享运行状态冲突。
         with _TRAIN_LOCK:
-            adapter = BaseDetectorAdapter(
+            adapter = DetectorTrainer(
                 template_id=spec.template_id,
                 partition=partition,
                 work_root=work,
@@ -387,12 +399,10 @@ class CoreAdapter:
                 frozen_config_hash=config.frozen_config_hash,
                 frozen_inventory_path=config.frozen_inventory,
                 fit_config=spec.fit,
-                calibration_config=spec.calibration.model_dump(),
                 scoring_config=spec.scoring.model_dump(),
                 feature_view=spec.feature_view,
-                adapter_version=spec.adapter_version,
             )
-            return cached_prepare(
+            return prepare_temporal_detector(
                 adapter,
                 ResultStore(
                     config.artifact_store,
@@ -417,16 +427,18 @@ class CoreAdapter:
 
 
 class StatisticalAdapter:
+    @staticmethod
+    def input_identity(spec, partition, source):
+        return {"snapshot_id": source.snapshot_id, "dump_hash": source.dump_hash}
+
     # 调用统计检测器缓存流水线构建部署产物。
     def prepare(self, spec, partition, seed, source, config, work):
-        cached_prepare = prepare_statistical_detector
-
         params = _parameters(spec, partition, source)
         if spec.fit or set(params) - {"dsn_env", "interval_ns"}:
             raise ValueError(
                 "statistics accepts dsn_env/interval_ns and no fit hyperparameters"
             )
-        result = cached_prepare(
+        result = prepare_statistical_detector(
             {
                 **params,
                 "partition": partition,
@@ -451,7 +463,6 @@ class StatisticalAdapter:
                 "calibration": spec.calibration.model_dump(),
                 "scoring": spec.scoring.model_dump(),
                 "feature_view": spec.feature_view,
-                "adapter_version": spec.adapter_version,
             }
         )
         return json.loads(Path(result["score_stream"]).read_text())
@@ -461,35 +472,12 @@ class ReconstructionPreparation:
     # 计算候选来源对缓存身份的贡献。
     @staticmethod
     def input_identity(spec, partition, source):
-        from preprocessing.features.views import input_identity
 
         params = _parameters(spec, partition, source)
-        identity = input_identity(params, partition, source)
-        from storage import file_hash
-
-        package = Path(__file__).resolve().parent.parent
-        identity["detector_implementation"] = {
-            name: file_hash(package / name)
-            for name in (
-                "detectors/models/temporal.py",
-                "detectors/models/ocr_apt.py",
-                "detectors/models/nodlink.py",
-                "detectors/models/__init__.py",
-                "detectors/preparation.py",
-                "preprocessing/features/views.py",
-                "preprocessing/features/ocr_apt.py",
-                "preprocessing/features/text.py",
-                "preprocessing/runtime.py",
-                "detectors/training.py",
-                "preprocessing/features/pipeline.py",
-            )
-        }
-        return identity
+        return input_identity(params, partition, source)
 
     # 准备候选来源并调用模型缓存流水线。
     def prepare(self, spec, partition, seed, source, config, work):
-        cached_prepare = prepare_reconstruction_detector
-
         params = _parameters(spec, partition, source)
         allowed = {
             "source_index",
@@ -502,17 +490,14 @@ class ReconstructionPreparation:
         }
         if set(params) - allowed:
             raise ValueError("unsupported candidate adapter parameters")
-        from preprocessing.features.views import prepare_source
 
-        source_index = prepare_source(
-            params, partition, source, config, work, spec.adapter_version
-        )
+        source_index = prepare_source(params, partition, source, config, work)
         params.pop("source_export", None)
         params.pop("source_index_hash", None)
         params["source_index"] = str(source_index)
         # 在训练锁内执行候选模型准备。
         with _TRAIN_LOCK:
-            return cached_prepare(
+            return prepare_reconstruction_detector(
                 {
                     **params,
                     "profile": spec.fit,
@@ -531,10 +516,8 @@ class ReconstructionPreparation:
                     ),
                     "output": str(work),
                     "frozen_inventory": config.frozen_inventory,
-                    "calibration": spec.calibration.model_dump(),
                     "scoring": spec.scoring.model_dump(),
                     "feature_view": spec.feature_view,
-                    "adapter_version": spec.adapter_version,
                     "source_identity": source.model_dump(
                         mode="json", exclude={"parameters"}
                     ),
@@ -546,7 +529,6 @@ def public_source(config):
     partition = config["partition"]
     metadata = public_dataset(partition)
     if partition in TEST:
-        from storage import require_test_inputs
 
         require_test_inputs(config["frozen_inventory"], config["frozen_config_hash"])
     elif partition not in TRAIN:
@@ -634,9 +616,7 @@ def prepare_statistical_detector(config, adapter=None):
         "partition": source["partition"],
         "interval_ns": interval,
         "seed": seed,
-        "schema_version": 1,
-        "feature_view": config.get("feature_view", "statistical-v1"),
-        "adapter_version": config.get("adapter_version", "v1"),
+        "feature_view": config.get("feature_view", "statistical_features"),
         "profile_code": file_hash(Path(__file__).parent / "inference.py"),
         "pipeline_code": file_hash(__file__),
         "score_store_code": file_hash(Path(__file__).parent / "../storage.py"),
@@ -651,8 +631,8 @@ def prepare_statistical_detector(config, adapter=None):
 
     # 按依赖身份封装单阶段产物构建。
     def stage(kind, parameters, dependencies, builder):
-        return store.materialize(
-            kind, {**identity, **parameters}, dependencies, builder
+        return materialize_stage(
+            store, kind, {**identity, **parameters}, dependencies, builder
         )
 
     try:
@@ -832,15 +812,10 @@ def prepare_statistical_detector(config, adapter=None):
 
 
 def prepare(config):
-    cached_prepare = prepare_reconstruction_detector
-
-    return cached_prepare(config)
+    return prepare_reconstruction_detector(config)
 
 
 def prepare_temporal_detector(adapter, store_root, source_manifest):
-    import torch
-    from detectors.models.temporal import build_model
-    from preprocessing.runtime import get_device
 
     store = (
         store_root if isinstance(store_root, ResultStore) else ArtifactStore(store_root)
@@ -859,7 +834,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
     ):
         raise ValueError("complete source manifest required")
 
-    stage = store.materialize
+    stage = partial(materialize_stage, store)
 
     source_key, _ = stage(
         "source_snapshot",
@@ -878,7 +853,6 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         "profiles": profiles,
         "fit_split": "train",
         "feature_view": adapter.feature_view,
-        "adapter_version": adapter.adapter_version,
         "seed": adapter.seed,
         "bundled_source": adapter.source_identity,
         "adapter_code": file_hash(Path(__file__).parent / "training.py"),
@@ -888,7 +862,6 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
 
     # 构建并发布核心模型所需的图特征。
     def features(path):
-        from config import build_config
 
         # New source/config keys get an empty preparation tree: stale graph files
         # from a previous snapshot cannot enter a newly published feature DAG.
@@ -907,7 +880,6 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
     feature_key, feature_path = stage(
         "features", feature_config, {"source": source_key}, features
     )
-    from config import bind_work_paths
 
     # Both fresh and cached preparation must reference the published location,
     # never the temporary builder directory or the adapter's mutable work tree.
@@ -921,7 +893,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         "seed": adapter.seed,
         "epochs": adapter.cfg.training.num_epochs,
         "profiles": profiles,
-        "selection": adapter.early_stopping or "last",
+        "selection": "last",
         "fit_config": adapter.fit_config,
     }
 
@@ -931,12 +903,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         torch.save(adapter.model.state_dict(), path / "weights.pt")
 
         for directory in ("metadata", "metrics", "figures"):
-            shutil.copytree(adapter.work / directory, path / directory)
+            if (adapter.work / directory).exists():
+                shutil.copytree(adapter.work / directory, path / directory)
         shutil.copy2(adapter.work / "fit.json", path / "fit.json")
-        if adapter.early_stopping:
-            shutil.copy2(
-                adapter.work / "early-stopping.json", path / "early-stopping.json"
-            )
 
         if isinstance(store, ResultStore):
             organize_training_output(path, store.run)
@@ -957,7 +926,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         )
     calibration_key, calibration_path = stage(
         "calibration",
-        {**adapter.calibration_config, "partition": adapter.partition},
+        {"method": "max_val_loss", "partition": adapter.partition},
         {"model": model_key, "features": feature_key},
         lambda path: atomic_json(path / "calibration.json", adapter.calibrate()),
     )
@@ -967,20 +936,31 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
 
     # 整理在线推理所需的冻结资源。
     def runtime_resources(path):
-        from preprocessing.graph_data import load_data_set, custom_temporal_data_loader
 
-        # The official neighbor loader traverses train then validation then test.
-        # Freeze only normal-prefix raw features, never mixed-stream neighbors.
-        history = []
+        state = {}
         if "tgn" in adapter.cfg.training.encoder.used_methods:
             size = (
                 adapter.cfg.batching.intra_graph_batching.edges.intra_graph_batch_size
             )
+            capacity = int(adapter.data[3])
+            reindexer = GraphReindexer(
+                device="cpu",
+                num_nodes=capacity,
+                fix_buggy_graph_reindexer=adapter.cfg.batching.fix_buggy_graph_reindexer,
+            )
             for split in ("train", "val"):
                 for graphs in load_data_set(adapter.cfg, split):
                     for graph in graphs:
-                        history.extend(custom_temporal_data_loader(graph, size))
-        torch.save(history, path / "normal-history.pt")
+                        for batch in custom_temporal_data_loader(graph, size):
+                            _tgn_graph(
+                                batch,
+                                reindexer,
+                                "cpu",
+                                capacity,
+                                adapter.cfg.batching.intra_graph_batching.tgn_last_neighbor,
+                                state,
+                            )
+        torch.save(_neighbor_snapshot(state), path / "initial-neighbors.pt")
         # Frozen configuration contains no database credentials or mixed-stream scores.
         atomic_json(
             path / "configuration.json",
@@ -989,7 +969,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
 
     runtime_key, runtime_path = stage(
         "frozen_inference_resources",
-        {"version": 2},
+        {},
         {"features": feature_key, "weights": model_key, "calibration": calibration_key},
         runtime_resources,
     )
@@ -1022,7 +1002,6 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         {
             "partition": adapter.partition,
             "frozen_weights": True,
-            "score_store_version": 3,
             "scoring": adapter.scoring_config,
         },
         {"model": model_key, "calibration": calibration_key, "features": feature_key},
@@ -1032,7 +1011,7 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
     word2vec = feature_path / "prepared/featurization/models/word2vec.model"
     resources = {
         "configuration": runtime_path / "configuration.json",
-        "normal_history": runtime_path / "normal-history.pt",
+        "initial_neighbors": runtime_path / "initial-neighbors.pt",
         "weights": model_path / "weights.pt",
         "word2vec": word2vec,
         "calibration": calibration_path / "calibration.json",
@@ -1065,31 +1044,12 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
     return artifact
 
 
-def validate_source_view_order(views, graph_mode):
-    """原生闭图可在同一时间戳处分割事件；固定时间窗仍须互斥。"""
-    for left, right in zip(views, views[1:]):
-        overlap = left["end_ns"] - right["start_ns"]
-        if overlap <= 0:
-            continue
-        # end=max(event_ns)+1；恰好1ns仅代表两图边界时间戳相同。
-        if (
-            graph_mode != "pidsmaker"
-            or overlap != 1
-            or not left.get("input_edge_ids")
-            or not right.get("input_edge_ids")
-            or set(left["input_edge_ids"]) & set(right["input_edge_ids"])
-        ):
-            raise ValueError("source FeatureView windows overlap")
-
-
 def prepare_reconstruction_detector(config):
-    import torch
 
     index = json.loads(Path(config["source_index"]).read_text())
     partition, template = index["partition"], config["template"]
     freeze = {}
     if partition in TEST:
-        from storage import require_test_inputs
 
         freeze = {
             "frozen_inventory": config["frozen_inventory"],
@@ -1121,12 +1081,10 @@ def prepare_reconstruction_detector(config):
                 or view.get("frozen_config_hash") != index.get("frozen_config_hash")
             ):
                 raise ValueError("source FeatureView identity mismatch")
-            validate_view(view)
             views[role].append(view)
         if not views[role]:
             raise ValueError("candidate requires all three nonempty source splits")
         views[role].sort(key=lambda view: (view["start_ns"], view["end_ns"]))
-        validate_source_view_order(views[role], index.get("graph_mode", "fixed"))
     vocabularies = {
         tuple(view["relation_vocabulary"])
         for values in views.values()
@@ -1135,18 +1093,9 @@ def prepare_reconstruction_detector(config):
     if len(vocabularies) != 1:
         raise ValueError("relation vocabulary must be frozen across source splits")
     profile = dict(config["profile"])
-    if (
-        template == "nodlink_process_reconstruction"
-        and index.get("graph_mode") != "pidsmaker"
-    ):
-        raise ValueError(
-            "NODLINK requires PIDSMaker graph preprocessing; rebuild source views"
-        )
-
     early_stopping = early_stopping_config(profile.pop("early_stopping", None))
     # 按候选算法选择关系度数或进程文本特征。
     if template == "ocrapt_local_subgraph":
-        from torch_geometric.data import Batch
 
         vocabulary = next(iter(vocabularies))
         if profile.get("num_relations", len(vocabulary)) != len(vocabulary):
@@ -1159,7 +1108,6 @@ def prepare_reconstruction_detector(config):
         )
         combine = Batch.from_data_list
     elif template == "nodlink_process_reconstruction":
-        from torch_geometric.data import Batch
 
         adapter = NODLINKTrainer(
             config["implementation_root"], partition, profile, config["seed"], **freeze
@@ -1176,7 +1124,7 @@ def prepare_reconstruction_detector(config):
         if config.get("result_run")
         else ArtifactStore(config["artifact_store"])
     )
-    version = {
+    identity = {
         "template": template,
         "partition": partition,
         "upstream_commit": models_PINS[template][0],
@@ -1197,26 +1145,28 @@ def prepare_reconstruction_detector(config):
         "pipeline_code": file_hash(__file__),
         "seed": config["seed"],
         "feature_view": config.get("feature_view"),
-        "adapter_version": config.get("adapter_version"),
         "source_identity": config.get("source_identity"),
     }
 
     # 封装单个阶段的缓存键和产物构建。
     def stage(kind, parameters, dependencies, builder):
-        return store.materialize(kind, {**version, **parameters}, dependencies, builder)
-
-    sources = {}
-    for role in views:
-        refs = [digest(view) for view in views[role]]
-        sources[role], _ = stage(
-            "feature_source_views",
-            {"split": role, "view_hashes": refs},
-            {},
-            lambda path, refs=refs: atomic_json(path / "source.json", refs),
+        external = {
+            key: value
+            for key, value in dependencies.items()
+            if value in sources.values()
+        }
+        parameters = {**parameters, "source_views": external}
+        dependencies = {
+            key: value for key, value in dependencies.items() if key not in external
+        }
+        return materialize_stage(
+            store, kind, {**identity, **parameters}, dependencies, builder
         )
+
+    # 来源身份直接进入依赖，不为 hash 列表另造中转产物。
+    sources = {role: digest(values) for role, values in views.items()}
     text_key, reference = None, None
     if template == "nodlink_process_reconstruction":
-        from gensim.models import FastText
 
         text_key, text_path = stage(
             "candidate_text_reference",
@@ -1251,7 +1201,7 @@ def prepare_reconstruction_detector(config):
                     if reference is None
                     else nodlink_features(view, reference)
                 )
-                for view in views[role]
+                for view in log_tqdm(views[role], f"Features {role}")
             ]
             torch.save(rows, path / "features.pt")
 
@@ -1274,6 +1224,7 @@ def prepare_reconstruction_detector(config):
         metadata = {
             **manifests[0],
             "node_uuids": [node for m in manifests for node in m["node_uuids"]],
+            "node_types": [kind for m in manifests for kind in m["node_types"]],
             "feature_view_hash": digest([m["feature_view_hash"] for m in manifests]),
         }
         return combine([data for data, _ in pairs]), metadata
@@ -1281,7 +1232,6 @@ def prepare_reconstruction_detector(config):
     # 在正常训练特征上拟合候选检测器。
     def fit(path):
         data, metadata = combined("train")
-        from runtime_metrics import record_run
 
         record_run(
             path,
@@ -1298,28 +1248,22 @@ def prepare_reconstruction_detector(config):
             output=path,
             **(
                 {"validation": combined("validation"), "early_stopping": early_stopping}
-                if early_stopping
+                if template == "ocrapt_local_subgraph"
                 else {}
             ),
         )
-        if template == "ocrapt_local_subgraph":
-            model = adapter.model.model
-            weights = {
-                "state_dict": model.state_dict(),
-                "center": model.c,
-                "radius": model.r,
-                "num_nodes": data.x.shape[0],
-                "in_dim": data.x.shape[1],
-            }
-        else:
-            weights = {"state_dict": adapter.model.state_dict()}
+        weights = (
+            adapter.model.snapshot()
+            if template == "ocrapt_local_subgraph"
+            else {"state_dict": adapter.model.state_dict()}
+        )
         torch.save(weights, path / "weights.pt")
         atomic_json(
             path / "fit.json",
             {
                 "split": "train",
                 "profile": profile,
-                "selection": early_stopping or "last",
+                "selection": getattr(adapter, "selection", "last"),
             },
         )
 
@@ -1328,12 +1272,24 @@ def prepare_reconstruction_detector(config):
 
     weights_key, weights_path = stage(
         "candidate_weights",
-        {"profile": profile, "selection": early_stopping or "last"},
+        {
+            "profile": profile,
+            "selection": (
+                "benign_tnr"
+                if template == "ocrapt_local_subgraph"
+                else "minimum_training_loss"
+            ),
+            **(
+                {"early_stopping": early_stopping}
+                if template == "ocrapt_local_subgraph"
+                else {}
+            ),
+        },
         {
             "features": features["train"][0],
             **(
                 {"validation_features": features["validation"][0]}
-                if early_stopping
+                if template == "ocrapt_local_subgraph"
                 else {}
             ),
         },
@@ -1343,40 +1299,16 @@ def prepare_reconstruction_detector(config):
         weights_path / "weights.pt", map_location="cpu", weights_only=False
     )
     if template == "ocrapt_local_subgraph":
-        detector = adapter.model
-        detector.num_nodes, detector.in_dim = weights["num_nodes"], weights["in_dim"]
-        detector.batch_size = detector.batch_size or detector.num_nodes
-        detector.model = detector.init_model(**detector.kwargs)
-        detector.model.load_state_dict(weights["state_dict"])
-        for field, saved in [("c", weights["center"]), ("r", weights["radius"])]:
-            setattr(
-                detector.model,
-                field,
-                saved.to(detector.device) if torch.is_tensor(saved) else saved,
-            )
+        adapter.model.restore(weights)
     else:
         adapter.model.load_state_dict(weights["state_dict"])
 
-    # 使用验证特征冻结候选检测器阈值。
+    calibration_split = "train" if template == "ocrapt_local_subgraph" else "validation"
+
     def calibrate(path):
-        data, metadata = combined("validation")
+        torch.manual_seed(adapter.seed)
+        data, metadata = combined(calibration_split)
         result = adapter.calibrate(data, metadata)
-        calibration_cfg = config.get("calibration")
-        if calibration_cfg and calibration_cfg["method"] != "original":
-            scores = sorted(adapter.benign_scores)
-            q = (
-                1.0
-                if calibration_cfg["method"] == "max_val_loss"
-                else calibration_cfg["quantile"]
-            )
-            adapter.threshold = scores[max(0, math.ceil(q * len(scores)) - 1)]
-            result["threshold"] = adapter.threshold
-            result["calibration_config"] = calibration_cfg
-            result["quantile_convention"] = "nearest_rank"
-        else:
-            result["calibration_config"] = calibration_cfg
-            result["quantile_convention"] = "linear"
-            result["quantile"] = 0.8 if reference else 1 - adapter.model.contamination
         atomic_json(
             path / "calibration.json",
             {**result, "sorted_benign_scores": adapter.benign_scores},
@@ -1384,24 +1316,23 @@ def prepare_reconstruction_detector(config):
 
     calibration_key, calibration_path = stage(
         "candidate_calibration",
-        {
-            "quantile": 0.8 if reference else 1 - adapter.model.contamination,
-            "configured": config.get("calibration"),
-        },
-        {"weights": weights_key, "features": features["validation"][0]},
+        {"split": calibration_split},
+        {"weights": weights_key, "features": features[calibration_split][0]},
         calibrate,
     )
     calibration = json.loads((calibration_path / "calibration.json").read_text())
-    adapter.threshold, adapter.benign_scores = (
-        calibration["threshold"],
-        calibration["sorted_benign_scores"],
-    )
+    adapter.threshold = calibration["threshold"]
+    adapter.benign_scores = calibration["sorted_benign_scores"]
 
     # 发布候选检测器评分及其运行资源。
     def score(path):
+        torch.manual_seed(adapter.seed)
+
         # 逐批产生携带源节点关联的评分行。
         def rows():
-            for data, metadata in read_features("test"):
+            for data, metadata in log_tqdm(
+                read_features("test"), "Scoring test windows"
+            ):
                 yield from adapter.score_stream(data, metadata)["rows"]
 
         shards = write_score_shards(
@@ -1429,14 +1360,14 @@ def prepare_reconstruction_detector(config):
                 "weights_hash": file_hash(weights_path / "weights.pt"),
                 "calibration_hash": file_hash(calibration_path / "calibration.json"),
                 "fit_split": "train",
-                "calibration_split": "validation",
+                "calibration_split": calibration_split,
                 "upstream_commit": models_PINS[template][0],
             },
         )
 
     score_key, score_path = stage(
         "candidate_score_stream",
-        {"score_store_version": 2, "scoring": config.get("scoring", {})},
+        {"scoring": config.get("scoring", {})},
         {
             "weights": weights_key,
             "calibration": calibration_key,
@@ -1471,7 +1402,6 @@ def prepare_reconstruction_detector(config):
         artifact["dependency_hashes"]["text"] = text_key
     artifact["runtime_backend"] = {
         "kind": "reconstruction",
-        "version": 1,
         "template_id": template,
         "partition": partition,
         "profile": profile,
@@ -1482,9 +1412,6 @@ def prepare_reconstruction_detector(config):
         "relation_vocabulary": list(next(iter(vocabularies))),
         "source_snapshot_hash": index["source_snapshot_hash"],
         "frozen_config_hash": index.get("frozen_config_hash"),
-        "implementation": (
-            "pidsmaker_fasttext_v1" if text_key else "ocr_relation_degree_v1"
-        ),
         "resources": resources,
         "update_order": "score_before_update",
     }

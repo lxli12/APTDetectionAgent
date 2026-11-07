@@ -13,7 +13,7 @@
 
 模型不重写卡片正文，不负责存储索引和去重。原始事实与模型解释分开；训练标签和评价奖励不进入调查 Memory。
 
-模型接口为 schema 5：`memory_ops` 的每项写 `operation` 与 `arguments`，各项引用进入 arguments；`update_case` 的引用位于每条 changes 内。harness 生成新记录 ID，已有记录更新仍须明确 ID；案件归属只在唯一时补全。内部规范化事务版本独立于模型格式，模型不填写内部路由。
+模型接口采用唯一当前合同：`memory_ops` 的每项写 `operation` 与 `arguments`，各项引用进入 arguments；`update_case` 的引用位于每条 changes 内。harness 生成新记录 ID，已有记录更新仍须明确 ID；案件归属只在唯一时补全。内部规范化事务与模型提议职责独立，模型不填写内部路由。
 
 ## 2. 记录与投影
 
@@ -80,7 +80,7 @@ L0 为合同和能力，L1 为焦点案件、卡片、假设、缺口、近期�
 
 Memory Protocol 要求调查读视图及 capabilities、ingest、preview、transaction、wake、snapshot/restore、查询摘要和生命周期接口。其他 Memory 机制可实现这些接口或提供适配器，主循环不识别其数据库类型。
 
-Checkpoint 保存观察、调查版本、Trigger 订阅、可见时间、查询、预算、循环计数及策略状态。运行设置冻结组件选择、Memory 能力、实现源码身份和 Formatter 版本。新合同不强行恢复旧检查点；历史 trace 只读分析。
+Checkpoint 在窗口结束、载入下一窗口前保存调查状态、Trigger、预算、循环及策略状态和审计边界，初始化保存起点。窗口内只保留审计，不承诺恢复到半个窗口；中断后从最后完成窗口的状态重做下一窗口。detector 的完成位置独立保存，已完成评分复用，后台预计算不扩大 Agent 可见范围。新合同不恢复旧格式检查点。
 
 
 焦点更新由 `Memory.set_focus(case_id, now)` 负责：检查案件存在性、实际变化时更新版本及记录。调用时机仍在工具返回后；工具执行失败不会回滚此前已提交的 Memory 事务。`context_view(start)` 生成独立的窗口内视图，ContextBuilder 不修改持久 Memory 集合。

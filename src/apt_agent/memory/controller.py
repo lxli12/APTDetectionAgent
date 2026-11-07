@@ -6,14 +6,14 @@ import copy
 
 from apt_agent.memory.records import append_versions, rebuild_views
 from apt_agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions
-from env.tools.feedback import ContractError, validate_references
 from env.schemas import (
+    CLOSED_CASE_STATUSES,
     IncidentAlert,
     KnowledgeCard,
     TERMINAL_CASE_STATUSES,
-    CLOSED_CASE_STATUSES,
 )
-from storage import digest
+from env.tools.feedback import ContractError, validate_references
+from storage import agent_defaults, digest
 
 
 class ImmutableKnowledgeStore(dict):
@@ -175,7 +175,7 @@ class MemoryController:
             self._publish_views("focus", now)
 
     def capabilities(self):
-        return {"trigger_limits": self.trigger_limits, "schema_version": 4}
+        return {"trigger_limits": self.trigger_limits}
 
     def snapshot(self):
         return {
@@ -251,7 +251,6 @@ class MemoryController:
     # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
     def query_summary(self, case_id, visible_until, limit=None):
         if limit is None:
-            from storage import agent_defaults
 
             limit = agent_defaults()["context"]["limits"]["recent_actions"]
         groups = {}

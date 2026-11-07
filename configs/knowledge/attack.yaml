@@ -1,4 +1,3 @@
-schema_version: 1
 knowledge_version: attack-v19.2
 sources:
   - domain: enterprise-attack

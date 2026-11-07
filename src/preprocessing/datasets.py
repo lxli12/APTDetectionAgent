@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from zoneinfo import ZoneInfo
-
-from datetime import datetime, timedelta
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import mktime
+from zoneinfo import ZoneInfo
 import ast
 import csv
 import hashlib
@@ -21,6 +20,7 @@ import urllib.request
 
 from psycopg.conninfo import make_conninfo
 from pydantic import Field
+import psycopg
 
 from artifacts import ArtifactStore
 from env.schemas import AGENT_WINDOW_NS, Edge, Node, Strict
@@ -140,7 +140,6 @@ class DatasetAdapter:
     def __init__(
         self, dsn, partition, date_intervals, relations, snapshot_id, dump_hash
     ):
-        import psycopg
 
         if (
             not date_intervals
@@ -967,7 +966,6 @@ def datetime_to_ns_time_US(date):
 
 # 从配置创建数据库连接。
 def init_database_connection(cfg):
-    import psycopg
 
     if cfg.construction.use_all_files:
         database_name = cfg.dataset.database_all_file
@@ -1093,77 +1091,53 @@ def get_split2nodes(cfg, gather_multi_dataset=False):
     return load_split(cfg)
 
 
-# ── 原生流式闭图边界 ──
-# 与批量图构造相同的边融合/原生边界，可供离线导出和在线窗口共用。
-class NativeGraphBuffer:
-    """Causal form of pinned PIDSMaker's 1024-row graph closure and fusion.
+# ── 训练与在线推理共用的固定窗口构图 ──
 
-    Derived from build_default_graphs.py at commit
-    32602734bc9f896be5fc0f03f0a185c967cd6624 (Apache-2.0).
-    The final daily batch is released only at the public day boundary.
-    """
+
+def fuse_window(edges, fuse=True):
+    """窗口内按节点对融合连续同关系边，保留稳定的图遍历顺序。"""
+    import networkx as nx
+
+    graph = nx.MultiDiGraph()
+    for edge in edges:
+        graph.add_node(edge.src_uuid)
+        graph.add_node(edge.dst_uuid)
+    last = {}
+    for edge in edges:
+        pair = edge.src_uuid, edge.dst_uuid
+        if not fuse or last.get(pair) != edge.relation:
+            graph.add_edge(*pair, source=edge)
+        last[pair] = edge.relation
+    return [data["source"] for _, _, data in graph.edges(data=True)]
+
+
+class NativeGraphBuffer:
+    """固定事件时间窗口；计算批大小不参与闭图，不跨窗缓存事件。"""
 
     def __init__(self, construction, dates):
         self.span = int(construction.time_window_size * 60_000_000_000)
+        if self.span != AGENT_WINDOW_NS:
+            raise ValueError("detector graph requires fixed 900s windows")
         self.fuse = construction.fuse_edge
-        self.days = list(SourceCalendar.from_dates(dates).intervals)
+        self.days = SourceCalendar.from_dates(dates)
         self.reset()
 
-    # 清空图缓冲、批处理边界与已完成状态。
     def reset(self):
-        self.pending = []
-        self.origin = None
-        self.day = None
         self.completed = 0
 
-    # 完成当前原生图批次并生成可推理输入。
-    def _finish(self):
-        import networkx as nx
-
-        raw = self.pending
-        graph = nx.MultiDiGraph()
-        # The official builder inserts every node before edges, then iterates
-        # MultiDiGraph.edges, which is not global chronological edge order.
-        for edge in raw:
-            graph.add_node(edge.src_uuid)
-            graph.add_node(edge.dst_uuid)
-        last = {}
-        for edge in raw:
-            pair = (edge.src_uuid, edge.dst_uuid)
-            if not self.fuse or last.get(pair) != edge.relation:
-                graph.add_edge(*pair, source=edge)
-            last[pair] = edge.relation
-        self.origin = raw[-1].event_ns
-        self.pending = []
-        self.completed += 1
-        return [data["source"] for _, _, data in graph.edges(data=True)], raw
-
-    # 推进事件前缀并在批次或日期边界释放完整图。
     def advance(self, start, end, edges):
-        bounds = SourceCalendar(self.days).source_day(start, end)
-        if bounds is None:
-            raise ValueError("native input window is outside an official source day")
-        if self.day != bounds:
-            if self.pending:
-                raise ValueError("native day tail was not flushed before changing day")
-            self.day = bounds
-            self.origin = None
-        for edge in edges:
-            if self.origin is None:
-                self.origin = edge.event_ns
-            self.pending.append(edge)
-            if (
-                len(self.pending) % 1024 == 0
-                and edge.event_ns > self.origin + self.span
-            ):
-                yield self._finish()
-        if end == bounds[1] and self.pending:
-            yield self._finish()
+        if end - start != self.span or start % self.span:
+            raise ValueError("unaligned detector window")
+        if self.days.source_day(start, end) is None:
+            raise ValueError("detector window outside selected source dates")
+        self.completed += 1
+        if edges:
+            raw = list(edges)
+            yield fuse_window(raw, self.fuse), raw
 
-    # 报告原生图缓冲的处理进度。
     def status(self):
         return {
-            "state": "waiting_input" if self.pending else "complete",
-            "pending_events": len(self.pending),
+            "state": "complete",
+            "pending_events": 0,
             "completed_graphs": self.completed,
         }

@@ -259,7 +259,6 @@ def plan(config, selected=None):
                     }
                 )
     body = {
-        "schema_version": 1,
         "config_hash": digest(config.model_dump(mode="json")),
         "inputs": inputs,
         "runs": rows,

@@ -2,8 +2,9 @@
 
 from statistics import mean, pstdev
 
-# 引入 env.trace 的共享接口，避免在业务分支中重复导入。
 from env.trace import validate_trace
+
+# 引入 env.trace 的共享接口，避免在业务分支中重复导入。
 
 
 # 沿证据引用与时间邻近关系分配信用。

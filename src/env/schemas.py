@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from env.tools.feedback import ContractError
 from typing import Annotated, Any, Literal, Union
-from typing_extensions import TypedDict
 import copy
 
-from storage import agent_defaults
-
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from typing_extensions import TypedDict
+
+from env.tools.feedback import ContractError
+from storage import agent_defaults
 
 CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive"})
 TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
@@ -113,11 +113,9 @@ def default_tool_limits():
 
 
 AGENT_WINDOW_NS = 900_000_000_000
-ENVIRONMENT_VERSION = "apt-stream-env-v1"
 
 
 class EpisodeTask(Contract):
-    environment_version: Literal["apt-stream-env-v1"] = ENVIRONMENT_VERSION
     run_id: str
     partition: str
     host: str
@@ -210,7 +208,6 @@ class ToolCall(Contract):
 
 class ToolSpec(Contract):
     name: str
-    version: str = "2"
     description: str
     category: Literal["detector", "provenance", "knowledge", "memory_read", "control"]
     allowed_phases: list[str] = Field(default_factory=list)
@@ -348,7 +345,6 @@ class ToolResult(Contract):
     feedback: ToolFeedback | None = None
     call_id: str
     tool_name: str
-    tool_version: str
     status: Literal["ok", "invalid", "budget_exceeded", "not_ready", "tool_error"]
     visible_until_exclusive: int
     state_version_before: int
@@ -603,7 +599,6 @@ MemoryOp = Annotated[Union[tuple(models)], Field(discriminator="op")]
 
 # ── 模型决策合同 ──
 class InternalDecisionEnvelope(Contract):
-    schema_version: Literal["2", "3"] = "3"
     decision_id: str = ""
     focus_case_id: str | None = None
     decision_summary: str
@@ -913,7 +908,6 @@ PublicMemoryOp = Annotated[Union[tuple(public_models)], Field(discriminator="op"
 
 
 class DecisionEnvelope(Contract):
-    schema_version: Literal["4"] = "4"
     decision_id: str = ""
     focus_case_id: str | None = None
     decision_summary: str
@@ -1072,7 +1066,7 @@ REFERENCE_FIELDS = ("evidence_refs", "anomaly_refs", "knowledge_refs")
 
 
 def model_schema(tools, *, prompt_view=False):
-    """公开 schema 5；内部 schema 4/领域事务不作为模型输出格式。"""
+    """当前公开提议；内部决策和领域事务不作为模型输出格式。"""
     schema = copy.deepcopy(decision_schema())
     definitions = schema["$defs"]
     for definition in definitions.values():
@@ -1159,8 +1153,6 @@ def model_schema(tools, *, prompt_view=False):
     schema["properties"]["memory_ops"]["items"]["discriminator"][
         "propertyName"
     ] = "operation"
-    schema["properties"]["schema_version"]["const"] = "5"
-    schema["properties"]["schema_version"]["default"] = "5"
     for name in ("decision_id", "focus_case_id"):
         schema["properties"].pop(name, None)
     schema["properties"]["next_action"] = {

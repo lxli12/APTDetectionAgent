@@ -10,18 +10,20 @@ import math
 import subprocess
 import time
 
+import torch
 import yaml
 
-from apt_agent.factory import get_model, get_environment, get_agent
+from apt_agent.factory import get_agent, get_environment, get_model
+from apt_agent.loop import AgentRunner
 from env.schemas import EpisodeTask
 from learning.dec_grpo import advantages, trace_credit
 from learning.training_state import (
     archive_incomplete_group,
-    prepare_training,
     optimizer_options,
+    prepare_training,
     publish_checkpoint,
-    validate_final_checkpoint,
     training_identity,
+    validate_final_checkpoint,
 )
 from runtime_metrics import (
     append_metrics,
@@ -46,7 +48,6 @@ def clipped_objective(
     clip_epsilon=0.2,
     beta=0.01,
 ):
-    import torch
 
     ratio = torch.exp(logprobs - old_logprobs)
     unclipped = ratio * advantage
@@ -68,7 +69,6 @@ def clipped_objective(
 
 # 计算模型对已采样输出令牌的条件对数概率。
 def token_logprobs(model, call):
-    import torch
 
     ids = torch.tensor([call["input_ids"] + call["output_ids"]], device=model.device)
     start = len(call["input_ids"]) - 1
@@ -138,13 +138,9 @@ def train(config):
 
     optimization = optimizer_options(config)
 
-    import torch
-
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from peft import PeftModel
-
-    from apt_agent.loop import AgentRunner
 
     if config["epochs"] < 1 or config["num_generations"] < 2:
         raise ValueError(

@@ -10,6 +10,11 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from sklearn.preprocessing import MinMaxScaler, normalize
+from torch_geometric.data import Data
+import pandas as pd
+import torch
+
 from preprocessing.features.views import validate_view, view_manifest
 from storage import digest, file_hash
 
@@ -21,9 +26,6 @@ def ocr_features(view):
     source vocabulary so unseen validation relations cannot change dimensions.
     Per-row L2 normalization has no mixed-stream fitting statistics.
     """
-    import torch
-    import pandas as pd
-    from torch_geometric.data import Data
 
     nodes, edges = validate_view(view)
     args = SimpleNamespace(
@@ -56,6 +58,8 @@ def ocr_features(view):
         dtype="float32"
     )
     indexes = {node: i for i, node in enumerate(node_ids)}
+    types = {node.node_uuid: node.node_type for node in nodes}
+    type_ids = {name: i for i, name in enumerate(("subject", "file", "netflow"))}
     relations = {relation: i for i, relation in enumerate(view["relation_vocabulary"])}
     data = Data(
         x=torch.tensor(matrix),
@@ -70,6 +74,7 @@ def ocr_features(view):
             [relations[e.relation] for e in edges], dtype=torch.long
         ),
         active_mask=torch.ones(len(nodes), dtype=torch.bool),
+        node_type=torch.tensor([type_ids[types[node]] for node in node_ids]),
     )
     manifest = view_manifest(
         view,
@@ -88,8 +93,6 @@ def ocr_features(view):
 
 
 def ocr_feature_engineering(args, graph_df, sorted_edge_types):
-    import pandas as pd
-    from sklearn.preprocessing import normalize
 
     all_nodes_uuid = set(
         graph_df["source-id"].unique().tolist()
@@ -188,11 +191,11 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
     x_list_df = x_list_df.reset_index()
     x_list_df.rename(columns={"index": "node_uuid"}, inplace=True)
     if args.fill_with_mean:
-        print("Fill nan with mean")
+        # 缺失值处理沿用原始特征算法。
         mean_features = x_list_df.loc[:, x_list_df.columns != "node_uuid"].mean()
         x_list_df = x_list_df.fillna(mean_features)
     else:
-        print("Fill nan with 0")
+        # 缺失关系度为零。
         x_list_df = x_list_df.fillna(0)
     if args.normalize_features:
         sorted_edge_types = [
@@ -214,7 +217,6 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
         if timestamp_features and (
             args.get_idle_time or args.get_cumulative_active_time or args.get_lifespan
         ):
-            from sklearn.preprocessing import MinMaxScaler
 
             scaler = MinMaxScaler()
             normalized_x_list_df[timestamp_features] = pd.DataFrame(
@@ -223,9 +225,6 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
             )
         del x_list_df
         x_list_df = normalized_x_list_df
-
-    print("Total Number of features:", len(x_list_df.columns) - 1)
-    print("Extracted features:", x_list_df.columns)
 
     return x_list_df
 

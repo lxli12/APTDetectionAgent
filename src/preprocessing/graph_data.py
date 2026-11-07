@@ -15,6 +15,7 @@ from torch_geometric.data.collate import collate
 from torch_geometric.data.data import size_repr
 from torch_geometric.data.temporal import prepare_idx
 from torch_geometric.loader import TemporalDataLoader
+from torch_scatter import scatter
 import torch
 import torch.nn.functional as F
 
@@ -23,11 +24,11 @@ from preprocessing.datasets import (
     get_multi_datasets,
     get_node_map,
     get_num_edge_type,
-    possible_events_darpa_tc,
     get_rel2id,
+    possible_events_darpa_tc,
 )
 from preprocessing.runtime import get_device, set_seed
-from runtime_metrics import log, log_tqdm, log_start
+from runtime_metrics import log, log_start, log_tqdm
 from storage import load_tensor_artifact
 
 # 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
@@ -832,8 +833,6 @@ class GraphReindexer:
     def node_features_reshape(
         self, edge_index, x_src, x_dst, max_num_node=None, x_is_tuple=False
     ):
-        from torch_scatter import scatter
-
         """
         Converts node features in shape (E, d) to a shape (N, d).
         Returns x as a tuple (x_src, x_dst).
@@ -1115,7 +1114,6 @@ def get_preprocessed_graphs(cfg):
 
 
 def batch_graphs(cfg):
-    import torch
 
     set_seed(cfg)
     log_start(__file__)

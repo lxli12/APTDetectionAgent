@@ -64,7 +64,6 @@ def evaluation_scope(universe, attacks):
     population, this project freezes one complete graph population for all methods.
     Original campaign sets remain intact for campaign-level reporting.
     """
-    from storage import digest
 
     universe = set(universe)
     original = (
@@ -72,7 +71,7 @@ def evaluation_scope(universe, attacks):
     )
     truth = original & universe
     return truth, {
-        "policy": "fixed_graph_population_v1",
+        "policy": "fixed_graph_population",
         "universe_hash": digest(sorted(universe)),
         "source_nodes": len(universe),
         "original_gt_nodes": len(original),
@@ -81,7 +80,7 @@ def evaluation_scope(universe, attacks):
     }
 
 
-"""检测器效果、误报、排名与覆盖明细。"""
+# 检测器效果、误报、排名与覆盖明细。
 
 
 # 生成候选检测器在训练分区上的私有准入证据。
@@ -140,7 +139,13 @@ def summarize_ranked_scores(artifacts, universe, attacks, *, include_curve=False
             raise ValueError("qualification score checksum mismatch")
         if not artifact.get("weights_hash") or not artifact.get("calibration_hash"):
             raise ValueError("qualification requires trained and calibrated artifacts")
-        if not isfinite(artifact["threshold"]):
+        thresholds = artifact["threshold"]
+        if not all(
+            isfinite(value)
+            for value in (
+                thresholds.values() if isinstance(thresholds, dict) else [thresholds]
+            )
+        ):
             raise ValueError("invalid calibrated threshold")
         for row in iter_visible_rows(artifact, 2**63 - 1):
             nodes = set(row["node_uuids"])
@@ -159,7 +164,12 @@ def summarize_ranked_scores(artifacts, universe, attacks, *, include_curve=False
                 raise ValueError(
                     "candidate lacks source UUID/time/input lineage or finite scores"
                 )
-            if row["score"] <= artifact["threshold"]:
+            threshold = (
+                thresholds[row["node_type"]]
+                if isinstance(thresholds, dict)
+                else thresholds
+            )
+            if row["score"] <= threshold:
                 continue
             release_end = score_release_end(row)
             by_window[release_end].append((artifact["template_id"], row))

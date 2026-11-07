@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta
+from itertools import groupby
 import os
 
 import networkx as nx
 import torch
 
 from config import get_darpa_tc_node_feats_from_cfg, get_dates_from_cfg
+from env.schemas import AGENT_WINDOW_NS, Edge
 from preprocessing.datasets import (
     datetime_to_ns_time_US,
+    fuse_window,
     get_rel2id,
     get_split_to_files,
     init_database_connection,
@@ -202,20 +205,6 @@ def gen_edge_fused_tw(indexid2msg, cfg):
         if cfg.construction.mimicry_edge_num:
             raise ValueError("Mimicry is excluded from the frozen core pipeline")
 
-        # 按配置边界生成事件批次。
-        def get_batches(arr, batch_size):
-            """Yield consecutive batches of specified size from array.
-
-            Args:
-                arr: Input array to batch
-                batch_size: Number of elements per batch
-
-            Yields:
-                list: Batches of size batch_size (last batch may be smaller)
-            """
-            for i in range(0, len(arr), batch_size):
-                yield arr[i : i + batch_size]
-
         # In test mode, we ensure to get 1 TW in each set
         dates = get_dates_from_cfg(cfg)
 
@@ -236,7 +225,7 @@ def gen_edge_fused_tw(indexid2msg, cfg):
                 select * from event_table
                 where
                       timestamp_rec>'%s' and timestamp_rec<'%s'
-                       ORDER BY timestamp_rec, event_uuid;
+                       ORDER BY timestamp_rec, event_uuid, _id;
                 """ % (start_ns_timestamp, end_ns_timestamp)
                 cur.execute(sql)
                 events = cur.fetchall()
@@ -270,209 +259,64 @@ def gen_edge_fused_tw(indexid2msg, cfg):
 
                 if not events_list:
                     continue
-                start_time = events_list[0][-2]
-                temp_list = []
-                BATCH = 1024
-                window_size_in_ns = cfg.construction.time_window_size * 60_000_000_000
 
-                last_batch = False
-                for batch_edges in get_batches(events_list, BATCH):
-                    for j in batch_edges:
-                        temp_list.append(j)
-
-                    if (len(batch_edges) < BATCH) or (temp_list[-1] == events_list[-1]):
-                        last_batch = True
-
-                    if (
-                        batch_edges[-1][-2] > start_time + window_size_in_ns
-                    ) or last_batch:
-                        time_interval = (
-                            ns_time_to_datetime_US(start_time)
-                            + "~"
-                            + ns_time_to_datetime_US(batch_edges[-1][-2])
+                for bucket, records in groupby(
+                    events_list, key=lambda row: row[-2] // AGENT_WINDOW_NS
+                ):
+                    raw = list(records)
+                    start_time = bucket * AGENT_WINDOW_NS
+                    stop_time = start_time + AGENT_WINDOW_NS
+                    public = [
+                        Edge(
+                            edge_id="edge:" + str(row[5]) + ":" + str(row[7]).zfill(20),
+                            src_uuid=str(row[1]),
+                            dst_uuid=str(row[4]),
+                            relation=row[2],
+                            event_ns=row[6],
+                            source_row_key=str(row[5]),
                         )
-
-                        node_info = {}
-                        edge_list = []
-                        if cfg.construction.fuse_edge:
-                            edge_info = {}
-                            for (
-                                src_node,
-                                src_index_id,
-                                operation,
-                                dst_node,
-                                dst_index_id,
-                                event_uuid,
-                                timestamp_rec,
-                                _id,
-                            ) in temp_list:
-                                if src_index_id not in node_info:
-                                    node_type, label = indexid2msg[src_index_id]
-                                    node_info[src_index_id] = {
-                                        "label": label,
-                                        "node_type": node_type,
-                                    }
-                                if dst_index_id not in node_info:
-                                    node_type, label = indexid2msg[dst_index_id]
-                                    node_info[dst_index_id] = {
-                                        "label": label,
-                                        "node_type": node_type,
-                                    }
-
-                                if (src_index_id, dst_index_id) not in edge_info:
-                                    edge_info[(src_index_id, dst_index_id)] = []
-
-                                edge_info[(src_index_id, dst_index_id)].append(
-                                    (timestamp_rec, operation, event_uuid)
-                                )
-
-                            for (src, dst), data in edge_info.items():
-                                sorted_data = sorted(data, key=lambda x: x[0])
-                                operation_list = [entry[1] for entry in sorted_data]
-
-                                indices = []
-                                current_type = None
-                                current_start_index = None
-
-                                for idx, item in enumerate(operation_list):
-                                    if item == current_type:
-                                        continue
-                                    else:
-                                        if (
-                                            current_type is not None
-                                            and current_start_index is not None
-                                        ):
-                                            indices.append(current_start_index)
-                                        current_type = item
-                                        current_start_index = idx
-
-                                if (
-                                    current_type is not None
-                                    and current_start_index is not None
-                                ):
-                                    indices.append(current_start_index)
-
-                                for k in indices:
-                                    edge_list.append(
-                                        {
-                                            "src": src,
-                                            "dst": dst,
-                                            "time": sorted_data[k][0],
-                                            "label": sorted_data[k][1],
-                                            "event_uuid": sorted_data[k][2],
-                                        }
-                                    )
-                        else:
-                            for (
-                                src_node,
-                                src_index_id,
-                                operation,
-                                dst_node,
-                                dst_index_id,
-                                event_uuid,
-                                timestamp_rec,
-                                _id,
-                            ) in temp_list:
-                                if src_index_id not in node_info:
-                                    node_type, label = indexid2msg[src_index_id]
-                                    node_info[src_index_id] = {
-                                        "label": label,
-                                        "node_type": node_type,
-                                    }
-                                if dst_index_id not in node_info:
-                                    node_type, label = indexid2msg[dst_index_id]
-                                    node_info[dst_index_id] = {
-                                        "label": label,
-                                        "node_type": node_type,
-                                    }
-
-                                edge_list.append(
-                                    {
-                                        "src": src_index_id,
-                                        "dst": dst_index_id,
-                                        "time": timestamp_rec,
-                                        "label": operation,
-                                        "event_uuid": event_uuid,
-                                    }
-                                )
-
-                        graph = nx.MultiDiGraph()
-
-                        for node, info in node_info.items():
-                            graph.add_node(
-                                node, node_type=info["node_type"], label=info["label"]
+                        for row in raw
+                    ]
+                    selected = fuse_window(public, cfg.construction.fuse_edge)
+                    graph = nx.MultiDiGraph()
+                    for edge in public:
+                        for node in (edge.src_uuid, edge.dst_uuid):
+                            kind, label = indexid2msg[node]
+                            graph.add_node(node, node_type=kind, label=label)
+                    for edge in selected:
+                        graph.add_edge(
+                            edge.src_uuid,
+                            edge.dst_uuid,
+                            event_uuid=edge.source_row_key,
+                            time=edge.event_ns,
+                            label=edge.relation,
+                            y=0,
+                        )
+                    graph.graph["native"] = {
+                        "start_ns": start_time,
+                        "end_ns": stop_time,
+                        "available_ns": stop_time,
+                        "event_time_max": raw[-1][6],
+                        "required_edge_ids": [e.edge_id for e in public],
+                        "retained_edges": [
+                            dict(
+                                edge_id=e.edge_id,
+                                src=e.src_uuid,
+                                dst=e.dst_uuid,
+                                relation=e.relation,
+                                event_ns=e.event_ns,
                             )
-
-                        for edge in edge_list:
-                            graph.add_edge(
-                                edge["src"],
-                                edge["dst"],
-                                event_uuid=edge["event_uuid"],
-                                time=edge["time"],
-                                label=edge["label"],
-                                y=0,
-                            )
-
-                        date_dir = f"{cfg.construction._graphs_dir}/graph_{date}/"
-                        os.makedirs(date_dir, exist_ok=True)
-                        graph_name = f"{date_dir}/{time_interval}"
-
-                        # Causal release metadata: last-batch knowledge is usable
-                        # at day end only, unless the normal full-batch time rule
-                        # already closes this graph. Graph contents are unchanged.
-                        timed_close = (
-                            len(batch_edges) == BATCH
-                            and batch_edges[-1][-2] > start_time + window_size_in_ns
-                        )
-                        available = (
-                            batch_edges[-1][-2] + 1 if timed_close else end_ns_timestamp
-                        )
-                        window_ns = 900_000_000_000
-                        source_ids = {
-                            (
-                                str(row[1]),
-                                str(row[4]),
-                                row[6],
-                                row[2],
-                                str(row[5]),
-                            ): "edge:"
-                            + str(row[5])
-                            + ":"
-                            + str(row[7]).zfill(20)
-                            for row in temp_list
-                        }
-                        graph.graph["native"] = {
-                            "available_ns": ((available + window_ns - 1) // window_ns)
-                            * window_ns,
-                            "event_time_max": temp_list[-1][-2],
-                            "required_edge_ids": sorted(
-                                "edge:" + str(row[5]) + ":" + str(row[7]).zfill(20)
-                                for row in temp_list
-                            ),
-                            "retained_edges": [
-                                {
-                                    "src": str(u),
-                                    "dst": str(v),
-                                    "event_ns": attr["time"],
-                                    "relation": attr["label"],
-                                    "edge_id": source_ids[
-                                        (
-                                            str(u),
-                                            str(v),
-                                            attr["time"],
-                                            attr["label"],
-                                            str(attr["event_uuid"]),
-                                        )
-                                    ],
-                                }
-                                for u, v, attr in graph.edges(data=True)
-                            ],
-                        }
-                        torch.save(graph, graph_name)
-
-                        start_time = batch_edges[-1][-2]
-                        temp_list.clear()
-
+                            for e in selected
+                        ],
+                    }
+                    date_dir = f"{cfg.construction._graphs_dir}/graph_{date}"
+                    os.makedirs(date_dir, exist_ok=True)
+                    interval = (
+                        ns_time_to_datetime_US(start_time)
+                        + "~"
+                        + ns_time_to_datetime_US(stop_time)
+                    )
+                    torch.save(graph, f"{date_dir}/{interval}")
     finally:
         connect.close()
 

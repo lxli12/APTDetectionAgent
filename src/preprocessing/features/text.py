@@ -6,6 +6,14 @@ from pathlib import Path
 import os
 import re
 
+from gensim.models import FastText, Word2Vec
+from gensim.models.callbacks import CallbackAny2Vec
+from gensim.models.doc2vec import TaggedDocument
+from nltk.tokenize import word_tokenize
+from torch_geometric.data import Data
+import numpy as np
+import torch
+
 from preprocessing.datasets import get_indexid2msg, get_split2nodes
 from preprocessing.features.views import validate_view, view_manifest
 from runtime_metrics import log, log_start, log_tqdm
@@ -29,7 +37,6 @@ def nodlink_label(node):
 
 def fit_nodlink_text(views, output, seed, embedding_epochs=100, workers=1):
     """只使用正常训练节点的去重标签拟合 PIDSMaker FastText。"""
-    from gensim.models import FastText
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -55,14 +62,24 @@ def fit_nodlink_text(views, output, seed, embedding_epochs=100, workers=1):
     model.build_vocab(corpus)
     if not len(model.wv):
         raise ValueError("normal text has no tokens meeting min_count=2")
-    model.train(corpus, epochs=embedding_epochs, total_examples=len(corpus))
+
+    class EpochProgress(CallbackAny2Vec):
+        def on_epoch_end(self, model):
+            progress.update(1)
+
+    with log_tqdm(range(embedding_epochs), "FastText epoch") as progress:
+        model.train(
+            corpus,
+            epochs=embedding_epochs,
+            total_examples=len(corpus),
+            callbacks=[EpochProgress()],
+        )
     model.save(str(output / "fasttext.pkl"))
     atomic_json(
         output / "text.json",
         {
             "fit_split": "train",
             "seed": seed,
-            "implementation": "pidsmaker_fasttext_v1",
             "epochs": embedding_epochs,
             "workers": workers,
             "source_views": [digest(v) for v in views],
@@ -73,9 +90,6 @@ def fit_nodlink_text(views, output, seed, embedding_epochs=100, workers=1):
 
 def nodlink_features(view, text_reference):
     """与 PIDSMaker 相同的标签均值/L2向量及补反向边规则；不在线拟合。"""
-    import numpy as np
-    import torch
-    from torch_geometric.data import Data
 
     nodes, edges = validate_view(view)
     nodes = sorted(nodes, key=lambda node: node.node_uuid)
@@ -101,14 +115,12 @@ def nodlink_features(view, text_reference):
 
 
 def tokenize_path(sentence: str):
-    from nltk.tokenize import word_tokenize
 
     new_sentence = re.sub(r"\\+", "/", sentence)
     return word_tokenize(new_sentence.replace("/", " / "))
 
 
 def tokenize_netflow(sentence: str):
-    from nltk.tokenize import word_tokenize
 
     return word_tokenize(sentence.replace(":", " : ").replace(".", " . "))
 
@@ -140,7 +152,6 @@ def get_corpus(cfg, doc2vec_format=False, gather_multi_dataset=False):
     Returns the tokenized labels of all nodes within a specific split.
     For training, the train split can be used to get only the corpus of train set.
     """
-    from gensim.models.doc2vec import TaggedDocument
 
     splits = get_splits_to_train_featurization(cfg)
     split2nodes = get_split2nodes(cfg, gather_multi_dataset=gather_multi_dataset)
@@ -179,7 +190,6 @@ def train_word2vec(corpus, cfg, model_save_path):
     Returns:
         Word2Vec: Trained model
     """
-    from gensim.models import Word2Vec
 
     emb_dim = cfg.featurization.emb_dim
     alpha = cfg.featurization.word2vec.alpha
@@ -250,8 +260,6 @@ def cal_word_weight(n, percentage):
 
 
 def embed_nodes(cfg):
-    import numpy as np
-    from gensim.models import Word2Vec
 
     log_start(__file__)
     indexid2msg = get_indexid2msg(cfg)

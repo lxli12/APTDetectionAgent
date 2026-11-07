@@ -1,18 +1,18 @@
 """具体工具执行器；查询使用 Environment 注入的已释放数据与服务。"""
 
-from env.tools.feedback import ContractError
+from detectors.inference import compare_reference
 from env.schemas import EvidenceCard, card_view
+from env.tools.feedback import ContractError
 from storage import digest
 
 
 def advance_time(env, call, call_id):
     page = {"cursor": None, "truncated": False}
-    env._advance_window()
-    if env.manifest is None:
-        env.stop("stream_exhausted")
+    env.pending_advance = True
     return (
         {
             "window": env.manifest,
+            "advance_pending": True,
             "detector_processing": (
                 env.detector_window_timings[-1].get("processing", {})
                 if env.manifest
@@ -127,7 +127,7 @@ def query_detector(env, call, call_id):
         tr["start"],
         tr["end"],
         visible,
-        env.replay.edges,
+        None,
         call_id,
         target_refs=a.get("target_refs"),
         limit=None if a.get("entity_types") else offset + a["top_k"] + 1,
@@ -169,7 +169,6 @@ def compare_baseline(env, call, call_id):
     name = call.tool_name
     visible = env.replay.visible
     page = {"cursor": None, "truncated": False}
-    from detectors.inference import compare_reference
 
     node = env.adapter.node(a["node_uuid"], visible)
     interval = env.profiles.get("interval_ns", env.task.interval_ns)
@@ -264,7 +263,7 @@ def query_graph(env, call, call_id):
             env.replay.sequence,
             offset,
         )
-        if not hasattr(env, "page_keys") or key not in env.page_keys:
+        if key not in env.page_keys:
             raise ContractError("unknown_cursor")
         after = env.page_keys[key]
     rows = env.adapter.query(
@@ -309,8 +308,6 @@ def query_graph(env, call, call_id):
         page = {"cursor": None, "truncated": True}
     if more and cursor_rows:
         next_offset = offset + len(cursor_rows)
-        if not hasattr(env, "page_keys"):
-            env.page_keys = {}
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "cursor"}),

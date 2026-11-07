@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from learning.trajectory_generation.filter import assess
-
 from storage import canonical, digest
 
 # 将合格执行轨迹转换为仅监督决策输出的 SFT 样本。
@@ -15,15 +14,13 @@ def trace_to_decisions(trajectory):
     if not quality["accepted"]:
         raise ValueError("trajectory fails quality policy")
     decisions = [s for s in trajectory["spans"] if s["kind"] == "decision_end"]
-    prefix = []
     # 完整上下文在单轨迹中只保存一次，按决策起点定位。
     contexts = {
         # 用起点跨度标识关联一次调用的输入。
         s["span_id"]: s["payload"]["context"]
         # 遍历原始轨迹，不追加历史对话副本。
         for s in trajectory["spans"]
-        # 旧格式直接在决策中提供上下文，新格式从起点读取。
-        if s["kind"] == "decision_start" and "context" in s["payload"]
+        if s["kind"] == "decision_start"
     }
     # 监督目标沿用模型实际输出，执行层补齐的路由字段不要求模型学习复写。
     responses = {
@@ -35,8 +32,7 @@ def trace_to_decisions(trajectory):
     # 依次恢复每个执行决策的上下文并生成监督目标。
     for index, span in enumerate(decisions):
         row = span["payload"]
-        # 兼容旧内联输入与新同文件引用。
-        context = row["context"] if "context" in row else contexts[row["context_ref"]]
+        context = contexts[row["context_ref"]]
         decision = row["decision"]
         result = row["result"]
         prefix = context["messages"][:]
@@ -58,7 +54,7 @@ def trace_to_decisions(trajectory):
                     "sample_id": "SFT-"
                     + digest([trajectory["trajectory_id"], index])[7:27],
                     "messages": prefix[:],
-                    "target": responses.get(span.get("parent_span_id"), decision),
+                    "target": responses[span["parent_span_id"]],
                     "source_span_ids": [s["span_id"] for s in decisions[: index + 1]],
                     "task_family_id": trajectory["task_family_id"],
                     "primary_type": quality["primary_type"],

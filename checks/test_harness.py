@@ -35,14 +35,13 @@ def context_and_environment():
 def test_original_proposal_is_preserved_and_only_mechanical_fields_are_filled():
     context, env, _ = context_and_environment()
     proposal = {
-        "schema_version": "5",
-        "decision_summary": "读取合成窗口",
+        "decision_summary": "Read the synthetic window",
         "memory_ops": [
             {
                 "operation": "open_case",
                 "arguments": {
                     "seed_entities": ["node:test"],
-                    "question": "核查事件",
+                    "question": "Inspect events",
                     "anomaly_refs": ["ANOM-test"],
                 },
             }
@@ -65,12 +64,14 @@ def test_hidden_tools_and_old_reference_shape_are_rejected():
     context, env, tools = context_and_environment()
     assert "query_attack_knowledge" not in {tool["name"] for tool in tools}
     proposal = {
-        "schema_version": "5",
-        "decision_summary": "错误格式",
+        "decision_summary": "Invalid format",
         "memory_ops": [
             {
                 "operation": "open_case",
-                "arguments": {"seed_entities": ["node:test"], "question": "核查事件"},
+                "arguments": {
+                    "seed_entities": ["node:test"],
+                    "question": "Inspect events",
+                },
                 "anomaly_refs": ["ANOM-test"],
             }
         ],
@@ -86,8 +87,7 @@ def test_hidden_tools_and_old_reference_shape_are_rejected():
 def test_historical_scope_cannot_silently_default_to_current_window():
     context, env, _ = context_and_environment()
     proposal = {
-        "schema_version": "5",
-        "decision_summary": "历史查询缺少边界",
+        "decision_summary": "Historical query missing boundaries",
         "memory_ops": [],
         "next_action": {
             "tool_name": "query_entity_events",

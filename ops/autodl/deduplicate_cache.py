@@ -1,13 +1,13 @@
 """合并已发布缓存中完全相同的文件实体；保持路径、内容、权限和清单不变。"""
 
-import argparse
 from collections import defaultdict
+from pathlib import Path
+import argparse
+import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import time
-import fcntl
 
 
 def fingerprint(path):

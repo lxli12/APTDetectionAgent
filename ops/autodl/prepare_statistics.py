@@ -1,23 +1,25 @@
 # 从已有官方训练快照准备经审阅配置指定的辅助统计产物。
 """Prepare an existing official Agent-Train snapshot with a reviewed statistical config."""
 
+from pathlib import Path
 import argparse
 import datetime as dt
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
-import yaml
+
 from psycopg.conninfo import make_conninfo
-from storage import atomic_json, file_hash
+import yaml
+
+from config import DetectorConfig
 from preprocessing.datasets import (
-    source_TRAIN as TRAIN,
     source_PIN as PIN,
     source_SOURCE_CONFIG_HASH as SOURCE_CONFIG_HASH,
+    source_TRAIN as TRAIN,
 )
-from config import DetectorConfig
+from storage import atomic_json, file_hash
 
 
 # 校验快照、凭据与配置后执行统计准备并记录结果。

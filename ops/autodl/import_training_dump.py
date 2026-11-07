@@ -9,24 +9,25 @@ and never invokes labels, detectors or evaluation. Administrative setup runs bef
 publication; all large files remain under the explicitly selected data root.
 """
 
+from pathlib import Path
 import argparse
 import fcntl
 import json
 import os
 import re
-from pathlib import Path
 import subprocess
 import time
 
-from storage import atomic_json, file_hash
+from postgres import psql
+
 from preprocessing.datasets import (
+    public_dataset,
     source_PIN as PIN,
     source_SOURCE_CONFIG_HASH as SOURCE_CONFIG_HASH,
-    source_TRAIN as TRAIN,
     source_TEST as TEST,
-    public_dataset,
+    source_TRAIN as TRAIN,
 )
-from postgres import psql
+from storage import atomic_json, file_hash
 
 # 声明官方原始数据表需要保留的字段结构。
 TABLE_COLUMNS = {

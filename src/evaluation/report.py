@@ -8,16 +8,18 @@ from statistics import mean, pstdev
 import argparse
 import json
 
+from env.schemas import KnowledgeCard
 from env.trace import read_investigation, read_trace_document, run_metadata_path
-from evaluation.detection_metrics import ratio, confusion_metrics
+from evaluation.detection_metrics import confusion_metrics, ratio
 from evaluation.ground_truth import load_ground_truth
 from evaluation.investigation_metrics import (
     _history_by_lineage,
-    evaluate_run,
     evaluate_node_submission,
+    evaluate_run,
 )
 from evaluation.system_metrics import summarize_usage
-from storage import atomic_json, digest, file_hash
+from preprocessing.datasets import source_TEST as TEST
+from storage import atomic_json, digest, file_hash, require_test_inputs
 
 
 def build_report(config):
@@ -250,7 +252,6 @@ def read_completed_run(path):
             if state["initial_incidents"] != initial_incidents:
                 raise ValueError("initial incidents differ from public warm memory")
             known_knowledge = dict(memory.get("knowledge", {}))
-            from env.schemas import KnowledgeCard
 
             for key, card in known_knowledge.items():
                 if KnowledgeCard.model_validate(
@@ -295,7 +296,6 @@ def read_completed_run(path):
                 c["knowledge_id"]: c
                 for c in result.get("payload", {}).get("knowledge_cards", [])
             }
-            from env.schemas import KnowledgeCard
 
             for card in cards:
                 key = KnowledgeCard.model_validate(card).knowledge_id
@@ -431,14 +431,12 @@ def evaluate_main():
     partition = run["manifest"]["task"]["partition"] if run else args.partition
     if run and args.partition and partition != args.partition:
         parser.error("run partition differs from --partition")
-    from preprocessing.datasets import source_TEST as TEST
 
     freeze_hash = None
     knowledge_manifest_hash = None
     if partition in TEST:
         if not args.frozen_inventory:
             parser.error("Agent-Test scoring requires the test input manifest")
-        from storage import require_test_inputs
 
         freeze_hash = require_test_inputs(args.frozen_inventory)
         frozen = json.loads(args.frozen_inventory.read_text())
@@ -473,7 +471,6 @@ def evaluate_main():
         result = evaluate_run(universe, attacks, submission, history, starts, usage)
     if not run:
         result["metadata"] = {
-            "environment_version": "apt-stream-env-v1",
             **{
                 k: usage[k]
                 for k in (

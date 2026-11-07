@@ -2,8 +2,9 @@
 
 import json
 import re
-import jsonschema
+
 from pydantic import ValidationError
+import jsonschema
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _CONTRACT_ERRORS = {

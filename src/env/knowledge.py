@@ -18,9 +18,11 @@ import shutil
 import tempfile
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+import numpy as np
 import yaml
 
 from env.tools.feedback import PublicValidationError
+from preprocessing.datasets import source_relations
 from storage import atomic_json, canonical, digest, file_hash
 
 # 定义知识来源、模型版本与检索上限的严格配置。
@@ -70,7 +72,6 @@ class RetrievalConfig(StrictModel):
 
 # 汇总知识来源、模型及检索配置。
 class KnowledgeConfig(StrictModel):
-    schema_version: Literal[1] = 1
     knowledge_version: str
     sources: list[Source] = Field(min_length=1)
     observable_mapping: Path
@@ -89,7 +90,6 @@ def load_config(path):
     return config
 
 
-normalize_NORMALIZATION_VERSION = "attack-allowlist-v1"
 # 限定可进入运行时知识库的对象类型。
 normalize_OBJECT_TYPES = {
     "attack-pattern": "technique",
@@ -211,14 +211,9 @@ def load_sources(config):
 
 # 检查可观测特征映射的字段与引用合法性。
 def validate_mapping(mapping, objects):
-    if (
-        set(mapping)
-        != {"schema_version", "source", "schema_source", "primitives", "limitations"}
-        or mapping["schema_version"] != 1
-    ):
+    if set(mapping) != {"source", "schema_source", "primitives", "limitations"}:
         raise ValueError("invalid observable mapping schema")
     # 统一使用预处理层定义的关系词表，避免读取源码文件。
-    from preprocessing.datasets import source_relations
 
     vocabulary = set(source_relations("CADETS_E3")) | set(source_relations("optc_h201"))
     components = {
@@ -475,10 +470,8 @@ class LocalNeuralRetriever:
     """Only verified artifact-local model files; no network, fitting or fallback."""
 
     def __init__(self, root):
-        import numpy as np
         from sentence_transformers import CrossEncoder, SentenceTransformer
 
-        self.np = np
         self.encoder = SentenceTransformer(
             str(root / "models/encoder"),
             local_files_only=True,
@@ -539,13 +532,11 @@ def implementation_hash():
 # 汇总知识配置、来源与实现的冻结身份。
 def identity(config):
     return {
-        "schema_version": 1,
         "knowledge_version": config.knowledge_version,
         "sources": [
             {"domain": s.domain, "path": s.path.name, "sha256": s.sha256}
             for s in config.sources
         ],
-        "normalization_version": normalize_NORMALIZATION_VERSION,
         "implementation_hash": implementation_hash(),
         "observable_mapping_hash": file_hash(config.observable_mapping),
         "retrieval_config": config.retrieval.model_dump(),
@@ -585,7 +576,6 @@ def _copy_model(spec, destination, cache_dir, download):
 # 离线生成词法与神经索引并发布知识产物。
 def build_index(config, *, cache_dir=None, download_models=False):
     """Explicit offline job; the online service never imports this function."""
-    import numpy as np
     from sentence_transformers import CrossEncoder, SentenceTransformer
 
     norm = normalize_to_disk(config)
@@ -703,7 +693,7 @@ def verify_artifact(path, expected_manifest_hash=None):
     if not (root / "READY").is_file():
         raise FileNotFoundError("knowledge artifact not ready")
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest.get("status") != "COMPLETE" or manifest.get("schema_version") != 1:
+    if manifest.get("status") != "COMPLETE":
         raise ValueError("knowledge manifest is not COMPLETE")
     if manifest.get("implementation_hash") != implementation_hash():
         raise ValueError("knowledge implementation differs from frozen index")
@@ -767,7 +757,6 @@ def verify_artifact(path, expected_manifest_hash=None):
     lexical = json.loads((root / "lexical.json").read_text())
     if lexical != build_lexical(objects):
         raise ValueError("lexical index differs from normalized objects")
-    import numpy as np
 
     vectors = np.load(root / "embeddings.npy", allow_pickle=False, mmap_mode="r")
     if (

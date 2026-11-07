@@ -2,14 +2,15 @@
 # 只读检查服务器硬件、数据盘及运行依赖并生成报告。
 """Read-only server report. No installation, downloads, database writes or API calls."""
 
+from pathlib import Path
 import argparse
 import json
 import os
 import platform
 import shutil
 import sys
-from pathlib import Path
-from common import config, check_mount, run
+
+from common import check_mount, config, run
 
 
 # 读取 cgroup v2 配额，区分宿主资源与容器限额。

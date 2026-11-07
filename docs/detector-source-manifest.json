@@ -342,7 +342,7 @@
       "path": "preprocessing/build_graph_methods/build_default_graphs.py",
       "upstream_path": "pidsmaker/preprocessing/build_graph_methods/build_default_graphs.py",
       "upstream_sha256": "c0b33957b6a08ccfc5ded15f2056b9489a9afc82d58fc4434bd111945d5f042f",
-      "changes": "Remove all mimicry/GT-time branches; guard empty whitelisted days; preserve official graph fusion and time-window math. Project formatting and unused local cleanup; algorithm mathematics retained. Close read-only PostgreSQL connections in finally on success or query failure. Add raw-edge lineage and causal native graph release metadata; graph boundaries, fusion and edge iteration remain unchanged.",
+      "changes": "Remove mimicry/GT-time branches and guard empty whitelisted days. Use project UTC-aligned half-open 900-second windows (utc_fixed_900_v1), ordered by timestamp/event UUID/database ID, instead of upstream event-driven closure. Offline and online construction share within-window edge fusion and graph source-node iteration; no cross-window edge carry. Preserve selected source dates and raw-edge lineage. This window-protocol adaptation requires rebuilding features, retraining and recalibration. Close read-only PostgreSQL connections in finally.",
       "project_path": "src/preprocessing/graphs.py",
       "project_symbols": [
         "compute_indexid2msg",
@@ -518,7 +518,7 @@
       "project_symbols": [
         "NODLINKModel"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
     },
     {
       "path": "nodlink_decoder.py",
@@ -530,7 +530,7 @@
         "NODLINKDecoder",
         "NODLINKModel"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
     },
     {
       "path": "reconstruct_node_feat.py",
@@ -540,7 +540,7 @@
       "project_symbols": [
         "NODLINKTrainer"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
     },
     {
       "path": "featurization_fasttext.py",
@@ -550,7 +550,7 @@
       "project_symbols": [
         "fit_nodlink_text"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
     },
     {
       "path": "feat_inference_fasttext.py",
@@ -560,7 +560,7 @@
       "project_symbols": [
         "nodlink_features"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
     },
     {
       "path": "transformation_undirected.py",
@@ -570,7 +570,20 @@
       "project_symbols": [
         "nodlink_features"
       ],
-      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. User-approved normal-validation early stopping replaces test-label model selection."
+      "changes": "Organized locally; frozen train-only features; shared offline/stream inference. Project policy: fixed epochs, minimum training-loss weights, benign-validation Q90 with linear interpolation; no attack labels in selection or calibration."
+    }
+  ],
+  "additional_sources": [
+    {
+      "repository": "https://github.com/CoDS-GCS/OCR-APT",
+      "commit": "d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3",
+      "project_path": "src/detectors/models/ocr_apt.py",
+      "project_symbols": [
+        "OCRGCNBase",
+        "OCRAPTModel",
+        "TypedOCRAPTModel"
+      ],
+      "changes": "Retain original relation-convolution, center/radius objective and TNR stopping. Project wrapper creates independent networks by node type and scores full fixed-UTC graphs. Internal trainer accumulates per-window graph gradients, uses benign validation TNR and per-type train Q99.9; no attack-label selection. Full-system baseline remains separate."
     }
   ]
 }

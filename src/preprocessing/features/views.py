@@ -8,21 +8,26 @@ import json
 import os
 
 from artifacts import ResultStore
+from config import PartitionSource
+from env.schemas import Edge, Node
 from preprocessing.datasets import (
+    DatasetAdapter,
+    NativeGraphBuffer,
     SourceExport,
+    Visibility,
     date_bounds,
     make_source_identity,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
+    validate_public_manifest,
 )
-from storage import atomic_json, digest, file_hash
+from storage import atomic_json, digest, file_hash, require_test_inputs
 
 # 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
 def validate_view(view):
-    from env.schemas import Node, Edge
 
     if (
         view["partition"] not in TRAIN
@@ -55,13 +60,6 @@ def validate_view(view):
 
 def export_views(config):
     """Export exact public source dates; large artifacts stay under output."""
-    from preprocessing.datasets import DatasetAdapter, Visibility
-
-    from preprocessing.datasets import (
-        validate_public_manifest,
-        make_source_identity,
-    )
-    from config import PartitionSource
 
     public = validate_public_manifest(
         config["public_source_manifest"], config["public_source_manifest_hash"]
@@ -71,7 +69,6 @@ def export_views(config):
         raise ValueError("candidate export requires a registered source partition")
     freeze_hash = None
     if matches[0]["split_role"] == "agent_test":
-        from storage import require_test_inputs
 
         if not config.get("frozen_inventory"):
             raise ValueError(
@@ -106,6 +103,8 @@ def export_views(config):
         config["public_source_manifest"],
         config["public_source_manifest_hash"],
     )
+    if window != 900_000_000_000:
+        raise ValueError("source views require fixed UTC 900s windows")
     source_hash = digest(source_identity)
     index = {
         "partition": config["partition"],
@@ -130,10 +129,9 @@ def export_views(config):
         # 按公开训练、验证与混合日期分别导出来源视图。
         for role, dates in intervals.items():
             for begin, end in dates:
-                # NODLINK 使用 PIDSMaker 原生闭图与融合；OCR 保留其特征窗口。
+                # 四个检测器使用相同时间边界，NODLINK 仍沿用其特征与融合方式。
                 native = config.get("graph_mode", "fixed") == "pidsmaker"
                 if native:
-                    from preprocessing.datasets import NativeGraphBuffer
 
                     buffer = NativeGraphBuffer(
                         SimpleNamespace(
@@ -181,12 +179,8 @@ def export_views(config):
                         view = {
                             "partition": config["partition"],
                             "split": role,
-                            "start_ns": (
-                                min(e.event_ns for e in raw) if native else start
-                            ),
-                            "end_ns": (
-                                max(e.event_ns for e in raw) + 1 if native else stop
-                            ),
+                            "start_ns": start,
+                            "end_ns": stop,
                             "available_ns": stop,
                             "input_edge_ids": [e.edge_id for e in raw],
                             "frozen_config_hash": freeze_hash,
@@ -210,25 +204,29 @@ def export_views(config):
 
 
 def view_manifest(view, node_ids, extractor_hash):
-    _, edges = validate_view(view)
+    edges = view["edges"]
+    types = {node["node_uuid"]: node["node_type"] for node in view["nodes"]}
     by_node = {node: [] for node in node_ids}
     for edge in edges:
-        for node in {edge.src_uuid, edge.dst_uuid} & by_node.keys():
-            by_node[node].append(edge.edge_id)
+        for node in {edge["src_uuid"], edge["dst_uuid"]} & by_node.keys():
+            by_node[node].append(edge["edge_id"])
     return {
         "partition": view["partition"],
         "split": view["split"],
         "frozen_config_hash": view.get("frozen_config_hash"),
         "contained_splits": [view["split"]],
         "node_uuids": node_ids,
+        "node_types": [types[node] for node in node_ids],
         "feature_extractor_hash": extractor_hash,
         "feature_view_hash": digest(view),
         "source_snapshot_hash": view["source_snapshot_hash"],
         "edge_ids_by_node": by_node,
-        "input_edge_ids": view.get("input_edge_ids", [edge.edge_id for edge in edges]),
+        "input_edge_ids": view.get(
+            "input_edge_ids", [edge["edge_id"] for edge in edges]
+        ),
         "available_ns": view.get("available_ns", view["end_ns"]),
-        "event_time_min": min(edge.event_ns for edge in edges),
-        "event_time_max": max(edge.event_ns for edge in edges),
+        "event_time_min": min(edge["event_ns"] for edge in edges),
+        "event_time_max": max(edge["event_ns"] for edge in edges),
     }
 
 
@@ -259,9 +257,7 @@ def validate_index(path, partition, expected_hash=None, source=None):
             "public_source_manifest_hash",
         }
     ):
-        raise ValueError(
-            "source index lacks explicit verifiable source_identity; regenerate legacy indexes"
-        )
+        raise ValueError("source index is missing source_identity")
     expected_identity = make_source_identity(
         source,
         identity["public_source_manifest"],
@@ -328,7 +324,7 @@ def input_identity(params, partition, source):
     }
 
 
-def prepare_source(params, partition, source, config, work, implementation_version):
+def prepare_source(params, partition, source, config, work):
     identity = input_identity(params, partition, source)
     if "source_index" in params:
         index, _ = validate_index(
@@ -345,7 +341,7 @@ def prepare_source(params, partition, source, config, work, implementation_versi
         stage_config = {
             "inputs": identity,
             "partition": partition,
-            "implementation": implementation_version,
+            "implementation": file_hash(__file__),
             "freeze_hash": config.frozen_config_hash,
         }
 

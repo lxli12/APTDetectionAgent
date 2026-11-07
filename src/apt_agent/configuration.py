@@ -1,14 +1,16 @@
 """运行配置的分层合并、严格边界校验与最终快照。"""
 
 from pathlib import Path
-import yaml
+import json
+
 from pydantic import BaseModel, ConfigDict, Field
+import yaml
+
+from apt_agent.context import resolve_limits
+from apt_agent.factory import Components
 from config import merge
 from env.schemas import EpisodeTask
-from apt_agent.factory import Components
-from apt_agent.context import resolve_limits
-from storage import atomic_json, digest
-from storage import agent_defaults
+from storage import agent_defaults, atomic_json, digest
 
 
 class Artifacts(BaseModel):
@@ -62,7 +64,6 @@ def freeze_runtime(config, output, resume=False):
     path = Path(output) / "effective_config.json"
     value = config.model_dump(mode="json")
     if path.exists():
-        import json
 
         if not resume or digest(json.loads(path.read_text())) != digest(value):
             raise ValueError(

@@ -21,9 +21,9 @@ flowchart LR
     GT[Isolated ground truth] --> V
 ```
 
-文档以中文为主：[核心方案](docs/流式_APT_Detection_Agent_完整实现方案_Memory修订版.md)、[项目架构](docs/architecture.md)、[Memory](docs/memory.md)、[工具合同](docs/tools.md)、[SFT/RL](docs/sft-rl.md)和[开发实验流程](docs/development.md)。
+Design documentation is primarily in Chinese: [core design](docs/流式_APT_Detection_Agent_完整实现方案_Memory修订版.md), [architecture](docs/architecture.md), [memory](docs/memory.md), [tool contracts](docs/tools.md), [SFT/RL](docs/sft-rl.md), and [development workflow](docs/development.md).
 
-当前模型接口使用 schema 5：9 个调查入口、阶段目录、`operation` 与 arguments 内引用；harness 负责确定性字段补全。升级必须新建实验，旧产物使用归档源码读取，不能跨合同续接检查点。详情见[工具合同](docs/tools.md)。
+The model interface exposes nine investigation entry points, a phase catalog, `operation`, and references within arguments. The harness fills deterministic execution fields. Historical runs use their archived source; current code supports only the current contract. See [tool contracts](docs/tools.md).
 
 ## Installation
 
@@ -100,7 +100,7 @@ bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. After repairing a policy or tool execution failure, explicit `--resume` retries from the saved state while retaining prior errors, consumed budgets, and the rolled-back window. It does not reopen exhausted budgets, completed streams, or runtime failures with uncertain rollback. If initialization itself failed before an execution error could be saved, an operator can explicitly authorize repaired code with `--resume --resume-repair-from sha256:<saved implementation hash>`. The exact previous code identity must match; model, task, context, memory, ablations and budgets remain validated. A successful recovery records both code identities in an `execution_resume` audit event.
+Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 

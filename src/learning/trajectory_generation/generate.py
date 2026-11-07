@@ -11,16 +11,14 @@ import json
 
 import yaml
 
-from apt_agent.factory import get_model, get_environment, get_agent, api_policy_identity
+from apt_agent.factory import api_policy_identity, get_agent, get_environment, get_model
 from apt_agent.interfaces import ModelResponse
 from apt_agent.loop import AgentRunner
 from apt_agent.memory import MemoryController
-from env.schemas import (
-    AGENT_WINDOW_NS,
-    EpisodeTask,
-    TERMINAL_CASE_STATUSES,
-)
+from env.event_store import seed_events
+from env.schemas import AGENT_WINDOW_NS, EpisodeTask, TERMINAL_CASE_STATUSES
 from env.trace import export_checkpoint, load_checkpoint, validate_trace
+from evaluation.report import read_completed_run
 from learning.sft_dataset import trace_to_decisions
 from learning.trajectory_generation.filter import (
     MINIMUM,
@@ -128,10 +126,8 @@ class FirstDecisionPolicy:
 # ── 审阅修订后的真实重执行 ──
 # 从已验证的决策前快照替换动作并重新执行后续轨迹。
 def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
-    """从完整性检查通过的决策前快照分支，并重新执行后续全部动作。"""
+    """从已提交窗口边界分支，重新执行未完成窗口及后续动作。"""
 
-    if corrected_action.get("schema_version") != "5":
-        raise ValueError("review proposals require model interface 5")
     bundle = json.loads(Path(checkpoint).read_text())
     state = bundle["state"]
     prefix = bundle["source_spans"]
@@ -142,15 +138,12 @@ def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
 
     validate_trace(prefix)
     if len(prefix) != state["trace_sequence"]:
-        raise ValueError("review must start after a complete decision")
+        raise ValueError("review must start at the committed window boundary")
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise ValueError("review reexecution needs a fresh output directory")
     output.mkdir(parents=True, exist_ok=True)
     # 审阅续跑采用同一份可读轨迹格式。
-    if state.get("runner_settings", {}).get("trajectory_schema_version") != 3:
-        raise ValueError("historical checkpoint cannot resume under the new contract")
-    from env.event_store import seed_events
 
     seed_events(output, prefix)
     # 最新检查点放入状态目录。
@@ -189,7 +182,6 @@ def task_family(
     visible_until_exclusive,
     environment_hash,
     memory_hash,
-    constructor_version="1",
 ):
     if partition not in TRAIN:
         raise ValueError("teacher tasks restricted to Agent-Train")
@@ -203,7 +195,6 @@ def task_family(
                 "initial_visible_until_exclusive": visible_until_exclusive,
                 "environment_hash": environment_hash,
                 "memory_hash": memory_hash,
-                "constructor_version": constructor_version,
             }
         )[7:]
     )
@@ -512,7 +503,6 @@ def plan_batch(protocol, episodes, output):
                 "each tool socket must own one frozen partition/resource/budget group"
             )
     body = {
-        "schema_version": 1,
         "protocol_hash": protocol_hash,
         "jobs": jobs,
         "worker_tasks": worker_tasks,
@@ -526,8 +516,6 @@ def plan_batch(protocol, episodes, output):
 # ── 单次生成和质量判断 ──
 # 执行或恢复单次教师调查并保存质量与版本结果。
 def run_attempt(config, output, resume=False):
-
-    from evaluation.report import read_completed_run
 
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])

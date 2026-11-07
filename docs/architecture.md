@@ -1,6 +1,6 @@
 # 项目架构与组件边界
 
-实现核对：2026-10-22。新实验采用 模型公开 Decision schema 5、内部联合提议 schema 4 与增量事件 schema 3；旧轨迹只读，旧检查点不跨合同恢复。本页说明代码组织，工程测试不代表真实检测效果。
+实现核对：2026-10-22。新实验采用 唯一当前模型提议、内部联合决策与增量事件合同；旧轨迹只读，旧检查点不跨合同恢复。本页说明代码组织，工程测试不代表真实检测效果。
 
 ## 1. 执行链
 
@@ -124,3 +124,13 @@ RL 的 Token 配额统一使用 `context.max_input_tokens/max_output_tokens`，�
 Unix RPC 的请求大小上限属于传输隔离边界，独立于模型上下文及工具输出预算；工具服务和奖励服务分别维护各自的限额与 UID 授权。共享 JSON 传输函数位于 `env/tools/server.py`，奖励服务复用该函数，工具侧不导入奖励或 Ground Truth 模块。
 
 工具相关实现集中在 `src/env/tools/`：`registry.py` 管理合同和分派，`executors.py` 实现具体工具，`feedback.py` 提供公开错误反馈，`server.py` 管理隔离服务和远程代理。工具进程入口为 `python -I -m env.tools.server`；环境与知识源码身份递归覆盖该子包。
+
+## 窗口级双提交与单窗预计算
+
+设计更新于 2026-11-07：detector 执行者独占模型与邻居可变状态；评分按窗口发布为不可变查询数据。Agent 调查 n 时执行者可以计算 n+1，完成后等待。detector_workers 决定同窗内串行/并行，不改变窗口顺序。Agent 和 detector 各自仅在窗口边界提交；恢复分别使用调查水位和检测水位，不再共享逐决策环境大快照。内部检测器的实现位于 src，baseline 原系统保持独立。
+
+## 训练、平台与窗口的统一边界（2026-11-08）
+
+平台适配负责 TC/OpTC 的节点属性、关系词表和时间戳，输出同一个 UTC 900 秒半开窗口接口。模型算法不按 Linux/Windows 切换阈值。每个 detector 拥有自己的训练选模、评分及阈值策略，详见 development.md；preparation 不覆盖算法阈值。
+
+Agent 在窗口 n 调查或回看历史时，detector 可以完成 n+1 后等待。两种提交独立；恢复复用已提交检测结果，Agent 从未完成窗口重新开始。教师轨迹和学习入口复用同一恢复路径。四 detector 同窗并行由 detector_workers 控制。

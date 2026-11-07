@@ -6,15 +6,17 @@ from pathlib import Path
 import os
 import shutil
 
+import torch
+
 from preprocessing.datasets import get_node_map, get_rel2id, get_split_to_files
-from preprocessing.features.text import fit, embed_nodes
+from preprocessing.features.text import embed_nodes, fit
+from preprocessing.graph_data import CollatableTemporalData
 from preprocessing.runtime import set_seed
 from runtime_metrics import log_tqdm
 from storage import load_tensor_artifact
 
 
 def gen_relation_onehot(rel2id):
-    import torch
 
     relvec = torch.nn.functional.one_hot(
         torch.arange(0, len(rel2id.keys()) // 2), num_classes=len(rel2id.keys()) // 2
@@ -47,8 +49,6 @@ def fit_features(cfg):
 
 
 def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir):
-    import torch
-    from preprocessing.graph_data import CollatableTemporalData
 
     for path in log_tqdm(sorted_paths, desc="Computing edge embeddings"):
         graph = load_tensor_artifact(path, weights_only=False)

@@ -2,14 +2,15 @@
 # 暂存小型源码发布包，并可同步到新的服务器版本目录。
 """Stage small source files; optionally rsync a new release. No activation or deletion."""
 
+from pathlib import Path
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+
 from common import config
 
 # 限定源码发布允许收集的根目录。

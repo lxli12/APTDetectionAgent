@@ -7,12 +7,13 @@ from pathlib import Path
 import json
 
 from artifacts import ResultStore
+from env.schemas import AGENT_WINDOW_NS
 from storage import (
+    METHOD_NAMES,
+    atomic_json,
     canonical,
     digest,
     file_hash,
-    atomic_json,
-    METHOD_NAMES,
     path_component,
 )
 
@@ -36,7 +37,6 @@ def detector_result_root(
 
 def score_release_end(row):
     """First closed Agent window in which all scorer inputs are available."""
-    from env.schemas import AGENT_WINDOW_NS
 
     event = row.get("score_event_time", row["event_ns"])
     event_max = row.get("event_time_max", event)
@@ -189,12 +189,19 @@ def iter_visible_rows(artifact, visible_until_exclusive):
 def verify_score_artifact(artifact):
     if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
         raise ValueError("score index checksum mismatch")
-    if (
-        artifact.get("fit_split") != "train"
-        or artifact.get("calibration_split") != "validation"
+    if artifact.get("fit_split") != "train" or artifact.get("calibration_split") != (
+        "train"
+        if artifact.get("template_id") == "ocrapt_local_subgraph"
+        else "validation"
     ):
         raise ValueError("detector fit/calibration split mismatch")
-    if not isfinite(artifact["threshold"]):
+    thresholds = artifact["threshold"]
+    if not all(
+        isfinite(value)
+        for value in (
+            thresholds.values() if isinstance(thresholds, dict) else [thresholds]
+        )
+    ):
         raise ValueError("non-finite threshold")
     previous, count = None, 0
     required_object, required_set = None, None

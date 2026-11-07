@@ -10,27 +10,26 @@ import sys
 
 import yaml
 
-from apt_agent.factory import get_model, get_environment, get_agent
+from apt_agent.factory import get_agent, get_environment, get_model
 from apt_agent.logging import attach_file_handler, detach_file_handler
 from apt_agent.loop import AgentRunner
-from experiments import save_settings
 from env.environment import prepare_agent_environment
 from env.schemas import EpisodeTask
 from env.trace import iter_artifact_records
-from experiments import AGENT_ABLATIONS, ExperimentConfig, plan, resolve_settings
+from evaluation.report import evaluate_agent_output
+from experiments import (
+    AGENT_ABLATIONS,
+    ExperimentConfig,
+    plan,
+    resolve_settings,
+    save_settings,
+)
 from preprocessing.datasets import source_TRAIN
 from storage import canonical
 
 
-def run_agent(config, output, resume=False, resume_repair_from=None):
+def run_agent(config, output, resume=False):
     """执行已验证的运行配置；入口负责保存最终配置。"""
-    if resume_repair_from is not None:
-        from env.event_store import valid_ref
-
-        if not resume or not valid_ref(resume_repair_from):
-            raise ValueError(
-                "resume repair requires --resume and a sha256 implementation hash"
-            )
     task = EpisodeTask.model_validate(config["task"])
     # 模型和上下文在环境初始化前解析，运行器仅接收已构造的 Agent。
     policy, builder = get_model(config)
@@ -40,7 +39,6 @@ def run_agent(config, output, resume=False, resume_repair_from=None):
         agent = get_agent(
             config, env=env, policy=policy, output=output, builder=builder
         )
-        agent.resume_repair_from = resume_repair_from
         result = AgentRunner(agent=agent).run(
             task, resume=resume, source_checkpoint=config.get("source_checkpoint")
         )
@@ -144,7 +142,6 @@ def agent_setup_main(argv=None):
             )
         settings = yaml.safe_load((output / "config.yaml").read_text())
         # 私有标签只在独立评价命令中加载。
-        from evaluation.report import evaluate_agent_output
 
         print(json.dumps(evaluate_agent_output(settings, output)))
 
@@ -161,7 +158,7 @@ def agent_jobs_main(argv=None):
         parser.add_argument(
             "--record",
             type=int,
-            help="One-based decision step (legacy trace event or JSONL record)",
+            help="One-based decision step or JSONL record",
         )
         args = parser.parse_args(argv[1:])
         for value in iter_artifact_records(args.artifact, args.record):

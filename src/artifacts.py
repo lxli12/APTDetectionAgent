@@ -10,7 +10,7 @@ import os
 import shutil
 import tempfile
 
-from storage import digest, file_hash, atomic_json, path_component
+from storage import atomic_json, digest, file_hash, path_component
 
 
 def update_run(root, **fields):

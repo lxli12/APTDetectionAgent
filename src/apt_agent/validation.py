@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from copy import deepcopy
+
 import jsonschema
 
 from apt_agent.memory.operations import compile_decision, resolve_memory_operations
-from env.schemas import PHASE_REQUIREMENTS, INVESTIGATION_BASIS_TOOLS
+from env.schemas import INVESTIGATION_BASIS_TOOLS, PHASE_REQUIREMENTS
 from env.tools.feedback import (
     ContractError,
     PublicValidationError,
     public_validation_error,
     validate_references,
 )
-from env.tools.registry import TOOL_GROUPS, SELECTORS
+from env.tools.registry import SELECTORS, TOOL_GROUPS
 
 
 class ActionValidator:
@@ -21,8 +22,7 @@ class ActionValidator:
 
     # ── 参数解析：只补缺省值，显式提供的参数保持原样 ──
     def resolve(self, response, context, env):
-        if response.get("schema_version") == "5":
-            response = resolve_proposal(response, context, env)
+        response = resolve_proposal(response, context, env)
         decision = compile_decision(response, env.registry)
         if not decision.decision_id:
             decision.decision_id = f"DECISION-{env.decisions:06}"
@@ -141,7 +141,6 @@ class ActionValidator:
             if field in action.arguments and not set(action.arguments[field]) <= set(
                 context["addressable_record_ids"]
             ):
-                from env.tools.feedback import PublicValidationError
 
                 raise PublicValidationError(
                     "retrieval_target_not_presented: Copy saved record IDs from context.L2 or presented cards. "
@@ -320,10 +319,6 @@ class ActionValidator:
 def resolve_proposal(response, context, env):
     """只补机械字段；明确给出的时间范围、引用和判断均保持原意。"""
     proposed = deepcopy(response)
-    if proposed.get("schema_version") != "5":
-        raise PublicValidationError(
-            "decision_schema_version: new runs require model interface 5"
-        )
     try:
         jsonschema.Draft202012Validator(context["decision_schema"]).validate(proposed)
     except jsonschema.ValidationError as exc:
@@ -372,5 +367,4 @@ def resolve_proposal(response, context, env):
         if field in env.registry.specs[backend].input_schema["properties"]:
             args.setdefault(field, value)
     resolve_memory_operations(proposed.get("memory_ops", []), context, env.decisions)
-    proposed["schema_version"] = "4"
     return proposed

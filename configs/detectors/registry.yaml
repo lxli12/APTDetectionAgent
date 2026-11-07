@@ -3,9 +3,8 @@
 # 替换所有路径、snapshot 和全零 hash 后才能准备真实产物。
 # --split 选择 8 个 Agent-Train / 4 个 Agent-Test；后者还需要测试输入文件校验。
 # supported_partitions 是待验证范围，不代表已经通过真实平台资格测试。
-schema_version: 1
 data_root: /root/autodl-tmp
-experiment: val-early-stop-p5
+experiment: fixed-window-native-thresholds
 artifact_store: /root/autodl-tmp/data/processed
 output_root: /root/autodl-tmp/result/detectors
 workers: 1
@@ -13,14 +12,13 @@ executor: process
 
 detectors:
   - <<: &detector_defaults
-      adapter_version: bundled-v1
+
       supported_partitions:
         [CADETS_E3, THEIA_E3, CLEARSCOPE_E3, FIVEDIRECTIONS_E3, TRACE_E3,
          FIVEDIRECTIONS_E5, optc_h201, optc_h501,
          CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
       seeds: [12, 42, 3407, 2026, 2027]
-      fit: {early_stopping: {patience: 5}}
-      calibration: {method: max_val_loss, quantile: 1.0}
+      fit: {}
       scoring: {shard_by: event_day, state_policy: frozen, max_rows: 10000}
     template_id: velox_edge_semantic
     adapter: &core_adapter detectors.preparation:CoreAdapter
@@ -64,16 +62,16 @@ detectors:
 
   - <<: &candidate_defaults
       <<: *detector_defaults
-      adapter_version: candidate-pinned-v1
+
       enabled: false  # 通过训练侧配对资格测试后才启用。
       adapter: detectors.preparation:ReconstructionPreparation
-      feature_view: source_feature_view_v1
+      feature_view: source_features
       anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
     output_granularity: local_subgraph
     # OCR-APT train_gnn_models.py 的训练入口默认值，而不是 OCRGCN 类默认值。
     # 正常验证集无攻击标签：使用论文规定的最小 contamination=0.001。
-    # 保留已批准的正常验证 loss 早停；gpu=0 显式启用服务器 GPU。
+    # 按节点类型使用正常验证 TNR 早停；阈值来自 train Q99.9。
     fit:
       hid_dim: 32
       num_layers: 3
@@ -84,8 +82,6 @@ detectors:
       weight_decay: 0.0
       beta: 0.5
       warmup: 2
-      batch_size: 0
-      num_neigh: -1
       gpu: 0
       early_stopping: {patience: 5}
     parameters:
@@ -98,7 +94,7 @@ detectors:
           <<: &export_defaults
             public_source_manifest: /CONFIRMED_DATA_DISK/apt/public/source-manifest.json
             public_source_manifest_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-            window_ns: 300000000000
+            window_ns: 900000000000
           database:
             <<: *cadets_e3_db
             relations: &darpa_relations
@@ -154,8 +150,8 @@ detectors:
 
   - <<: *candidate_defaults
     template_id: nodlink_process_reconstruction
-    # PIDSMaker NODLINK 图级训练；正常验证早停采用已批准 patience=5。
-    fit: {epochs: 12, learning_rate: 0.001, weight_decay: 0.00001, early_stopping: {patience: 5}}
+    # PIDSMaker 图级 MSE，最低训练损失选模；benign val Q90。
+    fit: {epochs: 12, learning_rate: 0.001, weight_decay: 0.00001}
     output_granularity: node
     parameters:
       implementation_root: /root/APTDetectionAgent/src

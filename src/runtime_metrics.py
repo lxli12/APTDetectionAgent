@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import logging
-from functools import wraps
 from contextlib import contextmanager
-from threading import Lock
-
 from datetime import datetime, timezone
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import mean
+from threading import Lock
 import json
+import logging
 import math
 import os
 import platform
@@ -58,7 +57,7 @@ def finite_loss(loss):
 
 
 # Organization follows Transformers TrainerState and LLaMA-Factory loss plotting.
-# Independent implementation; upstream links and differences: docs/detector-implementations.md.
+# Independent implementation; upstream links and differences: docs/development.md.
 # 为每次训练启动保存独立的配置与环境来源快照。
 def record_run(output, config, *, stage, identity, resolved=None):
     """Save a per-invocation snapshot; never overwrite prior resume provenance."""
@@ -248,7 +247,7 @@ class ResourceMeter:
         self.last_wall = now
         self.decisions.append(seconds)
 
-    # 结算当前窗口的调查与检测器耗时。
+    # 结算窗口公开后到 Agent 提交的耗时，后台推理单独计量。
     def close_window(self, at=None):
         now = time.perf_counter() if at is None else at
         if self.window_started is not None:
@@ -264,7 +263,7 @@ class ResourceMeter:
             "decision_latency_seconds": self.decisions,
             "window_latency_seconds": self.windows,
             "active_seconds": sum(self.windows),
-            "active_measurement_method": "sum of complete window intervals including harness/checkpoint work; pull replay has no pause mode",
+            "active_measurement_method": "sum of Agent-visible investigation intervals including harness/checkpoint work; detector compute and publication waits are reported separately",
             "end_to_end_wall_seconds": time.perf_counter() - self.started,
             "cpu_utilization_mean": mean(cpu) if cpu else None,
             "cpu_utilization_p90": (
@@ -319,7 +318,6 @@ def verify_timing_evidence(
     profile_identity(hardware, concurrency)
     if (
         not isinstance(report, dict)
-        or report.get("schema_version") != 1
         or report.get("profile") != "cold_integrated"
         or report.get("cold_start") is not True
         or report.get("complete") is not True
@@ -427,7 +425,7 @@ def verify_timing_evidence(
     return summary
 
 
-DISABLE_TQDM = True
+DISABLE_TQDM = not sys.stderr.isatty()
 
 
 # ── 公共进度日志 ──
@@ -443,6 +441,7 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
 
     now = datetime.now()
     timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    kwargs.setdefault("flush", True)
     print(f"{timestamp} - {msg}", *args, **kwargs)
 
     if return_line:
@@ -453,11 +452,9 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
 def log_tqdm(iterator, desc="", logging=True, **kwargs):
     from tqdm import tqdm
 
-    now = datetime.now()
-    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
     if DISABLE_TQDM and logging:
         log(f"{desc}...")
-    return tqdm(iterator, desc=f"{timestamp} - {desc}", disable=DISABLE_TQDM, **kwargs)
+    return tqdm(iterator, desc=desc, disable=DISABLE_TQDM, leave=False, **kwargs)
 
 
 # ── 进程和设备资源采样 ──

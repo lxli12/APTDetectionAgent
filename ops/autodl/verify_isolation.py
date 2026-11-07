@@ -6,9 +6,9 @@ Admin must first establish that every listed path exists. A negative access chec
 alone cannot distinguish missing files from denied files or find unlisted copies.
 """
 
+from pathlib import Path
 import argparse
 import os
-from pathlib import Path
 
 # 读取管理员已审计的私有目录列表。
 p = argparse.ArgumentParser(description=__doc__)

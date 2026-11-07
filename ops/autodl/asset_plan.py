@@ -2,12 +2,13 @@
 # 生成经校验的 ATT&CK 资源传输计划。
 """Print a verified ATT&CK asset transfer plan. Never contacts a server."""
 
+from pathlib import Path
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import shlex
+
 from common import config
 
 

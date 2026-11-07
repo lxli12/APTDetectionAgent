@@ -6,15 +6,17 @@ Run as coordinator in a detached server session. Exports a consistent pg_dump
 per database; tools receive SELECT-only access. Never scans Agent-Test events.
 """
 
+from pathlib import Path
 import argparse
 import json
 import os
-from pathlib import Path
 import secrets
 import subprocess
 import time
-from storage import file_hash
+
 from postgres import psql
+
+from storage import file_hash
 
 
 # 检查训练分区并准备数据库索引、转储和工具访问配置。

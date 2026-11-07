@@ -1,4 +1,3 @@
-schema_version: 1
 source: project-authored retrieval rules; not MITRE facts or malicious labels
 schema_source: pinned upstream relation vocabulary
 primitives:

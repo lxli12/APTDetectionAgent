@@ -1,6 +1,5 @@
 """前瞻记忆投影：稳定订阅、反向索引与新窗口单次扫描。"""
 
-from env.tools.feedback import ContractError
 from collections import Counter, defaultdict
 import copy
 import heapq
@@ -8,8 +7,8 @@ import heapq
 from pydantic import BaseModel, ConfigDict, Field
 
 from env.schemas import Trigger
-from storage import digest
-from storage import agent_defaults
+from env.tools.feedback import ContractError
+from storage import agent_defaults, digest
 
 
 class TriggerLimits(BaseModel):

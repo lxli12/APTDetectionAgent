@@ -8,10 +8,11 @@ from pathlib import Path
 import json
 
 import yaml
-from storage import resource_root
 
 from env.trace import validate_trace
-from storage import digest
+from evaluation.report import read_completed_run
+from evaluation.reward import request_reward
+from storage import digest, resource_root
 
 # 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
@@ -233,7 +234,6 @@ def assess(records):
 # ── 候选来源核验 ──
 # 核对候选轨迹与真实完成运行、教师身份和评估结果。
 def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
-    from evaluation.report import read_completed_run
 
     run = read_completed_run(candidate["run_path"])
     identity = json.loads((Path(candidate["run_path"]) / "attempt.json").read_text())
@@ -259,7 +259,6 @@ def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
         raise ValueError("candidate lacks complete actual teacher version provenance")
     if evaluator_socket is None or evaluator_uid is None:
         raise ValueError("fresh independent evaluator verification required")
-    from evaluation.reward import request_reward
 
     receipt = request_reward(evaluator_socket, candidate["run_path"], evaluator_uid)
     body = {k: v for k, v in receipt.items() if k != "signal_hash"}
@@ -436,7 +435,6 @@ def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"
             if groups[key] and len(ordered) < count:
                 ordered.append(groups[key].pop(0))
     body = {
-        "schema_version": 2,
         "reviewer_type": reviewer_type,
         "coverage": "all" if reviewer_type == "assistant" else "stratified_sample",
         "seed": seed,

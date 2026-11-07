@@ -10,7 +10,8 @@ import json
 import multiprocessing
 
 from config import DetectorConfig, load_config as detectorctl_load_config
-from detectors.preparation import execute, gate, jobs, prepare_one
+from evaluation.detection_metrics import evaluate_prepared, run_qualification
+from evaluation.system_metrics import measure_main
 from storage import atomic_json
 
 
@@ -32,6 +33,9 @@ def detectorctl_main(argv=None):
         return 0
     if not args.config:
         parser.error("--config required for a reproducible resource selection")
+    # 解析帮助和配置 schema 后才装载 detector 的可选训练依赖。
+    from detectors.preparation import execute, gate, jobs, prepare_one
+
     config = detectorctl_load_config(args.config)
     if args.output and config.data_root.resolve() not in args.output.resolve().parents:
         parser.error("output must remain on configured data root")
@@ -41,7 +45,6 @@ def detectorctl_main(argv=None):
             parser.error(
                 "qualification requires private Agent-Train qualification config"
             )
-        from evaluation.detection_metrics import run_qualification
 
         if not args.output:
             parser.error(
@@ -89,7 +92,6 @@ def detectorctl_main(argv=None):
 
 def detector_evaluation_main(argv=None):
     # 评价进程独立加载私有标签，不与策略进程共享输入。
-    from evaluation.detection_metrics import evaluate_prepared
 
     parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
     parser.add_argument("--base", type=Path, required=True)
@@ -100,6 +102,5 @@ def detector_evaluation_main(argv=None):
 
 def detector_measurement_main(argv=None):
     # 计时与效果评价分开，测量不会由训练恢复命令隐式启动。
-    from evaluation.system_metrics import measure_main
 
     return measure_main(argv)

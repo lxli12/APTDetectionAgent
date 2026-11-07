@@ -1,6 +1,6 @@
 """Episode 生命周期驱动与连续阶段执行限额；两者保持独立类。"""
 
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 import logging
 
 from apt_agent.interfaces import Agent

@@ -1,9 +1,9 @@
 """仅在完整 Agent 调查及评价成功后关闭当前 AutoDL 实例。"""
 
+from pathlib import Path
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 
 from env.trace import investigation_completed

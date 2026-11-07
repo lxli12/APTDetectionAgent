@@ -1,11 +1,12 @@
 """将高层语义操作编译为确定性领域事务；不生成模型未提出的判断。"""
 
 import jsonschema
+
 from env.schemas import (
     DecisionEnvelope,
     InternalDecisionEnvelope,
-    decision_schema,
     REFERENCE_FIELDS,
+    decision_schema,
 )
 from env.tools.feedback import PublicValidationError, public_validation_error
 from storage import digest
@@ -71,7 +72,7 @@ def compile_decision(response, registry=None):
         else:
             operations.append(op)
     return InternalDecisionEnvelope.model_validate(
-        {**proposed, "schema_version": "3", "memory_ops": operations}
+        {**proposed, "memory_ops": operations}
     )
 
 

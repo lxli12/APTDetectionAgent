@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from threading import BoundedSemaphore, Lock
+from pathlib import Path
+from threading import BoundedSemaphore
+from types import SimpleNamespace
 import argparse
-import faulthandler
-import signal
 import json
 import logging
 import os
@@ -17,12 +15,9 @@ import stat
 import struct
 import sys
 
-from env.tools.feedback import (
-    PublicValidationError,
-    public_validation_error,
-    is_contract_error,
-)
-from runtime_metrics import measured
+from apt_agent.logging import attach_file_handler, detach_file_handler
+from apt_agent.memory.triggers import TriggerIndex
+from env.event_store import durable_json, valid_ref
 from env.schemas import (
     AnomalyCard,
     Edge,
@@ -33,6 +28,13 @@ from env.schemas import (
     ToolCall,
     ToolResult,
 )
+from env.tools.feedback import (
+    PublicValidationError,
+    is_contract_error,
+    public_validation_error,
+)
+from env.tools.registry import default_registry
+from runtime_metrics import measured
 from storage import canonical, digest, verify_input_manifest
 
 # 工具进程与远程代理共用同一传输协议，集中在此维护；权限隔离仍由部署配置落实。
@@ -121,172 +123,35 @@ class ToolWorker:
                     "worker task manifest crosses frozen partition/resource boundary"
                 )
         self._rpc_failure = None
-        self._checkpoint_lock = Lock()
-        self.writer = None
-        self._pending_tickets = {}
-        self._sealed_states = {}
-        # 统一采用分块持久化；显式旧格式请求必须拒绝，不能静默换格式。
-        if (
-            os.environ.get("APT_CHECKPOINT_MODE", "incremental_async")
-            != "incremental_async"
-        ):
-            raise ValueError("only incremental_async checkpoints are supported")
-        self._reset_writer()
+        env.configure_storage(self.root / "detector" / digest(task.model_dump())[7:])
         env.reset(task)
 
-    def _reset_writer(self):
-        with self._checkpoint_lock:
-            self._reset_writer_locked()
-
-    def _reset_writer_locked(self):
-        from env.event_store import WindowWriter
-
-        if self.writer is not None:
-            self.env._stop_prefetch()
-            self.writer.close()
-        self.writer = WindowWriter(self.root / "v3")
-        self.env.checkpoint_writer = self.writer
-
     def _snapshot(self):
-        e = self.env
-        frontier = (e.replay.sequence, e.replay.window_end)
-        from env.event_store import durable_json
 
-        ticket = self.writer.ticket(frontier)
-        if ticket is None:
-            ticket = self.writer.stage(
-                frontier, e.replay.snapshot(), e.detectors.snapshot()
-            )
-        state = e.snapshot(include_components=False)
-        document = {
-            "format": (
-                "pending_worker_state_v3"
-                if ticket.get("pending")
-                else "shared_worker_state_v3"
-            ),
-            "state": state,
-            "ticket": ticket,
-        }
-        key = digest(document)
-        path = self.root / (key[7:] + ".json")
-        durable_json(path, document)
-        stat = path.stat()
-        self._pending_tickets[key] = (
-            (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size),
-            ticket,
-        )
+        state = self.env.snapshot()
+        key = digest(state)
+        durable_json(self.root / (key[7:] + ".json"), state)
         return state, key
 
-    # 只恢复完整落盘且通过哈希校验的分块状态。
     def _load_state(self, key):
-        def valid(ref):
-            return (
-                isinstance(ref, str)
-                and ref.startswith("sha256:")
-                and len(ref) == 71
-                and all(c in "0123456789abcdef" for c in ref[7:])
-            )
 
-        if not valid(key):
-            raise ValueError("invalid state ref")
+        if not valid_ref(key):
+            raise ValueError("invalid worker state reference")
         state = json.loads((self.root / (key[7:] + ".json")).read_text())
-        if state.get("format") == "pending_worker_state_v3":
-            raise FileNotFoundError("published window capture is not durable")
-        if state.get("format") == "shared_worker_state_v3":
-            if digest(state) != key or self.writer is None:
-                raise ValueError("v3 checkpoint corrupt or mode disabled")
-            return {**state["state"], **self.writer.load(state["ticket"])}
-        raise ValueError(
-            "unsupported checkpoint format; use the archived runtime for legacy state"
-        )
-
-    def _checkpoint_ready(self, key):
-        with self._checkpoint_lock:
-            return self._checkpoint_ready_locked(key)
-
-    def _checkpoint_ready_locked(self, key):
-        from env.event_store import valid_ref
-
-        if self.writer is None or not valid_ref(key):
-            raise ValueError("invalid asynchronous checkpoint ref")
-        if key in self._sealed_states:
-            sealed = self._sealed_states[key]
-            document = json.loads((self.root / (sealed[7:] + ".json")).read_text())
-            if digest(document) != sealed:
-                raise ValueError("checkpoint manifest corrupt")
-            return {"worker_state_ref": sealed}
-        path = self.root / (key[7:] + ".json")
-        stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        cached = self._pending_tickets.get(key)
-        if cached is None or cached[0] != stamp:
-            document = json.loads(path.read_text())
-            if digest(document) != key or document.get("format") not in {
-                "shared_worker_state_v3",
-                "pending_worker_state_v3",
-            }:
-                raise ValueError("checkpoint manifest corrupt")
-            self._pending_tickets[key] = (stamp, document["ticket"])
-        ticket = self._pending_tickets[key][1]
-        if not ticket.get("pending"):
-            return self.writer.ready(ticket)
-        actual = self.writer.resolve(ticket)
-        if actual is None:
-            return False
-        # 仅在完整窗口落盘后生成带签名的恢复引用。临时引用从不进入持久检查点。
-        from env.event_store import durable_json, sync_directory
-
-        document = json.loads(path.read_text())
-        if digest(document) != key:
-            raise ValueError("checkpoint manifest corrupt")
-        document.update(format="shared_worker_state_v3", ticket=actual)
-        sealed = digest(document)
-        durable_json(self.root / (sealed[7:] + ".json"), document)
-        self._sealed_states[key] = sealed
-        path.unlink()
-        sync_directory(self.root)
-        self._pending_tickets.pop(key, None)
-        return {"worker_state_ref": sealed}
-
-    def _recover_checkpoint(self, state, base):
-        """Recompute only missing detector state; retain the saved Agent decisions.
-
-        Every visible score/input identity must match the journal. A mismatch fails
-        closed, leaving the journal and original checkpoint untouched.
-        """
-        key = state["worker_state_ref"]
-        resolved = self._checkpoint_ready(key)
-        if resolved:
-            return self._load_state(
-                resolved["worker_state_ref"] if isinstance(resolved, dict) else key
-            )
-        document = json.loads((self.root / (key[7:] + ".json")).read_text())
-        if document.get("format") == "pending_worker_state_v3":
-            raise ValueError(
-                "published capture is not durable; restore the last committed checkpoint"
-            )
-        target = document["state"]
-        e = self.env
-        e._stop_prefetch()
-        if base is not None:
-            e.restore(self._load_state(base["worker_state_ref"]))
-        else:
-            e.reset(self.task)
-        end = target["counters"]["manifest"]["window_end"]
-        if e.replay.window_end > end:
-            raise ValueError("checkpoint recovery base is ahead of journal")
-        while e.replay.window_end < end:
-            e._advance_window()
-        replay, detector = e.replay.snapshot(), e.detectors.snapshot()
-        # Recompute data/state, retain the original recorded processing timings.
-        # Reconstructed wall-clock values are not new experimental observations.
-        detector["windows"] = target["detector_window_timings"]
-        self.writer.repair(document["ticket"], replay, detector)
-        return {**target, "replay": replay, "detector_runtime": detector}
+        if digest(state) != key:
+            raise ValueError("worker state integrity differs")
+        return state
 
     # 提取允许向策略发送的已释放环境状态。
-    def public_state(self):
+    def public_state(self, *, full=True):
         e = self.env
+        result = e.last_result
+
+        def cards(name, ids):
+            values = getattr(e, name)
+            selected = values if full else {key: values[key] for key in ids}
+            return {key: card.model_dump() for key, card in selected.items()}
+
         return {
             "observation": e.observe(),
             "calls": e.calls,
@@ -300,14 +165,17 @@ class ToolWorker:
             "detector_window_timings": e.detector_window_timings,
             "observed_nodes": sorted(e.observed_nodes),
             "observed_edges": sorted(e.observed_edges),
-            "evidence": {k: v.model_dump() for k, v in e.evidence.items()},
-            "anomalies": {k: v.model_dump() for k, v in e.anomalies.items()},
-            "knowledge": {k: v.model_dump() for k, v in e.knowledge.items()},
+            "replace_cards": full,
+            "evidence": cards("evidence", result.evidence_card_ids if result else []),
+            "anomalies": cards("anomalies", result.anomaly_card_ids if result else []),
+            "knowledge": cards(
+                "knowledge", result.knowledge_card_ids if result else []
+            ),
             "visible": vars(e.replay.visible),
             "registry_hash": e.registry.hash,
             "detector_registry_hash": e.detectors.hash,
             "production": e.adapter.production,
-            "async_checkpoints": self.writer is not None,
+            "pending_advance": e.pending_advance,
         }
 
     # 校验请求方法与参数并调用受限环境接口。
@@ -319,22 +187,21 @@ class ToolWorker:
                 raise RuntimeError(
                     "tool service requires recovery"
                 ) from self._rpc_failure
-            if self.writer is not None:
-                self.writer.check()
         # 只分派明确允许的远程方法并校验各方法参数。
         if method == "reset":
             key = digest(args["task"])
             if key not in self.allowed_tasks:
                 raise ValueError("task is absent from coordinator episode manifest")
             self.task = self.allowed_tasks[key]
-            self._reset_writer()
-            e.reset(self.task)
+            e.configure_storage(self.root / "detector" / key[7:])
+            e.reset(self.task, defer_window=args.get("defer_window", False))
             result = e.observe()
         elif method == "warm_start":
             key = digest(args["task"])
             if key not in self.allowed_tasks:
                 raise ValueError("continuation task not approved")
             self.task = self.allowed_tasks[key]
+            e.configure_storage(self.root / "detector" / key[7:])
             ref = self.task.initial_environment_ref
             if args["state"]["worker_state_ref"] != ref:
                 raise ValueError("continuation state not approved")
@@ -343,12 +210,9 @@ class ToolWorker:
         elif method == "observe":
             result = e.observe()
         elif method == "invocation":
-            if os.environ.get("APT_DETECTOR_PREFETCH") == "1":
-                e.enable_prefetch()
             result = e.invocation(args.get("input_tokens", 0))
         elif method == "add_input_tokens":
-            e.input_tokens += args["count"]
-            result = None
+            result = e.record_input_tokens(args["count"])
         elif method == "validate":
             try:
                 e.validate(ToolCall.model_validate(args["call"]))
@@ -399,28 +263,15 @@ class ToolWorker:
                 state, key = self._snapshot()
             result = {
                 "worker_state_ref": key,
-                **(
-                    {"checkpoint_recovery": "last_durable"}
-                    if self.writer is not None
-                    and getattr(e, "_window_pipeline", None) is not None
-                    else {}
-                ),
+                "pending_advance": state["pending_advance"],
                 "task": self.task.model_dump(),
                 "counters": state["counters"],
                 "released_unique_nodes": state["released_unique_nodes"],
                 "released_unique_edges": state["released_unique_edges"],
                 "detector_window_timings": state["detector_window_timings"],
             }
-        elif method == "checkpoint_ready":
-            # Readiness polling must not repeatedly serialize the entire public view.
-            return {"result": self._checkpoint_ready(args["state_ref"]), "state": {}}
-        elif method == "recover_checkpoint":
-            state = self._recover_checkpoint(args["state"], args.get("base"))
-            e.restore(
-                state, retry_execution_error=args.get("retry_execution_error", False)
-            )
-            self._resume_prefetch(state)
-            result = None
+        elif method == "open_next_window":
+            result = e.open_next_window()
         elif method == "restore":
             key = args["state"]["worker_state_ref"]
             with measured("checkpoint.restore_load"):
@@ -430,10 +281,8 @@ class ToolWorker:
                 raise ValueError("retry_execution_error must be boolean")
             with measured("checkpoint.restore_apply"):
                 e.restore(state, retry_execution_error=retry)
-            self._resume_prefetch(state)
             result = None
         elif method == "match_triggers":
-            from apt_agent.memory.triggers import TriggerIndex
 
             index = getattr(self, "trigger_index", None)
             if index is None or index.records != args["records"]:
@@ -446,18 +295,13 @@ class ToolWorker:
             result = {"records": index.records, "matches": matches}
         else:
             raise ValueError("RPC method is not allowed")
-        return {"result": result, "state": self.public_state()}
-
-    def _resume_prefetch(self, state):
-        if os.environ.get("APT_DETECTOR_PREFETCH") != "1" or self.env.done:
-            return
-        e = self.env
-        frontier = (e.replay.sequence, e.replay.window_end)
-        # load verified every block and the visibility signature. Its privately
-        # owned snapshot can seed rollback without recopying the entire history.
-        if self.writer.adopt_loaded(frontier):
-            e.detectors._published_snapshot = state["detector_runtime"]
-        e.enable_prefetch()
+        return {
+            "result": result,
+            "state": self.public_state(
+                full=method in {"reset", "restore", "warm_start"}
+                or args.get("initial", False)
+            ),
+        }
 
     # 验证对端身份后循环处理工具进程请求。
     def serve(self, path, allowed_uid):
@@ -473,8 +317,7 @@ class ToolWorker:
         path = Path(path)
         if path.exists():
             raise FileExistsError("worker socket already exists")
-        # Only the single mutation executor may touch the live environment.
-        # Readiness queries inspect sealed checkpoints on a separate connection.
+        # 单个执行线程修改 Agent 视图；后台 detector 由窗口流水线独占。
         slots = BoundedSemaphore(4)
         with (
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
@@ -545,19 +388,16 @@ class ToolWorker:
                     or not 0.001 <= interval <= RPC_PROGRESS_INTERVAL
                 ):
                     raise ValueError("invalid RPC progress interval")
-                if method == "checkpoint_ready":
-                    response = self._rpc_response(method, arguments)
-                else:
-                    future = mutations.submit(self._rpc_response, method, arguments)
-                    while True:
-                        try:
-                            response = future.result(timeout=interval)
-                            break
-                        except FutureTimeout:
-                            if request.get("progress") is True:
-                                # Transport liveness only; no model observation or
-                                # assertion that the operation has completed.
-                                write_json_line(stream, {"rpc_progress": method})
+                future = mutations.submit(self._rpc_response, method, arguments)
+                while True:
+                    try:
+                        response = future.result(timeout=interval)
+                        break
+                    except FutureTimeout:
+                        if request.get("progress") is True:
+                            # Transport liveness only; no model observation or
+                            # assertion that the operation has completed.
+                            write_json_line(stream, {"rpc_progress": method})
                 write_json_line(stream, response)
             except OSError:
                 # Never retry an action whose execution may already have started.
@@ -586,7 +426,6 @@ class ToolWorker:
 # 以远程调用实现调查循环所需的环境接口。
 class RemoteEnvironment:
     def __init__(self, socket_path, task, expected_uid=None, timeout_seconds=300):
-        from env.tools.registry import default_registry
 
         if not 0 < timeout_seconds <= 7200:
             raise ValueError("tool timeout must be in (0, 7200] seconds")
@@ -598,11 +437,19 @@ class RemoteEnvironment:
         self.memory_reader = None
         self.ablations = {}
         self._state = {}
-        self.rpc("observe")
+        self.rpc("observe", initial=True)
         if self._state["production"] and expected_uid is None:
             raise ValueError("production tool server UID must be configured")
         if self._state["registry_hash"] != self.registry.hash:
             raise ValueError("remote tool registry differs")
+
+    def configure_investigation(self, ablations, memory_reader=None):
+        self.ablations = dict(ablations)
+        self.registry = self.registry.for_investigation(ablations)
+        self.memory_reader = memory_reader
+
+    def record_input_tokens(self, count):
+        return self.rpc("add_input_tokens", count=count)
 
     # 发送白名单请求并同步工具进程返回的公开状态。
     def rpc(self, method, *, _update_state=True, **arguments):
@@ -683,21 +530,22 @@ class RemoteEnvironment:
 
     def _sync(self):
         s = self._state
-        self.async_checkpoints = s.get("async_checkpoints", False)
+        self.pending_advance = s.get("pending_advance", False)
         for k in ("calls", "decisions", "version", "done", "reason"):
             setattr(self, k, s[k])
         self._input_tokens = s["input_tokens"]
         self.observed_nodes = set(s["observed_nodes"])
         self.observed_edges = set(s["observed_edges"])
-        self.knowledge = {
-            k: KnowledgeCard.model_validate(v) for k, v in s["knowledge"].items()
-        }
-        self.evidence = {
-            k: EvidenceCard.model_validate(v) for k, v in s["evidence"].items()
-        }
-        self.anomalies = {
-            k: AnomalyCard.model_validate(v) for k, v in s["anomalies"].items()
-        }
+        for name, model in (
+            ("knowledge", KnowledgeCard),
+            ("evidence", EvidenceCard),
+            ("anomalies", AnomalyCard),
+        ):
+            current = {} if s["replace_cards"] else getattr(self, name, {})
+            current.update(
+                {key: model.model_validate(value) for key, value in s[name].items()}
+            )
+            setattr(self, name, current)
         self.detectors = SimpleNamespace(hash=s["detector_registry_hash"])
         for key in (
             "window_started_monotonic",
@@ -716,17 +564,9 @@ class RemoteEnvironment:
     def input_tokens(self):
         return self._input_tokens
 
-    # 读取或同步当前累计输入令牌数。
-    @input_tokens.setter
-    def input_tokens(self, value):
-        difference = value - self._input_tokens
-        if difference < 0:
-            raise ValueError("token counters cannot decrease")
-        self.rpc("add_input_tokens", count=difference)
-
     # 请求工具进程校验并重置任务状态。
-    def reset(self, task):
-        return self.rpc("reset", task=task.model_dump())
+    def reset(self, task, *, defer_window=False):
+        return self.rpc("reset", task=task.model_dump(), defer_window=defer_window)
 
     # 获取工具进程当前公开观测。
     def observe(self):
@@ -781,17 +621,12 @@ class RemoteEnvironment:
             "restore", state=state, retry_execution_error=retry_execution_error
         )
 
-    def checkpoint_ready(self, state_ref):
-        # Publisher thread must never overwrite the foreground observation/counters.
-        return self.rpc("checkpoint_ready", state_ref=state_ref, _update_state=False)
+    def configure_storage(self, root):
+        # 工具进程拥有独立存储目录，不能采用策略侧提供的任意路径。
+        pass
 
-    def recover_checkpoint(self, state, base, retry_execution_error=False):
-        return self.rpc(
-            "recover_checkpoint",
-            state=state,
-            base=base,
-            retry_execution_error=retry_execution_error,
-        )
+    def open_next_window(self):
+        return self.rpc("open_next_window")
 
     def match_triggers(self, records):
         return self.rpc("match_triggers", records=records)
@@ -855,7 +690,6 @@ def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
         "knowledge_manifest_hash",
     }
     receipt = {
-        "receipt_version": 1,
         "freeze_hash": freeze_hash,
         "coordinator_uid": os.geteuid(),
         "runtime_uid": runtime_uid,
@@ -904,14 +738,12 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
     body = {key: value for key, value in receipt.items() if key != "receipt_hash"}
     if (
         receipt.get("receipt_hash") != digest(body)
-        or receipt.get("receipt_version") != 1
         or receipt.get("freeze_hash") != expected_hash
         or receipt.get("coordinator_uid") != expected_owner_uid
         or receipt.get("runtime_uid") != os.geteuid()
     ):
         raise ValueError("public freeze receipt identity or runtime scope mismatch")
     if set(receipt) != {
-        "receipt_version",
         "receipt_hash",
         "freeze_hash",
         "coordinator_uid",
@@ -925,8 +757,6 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
 # ── 命令入口：解析参数后调用上述公开流程 ──
 # 读取任务与环境配置并启动隔离工具服务。
 def main():
-    if hasattr(signal, "SIGUSR1"):
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--socket", required=True)
@@ -941,7 +771,6 @@ def main():
         EpisodeTask.model_validate(t)
         for t in cfg.get("allowed_tasks", [task.model_dump()])
     ]
-    from apt_agent.logging import attach_file_handler, detach_file_handler
 
     handler = attach_file_handler(Path(a.state_root).parent / "logs/tool-debug.log")
     try:

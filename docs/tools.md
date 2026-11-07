@@ -24,7 +24,6 @@
 
 ```json
 {
-  "schema_version": "5",
   "decision_summary": "本次选择的目的与依据",
   "memory_ops": [],
   "next_action": {
@@ -64,7 +63,7 @@ feedback 包含稳定 code、可定位时的 field、message、requested_action�
 
 ## 执行与审计链
 
-模型原始 JSON → schema 5 → harness 确定性解析 → 规范化事务与工具动作 → ActionValidator → Memory 事务 → ToolRegistry / Environment → 实际结果 → 记忆取回与下一轮上下文。
+模型原始 JSON → 公开提议校验 → harness 确定性解析 → 规范化事务与工具动作 → ActionValidator → Memory 事务 → ToolRegistry / Environment → 实际结果 → 记忆取回与下一轮上下文。
 
 原始模型输出、完整请求、规范化动作、实际反馈分别保留。轨迹校验依据序列化上下文重算 harness 解析，核对事务及实际工具，不能直接信任已保存的补全字段。失败请求也进入 query_summary，原 arguments 不因校验未返回 decision 而丢失。
 

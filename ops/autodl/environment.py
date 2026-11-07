@@ -2,11 +2,12 @@
 # 在已确认的数据盘创建虚拟环境，并可按审阅锁文件安装依赖。
 """Create agent venv on the data disk; optional installation from a reviewed hash lock."""
 
+from pathlib import Path
 import argparse
 import os
-from pathlib import Path
 import subprocess
-from common import config, check_mount, environment
+
+from common import check_mount, config, environment
 
 # 读取环境创建参数，只有显式锁文件才启用依赖安装。
 p = argparse.ArgumentParser(description=__doc__)

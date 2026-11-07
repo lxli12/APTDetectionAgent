@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from math import isfinite
 
-from evaluation.detection_metrics import ratio, node_metrics, evaluation_scope
+from env.schemas import AGENT_WINDOW_NS
+from evaluation.detection_metrics import evaluation_scope, node_metrics, ratio
 from evaluation.system_metrics import distribution, summarize_usage
 
 
@@ -230,7 +231,6 @@ def evaluate_run(
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
     if any(not nodes for nodes in attacks.values()):
         raise ValueError("empty ground-truth attack")
-    from env.schemas import AGENT_WINDOW_NS
 
     for value in alert_history:
         record = _record(value)

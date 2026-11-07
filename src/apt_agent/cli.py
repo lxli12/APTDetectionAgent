@@ -5,7 +5,8 @@ from typing import Annotated
 
 import typer
 
-from apt_agent.configuration import load_runtime, freeze_runtime
+from apt_agent.commands import run_agent
+from apt_agent.configuration import freeze_runtime, load_runtime
 from env.event_store import export_readable
 
 app = typer.Typer(add_completion=False)
@@ -19,20 +20,12 @@ def run(
     ],
     output: Annotated[Path, typer.Option("--output")],
     resume: Annotated[bool, typer.Option("--resume")] = False,
-    resume_repair_from: Annotated[
-        str | None,
-        typer.Option(
-            "--resume-repair-from",
-            help="Explicitly accept repaired code from this saved implementation hash; other identities remain strict.",
-        ),
-    ] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
 ):
-    from apt_agent.commands import run_agent
 
     resolved = load_runtime(config, overrides or ())
     frozen = freeze_runtime(resolved, output, resume)
-    run_agent(frozen, output, resume, resume_repair_from)
+    run_agent(frozen, output, resume)
 
 
 @export_app.command()

@@ -1,14 +1,15 @@
 """模型适配：APIClient 请求与响应解析；LocalPolicy 本地生成；参数与身份校验。"""
 
 from __future__ import annotations
+
 from datetime import datetime, timezone
 from pathlib import Path
 import json
 import os
 import urllib.request
+
 from apt_agent.interfaces import ModelResponse
-from storage import canonical, digest, file_hash
-from storage import agent_defaults
+from storage import agent_defaults, canonical, digest, file_hash
 
 
 # ── 远程模型：配置、传输与响应解析 ──
@@ -17,8 +18,6 @@ def parse_decision(text):
         value = json.loads(text)
         if not isinstance(value, dict):
             return {"invalid_raw_response": text}
-        if "decision_summary" in value:
-            return {"schema_version": "5", **value}
         return value
     except (json.JSONDecodeError, TypeError):
         return {"invalid_raw_response": text}
@@ -257,6 +256,10 @@ class LocalPolicy(StatelessPolicy):
         max_new_tokens=None,
         temperature=None,
     ):
+        # API-only installations do not require the local tensor backend.
+        import torch
+
+        self._torch = torch
         defaults = agent_defaults()["generation"]
         temperature = defaults["temperature"] if temperature is None else temperature
         max_new_tokens = (
@@ -271,34 +274,33 @@ class LocalPolicy(StatelessPolicy):
         self.calls = []
 
     def reset(self, task):
-        import torch
-
-        torch.manual_seed(self.seed)
+        self._torch.manual_seed(self.seed)
         self.calls = []
         if self.model is not None and self.model.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(self.model.device)
+            self._torch.cuda.reset_peak_memory_stats(self.model.device)
 
     def snapshot(self):
-        import torch
-
         return {
-            "cpu_rng": torch.get_rng_state().tolist(),
+            "cpu_rng": self._torch.get_rng_state().tolist(),
             "cuda_rng": (
-                [s.tolist() for s in torch.cuda.get_rng_state_all()]
-                if torch.cuda.is_available()
+                [s.tolist() for s in self._torch.cuda.get_rng_state_all()]
+                if self._torch.cuda.is_available()
                 else []
             ),
         }
 
     def restore(self, state, spans):
-        import torch
-
         if state is None:
             raise ValueError("checkpoint lacks policy sampling state")
-        torch.set_rng_state(torch.tensor(state["cpu_rng"], dtype=torch.uint8))
+        self._torch.set_rng_state(
+            self._torch.tensor(state["cpu_rng"], dtype=self._torch.uint8)
+        )
         if state["cuda_rng"]:
-            torch.cuda.set_rng_state_all(
-                [torch.tensor(s, dtype=torch.uint8) for s in state["cuda_rng"]]
+            self._torch.cuda.set_rng_state_all(
+                [
+                    self._torch.tensor(s, dtype=self._torch.uint8)
+                    for s in state["cuda_rng"]
+                ]
             )
         self.calls = [
             s["payload"]["token_trace"]
@@ -307,8 +309,6 @@ class LocalPolicy(StatelessPolicy):
         ]
 
     def act(self, context):
-        import torch
-
         prompt = self.tokenizer.apply_chat_template(
             context["messages"],
             tokenize=False,
@@ -323,11 +323,11 @@ class LocalPolicy(StatelessPolicy):
         self.model.eval()
         gpu_start = gpu_end = None
         if self.model.device.type == "cuda":
-            with torch.cuda.device(self.model.device):
-                gpu_start = torch.cuda.Event(enable_timing=True)
-                gpu_end = torch.cuda.Event(enable_timing=True)
+            with self._torch.cuda.device(self.model.device):
+                gpu_start = self._torch.cuda.Event(enable_timing=True)
+                gpu_end = self._torch.cuda.Event(enable_timing=True)
                 gpu_start.record()
-        with torch.no_grad():
+        with self._torch.no_grad():
             cache = None
             chunk_size = self.model.generation_config.prefill_chunk_size
             if chunk_size:
@@ -337,7 +337,7 @@ class LocalPolicy(StatelessPolicy):
                         inputs.input_ids[:, :end],
                         attention_mask=inputs.attention_mask[:, :end],
                         past_key_values=cache,
-                        cache_position=torch.arange(
+                        cache_position=self._torch.arange(
                             end - chunk_size, end, device=inputs.input_ids.device
                         ),
                         use_cache=True,
@@ -363,23 +363,23 @@ class LocalPolicy(StatelessPolicy):
             prefix = inputs.input_ids.shape[1]
             tokens = generated.sequences[0, prefix:].cpu()
             # 生成已结束；概率归一化在 CPU 逐条完成，避免满显存时再分配词表张量。
-            old = torch.stack(
+            old = self._torch.stack(
                 [
-                    torch.log_softmax(s[0].cpu(), dim=-1)[token]
+                    self._torch.log_softmax(s[0].cpu(), dim=-1)[token]
                     for s, token in zip(generated.scores, tokens)
                 ]
             )
         gpu_usage = {}
         if gpu_start is not None:
-            with torch.cuda.device(self.model.device):
+            with self._torch.cuda.device(self.model.device):
                 gpu_end.record()
                 gpu_end.synchronize()
                 gpu_usage = {
                     "gpu_seconds": gpu_start.elapsed_time(gpu_end) / 1000,
-                    "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(
+                    "peak_gpu_allocated_bytes": self._torch.cuda.max_memory_allocated(
                         self.model.device
                     ),
-                    "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(
+                    "peak_gpu_reserved_bytes": self._torch.cuda.max_memory_reserved(
                         self.model.device
                     ),
                     "gpu_measurement_status": "CUDA event elapsed generation interval for this policy stream; allocator peaks since run reset, not device utilization",
@@ -396,8 +396,8 @@ class LocalPolicy(StatelessPolicy):
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
         del generated, inputs, tokens, old, cache
         if self.model.device.type == "cuda":
-            with torch.cuda.device(self.model.device):
-                torch.cuda.empty_cache()
+            with self._torch.cuda.device(self.model.device):
+                self._torch.cuda.empty_cache()
         decision = parse_decision(text)
         return ModelResponse(
             decision=decision,

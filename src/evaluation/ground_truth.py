@@ -23,7 +23,7 @@ from preprocessing.datasets import (
     source_TRAIN as TRAIN,
     source_relations,
 )
-from storage import atomic_json, file_hash
+from storage import atomic_json, file_hash, require_test_inputs
 
 # 仅为评估或准备进程加载固定版本的真实攻击标签。
 
@@ -191,7 +191,6 @@ def preflight_main(argv=None):
     if args.split_role == "agent_test":
         if not args.frozen_inventory:
             parser.error("Agent-Test coverage requires the test input manifest")
-        from storage import require_test_inputs
 
         require_test_inputs(args.frozen_inventory)
     result = coverage_report(

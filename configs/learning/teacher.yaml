@@ -1,6 +1,4 @@
 # Teacher choice and rolling API limitation accepted by user on 2026-09-23.
-schema_version: 1
-protocol_id: official-qwen35-deepseek4pro-v1
 status: rolling_api_authorized_environment_preflight_pending
 mixture_unit: complete_attempt
 family_assignment: paired

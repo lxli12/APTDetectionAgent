@@ -2,29 +2,27 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping
+from typing import Annotated
+import copy
 import json
 import os
 import urllib.request
-from typing import Annotated
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field
+import yaml
 
-from apt_agent.interfaces import Retriever, Formatter
-from apt_agent.memory.retrieval import CaseRetriever
-from apt_agent.memory.retrieval import Scheduler
-from storage import resource_root, agent_defaults
+from apt_agent.interfaces import Formatter, Retriever
+from apt_agent.memory.retrieval import CaseRetriever, Scheduler
 from env.schemas import (
-    model_schema,
     OP_ARGS,
     PHASE_REQUIREMENTS,
     TEMPORAL_SCOPE_RULES,
     card_view,
+    model_schema,
 )
-from storage import canonical, digest
-from env.tools.registry import model_tools, TOOL_GROUPS
+from env.tools.registry import TOOL_GROUPS, model_tools
+from storage import agent_defaults, canonical, digest, resource_root
 
 PositiveLimit = Annotated[int, Field(strict=True, gt=0)]
 
@@ -48,7 +46,6 @@ def resolve_limits(overrides=None):
 
 
 class JSONFormatter:
-    version = "json-messages-v2"
 
     def format(self, context, tools, system):
         return [
@@ -299,7 +296,6 @@ class ContextBuilder:
         if last:
             for key in (
                 "artifact_refs",
-                "tool_version",
                 "state_version_before",
                 "state_version_after",
             ):
@@ -319,11 +315,7 @@ class ContextBuilder:
             "L0": {
                 "memory_operations": sorted(OP_ARGS),
                 "phase_requirements": PHASE_REQUIREMENTS,
-                "memory_capabilities": {
-                    key: value
-                    for key, value in memory.capabilities().items()
-                    if key != "schema_version"
-                },
+                "memory_capabilities": memory.capabilities(),
                 "short_horizon_ns": observation.get("short_horizon_ns"),
                 "temporal_scope_rules": TEMPORAL_SCOPE_RULES,
                 "history_start_ns": observation.get("history_start_ns"),

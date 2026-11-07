@@ -9,14 +9,13 @@ import copy
 from pydantic import Field, field_validator, model_validator
 import yaml
 
-from storage import resource_root
 from env.schemas import Strict
 from preprocessing.datasets import (
     public_dataset,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
-from storage import digest, file_hash
+from storage import digest, file_hash, path_component, resource_root
 
 
 class Calibration(Strict):
@@ -33,7 +32,6 @@ class Scoring(Strict):
 class DetectorSpec(Strict):
     template_id: str = Field(pattern=r"^[a-z][a-z0-9_]+$")
     adapter: str = Field(pattern=r"^[a-zA-Z_][\w.]*:[a-zA-Z_]\w*$")
-    adapter_version: str
     enabled: bool = True
     supported_partitions: list[str] = Field(min_length=1)
     feature_view: str
@@ -41,21 +39,19 @@ class DetectorSpec(Strict):
     output_granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
     seeds: list[int] = Field(min_length=1)
     fit: dict[str, Any] = Field(default_factory=dict)
-    calibration: Calibration = Field(default_factory=Calibration)
+    calibration: Calibration | None = None
     scoring: Scoring = Field(default_factory=Scoring)
     parameters: dict[str, Any] = Field(default_factory=dict)
 
     partition_parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
-    # 验证原方法阈值规则适用于指定检测器。
     @model_validator(mode="after")
-    def original_calibration_supported(self):
-        if self.calibration.method == "original" and self.template_id not in {
-            "ocrapt_local_subgraph",
-            "nodlink_process_reconstruction",
-        }:
+    def calibration_owner(self):
+        if self.template_id == "statistical_profile":
+            self.calibration = self.calibration or Calibration()
+        elif self.calibration is not None:
             raise ValueError(
-                "original calibration is supported by the two pinned candidate adapters only"
+                "detector owns its threshold policy; remove shared calibration override"
             )
         return self
 
@@ -93,7 +89,6 @@ class PartitionSource(Strict):
 
 
 class DetectorConfig(Strict):
-    schema_version: Literal[1] = 1
     data_root: Path
     experiment: str = "default"
     artifact_store: Path
@@ -111,7 +106,6 @@ class DetectorConfig(Strict):
     def validate_paths_and_ids(self):
         if not self.data_root.is_absolute():
             raise ValueError("absolute confirmed data_root required")
-        from storage import path_component
 
         path_component(self.experiment)
         root = self.data_root.resolve()

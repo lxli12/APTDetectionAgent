@@ -2,11 +2,12 @@
 # 规划或创建数据盘目录，并输出对应 shell 环境变量。
 """Plan/init data directories or print shell exports. Never installs dependencies."""
 
+from pathlib import Path
 import argparse
 import json
-from pathlib import Path
 import shlex
-from common import config, check_mount, environment
+
+from common import check_mount, config, environment
 
 # 解析目录规划、初始化或环境变量输出操作。
 p = argparse.ArgumentParser(description=__doc__)

@@ -2090,3 +2090,63 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         )
         del emb, edge_type, edge_index, x
         return loss, score.detach().cpu()
+
+
+class TypedOCRAPTModel:
+    """各类型独立 OCRGCN；全图消息传递后选择所属节点评分。"""
+
+    type_names = ("subject", "file", "netflow")
+
+    def __init__(self, **profile):
+        self.profile = profile
+        self.prototype = OCRAPTModel(**profile)
+        self.device = self.prototype.device
+        self.contamination = self.prototype.contamination
+        self.models = {}
+
+    def initialize(self, in_dim, type_ids):
+        self.in_dim = in_dim
+        self.prototype.in_dim = in_dim
+        for type_id in sorted(type_ids):
+            self.models[type_id] = self.prototype.init_model(**self.prototype.kwargs)
+
+    def decision_function(self, features):
+        graphs = (
+            features.to_data_list() if hasattr(features, "to_data_list") else [features]
+        )
+        output = []
+        with torch.no_grad():
+            for graph in graphs:
+                graph = graph.to(self.device)
+                scores = torch.empty(graph.num_nodes, device=self.device)
+                for type_id in graph.node_type.unique().tolist():
+                    model = self.models[type_id]
+                    model.eval()
+                    mask = graph.node_type == type_id
+                    emb = model(graph.x, graph.edge_index, graph.edge_attr)
+                    _, scores[mask] = model.loss_func(emb[mask], train=False)
+                output.append(scores.cpu())
+                graph.to("cpu")
+        return torch.cat(output)
+
+    def snapshot(self):
+        return {
+            "in_dim": self.in_dim,
+            "types": {
+                type_id: {
+                    "state_dict": model.state_dict(),
+                    "center": model.c,
+                    "radius": model.r,
+                }
+                for type_id, model in self.models.items()
+            },
+        }
+
+    def restore(self, weights):
+        self.initialize(weights["in_dim"], weights["types"])
+        for type_id, saved in weights["types"].items():
+            model = self.models[type_id]
+            model.load_state_dict(saved["state_dict"])
+            model.c = saved["center"].to(self.device)
+            model.r = torch.as_tensor(saved["radius"], device=self.device)
+            model.eval()

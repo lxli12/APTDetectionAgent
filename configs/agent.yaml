@@ -9,6 +9,7 @@ defaults:
     nodlink: nodlink_process_reconstruction
   # 同一张 GPU 上先按确定顺序推理，四种方法均执行；不把并发时间相加。
   detector_workers: 1
+  detector_prefetch: true
   tool_timeout_seconds: 3600
   generation: {temperature: 0.7, max_output_tokens: 4096, prefill_chunk_size: 2048}
   short_horizon_ns: 3600000000000

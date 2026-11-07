@@ -8,10 +8,10 @@ import json
 import os
 import socket
 
+from env.tools.server import peer_uid, read_json_line, write_json_line
 from evaluation.ground_truth import load_ground_truth
 from evaluation.investigation_metrics import maximum_weight_matching
 from evaluation.report import read_completed_run
-from env.tools.server import peer_uid, read_json_line, write_json_line
 from storage import atomic_json, digest, file_hash
 
 MAX_REQUEST = 16384

@@ -2,7 +2,7 @@
 
 import sys
 
-from evaluation.report import report_main, evaluate_main
+from evaluation.report import evaluate_main, report_main
 from evaluation.reward import worker_main
 from evaluation.system_metrics import measure_main
 

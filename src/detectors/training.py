@@ -2,22 +2,55 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from copy import deepcopy
 from itertools import groupby
 from pathlib import Path
 from threading import Lock
 import math
 import random
 import shutil
-import time
 
-from config import CORE
+import numpy as np
+import torch
+
+from config import CORE, build_config, bundled_identity
+from detectors.inference import (
+    core_score_rows,
+    reconstruction_rows,
+    reconstruction_scores,
+)
+from detectors.models.nodlink import NODLINKModel
+from detectors.models.ocr_apt import TypedOCRAPTModel
+from detectors.models.temporal import build_model, optimizer_factory
+from env.schemas import Edge
 from preprocessing.datasets import (
+    get_rel2id,
+    get_split_to_files,
+    init_database_connection,
     source_PIN as PIN,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
-from storage import atomic_json, digest, file_hash, load_tensor_artifact
+from preprocessing.graph_data import batch_graphs, get_preprocessed_graphs
+from preprocessing.runtime import get_device, set_seed
+from runtime_metrics import (
+    append_metrics,
+    finite_loss,
+    log,
+    log_tqdm,
+    record_run,
+    resume_metrics,
+)
+from storage import (
+    ROOT,
+    atomic_json,
+    digest,
+    file_hash,
+    load_tensor_artifact,
+    require_test_inputs,
+)
+import preprocessing.features.pipeline as features
+import preprocessing.graphs as graphs
 
 _TRAIN_LOCK = Lock()
 
@@ -34,13 +67,9 @@ class DetectorTrainer:
         frozen_inventory_path=None,
         use_cpu=False,
         fit_config=None,
-        calibration_config=None,
         scoring_config=None,
         feature_view=None,
-        adapter_version=None,
     ):
-        from config import build_config, bundled_identity
-        from storage import ROOT
 
         if not Path(work_root).is_absolute():
             raise ValueError("absolute artifact root required")
@@ -52,7 +81,6 @@ class DetectorTrainer:
         if partition not in TRAIN and not (partition in TEST and frozen_config_hash):
             raise ValueError("test preparation requires frozen config")
         if partition in TEST:
-            from storage import require_test_inputs
 
             require_test_inputs(frozen_inventory_path, frozen_config_hash)
         self.work.mkdir(parents=True, exist_ok=True)
@@ -64,28 +92,18 @@ class DetectorTrainer:
         )
         self.fit_config = dict(fit_config or {})
 
-        self.early_stopping = early_stopping_config(
-            self.fit_config.get("early_stopping")
-        )
-        if set(self.fit_config) - {"epochs", "learning_rate", "early_stopping"}:
+        if set(self.fit_config) - {"epochs", "learning_rate"}:
             raise ValueError("core fit supports epochs/learning_rate only")
         if any(
-            not isinstance(v, (int, float)) or v <= 0
-            for k, v in self.fit_config.items()
-            if k != "early_stopping"
+            not isinstance(v, (int, float)) or v <= 0 for v in self.fit_config.values()
         ):
             raise ValueError("positive core fit values required")
-        self.calibration_config = calibration_config or {
-            "method": "max_val_loss",
-            "quantile": 1.0,
-        }
         self.scoring_config = scoring_config or {
             "max_rows": 10000,
             "shard_by": "rows",
             "state_policy": "frozen",
         }
         self.feature_view = feature_view or self.cfg_profile
-        self.adapter_version = adapter_version or "bundled-v1"
         self.apply_fit_config()
         self.source_identity = bundled_identity()
         self.model = None
@@ -102,9 +120,6 @@ class DetectorTrainer:
 
     # 调用内置图构建和特征准备流程。
     def build_features(self):
-        import preprocessing.features.pipeline as features
-        import preprocessing.graphs as graphs
-        from preprocessing.graph_data import batch_graphs, get_preprocessed_graphs
 
         for stage in (
             graphs.main,
@@ -127,9 +142,6 @@ class DetectorTrainer:
 
     # 在正常训练数据上拟合核心检测模型。
     def fit(self):
-        import torch
-        from detectors.models.temporal import build_model, optimizer_factory
-        from preprocessing.runtime import get_device, set_seed
 
         if self.data is None:
             self.build_features()
@@ -140,12 +152,6 @@ class DetectorTrainer:
             data_sample=train[0][0], device=device, cfg=self.cfg, max_node_num=max_nodes
         )
         optimizer = optimizer_factory(self.cfg, parameters=set(self.model.parameters()))
-        from runtime_metrics import (
-            record_run,
-            append_metrics,
-            plot_metrics,
-            resume_metrics,
-        )
 
         record_run(
             self.work,
@@ -165,16 +171,8 @@ class DetectorTrainer:
         resume_metrics(self.work, 0)
         losses = []
 
-        stopper = (
-            ValidationStop(
-                self.work, self.early_stopping, "mean_validation_edge_objective"
-            )
-            if self.early_stopping
-            else None
-        )
-        stopped = False
-        # 使用原生自监督目标；新协议按正常验证目标早停，不按测试攻击标签选模。
-        for epoch in range(self.cfg.training.num_epochs):
+        # 固定轮数，最后一轮；不按测试指标或验证损失选择权重。
+        for epoch in log_tqdm(range(self.cfg.training.num_epochs), "Training epochs"):
             self.model.reset_state()
             self.model.to_fine_tuning(False)
             self.model.train()
@@ -205,31 +203,6 @@ class DetectorTrainer:
                 optimizer.step()
                 optimizer.zero_grad()
             losses.append({"epoch": epoch, "loss": total / max(1, count)})
-            if stopper:
-                begin = time.perf_counter()
-                self.model.eval()
-                self.model.reset_state()
-                val_total, val_count = 0.0, 0
-                with validation_rng(self.seed), torch.no_grad():
-                    for dataset in val:
-                        for graph in dataset:
-                            graph = graph.to(device)
-                            # inference=True返回原生逐边目标；不用带标签的validation指标。
-                            values = self.model(
-                                graph, inference=True, validation=False
-                            )["loss"]
-                            if not torch.isfinite(values).all():
-                                raise FloatingPointError("nonfinite validation loss")
-                            val_total += float(values.sum())
-                            val_count += values.numel()
-                            graph.to("cpu")
-                if not val_count:
-                    raise ValueError("empty benign validation split")
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                stopper.validation_seconds += time.perf_counter() - begin
-                losses[-1]["val_loss"] = val_total / val_count
-                stopped = stopper.update(epoch + 1, losses[-1]["val_loss"], self.model)
             append_metrics(
                 self.work,
                 {
@@ -237,15 +210,8 @@ class DetectorTrainer:
                     "step": epoch + 1,
                     "epoch": epoch,
                     "loss": losses[-1]["loss"],
-                    **({"val_loss": losses[-1]["val_loss"]} if stopper else {}),
                 },
             )
-            plot_metrics(self.work)
-            if stopped:
-                break
-        selection = (
-            stopper.restore(self.model, len(losses), stopped) if stopper else None
-        )
         torch.save(self.model.state_dict(), self.work / "final_detector.pt")
         atomic_json(
             self.work / "fit.json",
@@ -255,8 +221,8 @@ class DetectorTrainer:
                 "upstream_commit": PIN,
                 "template_id": self.template_id,
                 "epochs": losses,
-                "checkpoint_selection": "benign_validation_loss" if stopper else "last",
-                "early_stopping": selection,
+                "checkpoint_selection": "last",
+                "early_stopping": None,
                 "weights_hash": file_hash(self.work / "final_detector.pt"),
             },
         )
@@ -264,8 +230,6 @@ class DetectorTrainer:
 
     # 对指定数据划分运行原生模型评分。
     def _score(self, split):
-        import torch
-        from preprocessing.runtime import get_device
 
         if self.model is None:
             raise ValueError("fit or load model first")
@@ -277,7 +241,7 @@ class DetectorTrainer:
         # 关闭梯度计算，逐批执行原生模型评分。
         with torch.no_grad():
             for dataset in self.data[{"validation": 1, "test": 2}[split]]:
-                for graph in dataset:
+                for graph in log_tqdm(dataset, f"Scoring {split}"):
                     graph = graph.to(device)
                     result = self.model(
                         graph, inference=True, validation=split == "validation"
@@ -321,22 +285,15 @@ class DetectorTrainer:
         # Matches upstream max_val_loss threshold; empirical percentile is display
         # scale only and never fitted on the mixed stream.
         self.calibration = {
-            "threshold": (
-                max(scores)
-                if self.calibration_config["method"] == "max_val_loss"
-                else scores[
-                    max(
-                        0,
-                        math.ceil(self.calibration_config["quantile"] * len(scores))
-                        - 1,
-                    )
-                ]
-            ),
+            "threshold": max(scores),
             "sorted_benign_scores": scores,
-            "method": self.calibration_config["method"],
+            "method": "max_val_loss",
             "split": "validation",
             "partition": self.partition,
         }
+        log(
+            f"Calibration complete: benign validation maximum {self.calibration['threshold']:.6g}"
+        )
         atomic_json(self.work / "calibration.json", self.calibration)
         return self.calibration
 
@@ -344,7 +301,6 @@ class DetectorTrainer:
     def score_stream(self, lineage_resolver):
         if not hasattr(self, "calibration"):
             self.calibrate()
-        from detectors.inference import core_score_rows
 
         scores = self.calibration["sorted_benign_scores"]
         rows = []
@@ -391,8 +347,6 @@ class SourceLineageResolver:
     """Offline provenance mapping for original graph minibatch score rows."""
 
     def __init__(self, cfg):
-        from preprocessing.datasets import init_database_connection
-        from preprocessing.datasets import get_rel2id
 
         self.cursor, self.connection = init_database_connection(cfg)
         try:
@@ -422,20 +376,11 @@ class SourceLineageResolver:
 
     # 查询原生图批次对应的源事件集合。
     def _native_sources(self):
-        from env.schemas import Edge
-        from preprocessing.datasets import get_split_to_files
 
-        required = set()
         paths = get_split_to_files(self.cfg, self.cfg.construction._graphs_dir)["test"]
         for path in paths:
             graph = load_tensor_artifact(path, map_location="cpu", weights_only=False)
             meta = graph.graph["native"]
-            required.update(meta["required_edge_ids"])
-            inputs = (
-                sorted(required)
-                if "tgn" in self.cfg.training.encoder.used_methods
-                else meta["required_edge_ids"]
-            )
             for item in meta["retained_edges"]:
                 edge = Edge(
                     edge_id=item["edge_id"],
@@ -447,7 +392,7 @@ class SourceLineageResolver:
                 )
                 yield {
                     **meta,
-                    "required_edge_ids": inputs,
+                    "required_edge_ids": meta["required_edge_ids"],
                     "edge": edge,
                     "graph_identity": str(path),
                     "src_index_id": item["src"],
@@ -488,103 +433,7 @@ def early_stopping_config(value):
         or value["patience"] < 1
     ):
         raise ValueError("early stopping requires a positive integer patience")
-    return {
-        "patience": value["patience"],
-        "mode": "min",
-        "min_delta": 0.0,
-        "validation_interval": 1,
-        "restore_best": True,
-        "selection": "benign_validation_loss",
-    }
-
-
-@contextmanager
-def validation_rng(seed):
-    """固定验证采样且恢复训练随机状态，避免验证改变下一轮训练抽样。"""
-    import numpy as np
-    import torch
-
-    python_state, numpy_state = random.getstate(), np.random.get_state()
-    try:
-        with torch.random.fork_rng():
-            random.seed(seed)
-            np.random.seed(seed % (2**32))
-            torch.manual_seed(seed)
-            yield
-    finally:
-        random.setstate(python_state)
-        np.random.set_state(numpy_state)
-
-
-class ValidationStop:
-    """只在严格改善时保存；连续配置轮数未改善停止，非有限损失直接报错。"""
-
-    def __init__(self, output, config, metric):
-        self.output = Path(output)
-        self.output.mkdir(parents=True, exist_ok=True)
-        self.config, self.metric = config, metric
-        self.best, self.best_epoch, self.bad_epochs = math.inf, None, 0
-        self.started = time.perf_counter()
-        self.validation_seconds = 0.0
-        import torch
-
-        self.cuda = torch.cuda.is_available()
-        if self.cuda:
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-
-    # 根据当前验证损失更新最佳轮次和停止计数。
-    def update(self, epoch, loss, model, extras=None):
-        import torch
-
-        if not math.isfinite(loss):
-            raise FloatingPointError("nonfinite benign validation loss")
-        if loss < self.best:
-            self.best, self.best_epoch, self.bad_epochs = loss, epoch, 0
-            # torch.save立即序列化，避免后续优化器更新覆盖所谓的最佳权重。
-            torch.save(
-                {"state_dict": model.state_dict(), "extras": extras or {}},
-                self.output / "best_validation.pt",
-            )
-        else:
-            self.bad_epochs += 1
-        return self.bad_epochs >= self.config["patience"]
-
-    # 从已保存状态恢复模型或环境。
-    def restore(self, model, epochs_completed, stopped):
-        import torch
-
-        if self.best_epoch is None:
-            raise ValueError("no valid validation checkpoint")
-        saved = load_tensor_artifact(
-            self.output / "best_validation.pt", weights_only=False
-        )
-        model.load_state_dict(saved["state_dict"])
-        for key, value in saved["extras"].items():
-            setattr(model, key, value)
-        if self.cuda:
-            torch.cuda.synchronize()
-        report = {
-            **self.config,
-            "metric": self.metric,
-            "best_epoch": self.best_epoch,
-            "best_validation_loss": self.best,
-            "epochs_completed": epochs_completed,
-            "stop_reason": "patience" if stopped else "epoch_limit",
-            "training_including_validation_seconds": time.perf_counter() - self.started,
-            "validation_seconds": self.validation_seconds,
-            "gpu_peak_allocated_bytes": (
-                torch.cuda.max_memory_allocated() if self.cuda else None
-            ),
-            "gpu_peak_reserved_bytes": (
-                torch.cuda.max_memory_reserved() if self.cuda else None
-            ),
-            "gpu_measurement": (
-                "pytorch_current_device_peak" if self.cuda else "not_used"
-            ),
-        }
-        atomic_json(self.output / "early-stopping.json", report)
-        return report
+    return {"patience": value["patience"]}
 
 
 models_PINS = {
@@ -614,7 +463,7 @@ def check_features(manifest, partition, split):
         or not manifest.get("feature_view_hash")
         or not manifest.get("source_snapshot_hash")
     ):
-        raise ValueError("unversioned features")
+        raise ValueError("feature source identities missing")
     if not manifest["node_uuids"] or not all(
         n.startswith("node:") for n in manifest["node_uuids"]
     ):
@@ -633,7 +482,6 @@ class ReconstructionTrainer:
         frozen_config_hash=None,
     ):
         if partition in TEST:
-            from storage import require_test_inputs
 
             if not frozen_inventory or not frozen_config_hash:
                 raise ValueError(
@@ -650,8 +498,6 @@ class ReconstructionTrainer:
             seed,
         )
         # 同一实验seed控制Python、NumPy及PyTorch，不留下第三方默认随机状态。
-        import numpy as np
-        import torch
 
         random.seed(seed)
         np.random.seed(seed)
@@ -664,29 +510,39 @@ class ReconstructionTrainer:
             }
         )
 
-    # 用验证集评分计算固定异常阈值。
     def calibrate(self, features, manifest):
-        check_features(manifest, self.partition, "validation")
-        scores = sorted(self.score(features, manifest))
-        if not scores or not all(math.isfinite(value) for value in scores):
-            raise ValueError("empty or invalid benign calibration")
-        self.benign_scores = scores
-        percentile = (
-            0.8
-            if self.template == "nodlink_process_reconstruction"
-            else 1 - self.model.contamination
-        )
-        # NODLINK original percentile 80; OCRAPTModel configured contamination; no
-        # mixed-test threshold or labels. Linear percentile matches numpy.
-        pos = (len(scores) - 1) * percentile
-        lo = math.floor(pos)
-        hi = math.ceil(pos)
-        self.threshold = scores[lo] + (scores[hi] - scores[lo]) * (pos - lo)
+        """算法拥有阈值来源：OCR train 按类型，NODLINK benign val Q90。"""
+
+        ocr = self.template == "ocrapt_local_subgraph"
+        split = "train" if ocr else "validation"
+        check_features(manifest, self.partition, split)
+        values = self.score(features, manifest)
+        q = 1 - self.model.contamination if ocr else 0.9
+        if ocr:
+            self.benign_scores = {
+                name: sorted(
+                    value
+                    for value, kind in zip(values, manifest["node_types"])
+                    if kind == name
+                )
+                for name in self.model.type_names
+                if name in manifest["node_types"]
+            }
+            self.threshold = {
+                name: float(np.quantile(scores, q))
+                for name, scores in self.benign_scores.items()
+            }
+        else:
+            self.benign_scores = sorted(values)
+            self.threshold = float(np.quantile(values, q))
+        log(f"Calibration complete: {split} Q{q * 100:g}, threshold {self.threshold}")
         return {
             "threshold": self.threshold,
             "partition": self.partition,
-            "split": "validation",
-            "sample_size": len(scores),
+            "split": split,
+            "sample_size": len(values),
+            "quantile": q,
+            "quantile_convention": "linear",
         }
 
     # 将候选模型输出转换为带来源关联的评分流。
@@ -697,7 +553,6 @@ class ReconstructionTrainer:
             raise ValueError("candidate output lineage mismatch")
         if not all(math.isfinite(value) for value in values):
             raise ValueError("nonfinite candidate scores")
-        from detectors.inference import reconstruction_rows
 
         rows = reconstruction_rows(values, manifest, self.benign_scores)
         return {
@@ -710,7 +565,6 @@ class ReconstructionTrainer:
         }
 
     def score(self, features, manifest):
-        from detectors.inference import reconstruction_scores
 
         return reconstruction_scores(self.template, self.model, features)
 
@@ -720,198 +574,134 @@ class OCRAPTTrainer(ReconstructionTrainer):
         super().__init__(
             root, "ocrapt_local_subgraph", partition, profile, seed, **freeze
         )
-        from detectors.models.ocr_apt import OCRAPTModel
-        import torch
-
-        torch.use_deterministic_algorithms(True)
 
         torch.manual_seed(seed)
-        self.model = OCRAPTModel(**profile)
+        self.model = TypedOCRAPTModel(**profile)
 
-    # 使用正常训练特征拟合局部子图模型。
     def fit(
         self, features, manifest, output=None, validation=None, early_stopping=None
     ):
-        import torch
+        """逐窗全图前向、按类型累计梯度；原始 benign TNR 停止规则。"""
 
-        check_features(manifest, self.partition, "train")
-
-        stopper = None
-        stopped = False
-        if early_stopping:
-            if output is None or validation is None:
-                raise ValueError(
-                    "early stopping requires output and benign validation features"
-                )
-            val_features, val_manifest = validation
-            check_features(val_manifest, self.partition, "validation")
-            if val_manifest.get("contained_splits", ["validation"]) != ["validation"]:
-                raise ValueError(
-                    "validation must contain only benign validation records"
-                )
-        if features.x.shape[0] != len(manifest["node_uuids"]):
-            raise ValueError("node feature lineage mismatch")
-        if not features.active_mask.all():
-            raise ValueError("fit graph must contain only normal-train samples")
-        if manifest.get("contained_splits") != ["train"]:
-            raise ValueError(
-                "candidate fitting graph must contain only normal-train records"
+        graphs = features.to_data_list()
+        validation_features, validation_manifest = validation
+        type_ids = features.node_type.unique().tolist()
+        self.model.initialize(features.x.shape[1], type_ids)
+        for type_id, model in self.model.models.items():
+            name = self.model.type_names[type_id]
+            if name not in validation_manifest["node_types"]:
+                raise ValueError(f"OCR benign validation has no {name} nodes")
+            model.patience = (early_stopping or {}).get("patience", 5)
+            model.malicious_percentage = 0
+            optimizer = torch.optim.Adam(
+                model.parameters(),
+                lr=self.profile.get("lr", 0.005),
+                weight_decay=self.profile.get("weight_decay", 0.0),
             )
-        # 保留原模型/采样/损失/优化器；用户批准以正常验证损失早停，
-        # 不使用原上游带攻击标签的F1选模及反复调contamination。
-        from torch_geometric.loader import NeighborLoader
-
-        detector = self.model
-        detector.num_nodes, detector.in_dim = features.x.shape
-        detector.process_graph(features)
-        detector.batch_size = detector.batch_size or features.x.shape[0]
-        detector.model = detector.init_model(**detector.kwargs)
-        optimizer = torch.optim.Adam(
-            detector.model.parameters(),
-            lr=detector.lr,
-            weight_decay=detector.weight_decay,
-        )
-        loader = NeighborLoader(
-            features, detector.num_neigh, batch_size=detector.batch_size
-        )
-        if early_stopping:
-            if not val_features.active_mask.all():
-                raise ValueError("validation graph contains non-validation samples")
-            val_loader = NeighborLoader(
-                val_features, detector.num_neigh, batch_size=detector.batch_size
-            )
-            stopper = ValidationStop(
-                output, early_stopping, "mean_validation_ocgnn_objective"
-            )
-        # 每轮验证不更新中心和半径，也不使用原上游的带标签F1选择。
-
-        for epoch in range(detector.epoch):
-            detector.model.train()
-            total, count = 0.0, 0
-            for sampled in loader:
-                loss, _ = detector.forward_model(sampled, train=True)
+            for epoch in log_tqdm(
+                range(self.profile.get("epoch", 100)), f"OCR {name} epoch"
+            ):
+                model.train()
                 optimizer.zero_grad()
-                loss.backward()
+                total, count = 0.0, 0
+                for graph in graphs:
+                    graph = graph.to(self.model.device)
+                    mask = graph.node_type == type_id
+                    if mask.any():
+                        emb = model(graph.x, graph.edge_index, graph.edge_attr)
+                        loss, _ = model.loss_func(emb[mask], train=True)
+                        total += finite_loss(loss)
+                        loss.backward()
+                        count += 1
+                    graph.to("cpu")
                 optimizer.step()
-                total += float(loss.detach())
-                count += 1
-            val_loss = None
-            if stopper:
-                begin = time.perf_counter()
-                detector.model.eval()
-                val_total, val_count = 0.0, 0
-                with validation_rng(self.seed), torch.no_grad():
-                    for sampled in val_loader:
-                        loss, _ = detector.forward_model(sampled, train=False)
-                        n = int(sampled.active_mask[: sampled.batch_size].sum())
-                        val_total += float(loss) * n
-                        val_count += n
-                if not val_count:
-                    raise ValueError("empty benign validation split")
-                torch.cuda.synchronize() if torch.cuda.is_available() else None
-                stopper.validation_seconds += time.perf_counter() - begin
-                val_loss = val_total / val_count
-                stopped = stopper.update(
-                    epoch + 1,
-                    val_loss,
-                    detector.model,
-                    {"c": detector.model.c, "r": detector.model.r},
+                model.eval()
+                train_scores = self._type_scores(graphs, type_id)
+                threshold = float(
+                    np.quantile(train_scores, 1 - self.model.contamination)
                 )
-            if output is not None:
-                from runtime_metrics import append_metrics, plot_metrics
-
-                append_metrics(
-                    output,
-                    {
-                        "algorithm": "detector",
-                        "step": epoch + 1,
-                        "epoch": epoch,
-                        "loss": total / max(1, count),
-                        **({"val_loss": val_loss} if stopper else {}),
-                    },
+                val_scores = self._type_scores(
+                    validation_features.to_data_list(), type_id
                 )
-                plot_metrics(output)
-            if stopped:
-                break
-        if stopper:
-            stopper.restore(detector.model, epoch + 1, stopped)
+                tnr = float(np.mean(np.asarray(val_scores) <= threshold))
+                stopped = bool(model.early_stop_f1_auc_max(None, None, tnr))
+                if output is not None:
+                    append_metrics(
+                        output,
+                        {
+                            "algorithm": "detector",
+                            "node_type": name,
+                            "step": epoch + 1,
+                            "epoch": epoch,
+                            "loss": total / count,
+                            "val_tnr": tnr,
+                            "threshold": threshold,
+                            "stopped": stopped,
+                        },
+                    )
+                if stopped:
+                    break
+        self.selection = "per_type_benign_tnr_stop"
         return self.model
+
+    def _type_scores(self, graphs, type_id):
+
+        model = self.model.models[type_id]
+        scores = []
+        with torch.no_grad():
+            for graph in graphs:
+                graph = graph.to(self.model.device)
+                mask = graph.node_type == type_id
+                if mask.any():
+                    emb = model(graph.x, graph.edge_index, graph.edge_attr)
+                    _, values = model.loss_func(emb[mask], train=False)
+                    scores.extend(values.cpu().tolist())
+                graph.to("cpu")
+        return scores
 
 
 class NODLINKTrainer(ReconstructionTrainer):
-    """PIDSMaker 的图级前向与均值 MSE，保留批准的正常验证早停。"""
+    """PIDSMaker 图级 MSE；固定轮数、最低训练损失选模。"""
 
     def __init__(self, root, partition, profile, seed, **freeze):
         super().__init__(
             root, "nodlink_process_reconstruction", partition, profile, seed, **freeze
         )
-        import torch
-        from detectors.models.nodlink import NODLINKModel
 
-        if type(profile.get("epochs")) is not int or profile["epochs"] <= 0:
-            raise ValueError("NODLINK requires positive fit.epochs")
-        if set(profile) - {
-            "epochs",
-            "learning_rate",
-            "weight_decay",
-            "device",
-        }:
-            raise ValueError("unsupported NODLINK fit parameters")
         self.device = profile.get(
             "device", "cuda" if torch.cuda.is_available() else "cpu"
         )
         torch.manual_seed(seed)
         self.model = NODLINKModel(device=self.device).to(self.device)
 
-    # 拟合模型并保存评分状态。
     def fit(
         self, features, manifest, output=None, validation=None, early_stopping=None
     ):
-        import torch
-        from runtime_metrics import append_metrics, plot_metrics
 
-        check_features(manifest, self.partition, "train")
-        if len(features.x) != len(manifest["node_uuids"]):
-            raise ValueError("NODLINK node feature lineage mismatch")
-        stopper, stopped = None, False
-        if early_stopping:
-            if validation is None or output is None:
-                raise ValueError("normal validation and output required")
-            check_features(validation[1], self.partition, "validation")
-            stopper = ValidationStop(output, early_stopping, "validation_mean_mse")
         optimizer = torch.optim.Adam(
             self.model.parameters(),
             lr=self.profile.get("learning_rate", 0.001),
             weight_decay=self.profile.get("weight_decay", 1e-5),
         )
-        # PIDSMaker 每个图一次优化，不把互不相连的窗口合并为一个训练样本。
         graphs = features.to_data_list()
-        for epoch in range(self.profile["epochs"]):
+        best_loss, best_state, best_epoch = float("inf"), None, None
+        for epoch in log_tqdm(range(self.profile["epochs"]), "NODLINK epoch"):
             self.model.train()
             total = 0.0
             for graph in graphs:
                 graph = graph.to(self.device)
                 optimizer.zero_grad()
                 loss = torch.nn.functional.mse_loss(self.model(graph), graph.x)
+                total += finite_loss(loss)
                 loss.backward()
                 optimizer.step()
-                total += float(loss.detach())
-            val_loss = None
-            if stopper:
-                began = time.perf_counter()
-                self.model.eval()
-                with validation_rng(self.seed), torch.no_grad():
-                    losses = []
-                    for graph in validation[0].to_data_list():
-                        graph = graph.to(self.device)
-                        losses.append(
-                            float(
-                                torch.nn.functional.mse_loss(self.model(graph), graph.x)
-                            )
-                        )
-                val_loss = sum(losses) / len(losses)
-                stopper.validation_seconds += time.perf_counter() - began
-                stopped = stopper.update(epoch + 1, val_loss, self.model)
+                graph.to("cpu")
+            mean_loss = total / len(graphs)
+            if not math.isfinite(mean_loss):
+                raise FloatingPointError("nonfinite NODLINK training loss")
+            if mean_loss < best_loss:
+                best_loss, best_epoch = mean_loss, epoch + 1
+                best_state = deepcopy(self.model.state_dict())
             if output is not None:
                 append_metrics(
                     output,
@@ -919,15 +709,15 @@ class NODLINKTrainer(ReconstructionTrainer):
                         "algorithm": "detector",
                         "step": epoch + 1,
                         "epoch": epoch,
-                        "loss": total / len(graphs),
-                        **({"val_loss": val_loss} if stopper else {}),
+                        "loss": mean_loss,
                     },
                 )
-                plot_metrics(output)
-            if stopped:
-                break
-        if stopper:
-            stopper.restore(self.model, epoch + 1, stopped)
+        self.model.load_state_dict(best_state)
+        self.selection = {
+            "method": "min_train_loss",
+            "epoch": best_epoch,
+            "loss": best_loss,
+        }
         return self.model
 
 

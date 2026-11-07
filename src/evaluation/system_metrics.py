@@ -16,11 +16,18 @@ import time
 
 import yaml
 
-from detectors.artifacts import compact_score_rows
+from config import load_config
+from detectors.artifacts import (
+    compact_score_rows,
+    iter_visible_rows,
+    load_deployment,
+    score_release_end,
+)
+from env.tools.server import verify_public_receipt
 from evaluation.detection_metrics import ratio
-from preprocessing.datasets import source_TRAIN as TRAIN
+from preprocessing.datasets import DatasetAdapter, SourceCalendar, source_TRAIN as TRAIN
 from runtime_metrics import WINDOW_NS, verify_timing_evidence
-from storage import digest, atomic_json
+from storage import atomic_json, digest, file_hash
 
 
 def distribution(values):
@@ -291,8 +298,6 @@ def hardware_inventory():
 
 def measurement_templates(cfg, partition):
     """Private Train preparation does not imply an admitted public Registry."""
-    from storage import file_hash
-    from config import load_config
     from detectors.service import load_public_registry
 
     if "preparation_config" in cfg:
@@ -314,6 +319,9 @@ def measurement_templates(cfg, partition):
 
 
 def measure_main(argv=None):
+    # 只有冷推理测量需要 core 模型依赖。
+    from detectors.service import FrozenDetectorRegistry, load_backends
+
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"
     )
@@ -325,10 +333,6 @@ def measure_main(argv=None):
         return
     if not args.config:
         parser.error("--config required")
-    from preprocessing.datasets import DatasetAdapter
-    from detectors.service import FrozenDetectorRegistry
-    from detectors.service import load_backends
-    from detectors.artifacts import load_deployment
 
     cfg = (
         json.loads(args.config.read_text())
@@ -337,7 +341,6 @@ def measure_main(argv=None):
     )
     partition = cfg["partition"]
     if partition not in TRAIN:
-        from env.tools.server import verify_public_receipt
 
         verify_public_receipt(cfg["public_freeze_receipt"], cfg["frozen_config_hash"])
     if cfg["hardware_profile"] != hardware_inventory():
@@ -362,7 +365,6 @@ def measure_main(argv=None):
         raise ValueError(
             "time every admitted real detector, without dropping slow ones"
         )
-    from preprocessing.datasets import SourceCalendar
 
     calendar = SourceCalendar.for_partition(partition)
     bounds = list(calendar.intervals)
@@ -449,18 +451,28 @@ def comparison_summary(
     }
     fields = ("score", "percentile")
     if calibration is not None:
-        if (
-            not calibration
-            or any(not math.isfinite(v) for v in calibration)
-            or any(a > b for a, b in zip(calibration, calibration[1:]))
-        ):
-            raise ValueError("finite sorted nonempty calibration required")
+        distributions = (
+            calibration.values() if isinstance(calibration, dict) else [calibration]
+        )
+        for values in distributions:
+            if (
+                not values
+                or any(not math.isfinite(v) for v in values)
+                or values != sorted(values)
+            ):
+                raise ValueError("finite sorted nonempty calibration required")
         fields = ("score",)
         result["percentiles_valid"] = all(
-            row["percentile"]
-            == bisect_right(calibration, row["score"]) / len(calibration)
+            row["percentile"] == bisect_right(values, row["score"]) / len(values)
             for rows in (left, right)
             for row in rows
+            for values in [
+                (
+                    calibration[row["node_type"]]
+                    if isinstance(calibration, dict)
+                    else calibration
+                )
+            ]
         )
     result["percentile_changed_rows"] = sum(
         a["percentile"] != b["percentile"] for a, b in zip(left, right)
@@ -471,11 +483,19 @@ def comparison_summary(
         for k in fields
     )
     if threshold is not None:
-        if not math.isfinite(threshold):
+        if not all(
+            math.isfinite(v)
+            for v in (
+                threshold.values() if isinstance(threshold, dict) else [threshold]
+            )
+        ):
             raise ValueError("nonfinite alarm threshold")
         result["alarm_decisions_equal"] = all(
-            (a["score"] > threshold) == (b["score"] > threshold)
+            (a["score"] > cutoff) == (b["score"] > cutoff)
             for a, b in zip(left, right)
+            for cutoff in [
+                threshold[a["node_type"]] if isinstance(threshold, dict) else threshold
+            ]
         )
     result["passed"] = (
         result["numeric_equal"]
@@ -495,7 +515,6 @@ def collect(
     page_size=10000,
     stop_on_mismatch=False,
 ):
-    from detectors.artifacts import iter_visible_rows, score_release_end
 
     if manager.profile != "cold_integrated" or not manager.qualification_mode:
         raise ValueError("cold preparation registry required")
@@ -512,7 +531,6 @@ def collect(
     output.mkdir(parents=True, exist_ok=False)
     manager.reset()
     report = {
-        "schema_version": 1,
         "profile": "cold_integrated",
         "cold_start": True,
         "complete": False,
@@ -532,7 +550,6 @@ def collect(
             "percentile_reference": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html",
         },
         "equivalence": [],
-        "row_hash_encoding": "shared_input_references_v1",
     }
     atomic_json(output / "progress.json", report)
     try:
@@ -584,8 +601,11 @@ def collect(
                 calibration = getattr(
                     getattr(manager, "backends", {}).get(key), "calibration", None
                 )
-                if isinstance(calibration, dict):
-                    calibration = calibration.get("sorted_benign_scores")
+                if (
+                    isinstance(calibration, dict)
+                    and "sorted_benign_scores" in calibration
+                ):
+                    calibration = calibration["sorted_benign_scores"]
                 checks[key] = {
                     **comparison_summary(
                         actual, expected, atol, rtol, artifact["threshold"], calibration
@@ -630,7 +650,6 @@ def collect(
                         "tolerance": {"absolute": atol, "relative": rtol},
                         "detectors": mismatch,
                         "scorer_inputs": mismatch_inputs,
-                        "row_encoding": "shared_input_references_v1",
                     },
                 )
                 for category in pending[1:]:
