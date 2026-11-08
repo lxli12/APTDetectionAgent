@@ -70,7 +70,7 @@ def run(context):
                 stream.write(json.dumps(row) + "\n")
         if not train_coverage["included_events"]:
             raise ValueError(
-                "No observed CADETS events are representable by native NODLINK"
+                "No observed source events are representable by native NODLINK"
             )
         native_script(
             source / "process_behavior.py",

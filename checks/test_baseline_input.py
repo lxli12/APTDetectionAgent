@@ -23,11 +23,11 @@ from baseline.native_runtime import (
 )
 
 
-def public_run(tmp_path):
+def public_run(tmp_path, partition="CADETS_E3"):
     origin = tmp_path / "source"
     origin.mkdir()
     index = {
-        "partition": "CADETS_E3",
+        "partition": partition,
         "graph_mode": "fixed",
         "window_ns": WINDOW_NS,
         "source_snapshot_hash": "sha256:" + "1" * 64,
@@ -37,7 +37,7 @@ def public_run(tmp_path):
     for number, split in enumerate(("train", "validation", "test")):
         begin = number * WINDOW_NS
         view = {
-            "partition": "CADETS_E3",
+            "partition": partition,
             "split": split,
             "source_snapshot_hash": index["source_snapshot_hash"],
             "frozen_config_hash": index["frozen_config_hash"],
@@ -88,9 +88,12 @@ def public_run(tmp_path):
     return run, path
 
 
-def test_shared_input_retains_uuid_events_windows_and_native_bijection(tmp_path):
-    run, _ = public_run(tmp_path)
-    store = prepare_shared_store(run, "CADETS_E3", tmp_path / "baseline/CADETS_E3")
+@pytest.mark.parametrize("partition", ["CADETS_E3", "THEIA_E3"])
+def test_shared_input_retains_uuid_events_windows_and_native_bijection(
+    tmp_path, partition
+):
+    run, _ = public_run(tmp_path, partition)
+    store = prepare_shared_store(run, partition, tmp_path / "baseline" / partition)
     with readonly_store(store) as db:
         assert db.execute("SELECT uuid,roles FROM nodes ORDER BY uuid").fetchall() == [
             ("node:file", 7),
@@ -119,7 +122,7 @@ def test_shared_input_retains_uuid_events_windows_and_native_bijection(tmp_path)
         with pytest.raises(Exception, match="readonly"):
             db.execute("DELETE FROM edges")
     before = store.stat().st_mtime_ns
-    assert prepare_shared_store(run, "CADETS_E3", store.parent.parent) == store
+    assert prepare_shared_store(run, partition, store.parent.parent) == store
     assert store.stat().st_mtime_ns == before
 
 

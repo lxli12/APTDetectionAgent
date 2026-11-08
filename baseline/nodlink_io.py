@@ -1,4 +1,4 @@
-"""CADETS 到原始 Sysdig NODLINK 的可审计属性投影。"""
+"""公开进程、文件和网络属性到原始 Sysdig NODLINK 的可审计投影。"""
 
 import ast
 from collections import Counter, defaultdict

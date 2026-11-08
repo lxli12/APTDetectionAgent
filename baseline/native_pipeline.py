@@ -21,10 +21,8 @@ def python_command(module):
 
 
 def run(args, config):
-    if args.dataset != "CADETS_E3" or args.protocol != "normal_validation":
-        raise ValueError(
-            "Native source adapters currently require CADETS_E3 normal_validation"
-        )
+    if args.protocol != "normal_validation":
+        raise ValueError("Native source adapters require normal_validation")
     if args.stage != "all":
         raise ValueError(
             "Native full systems currently run all stages; select --stage all"

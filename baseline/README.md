@@ -24,7 +24,7 @@ Both protocols share the same implementation. The selected seed controls split, 
 
 `result/baseline/<dataset>/input/` holds shared public graph inputs. Method results live under `<dataset>/<system>/seed-N/<protocol>/`. OCR-APT results contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
 
-## Native CADETS adapters
+## Native source adapters
 
 ORTHRUS, VELOX and NODLINK have experimental native adapters. They invoke the vendored original models in separate processes, use the shared fixed UTC 900-second public source graphs, and retain their native feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
 
@@ -51,7 +51,7 @@ Native outputs include `native-config.yaml`, `native-runtime.json`, `training/mo
 - `velox`: authors' PIDSMaker package containing VELOX.
 - `nodlink`: original NODLINK source.
 
-Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Upstream source files remain unchanged and are checked against that inventory. The adapters above are currently scoped to CADETS_E3; these snapshots have not been evaluated on THEIA_E3 through these adapters.
+Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Upstream source files remain unchanged and are checked against that inventory. The adapters select the requested dataset's upstream configuration and replace its split lists with dates from the shared public inputs. THEIA_E3 uses the same typed table bridge as CADETS_E3; use `--dataset THEIA_E3` with a THEIA_E3 source run. Accepting a dataset or passing an input check does not establish a completed GPU experiment.
 
 ## NODLINK integration boundary
 

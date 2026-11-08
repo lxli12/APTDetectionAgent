@@ -70,6 +70,8 @@ Commands below are interfaces, not claims that a complete paper matrix has been 
 
 ### Detectors
 
+For a fresh experiment, use a new `experiment` name and processed-artifact directory in the task YAML. Keep historical artifacts in their original directories. Select `THEIA_E3` and `seeds: [42]` for each of the four enabled methods. The shared public split is April 2–8 for training, April 9 for normal validation, and April 10, 12 and 13 for testing (2018, source dates in US/Eastern); input windows are UTC-aligned half-open 900-second intervals.
+
 After restoring and verifying the raw database snapshot, export the shared evaluation population. The source receipt must contain its verified dump hash and the pinned dataset/date identity; credentials are a protected JSON file containing `user` and `password`. This command reads public provenance events, not attack labels.
 
 ```bash
@@ -127,6 +129,26 @@ bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 --seed 2026 \
 ```
 
 `official` and `normal_validation` are different validation protocols. See [baseline documentation](baseline/README.md).
+
+### Background execution and GPU allocation
+
+The public commands run in the foreground and return nonzero on failure. On a remote server, detach them with a shell wrapper that preserves both the log and actual exit status:
+
+```bash
+mkdir -p /path/to/job
+nohup bash -c '
+  trap '\''status=$?; printf "%s\n" "$status" > /path/to/job/exit-status'\'' EXIT
+  export PYTHON=/path/to/runtime/bin/python
+  export CUDA_VISIBLE_DEVICES=0 PYTHONHASHSEED=42
+  bash scripts/run_detectors.sh prepare --config /path/to/task.yaml
+' > /path/to/job/run.log 2>&1 < /dev/null &
+echo "$!" > /path/to/job/pid
+tail -f /path/to/job/run.log
+```
+
+Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts and evaluation. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
+
+Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. Set `context.model_info.context_window`, `context.max_input_tokens` and `context.max_output_tokens` explicitly when comparing models under the same context budget. These limits do not grow with the model's advertised capacity.
 
 ### Teacher generation, SFT and RL
 

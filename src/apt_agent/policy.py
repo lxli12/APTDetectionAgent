@@ -443,11 +443,17 @@ def load_local_policy(config):
     if config.get("base_model_hash") and config["base_model_hash"] != base_hash:
         raise ValueError("base model content changed")
     tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        base,
-        torch_dtype=getattr(torch, config.get("dtype", "bfloat16")),
-        local_files_only=True,
-    ).to(config.get("device", "cuda"))
+    loading = {
+        "torch_dtype": getattr(torch, config.get("dtype", "bfloat16")),
+        "local_files_only": True,
+    }
+    if config.get("device_map") is not None:
+        loading["device_map"] = config["device_map"]
+        if config.get("max_memory") is not None:
+            loading["max_memory"] = config["max_memory"]
+    model = AutoModelForCausalLM.from_pretrained(base, **loading)
+    if config.get("device_map") is None:
+        model = model.to(config.get("device", "cuda"))
     # 分块处理完整输入并延续同一 KV 缓存，限制预填充前馈层的临时显存峰值。
     model.generation_config.prefill_chunk_size = chunk_size
     adapter_hash = None
