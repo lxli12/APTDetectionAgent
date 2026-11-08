@@ -57,7 +57,7 @@ def finite_loss(loss):
 
 
 # Organization follows Transformers TrainerState and LLaMA-Factory loss plotting.
-# Independent implementation; upstream links and differences: docs/development.md.
+# Independent implementation; source attribution: THIRD_PARTY_NOTICES.md.
 # 为每次训练启动保存独立的配置与环境来源快照。
 def record_run(output, config, *, stage, identity, resolved=None):
     """Save a per-invocation snapshot; never overwrite prior resume provenance."""
@@ -79,9 +79,9 @@ def record_run(output, config, *, stage, identity, resolved=None):
             else str(value)
         )
 
-    # 源码检出与 wheel 安装都记录实际文件；目录调整不沿用历史源码指纹。
+    # 记录当前源码目录和启动脚本；不依赖设计文档。
     source_root = Path(__file__).resolve().parent
-    root = source_root.parent if source_root.name == "src" else source_root
+    root = source_root.parent
     source_files = list(source_root.glob("*.py"))
     for package in (
         "apt_agent",
@@ -92,8 +92,7 @@ def record_run(output, config, *, stage, identity, resolved=None):
         "evaluation",
     ):
         source_files.extend((source_root / package).rglob("*.py"))
-    if source_root.name == "src":
-        source_files.extend((root / "scripts").rglob("*.sh"))
+    source_files.extend((root / "scripts").rglob("*.sh"))
     sources = {str(p.relative_to(root)): file_hash(p) for p in sorted(source_files)}
     commit = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True

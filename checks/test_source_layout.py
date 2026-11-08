@@ -1,0 +1,53 @@
+"""Public source releases must run without private design documents."""
+
+import importlib.util
+import json
+import shutil
+
+from apt_agent.context import load_policy_prompt
+from config import bundled_identity, load_profile
+import storage
+
+
+def test_runtime_resources_without_private_docs(tmp_path, monkeypatch):
+    repository = storage.resource_root()
+    shutil.copytree(repository / "configs", tmp_path / "configs")
+    shutil.copytree(repository / "prompts", tmp_path / "prompts")
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    storage._agent_defaults.cache_clear()
+    try:
+        assert storage.agent_defaults()
+        assert load_profile("velox")
+        assert load_policy_prompt()
+        identity = bundled_identity()
+        assert identity["source_hash"]
+        assert identity["profiles"]
+        assert "manifest_hash" not in identity
+        assert "integration_hash" not in identity
+        assert not (tmp_path / "docs").exists()
+    finally:
+        storage._agent_defaults.cache_clear()
+
+
+def test_release_staging_excludes_private_docs(tmp_path, monkeypatch):
+    operations = storage.resource_root() / "ops/autodl"
+    monkeypatch.syspath_prepend(str(operations))
+    spec = importlib.util.spec_from_file_location("source_sync", operations / "sync.py")
+    sync = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync)
+    source, release = tmp_path / "source", tmp_path / "release"
+    release.mkdir()
+    for name in (
+        "src/main.py",
+        "configs/agent.yaml",
+        "prompts/agent.txt",
+        "docs/detector-source-manifest.json",
+        "docs/private.md",
+    ):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    manifest = sync.stage_source(source, release)
+    assert set(manifest) == {"src/main.py", "configs/agent.yaml", "prompts/agent.txt"}
+    assert not (release / "docs").exists()
+    assert json.loads((release / "source-manifest.json").read_text()) == manifest

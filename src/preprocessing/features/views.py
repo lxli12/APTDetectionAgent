@@ -23,7 +23,7 @@ from preprocessing.datasets import (
 )
 from storage import atomic_json, digest, file_hash, require_test_inputs
 
-# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
+# 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 

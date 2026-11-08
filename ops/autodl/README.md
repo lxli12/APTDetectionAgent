@@ -18,13 +18,13 @@ These tools manage deployment and isolation; model and evaluation algorithms liv
 
 Use each command's `--help` before supplying real paths. Examples contain placeholders and do not authorize remote mutations. Existing environments should be checked before installing packages. Credentials remain outside the repository.
 
-Production entry points are `python -I -m env.tools.server`, `python -I -m main agent`, `python -I -m learning.sft`, `python -I -m learning.rl` and `python -I -m evaluation`. Isolated Python requires the project to be installed in that interpreter. The tool socket and expected peer UID are supplied explicitly; fixture shortcuts are not production settings.
+Production entry points are `python -I -m env.tools.server`, `python -I -m main agent`, `python -I -m learning.sft`, `python -I -m learning.rl` and `python -I -m evaluation`. Isolated Python requires an editable installation in that interpreter: `python -m pip install -e /path/to/source`. Keep that source directory readable and administrator-owned for isolated roles; runtime users must not be able to modify it. Configuration and prompts are read from the same checkout, without a separate installed resource tree. The tool socket and expected peer UID are supplied explicitly; fixture shortcuts are not production settings.
 
 Prepared detector evaluation is `python -m main evaluate-detectors --base DATA_ROOT --runs RUN_DIR`; it is not duplicated under `ops/`.
 
 The normal synchronization route is the reviewed Git commit. `sync.py` remains an explicit staging alternative, defaults to dry-run and does not activate or delete existing code. It excludes credentials, datasets and generated outputs. A stage-only check neither connects to a server nor trains a model.
 
-Source/test checks are not GPU, PostgreSQL or end-to-end experiment evidence. See [deployment](../../docs/development.md) and [storage layout](../../docs/development.md).
+Source/test checks are not GPU, PostgreSQL or end-to-end experiment evidence. Private design documents are not included in releases or required at runtime.
 
 For an expanded Agent comparison plan, the public CLI invokes the configured
 launcher with `--plan-stdin`. The launcher checks the plan and frozen inputs,

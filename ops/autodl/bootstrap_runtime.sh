@@ -17,7 +17,7 @@ fi
 "$PY" -m pip install --upgrade pip setuptools wheel
 "$PY" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 "$PY" -m pip install torch-scatter torch-sparse --only-binary=:all: --no-deps -f https://data.pyg.org/whl/torch-2.8.0+cu128.html
-"$PY" -m pip install "$CODE_ROOT[core,test]" psycopg2-binary psutil pandas scikit-learn
+"$PY" -m pip install -e "$CODE_ROOT[core,test]" psycopg2-binary psutil pandas scikit-learn
 # 分词数据属于运行依赖，必须在模型检查及训练前准备完毕。
 export NLTK_DATA="${NLTK_DATA:-/root/nltk_data}"
 "$PY" - <<'PY_NLTK'

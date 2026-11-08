@@ -46,11 +46,3 @@ preprocessing = ["metadata/*.json"]
 [tool.setuptools]
 py-modules = ["main", "config", "storage", "runtime_metrics", "artifacts", "experiments"]
 package-dir = {"" = "src"}
-
-[tool.setuptools.data-files]
-"share/apt_agent/configs" = ["configs/agent.yaml"]
-"share/apt_agent/configs/learning" = ["configs/learning/selection.yaml"]
-"share/apt_agent/configs/detectors/profiles" = ["configs/detectors/profiles/*.yml"]
-"share/apt_agent/docs" = ["docs/detector-source-manifest.json"]
-
-"share/apt_agent/prompts" = ["prompts/*.txt"]

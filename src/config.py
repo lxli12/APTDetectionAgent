@@ -205,10 +205,6 @@ def bundled_identity():
         "source_hash": digest(
             {str(p.relative_to(package)): file_hash(p) for p in paths}
         ),
-        "manifest_hash": file_hash(repository / "docs/detector-source-manifest.json"),
-        "integration_hash": digest(
-            {str(p.relative_to(package)): file_hash(p) for p in paths}
-        ),
         "profiles": {
             p.name: file_hash(p)
             for p in sorted((repository / "configs/detectors/profiles").glob("*.yml"))

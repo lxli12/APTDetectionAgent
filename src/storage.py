@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import pickle
-import sys
 import types
 import uuid
 
@@ -190,25 +189,12 @@ def require_test_inputs(path, expected_hash=None):
     return actual
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def resource_root():
-    """源码运行和安装包运行共用同一配置/来源清单，不依赖当前工作目录。"""
-    candidates = (
-        ROOT.parent,
-        ROOT / "share/apt_agent",
-        ROOT.parent / "share/apt_agent",
-        Path(sys.prefix) / "share/apt_agent",
-    )
-    for root in candidates:
-        if (root / "configs/detectors/profiles/default.yml").is_file() and (
-            root / "docs/detector-source-manifest.json"
-        ).is_file():
-            return root
-    raise FileNotFoundError(
-        "installed detector profiles and source manifest are missing"
-    )
+    """源码与可编辑安装均直接使用当前仓库的运行资源。"""
+    return ROOT
 
 
 @lru_cache(maxsize=1)

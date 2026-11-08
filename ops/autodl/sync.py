@@ -52,6 +52,7 @@ EXCLUDED = {
     ".venv",
     "node_modules",
     "development",
+    "docs",
 }
 
 
@@ -61,7 +62,6 @@ def stage_source(source, stage):
     files = [
         source / "pyproject.toml",
         source / "src/main.py",
-        source / "docs/detector-source-manifest.json",
     ]
     files.extend(source / name for name in SOURCE_NOTICES)
     for root in ROOTS:

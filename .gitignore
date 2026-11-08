@@ -96,13 +96,8 @@ dist/
 /apt-agent/episodes/
 /apt-agent/manifests/
 
-# Local project design and experiment progress (not public release documentation)
-
-/docs/流式_APT_Detection_Agent_完整实现方案_v3*.md
-/docs/phase1-acceptance.md
-
 # Private stage verification and monitoring, excluded from public releases
 /tests/
 
-# Historical documentation retained locally
-/docs/archive/
+# Private design documents are local only.
+/docs/

@@ -21,15 +21,14 @@ flowchart LR
     GT[Isolated ground truth] --> V
 ```
 
-Design documentation is primarily in Chinese: [core design](docs/流式_APT_Detection_Agent_完整实现方案_Memory修订版.md), [architecture](docs/architecture.md), [memory](docs/memory.md), [tool contracts](docs/tools.md), [SFT/RL](docs/sft-rl.md), and [development workflow](docs/development.md).
 
-The model interface exposes nine investigation entry points, a phase catalog, `operation`, and references within arguments. The harness fills deterministic execution fields. Historical runs use their archived source; current code supports only the current contract. See [tool contracts](docs/tools.md).
+The model interface exposes nine investigation entry points, a phase catalog, `operation`, and references within arguments. The harness fills deterministic execution fields. Historical runs use their archived source; current code supports only the current contract.
 
 ## Installation
 
 Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.3 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.
 
-Install the public command-line interfaces:
+Keep the source checkout and install the public command-line interfaces in editable mode:
 
 ```bash
 python -m pip install -e .
@@ -41,14 +40,16 @@ For real detector/Agent training, install the required extras in the selected ru
 python -m pip install -e '.[core,knowledge,runtime]'
 ```
 
+Code, configuration and prompts are read directly from this checkout. Keep it at the installed path; after moving it, repeat the editable installation. Restart processes after changing code. Standalone wheel deployment is not supported, and private design documents are not runtime inputs.
+
 PyTorch extension wheels must match the installed PyTorch/CUDA build. Full-system OCR-APT has additional requirements in `baseline/requirements.txt`.
 
 ## Quick Start
 
-Verify installation by reading the bundled source inventory through the public CLI. This command makes no model API or database calls:
+Verify the public CLI without model API or database calls:
 
 ```bash
-bash scripts/run_agent.sh inspect docs/detector-source-manifest.json
+apt-agent --help
 ```
 
 A real investigation requires prepared graphs, detector weights and model credentials; the commands below use those inputs. Debugging fixtures are not an experiment dependency.
@@ -110,7 +111,7 @@ bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [deployment](docs/development.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [AutoDL operations](ops/autodl/README.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -141,4 +142,4 @@ Teacher generation uses the shared Agent loop; filtering precedes SFT conversion
 
 Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
-The docs directory uses Chinese as its primary language; implementation comments are Chinese. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [the source manifest](docs/detector-source-manifest.json). See [artifact layout](docs/development.md) for the single execution trace, result summaries and recovery state.
+Design documents remain local and are excluded from source releases. Implementation comments may be Chinese; runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.

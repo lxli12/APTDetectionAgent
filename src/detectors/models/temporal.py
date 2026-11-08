@@ -1,6 +1,6 @@
 """Velox 与 ORTHRUS 共用的时序模型及预测目标。"""
 
-# 上游来源、固定版本与符号映射见 docs/detector-source-manifest.json。
+# 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
