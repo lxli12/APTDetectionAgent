@@ -99,7 +99,7 @@ Select methods, datasets, seeds and `workers` in the detector YAML. The CLI runs
 Evaluate existing detector scores without training:
 
 ```bash
-apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run
+apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run --workers 8
 ```
 
 ### Agent

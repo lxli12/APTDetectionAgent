@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from math import isfinite, sqrt
 from pathlib import Path
+from threading import Lock
 import argparse
 import csv
 import hashlib
@@ -87,17 +89,17 @@ def evaluation_scope(universe, attacks):
 
 
 def _row_digest_factory():
-    """复用相邻行共享输入列表的 JSON 编码，保持原完整行 SHA-256 和排序不变。
+    """逐窗口共享只读输入编码，保留原始完整行哈希；可供多个线程使用。"""
+    inputs = {}
+    lock = Lock()
 
-    仅缓存最近一个列表，并保留其引用以避免对象 id 复用；不累积整个评分流。
-    调用期间评分行只读。仍将列表的原始字节纳入每行哈希，不替换为列表哈希。
-    """
-    previous = None
-    encoded = None
-
-    # 计算评分行的稳定排序身份。
     def row_digest(row):
-        nonlocal previous, encoded
+        required = row["required_edge_ids"]
+        with lock:
+            identity = id(required)
+            if identity not in inputs:
+                inputs[identity] = (required, canonical(required).encode())
+            encoded = inputs[identity][1]
         value = hashlib.sha256()
         value.update(b"{")
         for index, key in enumerate(sorted(row)):
@@ -105,22 +107,34 @@ def _row_digest_factory():
                 value.update(b",")
             value.update(canonical(key).encode())
             value.update(b":")
-            if key == "required_edge_ids":
-                if row[key] is not previous:
-                    previous = row[key]
-                    encoded = canonical(previous).encode()
-                value.update(encoded)
-            else:
-                value.update(canonical(row[key]).encode())
+            value.update(
+                encoded if key == "required_edge_ids" else canonical(row[key]).encode()
+            )
         value.update(b"}")
         return "sha256:" + value.hexdigest()
 
     return row_digest
 
 
+def _rank_window(rows, executor):
+    row_digest = _row_digest_factory()
+    hashes = {
+        id(row): value
+        for (_, row), value in zip(
+            rows, executor.map(row_digest, (row for _, row in rows))
+        )
+    }
+    return sorted(
+        rows,
+        key=lambda value: (-value[1]["percentile"], value[0], hashes[id(value[1])]),
+    )
+
+
 # ── 评分覆盖与调查成本 ──
 # 按窗口和校准排名累计异常卡覆盖及调查成本。
-def summarize_ranked_scores(artifacts, universe, attacks, *, include_curve=False):
+def summarize_ranked_scores(
+    artifacts, universe, attacks, *, include_curve=False, workers=1
+):
     """Chronological windows, descending calibrated rank within each window.
 
     One score row is one potential AnomalyCard, as in FrozenDetectorRegistry.
@@ -186,37 +200,36 @@ def summarize_ranked_scores(artifacts, universe, attacks, *, include_curve=False
     ]
     first_hits = {}
     card_count = 0
-    row_digest = _row_digest_factory()
-    # 按窗口顺序累计完整异常卡带来的覆盖与节点成本。
-    for window, rows in sorted(by_window.items()):
-        # Fixed content tie-break is independent of GT and consumes no seed.
-        for template, row in sorted(
-            rows,
-            key=lambda value: (-value[1]["percentile"], value[0], row_digest(value[1])),
-        ):
-            card_count += 1
-            predicted.update(row["node_uuids"])
-            evidence_edges.update(row.get("edge_ids", []))
-            new_hits = {
-                key for key, nodes in attacks.items() if nodes & predicted
-            } - hits
-            point = {
-                "cards": card_count,
-                "unique_uuids": len(predicted),
-                "unique_edges": len(evidence_edges),
-                "detected_campaigns": len(hits | new_hits),
-                "false_positive_nodes": len(predicted - truth),
-                "window_end_ns": window,
-            }
-            for key in sorted(new_hits):
-                first_hits[key] = {
-                    "cards": point["cards"],
-                    "unique_uuids": point["unique_uuids"],
+    false_positive_count = 0
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for window, rows in sorted(by_window.items()):
+            # 保留原来的内容哈希排序，只并行计算共享输入的完整行哈希。
+            for template, row in _rank_window(rows, executor):
+                card_count += 1
+                new_nodes = set(row["node_uuids"]) - predicted
+                false_positive_count += sum(node not in truth for node in new_nodes)
+                predicted.update(new_nodes)
+                evidence_edges.update(row.get("edge_ids", []))
+                new_hits = {
+                    key for key, nodes in attacks.items() if nodes & predicted
+                } - hits
+                point = {
+                    "cards": card_count,
+                    "unique_uuids": len(predicted),
+                    "unique_edges": len(evidence_edges),
+                    "detected_campaigns": len(hits | new_hits),
+                    "false_positive_nodes": false_positive_count,
                     "window_end_ns": window,
                 }
-            hits.update(new_hits)
-            if include_curve:
-                curve.append(point)
+                for key in sorted(new_hits):
+                    first_hits[key] = {
+                        "cards": point["cards"],
+                        "unique_uuids": point["unique_uuids"],
+                        "window_end_ns": window,
+                    }
+                hits.update(new_hits)
+                if include_curve:
+                    curve.append(point)
     return {
         "node_metrics": node_metrics(universe, truth, predicted),
         "evaluation_scope": scope,
@@ -396,7 +409,7 @@ def write_effectiveness(out, result):
 
 
 # 读取已准备评分并生成检测效果结果。
-def evaluate_prepared(base, runs):
+def evaluate_prepared(base, runs, *, workers=1):
     source = base / "data/evaluation/source-metadata"
     manifest_path = source / "source_manifest.json"
     source_manifest = json.loads(manifest_path.read_text())
@@ -414,7 +427,7 @@ def evaluate_prepared(base, runs):
         if target.exists():
             raise FileExistsError(target)
         start = time.perf_counter()
-        result = summarize_ranked_scores([artifact], universe, attacks)
+        result = summarize_ranked_scores([artifact], universe, attacks, workers=workers)
         write_effectiveness(out, result)
         update_run(
             run,
@@ -427,6 +440,8 @@ def evaluate_prepared(base, runs):
                 "universe_hash": ref["hash"],
                 "labels_hash": file_hash(manifest_path),
                 "report_generation_seconds": time.perf_counter() - start,
+                "workers": workers,
+                "implementation_hash": file_hash(__file__),
             },
         )
         refresh_result_index(base, result_root=run.parents[4])

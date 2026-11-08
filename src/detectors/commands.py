@@ -8,6 +8,7 @@ from pathlib import Path
 import argparse
 import json
 import multiprocessing
+import os
 
 from config import DetectorConfig, load_config as detectorctl_load_config
 from evaluation.detection_metrics import evaluate_prepared, run_qualification
@@ -96,8 +97,13 @@ def detector_evaluation_main(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--runs", type=Path, nargs="+", required=True)
+    parser.add_argument(
+        "--workers", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "1"))
+    )
     args = parser.parse_args(argv)
-    return evaluate_prepared(args.base, args.runs)
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    return evaluate_prepared(args.base, args.runs, workers=args.workers)
 
 
 def detector_measurement_main(argv=None):
