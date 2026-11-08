@@ -583,6 +583,54 @@ def iter_windows(adapter, dates, interval_ns, page_size=10000):
             cursor = end
 
 
+def source_adapter(config, source, splits):
+    bounds = [date_bounds(date) for split in splits for date in source["dates"][split]]
+    return DatasetAdapter(
+        os.environ[config["dsn_env"]],
+        source["partition"],
+        bounds,
+        source["relations"],
+        source["snapshot_id"],
+        source["dump_hash"],
+    )
+
+
+def prepare_normal_reference(config, output, adapter=None):
+    """Fit only normal training references; do not calibrate or score a detector."""
+    source = public_source(config)
+    interval = int(config["interval_ns"])
+    output = Path(output)
+    if interval <= 0 or 900_000_000_000 % interval:
+        raise ValueError("reference interval must divide the 900-second agent window")
+    owned = adapter is None
+    if owned:
+        adapter = source_adapter(config, source, ("train",))
+    source["production_data"] = adapter.production
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        profile = StatisticalProfile(source["partition"], interval)
+        total = len(source["dates"]["train"]) * 86_400_000_000_000 // interval
+        windows = log_tqdm(
+            iter_windows(adapter, source["dates"]["train"], interval),
+            total=total,
+            desc="Normal training reference",
+            unit="window",
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="normal-fit-", dir=output.parent
+        ) as scratch:
+            profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
+        normal = reference_profile(
+            profile.profile, source, int(config["seed"]), profile.feature_distributions
+        )
+        atomic_json(output, normal)
+        log("Completed: normal training reference")
+        return normal["profile_hash"]
+    finally:
+        if owned:
+            adapter.close()
+
+
 def prepare_statistical_detector(config, adapter=None):
     source = public_source(config)
     interval = int(config["interval_ns"])
@@ -591,15 +639,7 @@ def prepare_statistical_detector(config, adapter=None):
         raise ValueError("statistics interval must divide the 900-second agent window")
     owned = adapter is None
     if owned:
-        bounds = [date_bounds(d) for dates in source["dates"].values() for d in dates]
-        adapter = DatasetAdapter(
-            os.environ[config["dsn_env"]],
-            source["partition"],
-            bounds,
-            source["relations"],
-            source["snapshot_id"],
-            source["dump_hash"],
-        )
+        adapter = source_adapter(config, source, source["dates"])
     if adapter.partition != source["partition"]:
         raise ValueError("source adapter partition mismatch")
     source["production_data"] = adapter.production

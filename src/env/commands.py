@@ -104,6 +104,12 @@ def control_main(argv=None):
     inputs.add_argument("--output", type=Path, required=True)
     check = sub.add_parser("check-inputs")
     check.add_argument("inventory", type=Path)
+    reference = sub.add_parser(
+        "prepare-reference",
+        help="fit auxiliary reference from normal training windows only",
+    )
+    reference.add_argument("--config", type=Path, required=True)
+    reference.add_argument("--output", type=Path, required=True)
     schemas = sub.add_parser("tool-registry")
     schemas.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -155,6 +161,10 @@ def control_main(argv=None):
     elif args.command == "check-inputs":
 
         print(require_test_inputs(args.inventory))
+    elif args.command == "prepare-reference":
+        from detectors.preparation import prepare_normal_reference
+
+        print(prepare_normal_reference(read_json(args.config), args.output))
     elif args.command == "tool-registry":
 
         registry = default_registry()

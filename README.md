@@ -104,12 +104,20 @@ apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/ru
 
 ### Agent
 
+Prepare the auxiliary normal reference from the same verified source before starting an investigation. Its JSON configuration specifies `partition`, `snapshot_id`, `dump_hash`, `dsn_env`, `seed` and `interval_ns`. The DSN is read from the named environment variable. Choose a reference interval that divides the 900-second Agent window. This command reads only the public normal training dates, writes one reference JSON and removes temporary fit summaries; it does not train or calibrate a fifth detector.
+
+```bash
+apt-control prepare-reference --config /path/to/normal-reference-config.json \
+  --output /path/to/normal_profiles.json
+```
+
 Prepare one run using a reusable model profile and existing detector artifacts:
 
 ```bash
 bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro \
   --seed 42 --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
   --job /path/to/job --knowledge /path/to/knowledge --tool-uid TOOL_UID \
+  --set normal_profiles=/path/to/normal_profiles.json \
   --output /path/to/result
 ```
 

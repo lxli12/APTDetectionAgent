@@ -109,7 +109,7 @@ def build_environment(config, task=None):
                 else None
             ),
         )
-        profile_path = config.get("normal_profiles", config.get("profiles"))
+        profile_path = config.get("normal_profiles")
         profiles = read_json(profile_path) if profile_path else {}
         from env.knowledge import FrozenAttackKnowledgeService
 
@@ -1328,6 +1328,9 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         knowledge_manifest_hash=digest(verify_artifact(knowledge)),
         execution_profile=digest({**execution, "backend_descriptors": descriptors}),
     )
+    if settings["normal_profiles"]:
+        normal = validate_reference(read_json(settings["normal_profiles"]), partition)
+        task.resource_hashes["normal_profiles"] = normal["profile_hash"]
     job.mkdir(parents=True, exist_ok=True)
     atomic_json(
         job / "detectors.json",
@@ -1343,6 +1346,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         "detector_registry": str(job / "detectors.json"),
         "detector_artifacts": artifacts,
         "knowledge_artifact_dir": str(knowledge),
+        "normal_profiles": settings["normal_profiles"],
         "database": {
             "dsn_env": "APT_DATABASE_DSN",
             "date_intervals_ns": intervals,

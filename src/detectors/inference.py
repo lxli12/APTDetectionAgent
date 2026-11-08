@@ -272,7 +272,6 @@ def reference_profile(profile, source, seed, feature_distributions):
         "profile_kind": "auxiliary_outgoing_entity_window_statistics",
         "partition": profile["partition"],
         "fit_split": "train",
-        "calibration_split": "validation",
         "interval_ns": profile["interval_ns"],
         "seed": seed,
         "source": source,
@@ -296,13 +295,8 @@ def reference_profile(profile, source, seed, feature_distributions):
 
 # 校验统计参考的身份与适用范围。
 def validate_reference(body, partition):
-    if (
-        body.get("fit_split") != "train"
-        or body.get("calibration_split") != "validation"
-    ):
-        raise ValueError(
-            "train-only normal profile with validation calibration required"
-        )
+    if body["fit_split"] != "train":
+        raise ValueError("normal reference requires training data")
     if (
         body.get("partition") != partition
         or body.get("profile", {}).get("partition") != partition
