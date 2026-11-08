@@ -447,6 +447,8 @@ def load_local_policy(config):
         "torch_dtype": getattr(torch, config.get("dtype", "bfloat16")),
         "local_files_only": True,
     }
+    if config.get("attn_implementation") is not None:
+        loading["attn_implementation"] = config["attn_implementation"]
     if config.get("device_map") is not None:
         loading["device_map"] = config["device_map"]
         if config.get("max_memory") is not None:

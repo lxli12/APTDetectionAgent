@@ -105,6 +105,7 @@ models:
       adapter_path: null     # SFT/RL可选adapter；base模型不填写。
       device: cuda
       dtype: bfloat16
+      attn_implementation: null  # 可选受支持的注意力内核，如 flash_attention_2。
       device_map: null  # 多 GPU 推理可显式设为 balanced；null 使用上方 device。
       max_memory: null  # device_map 的可选每设备内存上限，如 {0: 28GiB, 1: 28GiB}。
       temperature: 0.7
