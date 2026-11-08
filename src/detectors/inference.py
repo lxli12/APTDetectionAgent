@@ -373,7 +373,7 @@ def compare_reference(edges, reference, requested, coverage):
             bool(values)
             and current is not None
             and not coverage["truncated"]
-            and not coverage["partial_window"]
+            and coverage["end_ns"] - coverage["start_ns"] == reference["interval_ns"]
         )
 
         quantiles = (

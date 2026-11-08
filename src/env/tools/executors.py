@@ -193,6 +193,7 @@ def compare_baseline(env, call, call_id):
         "direction": "outgoing",
         "current_sampling": "trailing interval visible prefix",
         "reference_sampling": "fixed interval active entity windows",
+        "reference_interval_ns": interval,
         "returned_edges": len(rows),
         "edge_limit": limit,
         "truncated": truncated,
