@@ -331,10 +331,10 @@ class LocalPolicy(StatelessPolicy):
             cache = None
             chunk_size = self.model.generation_config.prefill_chunk_size
             if chunk_size:
-                # 按前缀重新计算位置，避开库原生分块路径复用整段 position_ids 的问题。
+                # 只提交新增 token；完整前缀掩码和绝对位置使同一份缓存增量推进。
                 for end in range(chunk_size, inputs.input_ids.shape[1], chunk_size):
                     prepared = self.model.prepare_inputs_for_generation(
-                        inputs.input_ids[:, :end],
+                        inputs.input_ids[:, end - chunk_size : end],
                         attention_mask=inputs.attention_mask[:, :end],
                         past_key_values=cache,
                         cache_position=self._torch.arange(

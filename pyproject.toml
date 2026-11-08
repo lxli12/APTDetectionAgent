@@ -17,13 +17,13 @@ knowledge = ["sentence-transformers>=5.1,<6", "huggingface-hub>=0.34,<2", "numpy
 test = ["pytest>=8,<10"]
 dev = ["pytest>=8,<10", "black==26.5.1", "pyflakes==3.4.0"]
 runtime = [
-  "accelerate>=1.12,<1.13",
+  "accelerate>=1.12,<1.16",
   "peft>=0.18,<0.19",
   "torch==2.8.0",
-  "transformers>=5.2,<5.3",
+  "transformers>=5.2,<5.21",
 ]
 sft = ["apt-detection-agent[runtime]"]
-api = ["transformers>=5.2,<5.3", "tiktoken>=0.8,<1"]
+api = ["transformers>=5.2,<5.21", "tiktoken>=0.8,<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
