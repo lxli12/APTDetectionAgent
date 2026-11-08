@@ -220,6 +220,9 @@ def plan(config, selected=None):
                     freeze_inventory=str(variant.frozen_inventory),
                     expected_freeze_hash=variant.freeze_hash,
                 )
+                for role in launch["roles"].values():
+                    role["cwd"] = role["code_root"]
+                    role.setdefault("env", {})["PYTHONHASHSEED"] = str(seed)
                 agent_role = launch["roles"]["agent"]
                 # receipt directory is administrator-owned; only the basename changes.
                 agent_role["public_receipt"] = str(
@@ -228,7 +231,7 @@ def plan(config, selected=None):
                 task["public_freeze_receipt"] = agent_role["public_receipt"]
                 agent_role["argv"] = [
                     str(config.python),
-                    "-I",
+                    "-s",
                     "-m",
                     "main",
                     "agent",

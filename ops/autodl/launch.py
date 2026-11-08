@@ -116,8 +116,7 @@ def validate_config(c, role):
     if not os.access(argv[0], os.X_OK):
         raise ValueError("executable is not executable")
     trusted_path(spec["code_root"], directory=True)
-    if not Path(spec["cwd"]).is_absolute() or not Path(spec["cwd"]).is_dir():
-        raise ValueError("cwd must exist")
+    trusted_path(spec["cwd"], directory=True)
     extra = spec.get("env", {})
     if set(extra) - ENV_ALLOWED or not all(
         isinstance(v, str) and "\0" not in v for v in extra.values()

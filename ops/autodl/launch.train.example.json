@@ -9,11 +9,11 @@
     "agent": {
       "user": "apt-agent",
       "code_root": "/opt/apt/release",
-      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent",
+      "cwd": "/opt/apt/release",
       "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent/worker.log",
       "argv": [
         "/usr/bin/python3.11",
-        "-I",
+        "-s",
         "-m",
         "main",
         "agent",
@@ -23,17 +23,18 @@
         "/CONFIRM_DATA_MOUNT/apt/tmp/roles/agent/run-001"
       ],
       "env": {
-        "APT_TOOL_SOCKET": "/CONFIRM_DATA_MOUNT/apt/ipc/tool.sock"
+        "APT_TOOL_SOCKET": "/CONFIRM_DATA_MOUNT/apt/ipc/tool.sock",
+        "PYTHONHASHSEED": "42"
       }
     },
     "tool": {
       "user": "apt-tool",
       "code_root": "/opt/apt/release",
-      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/tool",
+      "cwd": "/opt/apt/release",
       "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/tool/worker.log",
       "argv": [
         "/usr/bin/python3.11",
-        "-I",
+        "-s",
         "-m",
         "env.tools.server",
         "--config",
@@ -50,47 +51,52 @@
         "PGHOST": "127.0.0.1",
         "PGPORT": "5432",
         "PGUSER": "apt_tool_ro",
-        "PGDATABASE": "CONFIRM_DATABASE"
+        "PGDATABASE": "CONFIRM_DATABASE",
+        "PYTHONHASHSEED": "42"
       }
     },
     "teacher": {
       "user": "apt-teacher",
       "code_root": "/opt/apt/release",
-      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/teacher",
+      "cwd": "/opt/apt/release",
       "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/teacher/worker.log",
       "argv": [
         "/usr/bin/python3.11",
-        "-I",
+        "-s",
         "-m",
         "main",
         "agent",
         "--help"
       ],
-      "env": {}
+      "env": {
+        "PYTHONHASHSEED": "42"
+      }
     },
     "trainer": {
       "user": "apt-trainer",
       "code_root": "/opt/apt/release",
-      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/trainer",
+      "cwd": "/opt/apt/release",
       "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/trainer/worker.log",
       "argv": [
         "/usr/bin/python3.11",
-        "-I",
+        "-s",
         "-m",
         "learning.rl",
         "--config",
         "/opt/apt/config/rl-train.yaml"
       ],
-      "env": {}
+      "env": {
+        "PYTHONHASHSEED": "42"
+      }
     },
     "evaluator": {
       "user": "apt-evaluator",
       "code_root": "/opt/apt/release",
-      "cwd": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/evaluator",
+      "cwd": "/opt/apt/release",
       "log": "/CONFIRM_DATA_MOUNT/apt/tmp/roles/evaluator/worker.log",
       "argv": [
         "/usr/bin/python3.11",
-        "-I",
+        "-s",
         "-m",
         "evaluation",
         "serve",
@@ -103,7 +109,9 @@
         "--allowed-uid",
         "CONFIRM_TEACHER_UID"
       ],
-      "env": {}
+      "env": {
+        "PYTHONHASHSEED": "42"
+      }
     }
   }
 }
