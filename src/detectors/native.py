@@ -3,7 +3,7 @@
 from collections import defaultdict
 from contextlib import redirect_stdout, redirect_stderr
 from copy import deepcopy
-from importlib import import_module, util
+from importlib import import_module
 from io import BytesIO
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
@@ -28,6 +28,7 @@ import yaml
 from gensim.models import Word2Vec
 from torch_geometric.data import TemporalData
 
+from baseline.native_runtime import native_bare_config
 from env.event_store import BinaryState
 from env.schemas import Edge
 from preprocessing.datasets import Visibility, fuse_window
@@ -149,14 +150,6 @@ def _set_rng(state):
     torch.cuda.set_rng_state_all([value.cpu() for value in state[3]])
 
 
-def _bare_config(path):
-    spec = util.spec_from_file_location("config", path)
-    module = util.module_from_spec(spec)
-    sys.modules["config"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 def _worker(connection, descriptor):
     # 上游的 config/model 等裸模块必须在独立进程中绑定。
     log = Path(descriptor["log_path"])
@@ -248,7 +241,7 @@ class NativeTemporal:
             )
         ).parent
         if self.method == "orthrus":
-            _bare_config(source / "src/config.py")
+            native_bare_config(source / "src/config.py")
             self.data_api = import_module("data_utils")
             self.factory = import_module("factory")
             self.text_api = import_module(
@@ -630,7 +623,7 @@ class NativeNodlink:
         self.d = descriptor
         source = Path(descriptor["source_root"]) / "src/Sysdig"
         sys.path.insert(0, str(source))
-        _bare_config(source / "config.py")
+        native_bare_config(source / "config.py")
         # 固定上游保留的未使用 SciPy 旧导入只需要兼容模块路径。
         sys.modules["scipy.sparse.linalg.eigen.arpack"] = scipy.sparse.linalg
         sys.path.insert(0, str(source / "real-time"))
