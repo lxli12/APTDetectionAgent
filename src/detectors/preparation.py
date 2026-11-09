@@ -568,9 +568,10 @@ class ReconstructionPreparation:
     def prepare(self, spec, partition, seed, source, config, work):
         params = _parameters(spec, partition, source)
         if spec.template_id == "ocrapt_local_subgraph":
-            params["subgraphs"] = yaml.safe_load(
+            defaults = yaml.safe_load(
                 (resource_root() / "configs/baselines.yaml").read_text()
             )["ocr_apt"]["subgraphs"]
+            params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
         allowed = {
             "source_index",
             "source_index_hash",

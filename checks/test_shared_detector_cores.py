@@ -1,6 +1,7 @@
 """Shared-core numerical and visible-input contracts, without dataset claims."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 import json
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from baseline.common import build_graph_store
 from baseline.ocr_apt.data import masks
 from baseline.ocr_apt.training import RecordedOCRGCN, train_models
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
+from config import DetectorSpec, PartitionSource
+from detectors import preparation
 from detectors.artifacts import iter_visible_rows, verify_score_artifact
 from evaluation.detection_metrics import summarize_ranked_scores
 from evaluation.system_metrics import comparison_summary
@@ -423,3 +426,41 @@ def test_constant_train_range_matches_native_positive_tail_probability():
     rows = subgraph_rows((0.0, 0.0))
     assert rows
     assert all(row["score"] == 3.0 for row in rows)
+
+
+def test_ocr_preparation_preserves_explicit_subgraph_configuration(
+    tmp_path, monkeypatch
+):
+    spec = DetectorSpec(
+        template_id="ocrapt_local_subgraph",
+        adapter="detectors.preparation:ReconstructionPreparation",
+        supported_partitions=["THEIA_E3"],
+        feature_view="source_features",
+        seeds=[42],
+        output_granularity="local_subgraph",
+        parameters={"subgraphs": {"max_edges": 17}},
+    )
+    source = PartitionSource(
+        snapshot_id="test-snapshot",
+        dump_hash="sha256:" + "a" * 64,
+        source_config_hash="sha256:" + "b" * 64,
+    )
+    config = SimpleNamespace(
+        artifact_store=tmp_path,
+        data_root=tmp_path,
+        output_root=tmp_path,
+        experiment="test",
+        frozen_inventory=None,
+    )
+    monkeypatch.setattr(
+        preparation, "prepare_source", lambda *args: tmp_path / "index.json"
+    )
+    monkeypatch.setattr(
+        preparation, "prepare_reconstruction_detector", lambda value: value
+    )
+    selected = preparation.ReconstructionPreparation().prepare(
+        spec, "THEIA_E3", 42, source, config, tmp_path / "work"
+    )
+    assert selected["subgraphs"]["max_edges"] == 17
+    assert selected["subgraphs"]["min_nodes"] == 3
+    assert spec.parameters["subgraphs"] == {"max_edges": 17}
