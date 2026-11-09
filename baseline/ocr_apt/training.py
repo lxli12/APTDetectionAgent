@@ -75,6 +75,11 @@ class RecordedOCRGCN(OCRAPTModel):
         self._batches = 0
         return stop
 
+    @torch.no_grad()
+    def decision_function(self, data, label=None, batch_size=None):
+        # 原 predict 只切换 eval 模式；冻结评分无需保留反向计算图。
+        return super().decision_function(data, label=label, batch_size=batch_size)
+
 
 def seed_all(seed):
     random.seed(seed)

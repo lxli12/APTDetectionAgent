@@ -369,6 +369,51 @@ def test_whole_graph_baseline_keeps_temporal_uuid_overlap(tmp_path):
         assert saved.validation_data is None
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_native_prediction_discards_gradients_without_changing_scores(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA runtime required")
+    if not (WITH_PYG_LIB or WITH_TORCH_SPARSE):
+        pytest.skip("Native NeighborLoader extension required")
+    torch.manual_seed(42)
+    data = Data(
+        x=torch.randn(9, 3),
+        edge_index=torch.tensor([list(range(9)), list(range(1, 9)) + [0]]),
+        edge_attr=torch.zeros(9, dtype=torch.long),
+        active_mask=torch.ones(9, dtype=torch.bool),
+    )
+    model = RecordedOCRGCN(
+        gpu=0 if device == "cuda" else -1,
+        hid_dim=4,
+        num_layers=1,
+        num_relations=1,
+        batch_size=9,
+        dropout=0,
+    )
+    model.in_dim = 3
+    model.model = model.init_model(**model.kwargs)
+    graph = data.clone().to(device)
+    with torch.no_grad():
+        embedding = model.model(graph.x, graph.edge_index, graph.edge_attr)
+        model.model.loss_func(embedding, train=True)
+    weights = deepcopy(model.model.state_dict())
+    grad_modes = []
+    hook = model.model.register_forward_pre_hook(
+        lambda *_: grad_modes.append(torch.is_grad_enabled())
+    )
+    reference = OCRAPTModel.decision_function(model, data.clone())
+    assert grad_modes and all(grad_modes)
+    grad_modes.clear()
+    actual = model.decision_function(data.clone())
+    hook.remove()
+    assert grad_modes and not any(grad_modes)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for name, value in weights.items():
+        torch.testing.assert_close(
+            model.model.state_dict()[name], value, rtol=0, atol=0
+        )
+
+
 def test_constant_train_range_matches_native_positive_tail_probability():
     native = OCRAPTModel(gpu=-1)
     native.decision_score_ = torch.zeros(3)
