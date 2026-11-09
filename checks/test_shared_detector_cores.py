@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import torch
 from torch_geometric.data import Batch, Data
 
@@ -20,14 +21,23 @@ from preprocessing.features.ocr_apt import ocr_features, fit_time_bounds
 from checks.test_baseline_input import public_run
 
 
-def test_ocr_independent_training_matches_original_graph_update(tmp_path):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_ocr_independent_training_matches_original_graph_update(tmp_path, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA runtime required")
     data = Data(
         x=torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]),
         edge_index=torch.tensor([[0, 1, 2], [1, 2, 0]]),
         edge_attr=torch.zeros(3, dtype=torch.long),
         node_type=torch.tensor([0, 0, 1]),
     )
-    profile = dict(gpu=-1, hid_dim=2, num_layers=1, num_relations=1, epoch=1)
+    profile = dict(
+        gpu=0 if device == "cuda" else -1,
+        hid_dim=2,
+        num_layers=1,
+        num_relations=1,
+        epoch=1,
+    )
     metadata = dict(node_uuids=["node:a", "node:b", "node:c"])
     trainer = OCRAPTTrainer(".", "CADETS_E3", profile, 42)
     trainer.fit(
@@ -42,8 +52,9 @@ def test_ocr_independent_training_matches_original_graph_update(tmp_path):
         sphere = reference.prototype.init_model(**reference.prototype.kwargs)
         optimizer = torch.optim.Adam(sphere.parameters(), lr=0.005)
         optimizer.zero_grad()
-        embedding = sphere(data.x, data.edge_index, data.edge_attr)
-        loss, _ = sphere.loss_func(embedding[data.node_type == kind], train=True)
+        current = data.clone().to(device)
+        embedding = sphere(current.x, current.edge_index, current.edge_attr)
+        loss, _ = sphere.loss_func(embedding[current.node_type == kind], train=True)
         loss.backward()
         optimizer.step()
         actual = trainer.model.models[str(kind)]
@@ -146,3 +157,52 @@ def test_original_edge_export_retains_exact_event_identity(tmp_path):
     assert set(rows[0]["node_uuids"]) == {"node:process", "node:file"}
     assert rows[0]["is_anomalous"] is True
     assert rows[0]["percentile"] == 1.0
+
+
+def test_subgraph_leads_keep_real_membership_and_event_ids():
+    settings = {
+        "number_of_hops": 1,
+        "min_nodes": 3,
+        "max_edges": 5000,
+        "top_k": 15,
+        "expand_2_hop": False,
+        "correlate_anomalous_once": True,
+        "remove_duplicated_subgraph": True,
+        "abnormality_level": "Moderate",
+        "top_k_anomalous_subgraphs": 10,
+    }
+    edges = [
+        {
+            "src_uuid": "node:a",
+            "dst_uuid": "node:b",
+            "relation": "EVENT_READ",
+            "event_ns": 1,
+            "edge_id": "edge:one",
+        },
+        {
+            "src_uuid": "node:a",
+            "dst_uuid": "node:c",
+            "relation": "EVENT_WRITE",
+            "event_ns": 2,
+            "edge_id": "edge:two",
+        },
+    ]
+    metadata = {
+        "input_edge_ids": ["edge:one", "edge:two"],
+        "event_time_min": 1,
+        "event_time_max": 2,
+        "available_ns": 900_000_000_000,
+    }
+    scored = [
+        {"node_uuids": [uuid], "node_type": "subject", "score": 10.0}
+        for uuid in ("node:a", "node:b", "node:c")
+    ]
+    rows = score_window_subgraphs(
+        scored, metadata, edges, settings, 42, {"subject": 1.0}, {"subject": [0.0, 1.0]}
+    )
+    assert rows
+    for row in rows:
+        assert set(row["node_uuids"]) == {"node:a", "node:b", "node:c"}
+        assert set(row["edge_ids"]) == {"edge:one", "edge:two"}
+        assert row["score"] == 3.0
+        assert row["is_anomalous"]

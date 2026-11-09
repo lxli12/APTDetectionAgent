@@ -4,6 +4,7 @@ import importlib
 import json
 import math
 import os
+import random
 from pathlib import Path
 import runpy
 import sys
@@ -20,7 +21,6 @@ from baseline.native_runtime import (
     export_node_predictions,
     freeze_checkpoint,
     native_bare_config,
-    seed_runtime,
 )
 from baseline.nodlink_io import coverage_dict, projected_events, training_prefix
 from storage import atomic_json
@@ -141,9 +141,19 @@ def run(context):
                 alarm_records.append({"native_nodes": sorted(selected)})
                 return []
 
+        replay_state = (
+            random.getstate(),
+            np.random.get_state(),
+            torch.get_rng_state(),
+            torch.cuda.get_rng_state_all(),
+        )
+
         def replay(role, threshold, records=None):
-            # Validation and test start from independent native graph/RNG states.
-            seed_runtime(context.seed, context.cpu_threads)
+            # 保留原始训练后的随机流；新增正常验证不消耗测试的随机状态。
+            random.setstate(replay_state[0])
+            np.random.set_state(replay_state[1])
+            torch.set_rng_state(replay_state[2])
+            torch.cuda.set_rng_state_all(replay_state[3])
             graph = ObservedGraph(context.dataset)
             measured, window_scores = {}, {}
             infer = graph.AS.VAEInfer
@@ -232,14 +242,17 @@ def run(context):
                     updates=updates,
                 )
 
-        reference = np.array([0.0])
-        validation_scores = np.array([row["score"] for row in replay(2, cutoff)])
-        if not len(validation_scores):
-            raise ValueError(
-                "Native NODLINK benign validation produced no process scores"
-            )
-        reference = np.sort(validation_scores)
+        train_cutoff = cutoff
+        reference = np.sort(np.asarray(result["loss_dist"]))
+        validation_count = 0
         if context.pipeline == "detector":
+            validation_scores = np.array([row["score"] for row in replay(2, cutoff)])
+            if not len(validation_scores):
+                raise ValueError(
+                    "Native NODLINK benign validation produced no process scores"
+                )
+            reference = np.sort(validation_scores)
+            validation_count = len(reference)
             cutoff = float(np.quantile(validation_scores, 0.9))
         # Validation alarms are diagnostics, never test predictions.
         alarm_nodes.clear()
@@ -323,6 +336,10 @@ def run(context):
                 "source": "upstream_nodlink_sysdig",
                 "seed": context.seed,
                 "threshold": cutoff,
+                "native_train_Q80": train_cutoff,
+                "validation_score_count": validation_count,
+                "detector_calibration_unit": "observed_UUID_per_900s_window_maximum_of_native_10s_scores",
+                "test_rng": "native_post_training_state; validation replay isolated",
                 "threshold_source": (
                     "benign_validation_Q90"
                     if context.pipeline == "detector"
