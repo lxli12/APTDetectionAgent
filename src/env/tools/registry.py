@@ -40,13 +40,13 @@ PHASE_TOOLS = {
         "fetch_evidence",
         "inspect_entity",
         "get_entity_timeline",
-        "compare_baseline",
+        "compare_normal_profile",
         "search_observed_entities",
     },
     "TRIAGE": {
         "inspect_entity",
         "get_entity_timeline",
-        "compare_baseline",
+        "compare_normal_profile",
         "query_detector",
         "fetch_anomalies",
         "fetch_evidence",
@@ -54,7 +54,7 @@ PHASE_TOOLS = {
     "INVESTIGATE": {
         "inspect_entity",
         "get_entity_timeline",
-        "compare_baseline",
+        "compare_normal_profile",
         "trace_provenance",
         "query_detector",
         "search_observed_entities",
@@ -67,7 +67,7 @@ PHASE_TOOLS = {
     "CORROBORATE": {
         "inspect_entity",
         "get_entity_timeline",
-        "compare_baseline",
+        "compare_normal_profile",
         "trace_provenance",
         "query_detector",
         "search_observed_entities",
@@ -77,7 +77,7 @@ PHASE_TOOLS = {
     "DECIDE": {
         "inspect_entity",
         "get_entity_timeline",
-        "compare_baseline",
+        "compare_normal_profile",
         "trace_provenance",
         "query_detector",
         "fetch_evidence",
@@ -100,7 +100,7 @@ TARGET_LEVELS = {
     "inspect_entity": ["entity", "local_subgraph"],
     "get_entity_timeline": ["entity", "event", "causal_path"],
     "trace_provenance": ["local_subgraph", "causal_path"],
-    "compare_baseline": ["entity"],
+    "compare_normal_profile": ["entity"],
     "search_observed_entities": ["entity", "candidate_set"],
     "search_attack_knowledge": [
         "case",
@@ -128,7 +128,7 @@ TARGET_LEVELS = {
 def temporal_scopes(name):
     if name == "advance_time":
         return ["current_window"]
-    if name == "compare_baseline":
+    if name == "compare_normal_profile":
         return ["normal_baseline"]
     scopes = ["current_window", "short_horizon", "case_lifetime"]
     return scopes + (["released_history"] if name in HISTORY_QUERY_TOOLS else [])
@@ -159,7 +159,7 @@ class ToolRegistry:
             raise PublicValidationError(
                 "Place evidence references in next_action.basis_refs; remove arguments.basis_refs."
             )
-        if call.tool_name == "compare_baseline":
+        if call.tool_name == "compare_normal_profile":
             requested = call.arguments.get("feature_set")
             if isinstance(requested, list) and any(
                 x not in BASELINE_FEATURES for x in requested
@@ -238,6 +238,12 @@ def default_registry(limits=None):
             {
                 "time_range": tr,
                 "node_types": strings,
+                "event_ids": {
+                    **strings,
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "maxItems": limits["sample_background"]["sample_size"],
+                },
                 "sample_size": integer(limits["sample_background"]["sample_size"]),
                 "cursor": {"type": ["string", "null"]},
             },
@@ -281,7 +287,7 @@ def default_registry(limits=None):
                 "edge_limit",
             ],
         ),
-        "compare_baseline": (
+        "compare_normal_profile": (
             "provenance",
             {
                 "node_uuid": string,
@@ -356,7 +362,7 @@ def default_registry(limits=None):
         "inspect_entity",
         "get_entity_timeline",
         "trace_provenance",
-        "compare_baseline",
+        "compare_normal_profile",
         "query_detector",
         "scan_statistical_anomalies",
         "search_observed_entities",
@@ -372,12 +378,16 @@ def default_registry(limits=None):
             "minItems": 1,
             "uniqueItems": True,
         }
+    definitions["fetch_anomalies"][1].update(
+        offset={"type": "integer", "minimum": 0},
+        limit=integer(limits["fetch_anomalies"]["limit"]),
+    )
     definitions["inspect_entity"][1].update(
         limit=integer(limits["inspect_entity"]["limit"]),
         cursor={"type": ["string", "null"]},
     )
-    definitions["compare_baseline"][1].update(
-        limit=integer(limits["compare_baseline"]["limit"]),
+    definitions["compare_normal_profile"][1].update(
+        limit=integer(limits["compare_normal_profile"]["limit"]),
         time_range=tr,
     )
     definitions["search_observed_entities"][1]["cursor"] = {"type": ["string", "null"]}
@@ -437,13 +447,13 @@ def default_registry(limits=None):
 
     descriptions = {
         "describe_detector": "Read a frozen detector template's supported anomaly view, granularity and query limits. Select template_id from the bootstrap catalog.",
-        "query_detector": "Read ranked AnomalyCards within the released time prefix. Scores prioritize deviations for evidence-based investigation. top_k follows its parameter limit; cursor continues the same query, run and prefix. Uses detector and evidence budgets.",
+        "query_detector": "Read method-selected anomaly leads within the released time prefix; top_k is a page limit, not an anomaly threshold. Scores prioritize deviations for evidence-based investigation. top_k follows its parameter limit; cursor continues the same query, run and prefix. Uses detector and evidence budgets.",
         "scan_statistical_anomalies": "Find visible bursts, rare behavior, fan-out and novel destinations against the current environment's normal profile. Returns paginated anomaly leads for investigation.",
-        "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
-        "inspect_entity": "Read an observed entity's attributes and bounded adjacent events using the fields in context.L0.schema. Returns an EvidenceCard with event references and query coverage.",
+        "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Supply event_ids to read exact previously observed events instead of scanning. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
+        "inspect_entity": "Read only an observed entity's attributes using context.L0.schema; use timeline for events and neighbors for one-hop relationships. Returns an EvidenceCard with event references and query coverage.",
         "get_entity_timeline": "Read an observed entity's audit events across cases in ascending event time, filtered by relation and visible time range. limit follows its parameter bound. The bound cursor continues the query; an empty page describes that query scope.",
         "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity across cases. No case-membership filter. Use released_history to look before the focus case began. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",
-        "compare_baseline": "Compare outgoing event_count, fanout, rarity and destination_novelty with normal-training distributions. Interpret each feature using comparison_complete, sample_size and coverage; incomplete comparisons remain unresolved.",
+        "compare_normal_profile": "Compare outgoing event_count, fanout, rarity and destination_novelty with normal-training distributions. Interpret each feature using comparison_complete, sample_size and coverage; incomplete comparisons remain unresolved.",
         "search_observed_entities": "Find observed entities on this host by one stored attribute and a visible activity range; limit follows its parameter bound.",
         "fetch_anomalies": "Read saved AnomalyCards by ID, retaining the original producer and anomaly view. Retrieval revisits existing leads.",
         "fetch_evidence": "Read saved EvidenceCard events by evidence_ids, offset and limit. Continue with card.page.next_offset. Preserves recorded facts, producer and source-query coverage.",
@@ -456,6 +466,10 @@ def default_registry(limits=None):
             "execution": {"enum": ["completed"]},
             "input_state": {"enum": ["complete", "waiting_input"]},
             "pending_events": {"type": "integer", "minimum": 0},
+            "input_coverage": {
+                "type": "object",
+                "additionalProperties": {"type": "integer", "minimum": 0},
+            },
             "new_score_rows": {"type": "integer", "minimum": 0},
         },
         "additionalProperties": False,
@@ -467,16 +481,8 @@ def default_registry(limits=None):
             "anomalies": {"type": "array"},
             "processing": processing,
         },
-        "fetch_evidence": {
-            "cards": {"type": "array"},
-            "node_uuids": strings,
-            "edge_ids": strings,
-        },
-        "fetch_anomalies": {
-            "cards": {"type": "array"},
-            "node_uuids": strings,
-            "edge_ids": strings,
-        },
+        "fetch_evidence": {"cards": {"type": "array"}},
+        "fetch_anomalies": {"cards": {"type": "array"}},
         "fetch_case_digest": {"case": {"type": "object"}},
         "advance_time": {
             "advance_pending": {"type": "boolean"},
@@ -563,7 +569,7 @@ TOOL_GROUPS = {
         "get_entity_timeline",
         "trace_provenance",
     ),
-    "compare_baseline": ("compare_baseline",),
+    "compare_normal_profile": ("compare_normal_profile",),
     "search_observed_entities": ("search_observed_entities",),
     "read_records": ("fetch_evidence", "fetch_anomalies"),
     "query_attack_knowledge": (
@@ -599,8 +605,8 @@ SELECTORS = {
     ),
 }
 DESCRIPTIONS = {
-    "read_audit_events": "Read a bounded chronological page of released audit events, optionally filtered by node type. Not random sampling or an anomaly ranking.",
-    "query_entity_events": "Read an observed entity: attributes and adjacent events, an ordered timeline, or one-hop neighbors. Shared event IDs are the same facts, not independent evidence.",
+    "read_audit_events": "Read original released audit events: scan a bounded chronological page or supply observed event_ids for exact lookup. Not random sampling or an anomaly ranking.",
+    "query_entity_events": "Read an observed entity: attributes only, an ordered event timeline, or one-hop neighbors. Shared event IDs are the same facts, not independent evidence.",
     "read_records": "Read saved evidence or anomaly records by ID and declared record_type. An index is a retrieval target, not evidence already presented.",
     "query_attack_knowledge": "Search frozen ATT&CK knowledge, read an object, expand one-hop relations, or read saved knowledge cards. This does not retrieve incident events.",
 }

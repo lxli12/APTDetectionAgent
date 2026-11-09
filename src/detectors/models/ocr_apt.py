@@ -34,6 +34,8 @@ import torch
 import torch.nn as nn
 import torch_geometric.typing
 
+from runtime_metrics import log_tqdm
+
 MAX_INT = np.iinfo(np.int32).max
 MIN_INT = np.iinfo(np.int32).min
 
@@ -1619,12 +1621,12 @@ class OCRAPT_DeepDetector(Detector, ABC):
         retrain = True
         while retrain:
             retrain = False
-            for epoch in range(self.epoch):
+            for epoch in log_tqdm(range(self.epoch), "OCR training epochs"):
                 start_time = time.time()
                 epoch_loss = 0
                 if self.gan:
                     self.epoch_loss_g = 0
-                for sampled_data in loader:
+                for sampled_data in log_tqdm(loader, "OCR batches", leave=False):
                     batch_size = sampled_data.batch_size
                     node_idx = sampled_data.n_id
                     if (epoch % 10 == 0) or (epoch == self.epoch - 1):
@@ -1654,7 +1656,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
                     optimizer.zero_grad()
                     loss.backward()
                     optimizer.step()
-                    print(f"Epoch:{epoch:02d}" f" (Loss={loss:.6f})")
+
                 loss_value = epoch_loss / data.x[data.active_mask, :].shape[0]
                 if self.gan:
                     loss_value = (
@@ -1708,7 +1710,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
             else:
                 self.emb = torch.zeros(data.x.shape[0], self.hid_dim)
         start_time = time.time()
-        for sampled_data in loader:
+        for sampled_data in log_tqdm(loader, "OCR batches", leave=False):
             if self.visualize:
                 loss, score = self.forward_model(
                     sampled_data,

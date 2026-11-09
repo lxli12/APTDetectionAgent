@@ -6,75 +6,7 @@ import hashlib
 
 from baseline.common import readonly_store
 
-FILE_OPERATIONS = {
-    "read",
-    "readv",
-    "write",
-    "writev",
-    "fcntl",
-    "rmdir",
-    "rename",
-    "chmod",
-}
-PROCESS_OPERATIONS = {"clone", "pipe", "fork", "execve"}
-NETWORK_OPERATIONS = {"sendmsg", "recvmsg", "recvfrom", "send", "sendto"}
-
-
-def observed_text(value):
-    if value is None or str(value).strip() in {"", "None", "NA", "null"}:
-        return None
-    return str(value)
-
-
-def label(node):
-    attributes = node["attributes"]
-    if node["type"] == "subject":
-        return observed_text(attributes.get("cmd")) or observed_text(
-            attributes.get("path")
-        )
-    if node["type"] == "file":
-        return observed_text(attributes.get("path"))
-    endpoints = []
-    for side in ("src", "dst"):
-        address = observed_text(attributes.get(side + "_addr"))
-        port = observed_text(attributes.get(side + "_port"))
-        if address:
-            endpoints.append(address + (":" + port if port else ""))
-    return "->".join(endpoints) or None
-
-
-def project_event(source, target, relation):
-    operation = relation.removeprefix("EVENT_").lower()
-    if operation == "execute":
-        operation = "execve"
-    if operation in PROCESS_OPERATIONS:
-        if source["type"] != "subject" or target["type"] != "subject":
-            return None, "missing_parent_or_child_process"
-        left, right = source, target
-        key = "PROCESS"
-    elif operation in FILE_OPERATIONS | NETWORK_OPERATIONS:
-        expected = "file" if operation in FILE_OPERATIONS else "netflow"
-        if source["type"] == "subject" and target["type"] == expected:
-            left, right = source, target
-        elif target["type"] == "subject" and source["type"] == expected:
-            left, right = target, source
-        else:
-            return None, "unsupported_endpoint_types"
-        key = "FILE" if expected == "file" else "NET"
-    else:
-        return None, "unsupported_native_operation"
-    first, second = label(left), label(right)
-    if first is None or second is None:
-        return None, "missing_observed_attributes"
-    if any(c in value for value in (first, second) for c in ("\n", "\r")):
-        return None, "unsupported_multiline_label"
-    row = {
-        "evt.type": operation,
-        "proc.cmdline": second if key == "PROCESS" else first,
-        "proc.pcmdline": first if key == "PROCESS" else None,
-        "fd.name": None if key == "PROCESS" else second,
-    }
-    return (key, row, ((left["id"], first), (right["id"], second))), None
+from preprocessing.features.text import project_event
 
 
 def projected_events(store, role, nodes, coverage, aliases):

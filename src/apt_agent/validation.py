@@ -72,7 +72,7 @@ class ActionValidator:
         if action.temporal_scope is None:
             tr = action.arguments.get("time_range")
             window = context["body"]["L1"]["observation"].get("window") or {}
-            if action.tool_name == "compare_baseline":
+            if action.tool_name == "compare_normal_profile":
                 action.temporal_scope = "normal_baseline"
             elif not tr or tr["start"] >= window.get("window_start", env.task.start_ns):
                 action.temporal_scope = "current_window"
@@ -274,7 +274,7 @@ class ActionValidator:
         if action.tool_name == "advance_time" and selected != "WAIT":
             raise ContractError("time_advance_phase_mismatch")
         if (
-            action.tool_name == "compare_baseline"
+            action.tool_name == "compare_normal_profile"
             and action.temporal_scope != "normal_baseline"
         ):
             raise ContractError(

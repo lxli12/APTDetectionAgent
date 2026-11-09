@@ -1,11 +1,16 @@
 # OCR-APT 官方完整系统；两种验证协议共用模型与调查流程。
 nodlink:
+  training_args: [--epoch, "50", --e, "256"]
+  validation_quantile: 0.9  # Detector only; full native system retains train Q80.
+  update_interval_ns: 10000000000
+  graph_top_k: 20
   embedding_workers: 1
   source_revision: 434dbe2d0be88bd034c4af0c819aed641d2b3758
   device: cuda
   cpu_threads: 8
   blas_coretype: null  # Optional OpenBLAS CPU kernel override, e.g. Haswell.
 orthrus:
+  fuse_edges: true
   source_revision: e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543
   device: cuda
   cpu_threads: 8

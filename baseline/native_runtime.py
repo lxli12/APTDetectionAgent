@@ -15,13 +15,13 @@ import re
 import sys
 
 import numpy as np
-import nltk
 import pandas as pd
 import torch
 
 from baseline.common import readonly_store
 from detectors.artifacts import write_score_shards
 from preprocessing.datasets import get_rel2id
+from preprocessing.runtime import offline_nltk
 from storage import atomic_json, file_hash
 
 
@@ -57,19 +57,6 @@ def native_bare_config(path):
     return module
 
 
-def offline_nltk():
-    needed = {"punkt": "tokenizers/punkt", "punkt_tab": "tokenizers/punkt_tab/english"}
-    for path in needed.values():
-        nltk.data.find(path)
-    original = nltk.download
-
-    def download(package, *args, **kwargs):
-        if package in needed:
-            nltk.data.find(needed[package])
-            return True
-        return original(package, *args, **kwargs)
-
-    nltk.download = download
 
 
 def trusted_native_load(output):

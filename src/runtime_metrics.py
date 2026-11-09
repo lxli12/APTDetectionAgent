@@ -10,6 +10,8 @@ from math import ceil, isfinite
 from pathlib import Path
 from statistics import mean
 from threading import Lock
+from zoneinfo import ZoneInfo
+from weakref import WeakKeyDictionary
 import json
 import logging
 import math
@@ -20,8 +22,10 @@ import subprocess
 import sys
 import time
 
+from tqdm import tqdm
+
 from env.schemas import AGENT_WINDOW_NS as WINDOW_NS
-from storage import atomic_json, digest, file_hash
+from storage import agent_defaults, atomic_json, digest, file_hash
 
 # 来源：pidsmaker/utils/utils.py
 
@@ -438,7 +442,7 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
     if pre_return_line:
         print("")
 
-    now = datetime.now()
+    now = datetime.now(ZoneInfo(agent_defaults()["progress"]["timezone"]))
     timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
     kwargs.setdefault("flush", True)
     print(f"{timestamp} - {msg}", *args, **kwargs)
@@ -448,12 +452,89 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
 
 
 # 为迭代过程记录进度。
-def log_tqdm(iterator, desc="", logging=True, **kwargs):
-    from tqdm import tqdm
+class Progress(tqdm):
+    """终端原位刷新，后台按同一进度格式输出有界频率日志。"""
 
-    if DISABLE_TQDM and logging:
-        log(f"{desc}...")
-    return tqdm(iterator, desc=desc, disable=DISABLE_TQDM, leave=False, **kwargs)
+    def __init__(self, iterable=None, desc="", **kwargs):
+        settings = agent_defaults()["progress"]
+        self.started_at = datetime.now(ZoneInfo(settings["timezone"])).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        self.log_mode = settings["mode"] == "log" or (
+            settings["mode"] == "auto" and not sys.stderr.isatty()
+        )
+        kwargs.setdefault(
+            "mininterval",
+            (
+                settings["refresh_seconds"]
+                if self.log_mode
+                else settings["terminal_refresh_seconds"]
+            ),
+        )
+        kwargs.setdefault("leave", True)
+        kwargs.setdefault("disable", settings["mode"] == "off")
+        super().__init__(iterable, desc=desc, **kwargs)
+
+    def display(self, msg=None, pos=None):
+        if self.log_mode:
+            if msg == "":
+                return True
+            text = msg if msg is not None else str(self)
+            self.fp.write(f"{self.started_at} - {text}\n")
+            self.fp.flush()
+            return True
+        return super().display(
+            f"{self.started_at} - {str(self) if msg is None else msg}", pos
+        )
+
+
+def log_tqdm(iterator, desc="", logging=True, **kwargs):
+    return Progress(
+        iterator,
+        desc=desc,
+        disable=not logging
+        or kwargs.pop("disable", False)
+        or agent_defaults()["progress"]["mode"] == "off",
+        **kwargs,
+    )
+
+
+@contextmanager
+def embedding_progress(model_class, description, total_epochs=None):
+    """只添加 Gensim 显示回调，不改变参数、优化步或随机数。"""
+    original = model_class.train
+    callbacks = WeakKeyDictionary()
+
+    class Epochs:
+        def __init__(self, total):
+            self.progress = Progress(total=total, desc=description, unit="epoch")
+
+        def on_train_begin(self, model):
+            pass
+
+        def on_epoch_begin(self, model):
+            pass
+
+        def on_epoch_end(self, model):
+            self.progress.update(1)
+
+        def on_train_end(self, model):
+            if self.progress.n >= self.progress.total:
+                self.progress.close()
+
+    def train(model, *args, **kwargs):
+        if model not in callbacks:
+            callbacks[model] = Epochs(total_epochs or kwargs["epochs"])
+        kwargs["callbacks"] = (*kwargs.get("callbacks", ()), callbacks[model])
+        return original(model, *args, **kwargs)
+
+    model_class.train = train
+    try:
+        yield
+    finally:
+        model_class.train = original
+        for callback in callbacks.values():
+            callback.progress.close()
 
 
 # ── 进程和设备资源采样 ──

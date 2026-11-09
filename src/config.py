@@ -36,6 +36,7 @@ class DetectorSpec(Strict):
     supported_partitions: list[str] = Field(min_length=1)
     feature_view: str
     anomaly_view: str = "behavioral"
+    description: str = ""
     output_granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
     seeds: list[int] = Field(min_length=1)
     fit: dict[str, Any] = Field(default_factory=dict)
@@ -59,6 +60,7 @@ class DetectorSpec(Strict):
     def public_metadata(self):
         return {
             "granularity": self.output_granularity,
+            "description": self.description,
             "anomaly_view": self.anomaly_view,
             "feature_view": self.feature_view,
             "supported_partitions": self.supported_partitions,

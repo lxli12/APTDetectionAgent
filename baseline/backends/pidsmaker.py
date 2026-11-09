@@ -1,5 +1,8 @@
 """作者 VELOX 1.0.0：原始训练/验证时序与评分，独立导出末轮模型。"""
 
+from detectors.training import fit_native_velox
+from runtime_metrics import embedding_progress, log_tqdm, log
+
 from pathlib import Path
 import sys
 
@@ -21,6 +24,7 @@ def run(context):
 
     # 作者版本将 seed 硬编码为0；实验种子显式覆盖，调用位置保持不变。
     utils.set_seed = lambda cfg: seed_runtime(context.seed, context.cpu_threads)
+    utils.log_tqdm, utils.log = log_tqdm, log
     labelling.get_ground_truth = deny_ground_truth
     arguments = [
         context.config["profile"],
@@ -46,11 +50,10 @@ def run(context):
     from pidsmaker.detection.evaluation_methods import node_evaluation
     from pidsmaker.utils.data_utils import save_model
 
-    if (
-        cfg.detection.gnn_training.decoder.use_few_shot
-        or cfg.training_loop.run_evaluation != "each_epoch"
-    ):
-        raise ValueError("VELOX requires unsupervised each_epoch training")
+    if cfg.detection.gnn_training.decoder.use_few_shot:
+        raise ValueError("VELOX requires unsupervised training")
+    if context.pipeline == "detector":
+        cfg.training_loop.run_evaluation = "final_only"
     if cfg.detection.evaluation.node_evaluation.threshold_method == "magic":
         raise ValueError("Test-derived threshold is forbidden")
     cfg.featurization.feat_training.training_split = "train"
@@ -64,6 +67,7 @@ def run(context):
         return original_word2vec(*args, **kwargs)
 
     feat_training_word2vec.Word2Vec = seeded_word2vec
+    log("Reading observed node metadata")
     messages = build_default_graphs.compute_indexid2msg(cfg)
     dates = materialize_graphs(
         context.store,
@@ -81,7 +85,10 @@ def run(context):
     splits = build_default_graphs.compute_and_save_split2nodes(cfg)
     build_default_graphs.save_indexid2msg(messages, splits, cfg)
     transformation.main(cfg)
-    feat_training.main(cfg)
+    with embedding_progress(
+        original_word2vec, "VELOX text training", cfg.featurization.feat_training.epochs
+    ):
+        feat_training.main(cfg)
     feat_inference.main(cfg)
     graph_preprocessing.main(cfg)
 
@@ -97,8 +104,16 @@ def run(context):
             cfg, model, val_data, test_data, epoch, split, logging
         )
 
-    inference_loop.main = record_final_model
-    gnn_training.main(cfg)
+    if context.pipeline == "detector":
+        from pidsmaker.detection.training_methods import training_loop
+
+        model, validation_graphs, test_graphs = fit_native_velox(
+            cfg, training_loop, context.output
+        )
+        save_model(model, str(checkpoint), cfg)
+    else:
+        inference_loop.main = record_final_model
+        gnn_training.main(cfg)
     freeze_checkpoint(
         context.output,
         checkpoint,
@@ -106,6 +121,21 @@ def run(context):
         epoch=final_epoch,
         additional=[cfg.featurization.feat_training._model_dir],
     )
+    if context.pipeline == "detector":
+        original_inference(
+            cfg, model, validation_graphs, test_graphs, final_epoch, "val"
+        )
+        validation_path = (
+            Path(cfg.detection.gnn_training._edge_losses_dir) / "val" / checkpoint.name
+        )
+        cutoff = node_evaluation.get_threshold(
+            str(validation_path),
+            cfg.detection.evaluation.node_evaluation.threshold_method,
+        )
+        log(f"Frozen benign validation threshold: {cutoff}")
+        original_inference(
+            cfg, model, validation_graphs, test_graphs, final_epoch, "test"
+        )
     node_evaluation.get_ground_truth_nids = lambda cfg: (set(), {})
     base = Path(cfg.detection.gnn_training._edge_losses_dir)
     validation = base / "val" / checkpoint.name

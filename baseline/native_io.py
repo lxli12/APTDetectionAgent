@@ -8,6 +8,7 @@ import sqlite3
 
 from baseline.common import NATIVE_TYPES, SPLITS, readonly_store
 from storage import atomic_json, file_hash
+from runtime_metrics import log_tqdm
 
 
 def verify_upstream(root, expected_revision):
@@ -132,8 +133,11 @@ def materialize_graphs(
     ids = {v["uuid"]: i for i, v in nodes.items()}
     manifest, dates = [], {split: set() for split in SPLITS}
     with readonly_store(store) as db:
-        for wid, split, start, end, source_path, source_hash, count in db.execute(
-            "SELECT * FROM windows ORDER BY start_ns,id"
+        total = db.execute("SELECT COUNT(*) FROM windows").fetchone()[0]
+        for wid, split, start, end, source_path, source_hash, count in log_tqdm(
+            db.execute("SELECT * FROM windows ORDER BY start_ns,id"),
+            "Building native graphs",
+            total=total,
         ):
             rows = [
                 Edge(

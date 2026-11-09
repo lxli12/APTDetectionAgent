@@ -23,7 +23,7 @@ PHASE_REQUIREMENTS = {
     "decide": ["focused_case"],
 }
 INVESTIGATION_BASIS_TOOLS = frozenset(
-    {"trace_provenance", "get_entity_timeline", "compare_baseline"}
+    {"trace_provenance", "get_entity_timeline", "compare_normal_profile"}
 )
 
 
@@ -269,6 +269,7 @@ class AnomalyCard(Contract):
     event_time_max: int
     visible_until_exclusive: int
     raw_score: float
+    is_anomalous: bool = True
     calibrated_percentile: float | None = Field(ge=0, le=1)
     threshold: float | None
     node_uuids: list[str]
@@ -1021,11 +1022,29 @@ def decision_schema(registry=None):
 
 
 # ── 卡片分页展示 ──
-def card_view(card, offset=0, limit=20):
+def card_view(card, offset=0, limit=None):
     """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
+    if limit is None:
+        limit = agent_defaults()["context"]["limits"]["card_page_size"]
     view = copy.deepcopy(card)
     for key in ("raw_refs", "query_id", "artifact_hash", "query_hash"):
         view.pop(key, None)
+    if "anomaly_id" in view:
+        if offset < 0 or limit < 1:
+            raise ContractError("invalid_card_page")
+        nodes, edges = view["node_uuids"], view["edge_ids"]
+        total = max(len(nodes), len(edges))
+        if offset > total:
+            raise ContractError("card_offset_exceeds_member_count")
+        view["node_uuids"] = nodes[offset : offset + limit]
+        view["edge_ids"] = edges[offset : offset + limit]
+        view["page"] = {
+            "offset": offset,
+            "limit": limit,
+            "total_nodes": len(nodes),
+            "total_edges": len(edges),
+            "next_offset": offset + limit if offset + limit < total else None,
+        }
     observation = view.get("observation")
     if isinstance(observation, dict):
         observation.pop("profile_hash", None)

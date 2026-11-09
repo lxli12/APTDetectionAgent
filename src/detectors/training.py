@@ -12,6 +12,7 @@ import shutil
 
 import numpy as np
 import torch
+import yaml
 
 from config import CORE, build_config, bundled_identity
 from detectors.inference import (
@@ -53,6 +54,53 @@ import preprocessing.features.pipeline as features
 import preprocessing.graphs as graphs
 
 _TRAIN_LOCK = Lock()
+
+
+def fit_native_velox(cfg, native, output):
+    """原生模型与训练批次；固定末轮选模，训练循环不调用验证或测试。"""
+    native.set_seed(cfg)
+    device = native.get_device(cfg)
+    train, validation, testing, capacity = native.get_preprocessed_graphs(cfg)
+    model = native.build_model(train[0][0], device, cfg, capacity)
+    optimizer = native.optimizer_factory(cfg, parameters=set(model.parameters()))
+    epochs = log_tqdm(
+        range(cfg.detection.gnn_training.num_epochs), "VELOX training epochs"
+    )
+    for epoch in epochs:
+        model.reset_state()
+        model.to_fine_tuning(False)
+        total = count = 0
+        for graphs in train:
+            accumulated = torch.zeros(1, device=device)
+            for index, graph in enumerate(
+                log_tqdm(graphs, f"VELOX epoch {epoch + 1} train", leave=False)
+            ):
+                graph.to(device)
+                model.train()
+                optimizer.zero_grad()
+                loss = model(graph)["loss"]
+                accumulated = accumulated + loss
+                total += finite_loss(loss)
+                count += 1
+                if (index + 1) % cfg.detection.gnn_training.grad_accumulation == 0:
+                    accumulated.backward()
+                    optimizer.step()
+                    accumulated = torch.zeros(1, device=device)
+                graph.to("cpu")
+            if accumulated.requires_grad:
+                accumulated.backward()
+                optimizer.step()
+        epochs.set_postfix(loss=total / count)
+        append_metrics(
+            output,
+            {
+                "algorithm": "detector",
+                "epoch": epoch + 1,
+                "step": epoch + 1,
+                "loss": total / count,
+            },
+        )
+    return model, validation, testing
 
 
 class DetectorTrainer:
@@ -428,12 +476,20 @@ def early_stopping_config(value):
     if value is None:
         return None
     if (
-        set(value) != {"patience"}
-        or type(value["patience"]) is not int
-        or value["patience"] < 1
+        set(value) - {"patience", "evaluation_interval", "max_delta"}
+        or "patience" not in value
     ):
-        raise ValueError("early stopping requires a positive integer patience")
-    return {"patience": value["patience"]}
+        raise ValueError(
+            "early stopping requires patience and optional evaluation_interval/max_delta"
+        )
+    for key in ("patience", "evaluation_interval"):
+        if key in value and (type(value[key]) is not int or value[key] < 1):
+            raise ValueError("early stopping counts must be positive integers")
+    if "max_delta" in value and (
+        not isinstance(value["max_delta"], (int, float)) or value["max_delta"] < 0
+    ):
+        raise ValueError("early stopping max_delta must be nonnegative")
+    return dict(value)
 
 
 models_PINS = {
@@ -526,17 +582,23 @@ class ReconstructionTrainer:
         )
 
     def calibrate(self, features, manifest):
-        """算法拥有阈值来源：OCR train 按类型，NODLINK benign val Q90。"""
+        """算法拥有阈值来源：OCR benign val 按类型 Q99.9，NODLINK val Q90。"""
 
         ocr = self.template == "ocrapt_local_subgraph"
-        split = "train" if ocr else "validation"
+        split = "validation"
         check_features(manifest, self.partition, split)
         values = self.score(features, manifest)
         q = 1 - self.model.contamination if ocr else 0.9
         if ocr:
-            self.benign_scores = typed_node_scores(
-                values, manifest, self.model.type_names
-            )
+            self.benign_scores = {
+                kind: sorted(
+                    value
+                    for value, node_type in zip(values, manifest["node_types"])
+                    if node_type == kind
+                )
+                for kind in self.model.type_names
+                if kind in manifest["node_types"]
+            }
             self.threshold = {
                 name: float(np.quantile(scores, q))
                 for name, scores in self.benign_scores.items()
@@ -556,6 +618,7 @@ class ReconstructionTrainer:
             ),
             "quantile": q,
             "quantile_convention": "linear",
+            "score_unit": "node_window" if ocr else "node",
         }
 
     # 将候选模型输出转换为带来源关联的评分流。
@@ -584,6 +647,20 @@ class ReconstructionTrainer:
 
 class OCRAPTTrainer(ReconstructionTrainer):
     def __init__(self, root, partition, profile, seed, **freeze):
+        specifications = yaml.safe_load(
+            (ROOT / "configs/detectors/registry.yaml").read_text()
+        )["detectors"]
+        defaults = next(
+            spec["fit"]
+            for spec in specifications
+            if spec["template_id"] == "ocrapt_local_subgraph"
+        )
+        profile = {
+            **{
+                key: value for key, value in defaults.items() if key != "early_stopping"
+            },
+            **profile,
+        }
         super().__init__(
             root, "ocrapt_local_subgraph", partition, profile, seed, **freeze
         )
@@ -605,19 +682,25 @@ class OCRAPTTrainer(ReconstructionTrainer):
             model = self.model.prototype.init_model(**self.model.prototype.kwargs)
             self.model.models[str(type_id)] = model
             name = self.model.type_names[type_id]
-            model.patience = (early_stopping or {}).get("patience", 5)
+            stopping = early_stopping or {}
+            model.patience = stopping.get("patience", model.patience)
+            model.max_delta = stopping.get("max_delta", model.max_delta)
+            evaluation_interval = stopping.get("evaluation_interval", 1)
             model.malicious_percentage = 0
             optimizer = torch.optim.Adam(
                 model.parameters(),
-                lr=self.profile.get("lr", 0.005),
-                weight_decay=self.profile.get("weight_decay", 0.0),
+                lr=self.model.prototype.lr,
+                weight_decay=self.model.prototype.weight_decay,
             )
-            for epoch in log_tqdm(
-                range(self.profile.get("epoch", 100)), f"OCR {name} epoch"
-            ):
+            epochs = log_tqdm(
+                None, f"OCR {name} epochs", total=self.model.prototype.epoch
+            )
+            for epoch in range(self.model.prototype.epoch):
                 model.train()
                 total, count = 0.0, 0
-                for graph in graphs:
+                for graph in log_tqdm(
+                    graphs, f"OCR {name} epoch {epoch + 1} train", leave=False
+                ):
                     graph = graph.to(self.model.device)
                     mask = graph.node_type == type_id
                     if mask.any():
@@ -629,15 +712,21 @@ class OCRAPTTrainer(ReconstructionTrainer):
                         optimizer.step()
                         count += 1
                     graph.to("cpu")
-                train_scores = self._type_scores(features, manifest, type_id)
-                val_scores = self._type_scores(
-                    validation_features, validation_manifest, type_id
-                )
-                threshold = float(
-                    np.quantile(train_scores, 1 - self.model.contamination)
-                )
-                tnr = float(np.mean(np.asarray(val_scores) <= threshold))
-                stopped = bool(model.early_stop_f1_auc_max(None, None, tnr))
+                threshold, tnr, stopped = None, None, False
+                if (
+                    epoch == 0
+                    or (epoch + 1) % evaluation_interval == 0
+                    or epoch + 1 == self.model.prototype.epoch
+                ):
+                    train_scores = self._type_scores(features, manifest, type_id)
+                    val_scores = self._type_scores(
+                        validation_features, validation_manifest, type_id
+                    )
+                    threshold = float(
+                        np.quantile(train_scores, 1 - self.model.contamination)
+                    )
+                    tnr = float(np.mean(np.asarray(val_scores) <= threshold))
+                    stopped = bool(model.early_stop_f1_auc_max(None, None, tnr))
                 if output is not None:
                     append_metrics(
                         output,
@@ -653,9 +742,14 @@ class OCRAPTTrainer(ReconstructionTrainer):
                             "stopped": stopped,
                         },
                     )
+                epochs.set_postfix(
+                    loss=total / count, val_tnr=tnr, stopped=stopped, refresh=False
+                )
+                epochs.update(1)
+                epochs.refresh()
                 if stopped:
-                    log(f"OCR {name}: TNR {tnr:.6g}, stopped at epoch {epoch + 1}")
                     break
+            epochs.close()
             self.model.freeze_type(type_id)
         self.selection = "independent_per_type_benign_tnr_stop"
         return self.model

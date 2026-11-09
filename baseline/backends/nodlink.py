@@ -1,5 +1,6 @@
 """原始 Sysdig NODLINK：双 FastText、稳定性、VAE 与原生图告警。"""
 
+import ast
 import importlib
 import json
 import math
@@ -9,12 +10,14 @@ from pathlib import Path
 import runpy
 import sys
 
+import pandas as pd
 import numpy as np
 import scipy.sparse.linalg
 from gensim.models import FastText
 import torch
 
 from detectors.artifacts import write_score_shards
+from runtime_metrics import embedding_progress, log, log_tqdm
 
 from baseline.native_io import native_nodes
 from baseline.native_runtime import (
@@ -31,14 +34,61 @@ def native_script(path, arguments, *, train_only=False):
     sys.argv = [str(path), *arguments]
     try:
         if train_only:
-            namespace = {"__name__": "__main__", "__file__": str(path)}
-            exec(
-                compile(training_prefix(path.read_text()), str(path), "exec"), namespace
-            )
+            namespace = {
+                "__name__": "__main__",
+                "__file__": str(path),
+                "log_tqdm": log_tqdm,
+            }
+            tree = TrainingProgress().visit(training_prefix(path.read_text()))
+            exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
             return namespace
-        return runpy.run_path(str(path), run_name="__main__")
+        settings = (
+            {"print": lambda *args, **kwargs: None}
+            if path.name in {"filename-embedding.py", "cmdline-embedding.py"}
+            else None
+        )
+        return runpy.run_path(str(path), init_globals=settings, run_name="__main__")
     finally:
         sys.argv = previous
+
+
+class TrainingProgress(ast.NodeTransformer):
+    """固定原始脚本仅增加 epoch/batch 展示，训练表达式保持不变。"""
+
+    def visit_For(self, node):
+        self.generic_visit(node)
+        names = {
+            item.id for item in ast.walk(node.target) if isinstance(item, ast.Name)
+        }
+        if names & {"epoch", "bx"}:
+            node.iter = ast.Call(
+                func=ast.Name(id="log_tqdm", ctx=ast.Load()),
+                args=[
+                    node.iter,
+                    ast.Constant(
+                        value=(
+                            "NODLINK epochs"
+                            if "epoch" in names
+                            else "NODLINK training batches"
+                        )
+                    ),
+                ],
+                keywords=(
+                    [
+                        ast.keyword(
+                            arg="total",
+                            value=ast.Call(
+                                func=ast.Name(id="len", ctx=ast.Load()),
+                                args=[ast.Name(id="train_", ctx=ast.Load())],
+                                keywords=[],
+                            ),
+                        )
+                    ]
+                    if "bx" in names
+                    else []
+                ),
+            )
+        return node
 
 
 def run(context):
@@ -56,6 +106,12 @@ def run(context):
     data.mkdir(parents=True, exist_ok=True)
     previous_directory = Path.cwd()
     original_fasttext = FastText.__init__
+    original_iterrows = pd.DataFrame.iterrows
+    pd.DataFrame.iterrows = lambda frame: log_tqdm(
+        original_iterrows(frame), "Building process graph", total=len(frame)
+    )
+    progress = embedding_progress(FastText, "NODLINK text training")
+    progress.__enter__()
 
     def seeded_fasttext(self, *args, **kwargs):
         kwargs["seed"] = context.seed
@@ -87,7 +143,9 @@ def run(context):
         ):
             native_script(source / name, ["--d", context.dataset])
         result = native_script(
-            source / "train.py", ["--d", context.dataset], train_only=True
+            source / "train.py",
+            ["--d", context.dataset, *context.config.get("training_args", [])],
+            train_only=True,
         )
         cutoff = float(result["anomaly_cutoff"])
         if not math.isfinite(cutoff):
@@ -102,13 +160,6 @@ def run(context):
             data / "tfidf.json",
             data / "stability-embedding.json",
         ]
-        freeze_checkpoint(
-            context.output,
-            data / "AE.model",
-            rule="native_min_training_loss",
-            epoch=selected_epoch,
-            additional=fitted,
-        )
         atomic_json(
             context.output / "training/loss.json",
             {"train_loss": losses, "epochs": len(losses)},
@@ -148,6 +199,15 @@ def run(context):
             torch.cuda.get_rng_state_all(),
         )
 
+        torch.save(replay_state, context.output / "training/inference-rng.pt")
+        freeze_checkpoint(
+            context.output,
+            data / "AE.model",
+            rule="native_min_training_loss",
+            epoch=selected_epoch,
+            additional=[*fitted, context.output / "training/inference-rng.pt"],
+        )
+
         def replay(role, threshold, records=None):
             # 保留原始训练后的随机流；新增正常验证不消耗测试的随机状态。
             random.setstate(replay_state[0])
@@ -180,7 +240,7 @@ def run(context):
             def update():
                 nonlocal updates
                 graph.thread_lock.acquire()
-                graph.update(threshold)
+                graph.update(threshold, topK=context.config["graph_top_k"])
                 updates += 1
 
             def publish():
@@ -206,7 +266,7 @@ def run(context):
             for ns, key, row, evidence in projected_events(
                 context.store, role, nodes, coverage, observed_aliases
             ):
-                current = ns // 10_000_000_000
+                current = ns // context.config["update_interval_ns"]
                 if bucket is not None and current != bucket:
                     update()
                 current_window = ns // 900_000_000_000
@@ -253,7 +313,9 @@ def run(context):
                 )
             reference = np.sort(validation_scores)
             validation_count = len(reference)
-            cutoff = float(np.quantile(validation_scores, 0.9))
+            cutoff = float(
+                np.quantile(validation_scores, context.config["validation_quantile"])
+            )
         # Validation alarms are diagnostics, never test predictions.
         alarm_nodes.clear()
         alarm_records.clear()
@@ -354,4 +416,6 @@ def run(context):
         )
     finally:
         FastText.__init__ = original_fasttext
+        pd.DataFrame.iterrows = original_iterrows
+        progress.__exit__(None, None, None)
         os.chdir(previous_directory)

@@ -45,6 +45,7 @@ from detectors.inference import (
     validate_reference,
 )
 from detectors.models.temporal import build_model
+from detectors.native import runtime_descriptor
 from detectors.service import _neighbor_snapshot, _tgn_graph
 from detectors.training import (
     DetectorTrainer,
@@ -79,7 +80,7 @@ from preprocessing.graph_data import (
     load_data_set,
 )
 from preprocessing.runtime import get_device
-from runtime_metrics import log, log_tqdm, record_run
+from runtime_metrics import Progress, log, log_tqdm, record_run
 from storage import (
     atomic_json,
     digest,
@@ -91,14 +92,13 @@ from storage import (
 
 def materialize_stage(store, kind, parameters, dependencies, builder):
     """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
-    began = time.perf_counter()
-    log(f"Preparing: {kind}")
-    try:
-        result = store.materialize(kind, parameters, dependencies, builder)
-    except Exception as exc:
-        log(f"Failed: {kind} ({type(exc).__name__})")
-        raise
-    log(f"Completed: {kind} ({time.perf_counter() - began:.1f}s)")
+    with Progress(total=1, desc=f"Preparing: {kind}", unit="stage") as progress:
+        try:
+            result = store.materialize(kind, parameters, dependencies, builder)
+        except Exception as exc:
+            progress.set_description(f"Failed: {kind} ({type(exc).__name__})")
+            raise
+        progress.update(1)
     return result
 
 
@@ -473,6 +473,17 @@ class CoreAdapter:
         )
         calibration = json.loads((root / "scores/calibration.json").read_text())
         stream = json.loads((root / "scores/score-stream.json").read_text())
+        runtime = dict(params["runtime"])
+        if method == "nodlink":
+            runtime.update(
+                update_interval_ns=settings["update_interval_ns"],
+                graph_top_k=settings["graph_top_k"],
+            )
+        elif method == "orthrus":
+            runtime["fuse_edges"] = settings["fuse_edges"]
+        else:
+            native = yaml.safe_load((root / "native-config.yaml").read_text())
+            runtime["fuse_edges"] = native["preprocessing"]["build_graphs"]["fuse_edge"]
         return {
             **stream,
             "partition": partition,
@@ -484,6 +495,19 @@ class CoreAdapter:
             "production_data": True,
             "upstream_commit": settings["source_revision"],
             "stage": "native_score",
+            "runtime_backend": runtime_descriptor(
+                method,
+                root,
+                native_source,
+                graph_store,
+                seed,
+                {
+                    **runtime,
+                    "partition": partition,
+                    "threshold": calibration["threshold"],
+                    "log_path": str(root / "logs/native-inference.log"),
+                },
+            ),
             "source_identity": identity,
             "weights_hash": file_hash(root / "training/model-selection.json"),
             "calibration_hash": file_hash(root / "scores/calibration.json"),
@@ -695,7 +719,6 @@ def prepare_normal_reference(config, output, adapter=None):
             profile.profile, source, int(config["seed"]), profile.feature_distributions
         )
         atomic_json(output, normal)
-        log("Completed: normal training reference")
         return normal["profile_hash"]
     finally:
         if owned:
@@ -1413,7 +1436,7 @@ def prepare_reconstruction_detector(config):
     else:
         adapter.model.load_state_dict(weights["state_dict"])
 
-    calibration_split = "train" if template == "ocrapt_local_subgraph" else "validation"
+    calibration_split = "validation"
 
     def calibrate(path):
         torch.manual_seed(adapter.seed)
@@ -1490,7 +1513,7 @@ def prepare_reconstruction_detector(config):
                     ),
                     "stage": "node_candidates",
                     "fit_split": "train",
-                    "calibration_split": "train",
+                    "calibration_split": calibration_split,
                     "seed": config["seed"],
                 },
             )

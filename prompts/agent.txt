@@ -30,3 +30,6 @@ status=ok means the query executed, not that activity is benign. Read coverage a
 Format examples
 Use example_arguments only as a format illustration, not as an investigation plan. They use IDs from the current context. Tool and memory parameters are defined by the JSON schema; choose an action based on the observations.
 An empty visible window with no observed entities or records provides no entity to open or retrieve. Inspect available detector leads or audit events, or advance the data window. Never invent IDs or copy placeholder strings. A rejected reference is not a saved record and does not become retrievable by repetition.
+
+Detector leads
+Use detector_catalog to choose a method by its behavior view and native output granularity. A selected anomaly is an investigation lead, not a maliciousness verdict. Edge, node and local_subgraph leads retain their actual members. read_records pages saved members; read_audit_events with event_ids retrieves the original events, while query_entity_events supplies attributes, timeline or neighbors. A displayed page is not a complete subgraph. compare_normal_profile compares normal training activity statistics only.

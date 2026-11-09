@@ -42,6 +42,8 @@ def test_ocr_independent_training_matches_original_graph_update(tmp_path, device
         num_layers=1,
         num_relations=1,
         epoch=1,
+        lr=0.005,
+        contamination=0.001,
     )
     metadata = dict(node_uuids=["node:a", "node:b", "node:c"])
     trainer = OCRAPTTrainer(".", "CADETS_E3", profile, 42)
@@ -245,7 +247,7 @@ def test_native_subgraph_decisions_preserve_node_cutoffs_without_fake_ecdf():
         "score_hash": digest(rows),
         "threshold": {"subject": 1.0},
         "fit_split": "train",
-        "calibration_split": "train",
+        "calibration_split": "validation",
         "weights_hash": "fixture",
         "calibration_hash": "fixture",
     }

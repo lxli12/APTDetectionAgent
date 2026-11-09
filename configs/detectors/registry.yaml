@@ -21,10 +21,11 @@ detectors:
     feature_view: source_features
     anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
+    description: "Finds local subgraphs selected from type-specific relational one-class node deviations. Each lead preserves actual graph members and event references. Per-type benign validation thresholds select seed nodes; a subgraph has no scalar probability or shared cutoff. Read saved members, then original audit events to investigate."
     output_granularity: local_subgraph
     # OCR-APT train_gnn_models.py 的训练入口默认值，而不是 OCRGCN 类默认值。
     # 正常验证集无攻击标签：使用论文规定的最小 contamination=0.001。
-    # 按节点类型使用正常验证 TNR 早停；阈值来自 train Q99.9。
+    # 按节点类型使用正常验证 TNR 早停；阈值来自 benign val Q99.9。
     fit:
       hid_dim: 32
       num_layers: 3
@@ -36,7 +37,7 @@ detectors:
       beta: 0.5
       warmup: 2
       gpu: 0
-      early_stopping: {patience: 5}
+      early_stopping: {patience: 5, evaluation_interval: 1, max_delta: 0.2}
     parameters:
       implementation_root: /root/APTDetectionAgent/src
       cpu_threads: 8
@@ -105,16 +106,25 @@ detectors:
   # 原始训练核心与完整系统共用 configs/baselines.yaml，pipeline 只决定可见性和后处理。
   - <<: *detector_defaults
     template_id: velox_edge_semantic
+    description: "Ranks observed interactions by native semantic prediction loss. Selected edges exceed the frozen benign validation maximum. Leads identify the actual source, destination, relation and event reference; high loss is not a maliciousness verdict."
     adapter: &native_adapter detectors.preparation:CoreAdapter
     feature_view: semantic
     anomaly_view: semantic
     output_granularity: edge
     parameters: &native_parameters
       method_config: configs/baselines.yaml
+      runtime:
+        python: null  # Defaults to the interpreter that prepared the model.
+        device: cuda:0
+        cpu_threads: 8
+        startup_timeout_seconds: 1800
+        request_timeout_seconds: 3600
+        shutdown_timeout_seconds: 10
     partition_parameters: *feature_sources
 
   - <<: *detector_defaults
     template_id: orthrus_ano_temporal_node
+    description: "Finds entity deviations from native temporal-neighborhood edge losses, taking the highest incident edge score per entity in a window. Selected entities exceed the frozen benign validation maximum. Supporting event references are observed interactions, not complete attack paths."
     adapter: *native_adapter
     feature_view: temporal_neighborhood
     anomaly_view: temporal_neighborhood
@@ -124,6 +134,7 @@ detectors:
 
   - <<: *detector_defaults
     template_id: nodlink_process_reconstruction
+    description: "Finds process behavior deviations using native Sysdig embeddings, VAE reconstruction and event-time graph updates. Selected process scores meet the frozen benign validation Q90. Native text identities can map to multiple observed UUIDs; retrieve entity timelines for raw events. Scores do not imply a complete attack subgraph."
     adapter: *native_adapter
     feature_view: process_behavior
     anomaly_view: reconstruction

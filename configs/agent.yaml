@@ -1,6 +1,7 @@
 # 通用 Agent 配置：只保存复用默认值、模型设置和正式测试矩阵。
 # 数据集/seed/检测器产物/运行名称由命令行选择；最终配置仅写入结果目录 config.yaml。
 defaults:
+  progress: {timezone: Asia/Shanghai, mode: auto, refresh_seconds: 15, terminal_refresh_seconds: 0.5}
   data_root: /root/autodl-tmp
   detectors:
     velox: velox_edge_semantic
@@ -10,7 +11,7 @@ defaults:
   # 同一张 GPU 上先按确定顺序推理，四种方法均执行；不把并发时间相加。
   detector_workers: 1
   detector_prefetch: true
-  normal_profiles: null  # compare_baseline 的正常训练参考，由 prepare-reference 产生。
+  normal_profiles: null  # compare_normal_profile 的正常训练参考，由 prepare-reference 产生。
   tool_timeout_seconds: 3600
   generation: {temperature: 0.7, max_output_tokens: 4096, prefill_chunk_size: 2048}
   short_horizon_ns: 3600000000000
@@ -22,7 +23,7 @@ defaults:
     inspect_entity: {limit: 100}
     get_entity_timeline: {limit: 100}
     trace_provenance: {max_depth: 1, node_limit: 200, edge_limit: 100}
-    compare_baseline: {limit: 100}
+    compare_normal_profile: {limit: 100}
     search_observed_entities: {limit: 100}
     search_attack_knowledge: {top_k: 10}
     expand_attack_relations: {depth: 1, limit: 20}
@@ -34,8 +35,8 @@ defaults:
   context:
     # 阶段入口属于实验配置；保留取证和时间推进出口，案件解释按前置条件开放。
     tool_exposure:
-      monitor: [query_detector, read_audit_events, query_entity_events, compare_baseline, search_observed_entities, read_records, fetch_case_digest, advance_time]
-      focused: [query_detector, read_audit_events, query_entity_events, compare_baseline, search_observed_entities, read_records, query_attack_knowledge, fetch_case_digest, advance_time]
+      monitor: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, fetch_case_digest, advance_time]
+      focused: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, query_attack_knowledge, fetch_case_digest, advance_time]
     max_input_tokens: null
     max_output_tokens: 16384  # 单次生成预算；不得超过模型公布的输出上限。
     model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。

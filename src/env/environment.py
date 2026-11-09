@@ -98,6 +98,7 @@ def build_environment(config, task=None):
             task.partition,
             artifacts,
             templates,
+            runtime_descriptors=descriptors,
             profile=execution["profile"],
             hardware_profile=execution["hardware_profile"],
             concurrency_profile=execution["concurrency_profile"],
@@ -195,7 +196,7 @@ def execution_resources(config, task):
         for a in artifacts.values()
     ):
         raise ValueError("production factory requires real partition-local deployments")
-    descriptors = {
+    descriptors = config.get("detector_backends") or {
         key: artifact["runtime_backend"] for key, artifact in artifacts.items()
     }
     timing = None
@@ -792,6 +793,8 @@ class APTStreamEnv:
         self.registry.validate(call)
         a = call.arguments
         now = self.replay.visible.event_ns
+        if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
+            raise ContractError("event_not_observed")
         for field, records in (
             ("evidence_ids", self.evidence),
             ("anomaly_ids", self.anomalies),
@@ -1232,6 +1235,9 @@ class APTStreamEnv:
         try:
             self._stop_prefetch()
         finally:
+            for backend in self._detector_runtime.backends.values():
+                if hasattr(backend, "close"):
+                    backend.close()
             self.adapter.close()
 
 
@@ -1284,7 +1290,9 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         ):
             raise ValueError("detector identity differs from requested run")
         artifacts[template] = str(path)
-        descriptors[template] = artifact["runtime_backend"]
+        descriptors[template] = copy.deepcopy(artifact["runtime_backend"])
+        if descriptors[template]["kind"] == "native":
+            descriptors[template]["log_path"] = str(job / "tool/logs" / f"{method}.log")
         templates[template] = specifications[template].public_metadata()
     intervals = list(SourceCalendar.for_partition(partition).intervals)
     gpu = subprocess.check_output(
@@ -1348,6 +1356,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         "execution": execution,
         "detector_registry": str(job / "detectors.json"),
         "detector_artifacts": artifacts,
+        "detector_backends": descriptors,
         "knowledge_artifact_dir": str(knowledge),
         "normal_profiles": settings["normal_profiles"],
         "database": {

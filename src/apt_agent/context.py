@@ -145,7 +145,7 @@ class ContextBuilder:
             has_basis,
             {
                 "query_entity_events": bool(memory.entities),
-                "compare_baseline": bool(memory.entities),
+                "compare_normal_profile": bool(memory.entities),
                 "search_observed_entities": bool(memory.entities),
                 "read_records": bool(memory.evidence or memory.anomalies),
                 "fetch_case_digest": bool(memory.cases),
@@ -339,8 +339,6 @@ class ContextBuilder:
             load_policy_prompt()
             + "\nDecision schema: "
             + canonical(compact_schema(model_schema(tools, prompt_view=True)))
-            + "\nDetector capabilities: "
-            + canonical(body["L0"]["detector_catalog"])
         )
 
         def messages():

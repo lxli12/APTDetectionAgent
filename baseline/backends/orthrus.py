@@ -5,6 +5,8 @@ from functools import partial
 from pathlib import Path
 import sys
 
+from runtime_metrics import embedding_progress, log_tqdm, log
+
 from gensim.models import Word2Vec
 import numpy as np
 
@@ -40,7 +42,9 @@ def frozen_word_vectors(
     }
     output = {}
     unknown, total = 0, 0
-    for index, (kind, label) in indexid2msg.items():
+    for index, (kind, label) in log_tqdm(
+        indexid2msg.items(), "Embedding observed nodes"
+    ):
         tokens = tokenizers[kind](f"{kind} {label}" if use_node_types else label)
         total += len(tokens)
         unknown += sum(word not in model.wv for word in tokens)
@@ -56,10 +60,45 @@ def frozen_word_vectors(
     return output
 
 
+def score_detector(cfg, native, evaluation, checkpoint):
+    """冻结权重后先验证校准，再进行唯一一次测试评分。"""
+    _, validation, testing, full_data, capacity = native.load_all_datasets(cfg)
+    device = native.get_device(cfg)
+    model = native.build_model(testing[0], device, cfg, capacity)
+    model = native.load_model(model, str(checkpoint))
+    cursor, connection = native.init_database_connection(cfg)
+    try:
+        messages = {k: str(v) for k, v in native.gen_nodeid2msg(cur=cursor).items()}
+    finally:
+        connection.close()
+
+    def score(graphs, split):
+        for graph in log_tqdm(graphs, f"ORTHRUS {split} windows"):
+            graph.to(device)
+            native.test(
+                graph, full_data, model, messages, split, checkpoint.name, cfg, device
+            )
+            graph.to("cpu")
+
+    score(validation, "val")
+    directory = (
+        Path(cfg.detection.gnn_testing._edge_losses_dir) / "val" / checkpoint.name
+    )
+    cutoff = evaluation.get_threshold(
+        str(directory), cfg.detection.evaluation.node_evaluation.threshold_method
+    )
+    log(f"Frozen benign validation threshold: {cutoff}")
+    score(testing, "test")
+    return cutoff
+
+
 def run(context):
     sys.path.insert(0, str(context.source / "src"))
     config = native_bare_config(context.source / "src/config.py")
     config.ROOT_ARTIFACT_DIR = str(context.output / "native")
+    import provnet_utils
+
+    provnet_utils.log = log
     arguments = [context.dataset, "--seed", str(context.seed)]
     if context.device == "cpu":
         arguments.append("--cpu")
@@ -86,10 +125,19 @@ def run(context):
     import labelling
     import provnet_utils
 
+    for module in (
+        build_feature_word2vec,
+        embed_edges_feature_word2vec,
+        orthrus_gnn_training,
+        orthrus_gnn_testing,
+    ):
+        if hasattr(module, "tqdm"):
+            module.tqdm = log_tqdm
     labelling.get_ground_truth = deny_ground_truth
     # 原函数同时附加 y_true；这里只取不依赖标签的预测，并立即移除该注释字段。
     node_evaluation.get_ground_truth_nids = lambda cfg: (set(), {})
     seeded_kmeans(evaluation_utils, context.seed)
+    log("Reading observed node metadata")
     connection = SnapshotConnection(context.store)
     try:
         messages = build_orthrus_graphs.get_node_list(connection.cursor(), cfg)
@@ -105,7 +153,7 @@ def run(context):
         node_messages,
         provnet_utils.ns_time_to_datetime_US,
         full_dates=False,
-        fuse=True,
+        fuse=context.config["fuse_edges"],
     )
     cfg.dataset.train_files = [f"graph_{int(d[-2:])}" for d in dates["train"]]
     cfg.dataset.val_files = [f"graph_{int(d[-2:])}" for d in dates["validation"]]
@@ -140,7 +188,12 @@ def run(context):
     embed_edges_feature_word2vec.get_indexid2vec = partial(
         frozen_word_vectors, native=embed_edges_feature_word2vec
     )
-    build_feature_word2vec.main(cfg)
+    with embedding_progress(
+        Word2Vec,
+        "ORTHRUS text training",
+        cfg.edge_featurization.embed_nodes.feature_word2vec.epochs,
+    ):
+        build_feature_word2vec.main(cfg)
     embed_edges_feature_word2vec.main(cfg)
     orthrus_gnn_training.main(cfg)
     epoch, checkpoint = last_checkpoint(cfg.detection.gnn_training._trained_models_dir)
@@ -157,7 +210,10 @@ def run(context):
     if not link.exists():
         link.symlink_to(checkpoint.resolve(), target_is_directory=True)
     cfg.detection.gnn_training._trained_models_dir = str(selected)
-    orthrus_gnn_testing.main(cfg)
+    if context.pipeline == "detector":
+        score_detector(cfg, orthrus_gnn_testing, evaluation_utils, checkpoint)
+    else:
+        orthrus_gnn_testing.main(cfg)
     base = Path(cfg.detection.gnn_testing._edge_losses_dir)
     validation = base / "val" / checkpoint.name
     testing = base / "test" / checkpoint.name

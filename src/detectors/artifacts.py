@@ -197,10 +197,9 @@ def iter_visible_rows(artifact, visible_until_exclusive):
 def verify_score_artifact(artifact):
     if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
         raise ValueError("score index checksum mismatch")
-    if artifact.get("fit_split") != "train" or artifact.get("calibration_split") != (
-        "train"
-        if artifact.get("template_id") == "ocrapt_local_subgraph"
-        else "validation"
+    if (
+        artifact.get("fit_split") != "train"
+        or artifact.get("calibration_split") != "validation"
     ):
         raise ValueError("detector fit/calibration split mismatch")
     thresholds = artifact["threshold"]

@@ -96,14 +96,14 @@ def fetch_records(env, call, call_id):
         {
             "cards": [
                 (
-                    card_view(c.model_dump(), a.get("offset", 0), a.get("limit", 20))
-                    if name == "fetch_evidence"
-                    else c.model_dump()
+                    card_view(
+                        c.model_dump(),
+                        a.get("offset", 0),
+                        a.get("limit", env.task.tool_limits[name]["limit"]),
+                    )
                 )
                 for c in cards
             ],
-            "node_uuids": sorted({n for c in cards for n in c.node_uuids}),
-            "edge_ids": sorted({e for c in cards for e in c.edge_ids}),
         },
         page,
         [],
@@ -155,7 +155,7 @@ def query_detector(env, call, call_id):
     )
     return (
         {
-            "anomalies": [c.model_dump() for c in selected],
+            "anomalies": [card_view(c.model_dump(), limit=env.task.tool_limits["fetch_anomalies"]["limit"]) for c in selected],
             "processing": processing,
         },
         page,
@@ -164,7 +164,7 @@ def query_detector(env, call, call_id):
     )
 
 
-def compare_baseline(env, call, call_id):
+def compare_normal_profile(env, call, call_id):
     a = call.arguments
     name = call.tool_name
     visible = env.replay.visible
@@ -203,7 +203,7 @@ def compare_baseline(env, call, call_id):
         **compare_reference(rows, env.profiles, a["feature_set"], coverage),
         "node_uuids": sorted({node.node_uuid} | {e.dst_uuid for e in rows}),
         "edge_ids": [e.edge_id for e in rows],
-        "edges": [e.model_dump() for e in rows],
+        "observed_event_count": len(rows),
     }
 
     return _evidence_result(env, call, call_id, payload, page, rows)
@@ -245,6 +245,39 @@ def query_graph(env, call, call_id):
     visible = env.replay.visible
     page = {"cursor": None, "truncated": False}
     tr = a["time_range"]
+    if name == "inspect_entity":
+        node = env.adapter.node(a["node_uuid"], visible)
+        return _evidence_result(
+            env,
+            call,
+            call_id,
+            {
+                "nodes": [node.model_dump()],
+                "node_uuids": [node.node_uuid],
+                "edge_ids": [],
+            },
+            page,
+            [],
+        )
+    if name == "sample_background" and a.get("event_ids"):
+        requested = a["event_ids"]
+        rows = [env.adapter.edge(key, visible) for key in requested]
+        if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
+            raise ContractError("event_outside_visible_query_range")
+        nodes = sorted({n for e in rows for n in (e.src_uuid, e.dst_uuid)})
+        return _evidence_result(
+            env,
+            call,
+            call_id,
+            {
+                "nodes": [env.adapter.node(n, visible).model_dump() for n in nodes],
+                "edges": [e.model_dump() for e in rows],
+                "node_uuids": nodes,
+                "edge_ids": [e.edge_id for e in rows],
+            },
+            page,
+            rows,
+        )
     offset = env._cursor(a)
     limit = a.get(
         "edge_limit",
@@ -320,8 +353,14 @@ def query_graph(env, call, call_id):
             cursor_rows[-1].edge_id,
         )
         page = {"cursor": env._cursor(a, next_offset), "truncated": True}
+    node_views = [env.adapter.node(n, visible).model_dump() for n in nodes]
+    if name == "get_entity_timeline":
+        node_views = [
+            {"node_uuid": n["node_uuid"], "node_type": n["node_type"]}
+            for n in node_views
+        ]
     payload = {
-        "nodes": [env.adapter.node(n, visible).model_dump() for n in nodes],
+        "nodes": node_views,
         "edges": [e.model_dump() for e in rows],
         "node_uuids": nodes,
         "edge_ids": [e.edge_id for e in rows],
@@ -364,7 +403,7 @@ def _evidence_result(env, call, call_id, payload, page, rows):
         coverage=page,
         data_quality=(
             "comparison_incomplete"
-            if name == "compare_baseline"
+            if name == "compare_normal_profile"
             and any(
                 not row["comparison_complete"] for row in payload["reference"].values()
             )
@@ -390,7 +429,7 @@ DEFAULT_EXECUTORS = {
     "fetch_case_digest": fetch_records,
     "query_detector": query_detector,
     "scan_statistical_anomalies": query_detector,
-    "compare_baseline": compare_baseline,
+    "compare_normal_profile": compare_normal_profile,
     "search_observed_entities": search_entities,
     "sample_background": query_graph,
     "inspect_entity": query_graph,

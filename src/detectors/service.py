@@ -31,11 +31,13 @@ from detectors.artifacts import iter_visible_rows, load_deployment
 from detectors.inference import (
     StatisticalProfile,
     core_score_rows,
+    score_is_anomalous,
     load_reconstruction_model,
     reconstruction_rows,
     reconstruction_scores,
 )
 from detectors.models.temporal import build_model
+from detectors.native import FrozenNativeBackend
 from env.event_store import BinaryState
 from env.schemas import AnomalyCard
 from preprocessing.datasets import (
@@ -463,6 +465,7 @@ class FrozenDetectorRegistry:
         artifacts,
         templates=None,
         *,
+        runtime_descriptors=None,
         profile="warm_cached",
         hardware_profile=None,
         concurrency_profile=None,
@@ -494,6 +497,9 @@ class FrozenDetectorRegistry:
         if set(self.concurrency_profile["order"]) != set(artifacts):
             raise ValueError("fixed concurrency must include every deployed detector")
         self.backends = dict(backends or {})
+        self.runtime_descriptors = runtime_descriptors or {
+            k: a.get("runtime_backend") for k, a in artifacts.items()
+        }
         self.qualification_mode = qualification_mode
         self.training_diagnostic = training_diagnostic
         if training_diagnostic:
@@ -562,7 +568,7 @@ class FrozenDetectorRegistry:
         for key, backend in self.backends.items():
             if self.artifacts[key].get("production_data") is True and getattr(
                 backend, "descriptor_hash", None
-            ) != digest(self.artifacts[key].get("runtime_backend")):
+            ) != digest(self.runtime_descriptors[key]):
                 raise ValueError("backend differs from frozen deployment descriptor")
         self.reset()
 
@@ -595,6 +601,7 @@ class FrozenDetectorRegistry:
 
     def capabilities(self):
         allowed = {
+            "description",
             "granularity",
             "anomaly_view",
             "supported_os",
@@ -686,8 +693,13 @@ class FrozenDetectorRegistry:
                     "input_state": "complete",
                     "pending_events": 0,
                     "new_score_rows": len(self.rows[key]),
+                    **(
+                        {"input_coverage": info["input_coverage"]}
+                        if "input_coverage" in info
+                        else {}
+                    ),
                 }
-                for key in ids
+                for key, (_, info) in zip(ids, results)
             },
         }
         self.windows = [telemetry]
@@ -724,6 +736,8 @@ class FrozenDetectorRegistry:
         for row in rows:
             event = row.get("score_event_time", row["event_ns"])
             if not start <= event < end or row["available_ns"] > boundary:
+                continue
+            if not score_is_anomalous(row, artifact["threshold"]):
                 continue
             if targets and not targets.intersection(row["node_uuids"]):
                 continue
@@ -794,6 +808,7 @@ class PublicMetadata(BaseModel):
     granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
     anomaly_view: str
     feature_view: str
+    description: str = ""
     supported_partitions: list[str]
 
 
@@ -828,6 +843,15 @@ def load_public_registry(path, expected_hash):
 # ── 单窗口执行与原始计时 ──
 # 测量窗口内特征更新、推理、状态更新和评分生成耗时。
 def measure_window(backend, detector_id, start, end, edges):
+    if isinstance(backend, FrozenNativeBackend):
+        began = time.perf_counter_ns()
+        rows = backend.advance_window(start, end, edges)
+        return rows, {
+            "detector_id": detector_id,
+            "edge_count": len(edges),
+            "total_ms": (time.perf_counter_ns() - began) / 1e6,
+            **backend.metrics,
+        }
     if getattr(backend, "uses_precomputed_scores", True):
         raise ValueError("cold execution requires a native frozen inference backend")
     if backend.update_order != "score_before_update":
@@ -1213,6 +1237,11 @@ def load_backends(descriptors, dataset):
 
     result = {}
     for detector_id, descriptor in descriptors.items():
+        if descriptor["kind"] == "native":
+            backend = FrozenNativeBackend(descriptor, dataset)
+            backend.descriptor_hash = digest(descriptor)
+            result[detector_id] = backend
+            continue
         if descriptor.get("update_order") != "score_before_update":
             raise ValueError("frozen score-before-update descriptor required")
         if descriptor["kind"] == "core":

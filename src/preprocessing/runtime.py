@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 
+import nltk
 import numpy as np
 import torch
 
@@ -37,3 +38,18 @@ def set_seed(cfg=None, seed=None):
 
     if cfg is not None and cfg.training.deterministic:
         torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def offline_nltk():
+    needed = {"punkt": "tokenizers/punkt", "punkt_tab": "tokenizers/punkt_tab/english"}
+    for path in needed.values():
+        nltk.data.find(path)
+    original = nltk.download
+
+    def download(package, *args, **kwargs):
+        if package in needed:
+            nltk.data.find(needed[package])
+            return True
+        return original(package, *args, **kwargs)
+
+    nltk.download = download

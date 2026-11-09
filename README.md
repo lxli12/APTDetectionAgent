@@ -37,7 +37,7 @@ python -m pip install -e .
 For real detector/Agent training, install the required extras in the selected runtime:
 
 ```bash
-python -m pip install -e '.[core,knowledge,runtime]'
+python -m pip install -e '.[native,knowledge,runtime]'
 ```
 
 Code, configuration and prompts are read directly from this checkout. Keep it at the installed path; after moving it, repeat the editable installation. Restart processes after changing code. Standalone wheel deployment is not supported, and private design documents are not runtime inputs.
@@ -102,9 +102,11 @@ Evaluate existing detector scores without training:
 apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run --workers 8
 ```
 
-Detector preparation and full-system baselines share each method's configured core. ORTHRUS uses the original author repository; VELOX uses the authors' PIDSMaker implementation; NODLINK uses the original Sysdig implementation. Detector outputs are released at closed UTC windows. Baselines retain native grouping/tracing, and comparisons distinguish raw scores, threshold candidates and final system predictions. OCR-APT trains its type-specific networks independently, uses normal-validation TNR stopping and train Q99.9 thresholds, then constructs actual observed-window subgraphs.
+Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Test inference runs once after the model and threshold are fixed; only the independent evaluator reads attack labels.
 
-OCR-APT retains an independent RGCN and hypersphere for each node type, trained jointly with one Adam optimizer. Each window's loss is the mean over active nodes; gradients accumulate across training windows before one update per epoch. Benign validation TNR freezes each type independently. Early stopping and final calibration both aggregate each UUID's maximum score across windows; the final threshold remains the per-type normal-training Q99.9 at contamination 0.001. Window inference emits the current window's scores. Changed training code requires new weights and calibration artifacts.
+The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Native inference resources, devices, timeouts, concurrency, prefetching and tool page limits are configured in the detector and Agent YAML files. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
+
+Long stages show timestamped progress bars. Interactive terminals update in place; background logs retain periodic completed/total progress. Configure `defaults.progress` in `configs/agent.yaml` for display mode, timezone and refresh intervals. Failures remain visible with their actual traceback. Keep foreground and background launches on the same public CLI; use `tmux` or `nohup` to preserve a run after disconnecting.
 
 ### Agent
 
