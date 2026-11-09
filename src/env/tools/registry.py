@@ -164,7 +164,7 @@ class ToolRegistry:
             if isinstance(requested, list) and any(
                 x not in BASELINE_FEATURES for x in requested
             ):
-                raise ContractError("baseline_feature_unsupported")
+                raise ContractError("normal_profile_feature_unsupported")
         jsonschema.validate(call.arguments, self.specs[call.tool_name].input_schema)
 
     def execute(self, env, call, call_id):
@@ -449,7 +449,7 @@ def default_registry(limits=None):
         "describe_detector": "Read a frozen detector template's supported anomaly view, granularity and query limits. Select template_id from the bootstrap catalog.",
         "query_detector": "Read method-selected anomaly leads within the released time prefix; top_k is a page limit, not an anomaly threshold. Scores prioritize deviations for evidence-based investigation. top_k follows its parameter limit; cursor continues the same query, run and prefix. Uses detector and evidence budgets.",
         "scan_statistical_anomalies": "Find visible bursts, rare behavior, fan-out and novel destinations against the current environment's normal profile. Returns paginated anomaly leads for investigation.",
-        "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Supply event_ids to read exact previously observed events instead of scanning. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
+        "sample_background": "Read a bounded page of currently released audit events to inspect background behavior; this is not random sampling. Supply event_ids to read exact previously observed events instead of scanning; omit cursor/node_types and set sample_size to at least the number of IDs. Returns evidence and query coverage; sample_size follows its parameter limit. Continue a truncated query using its bound cursor, including empty filtered pages.",
         "inspect_entity": "Read only an observed entity's attributes using context.L0.schema; use timeline for events and neighbors for one-hop relationships. Returns an EvidenceCard with event references and query coverage.",
         "get_entity_timeline": "Read an observed entity's audit events across cases in ascending event time, filtered by relation and visible time range. limit follows its parameter bound. The bound cursor continues the query; an empty page describes that query scope.",
         "trace_provenance": "Read one-hop incoming, outgoing or adjacent audit events for an observed entity across cases. No case-membership filter. Use released_history to look before the focus case began. max_depth=1. Returns endpoint attributes, event relations, timestamps and query coverage. Follow returned entities for another hop.",

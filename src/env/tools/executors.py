@@ -155,7 +155,13 @@ def query_detector(env, call, call_id):
     )
     return (
         {
-            "anomalies": [card_view(c.model_dump(), limit=env.task.tool_limits["fetch_anomalies"]["limit"]) for c in selected],
+            "anomalies": [
+                card_view(
+                    c.model_dump(),
+                    limit=env.task.tool_limits["fetch_anomalies"]["limit"],
+                )
+                for c in selected
+            ],
             "processing": processing,
         },
         page,
@@ -261,6 +267,8 @@ def query_graph(env, call, call_id):
         )
     if name == "sample_background" and a.get("event_ids"):
         requested = a["event_ids"]
+        if a.get("cursor") or a.get("node_types") or len(requested) > a["sample_size"]:
+            raise ContractError("exact_event_lookup_parameters")
         rows = [env.adapter.edge(key, visible) for key in requested]
         if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
             raise ContractError("event_outside_visible_query_range")
