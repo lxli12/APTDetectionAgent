@@ -21,6 +21,7 @@ from preprocessing.datasets import (
     source_TRAIN as TRAIN,
     validate_public_manifest,
 )
+from runtime_metrics import Progress, log_tqdm
 from storage import atomic_json, digest, file_hash, require_test_inputs
 
 # 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
@@ -117,14 +118,16 @@ def export_views(config):
         "views": {key: [] for key in intervals},
         "idle_windows": [],
     }
-    adapter = DatasetAdapter(
-        os.environ[database["dsn_env"]],
-        config["partition"],
-        [pair for group in intervals.values() for pair in group],
-        database["relations"],
-        database["snapshot_id"],
-        database["dump_hash"],
-    )
+    with Progress(total=1, desc="Loading source metadata", unit="stage") as progress:
+        adapter = DatasetAdapter(
+            os.environ[database["dsn_env"]],
+            config["partition"],
+            [pair for group in intervals.values() for pair in group],
+            database["relations"],
+            database["snapshot_id"],
+            database["dump_hash"],
+        )
+        progress.update(1)
     try:
         # 按公开训练、验证与混合日期分别导出来源视图。
         for role, dates in intervals.items():
@@ -149,7 +152,11 @@ def export_views(config):
                         ],
                     )
                 step = 900_000_000_000 if native else window
-                for start in range(begin, end, step):
+                for start in log_tqdm(
+                    range(begin, end, step),
+                    f"Exporting {role} audit windows",
+                    unit="window",
+                ):
                     stop = min(start + step, end)
                     rows, after = [], None
                     while True:
@@ -373,9 +380,13 @@ def prepare_source(params, partition, source, config, work):
                     item["path"] = str(Path(item["path"]).relative_to(temporary))
             atomic_json(temporary / "feature_views.json", index)
 
-        _, origin = store.materialize(
-            "feature_source_views", stage_config, {}, build_views
-        )
+        with Progress(
+            total=1, desc="Preparing: source views", unit="stage"
+        ) as progress:
+            _, origin = store.materialize(
+                "feature_source_views", stage_config, {}, build_views
+            )
+            progress.update(1)
         index, _ = validate_index(
             origin / "feature_views.json", partition, source=source
         )

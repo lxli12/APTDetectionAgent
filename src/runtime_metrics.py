@@ -428,9 +428,6 @@ def verify_timing_evidence(
     return summary
 
 
-DISABLE_TQDM = not sys.stderr.isatty()
-
-
 # ── 公共进度日志 ──
 # 记录处理阶段起点。
 def log_start(_file_: str):
