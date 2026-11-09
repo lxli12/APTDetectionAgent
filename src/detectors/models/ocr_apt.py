@@ -2094,36 +2094,64 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         return loss, score.detach().cpu()
 
 
-class TypedOCRAPTModel:
+class TypedOCRAPTModel(nn.Module):
     """各类型独立 OCRGCN；全图消息传递后选择所属节点评分。"""
 
     type_names = ("subject", "file", "netflow")
 
     def __init__(self, **profile):
+        super().__init__()
         self.profile = profile
         self.prototype = OCRAPTModel(**profile)
         self.device = self.prototype.device
         self.contamination = self.prototype.contamination
-        self.models = {}
+        self.models = nn.ModuleDict()
+        self.frozen_types = set()
 
     def initialize(self, in_dim, type_ids):
         self.in_dim = in_dim
         self.prototype.in_dim = in_dim
-        for type_id in sorted(type_ids):
-            self.models[type_id] = self.prototype.init_model(**self.prototype.kwargs)
+        self.models = nn.ModuleDict(
+            {
+                str(type_id): self.prototype.init_model(**self.prototype.kwargs)
+                for type_id in sorted(type_ids)
+            }
+        )
+        self.frozen_types.clear()
+
+    def forward(self, graph):
+        """各类型独立球面目标，按当前活跃节点数量合并窗口损失。"""
+        total, count = None, 0
+        for key, model in self.models.items():
+            type_id = int(key)
+            if type_id in self.frozen_types:
+                continue
+            mask = graph.node_type == type_id
+            nodes = int(mask.sum())
+            if nodes:
+                emb = model(graph.x, graph.edge_index, graph.edge_attr)
+                loss, _ = model.loss_func(emb[mask], train=True)
+                weighted = loss * nodes
+                total = weighted if total is None else total + weighted
+                count += nodes
+        return total / count if count else None
+
+    def freeze_type(self, type_id):
+        self.frozen_types.add(type_id)
+        self.models[str(type_id)].requires_grad_(False)
 
     def decision_function(self, features):
         graphs = (
             features.to_data_list() if hasattr(features, "to_data_list") else [features]
         )
         output = []
+        self.eval()
         with torch.no_grad():
             for graph in graphs:
                 graph = graph.to(self.device)
                 scores = torch.empty(graph.num_nodes, device=self.device)
                 for type_id in graph.node_type.unique().tolist():
-                    model = self.models[type_id]
-                    model.eval()
+                    model = self.models[str(type_id)]
                     mask = graph.node_type == type_id
                     emb = model(graph.x, graph.edge_index, graph.edge_attr)
                     _, scores[mask] = model.loss_func(emb[mask], train=False)
@@ -2135,7 +2163,7 @@ class TypedOCRAPTModel:
         return {
             "in_dim": self.in_dim,
             "types": {
-                type_id: {
+                int(type_id): {
                     "state_dict": model.state_dict(),
                     "center": model.c,
                     "radius": model.r,
@@ -2147,7 +2175,7 @@ class TypedOCRAPTModel:
     def restore(self, weights):
         self.initialize(weights["in_dim"], weights["types"])
         for type_id, saved in weights["types"].items():
-            model = self.models[type_id]
+            model = self.models[str(type_id)]
             model.load_state_dict(saved["state_dict"])
             model.c = saved["center"].to(self.device)
             model.r = torch.as_tensor(saved["radius"], device=self.device)

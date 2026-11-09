@@ -470,6 +470,21 @@ def check_features(manifest, partition, split):
         raise ValueError("missing raw UUID lineage")
 
 
+def typed_node_scores(values, manifest, type_names):
+    """同一类型和 UUID 的跨窗最高分；供 OCR 早停与最终校准共用。"""
+    maxima = {}
+    for node, kind, score in zip(
+        manifest["node_uuids"], manifest["node_types"], values
+    ):
+        key = kind, node
+        maxima[key] = max(maxima.get(key, -math.inf), score)
+    return {
+        kind: sorted(score for (name, _), score in maxima.items() if name == kind)
+        for kind in type_names
+        if kind in manifest["node_types"]
+    }
+
+
 class ReconstructionTrainer:
     def __init__(
         self,
@@ -519,15 +534,9 @@ class ReconstructionTrainer:
         values = self.score(features, manifest)
         q = 1 - self.model.contamination if ocr else 0.9
         if ocr:
-            self.benign_scores = {
-                name: sorted(
-                    value
-                    for value, kind in zip(values, manifest["node_types"])
-                    if kind == name
-                )
-                for name in self.model.type_names
-                if name in manifest["node_types"]
-            }
+            self.benign_scores = typed_node_scores(
+                values, manifest, self.model.type_names
+            )
             self.threshold = {
                 name: float(np.quantile(scores, q))
                 for name, scores in self.benign_scores.items()
@@ -540,7 +549,11 @@ class ReconstructionTrainer:
             "threshold": self.threshold,
             "partition": self.partition,
             "split": split,
-            "sample_size": len(values),
+            "sample_size": (
+                sum(len(scores) for scores in self.benign_scores.values())
+                if ocr
+                else len(values)
+            ),
             "quantile": q,
             "quantile_convention": "linear",
         }
@@ -581,49 +594,49 @@ class OCRAPTTrainer(ReconstructionTrainer):
     def fit(
         self, features, manifest, output=None, validation=None, early_stopping=None
     ):
-        """逐窗全图前向、按类型累计梯度；原始 benign TNR 停止规则。"""
+        """逐窗联合训练，按节点聚合的正常 TNR 冻结各类型。"""
 
         graphs = features.to_data_list()
         validation_features, validation_manifest = validation
         type_ids = features.node_type.unique().tolist()
         self.model.initialize(features.x.shape[1], type_ids)
-        for type_id, model in self.model.models.items():
-            name = self.model.type_names[type_id]
+        for key, model in self.model.models.items():
+            name = self.model.type_names[int(key)]
             if name not in validation_manifest["node_types"]:
                 raise ValueError(f"OCR benign validation has no {name} nodes")
             model.patience = (early_stopping or {}).get("patience", 5)
             model.malicious_percentage = 0
-            optimizer = torch.optim.Adam(
-                model.parameters(),
-                lr=self.profile.get("lr", 0.005),
-                weight_decay=self.profile.get("weight_decay", 0.0),
+        optimizer = torch.optim.Adam(
+            self.model.parameters(),
+            lr=self.profile.get("lr", 0.005),
+            weight_decay=self.profile.get("weight_decay", 0.0),
+        )
+        for epoch in log_tqdm(range(self.profile.get("epoch", 100)), "OCR epoch"):
+            self.model.train()
+            optimizer.zero_grad()
+            total, count = 0.0, 0
+            for graph in graphs:
+                graph = graph.to(self.model.device)
+                loss = self.model(graph)
+                if loss is not None:
+                    total += finite_loss(loss)
+                    loss.backward()
+                    count += 1
+                graph.to("cpu")
+            optimizer.step()
+            train_scores = self._score_distributions(features, manifest)
+            val_scores = self._score_distributions(
+                validation_features, validation_manifest
             )
-            for epoch in log_tqdm(
-                range(self.profile.get("epoch", 100)), f"OCR {name} epoch"
-            ):
-                model.train()
-                optimizer.zero_grad()
-                total, count = 0.0, 0
-                for graph in graphs:
-                    graph = graph.to(self.model.device)
-                    mask = graph.node_type == type_id
-                    if mask.any():
-                        emb = model(graph.x, graph.edge_index, graph.edge_attr)
-                        loss, _ = model.loss_func(emb[mask], train=True)
-                        total += finite_loss(loss)
-                        loss.backward()
-                        count += 1
-                    graph.to("cpu")
-                optimizer.step()
-                model.eval()
-                train_scores = self._type_scores(graphs, type_id)
+            for key, model in self.model.models.items():
+                type_id = int(key)
+                if type_id in self.model.frozen_types:
+                    continue
+                name = self.model.type_names[type_id]
                 threshold = float(
-                    np.quantile(train_scores, 1 - self.model.contamination)
+                    np.quantile(train_scores[name], 1 - self.model.contamination)
                 )
-                val_scores = self._type_scores(
-                    validation_features.to_data_list(), type_id
-                )
-                tnr = float(np.mean(np.asarray(val_scores) <= threshold))
+                tnr = float(np.mean(np.asarray(val_scores[name]) <= threshold))
                 stopped = bool(model.early_stop_f1_auc_max(None, None, tnr))
                 if output is not None:
                     append_metrics(
@@ -634,30 +647,24 @@ class OCRAPTTrainer(ReconstructionTrainer):
                             "step": epoch + 1,
                             "epoch": epoch,
                             "loss": total / count,
+                            "loss_scope": "joint_active_node_mean",
                             "val_tnr": tnr,
                             "threshold": threshold,
                             "stopped": stopped,
                         },
                     )
                 if stopped:
-                    break
-        self.selection = "per_type_benign_tnr_stop"
+                    self.model.freeze_type(type_id)
+                    log(f"OCR {name}: TNR {tnr:.6g}, frozen at epoch {epoch + 1}")
+            if len(self.model.frozen_types) == len(self.model.models):
+                break
+        self.selection = "joint_per_type_benign_tnr_stop"
         return self.model
 
-    def _type_scores(self, graphs, type_id):
-
-        model = self.model.models[type_id]
-        scores = []
-        with torch.no_grad():
-            for graph in graphs:
-                graph = graph.to(self.model.device)
-                mask = graph.node_type == type_id
-                if mask.any():
-                    emb = model(graph.x, graph.edge_index, graph.edge_attr)
-                    _, values = model.loss_func(emb[mask], train=False)
-                    scores.extend(values.cpu().tolist())
-                graph.to("cpu")
-        return scores
+    def _score_distributions(self, features, manifest):
+        return typed_node_scores(
+            self.score(features, manifest), manifest, self.model.type_names
+        )
 
 
 class NODLINKTrainer(ReconstructionTrainer):

@@ -102,6 +102,10 @@ Evaluate existing detector scores without training:
 apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run --workers 8
 ```
 
+The internal ORTHRUS detector uses PIDSMaker's `orthrus_non_snooped` profile. The original ORTHRUS full-system baseline has different training parameters and KMeans/DEPIMPACT postprocessing; its results are not a matched-profile implementation check.
+
+OCR-APT retains an independent RGCN and hypersphere for each node type, trained jointly with one Adam optimizer. Each window's loss is the mean over active nodes; gradients accumulate across training windows before one update per epoch. Benign validation TNR freezes each type independently. Early stopping and final calibration both aggregate each UUID's maximum score across windows; the final threshold remains the per-type normal-training Q99.9 at contamination 0.001. Window inference emits the current window's scores. Changed training code requires new weights and calibration artifacts.
+
 ### Agent
 
 Prepare the auxiliary normal reference from the same verified source before starting an investigation. Its JSON configuration specifies `partition`, `snapshot_id`, `dump_hash`, `dsn_env`, `seed` and `interval_ns`. The DSN is read from the named environment variable. Choose a reference interval that divides the 900-second Agent window. This command reads only the public normal training dates, writes one reference JSON and removes temporary fit summaries; it does not train or calibrate a fifth detector.
