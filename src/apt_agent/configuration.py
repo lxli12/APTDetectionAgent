@@ -71,4 +71,4 @@ def freeze_runtime(config, output, resume=False):
             )
     else:
         atomic_json(path, value)
-    return value
+    return config.model_dump(mode="python")
