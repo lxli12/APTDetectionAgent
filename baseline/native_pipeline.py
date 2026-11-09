@@ -30,7 +30,9 @@ def run(args, config):
     root = baseline_root(args, config)
     out = root / f"seed-{args.seed}" / args.protocol
     out.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).resolve().parent / args.system
+    source = Path(__file__).resolve().parent / config.get(
+        "source_directory", args.system
+    )
     identity = verify_upstream(source, config["source_revision"])
     with (out / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -61,6 +63,11 @@ def run(args, config):
                         else []
                     ),
                     Path(__file__).parent / "backends" / f"{args.system}.py",
+                    *(
+                        [Path(__file__).parent / "backends/pidsmaker.py"]
+                        if args.system in {"orthrus", "velox"}
+                        else []
+                    ),
                 ]
             },
         }
