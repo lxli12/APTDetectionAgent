@@ -416,6 +416,29 @@ class ContextBuilder:
         ]
         while count() > self.token_budget and optional_cards:
             cards.pop(optional_cards.pop(0))
+        while count() > self.token_budget:
+            pageable = {
+                key: card
+                for key, card in cards.items()
+                if card
+                and "page" in card
+                and isinstance(card.get("observation"), dict)
+                and len(card["observation"].get("edges", [])) > 1
+            }
+            if not pageable:
+                break
+            key = max(pageable, key=lambda key: len(canonical(pageable[key])))
+            card = pageable[key]
+            page = card["page"]
+            limit = max(1, len(card["observation"]["edges"]) // 2)
+            view = card_view(card, limit=limit)
+            # 只缩小模型视图；续页仍定位原始保存证据，不能重置为局部页偏移。
+            view["page"] = {
+                **page,
+                "limit": limit,
+                "next_offset": page["offset"] + len(view["observation"]["edges"]),
+            }
+            cards[key] = view
         while count() > self.token_budget and any(index.values()):
             key = max(index, key=lambda k: len(index[k]))
             if index[key]:

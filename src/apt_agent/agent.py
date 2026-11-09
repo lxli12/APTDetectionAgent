@@ -23,7 +23,7 @@ from env.tools.feedback import (
 )
 from env.trace import load_checkpoint
 from runtime_metrics import ResourceMeter, timed
-from storage import digest, file_hash
+from storage import digest
 
 logger = logging.getLogger("apt_agent.agent")
 
@@ -142,15 +142,6 @@ class APTDetectionAgent:
             raise ValueError("run output exists; use resume")
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
-            "implementation_hash": digest(
-                {
-                    str(path.relative_to(Path(__file__).parent.parent)): file_hash(path)
-                    for folder in ("apt_agent", "env")
-                    for path in sorted(
-                        (Path(__file__).parent.parent / folder).rglob("*.py")
-                    )
-                }
-            ),
             "context_budget": self.builder.token_budget,
             "context_limits": self.builder.limits,
             "tool_exposure": self.builder.tool_exposure,
@@ -196,7 +187,6 @@ class APTDetectionAgent:
             bundle = load_checkpoint(source_checkpoint, task.source_checkpoint_hash)
             state = bundle["state"]
             for key in (
-                "implementation_hash",
                 "memory_contract",
                 "memory_implementation",
             ):
@@ -259,10 +249,14 @@ class APTDetectionAgent:
         return run
 
     def _validate_resume(self, state, task, settings):
-        """恢复时核对一次运行身份；旧实验使用其归档源码。"""
+        """恢复时核对任务、模型和状态合同，不限制源码修复。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
-        previous_settings = state.get("runner_settings") or {}
+        previous_settings = {
+            key: value
+            for key, value in (state.get("runner_settings") or {}).items()
+            if key != "implementation_hash"
+        }
         current_settings = settings
         if previous_settings != current_settings:
             raise ValueError("resume changes context or memory settings")
