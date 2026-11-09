@@ -87,6 +87,7 @@ def main(argv=None):
         "cpu_threads": torch.get_num_threads(),
         "device": context.device,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "blas_coretype": os.environ.get("OPENBLAS_CORETYPE"),
         "ground_truth_supplied": False,
         "native_thread_pools": threadpool_info(),
     }

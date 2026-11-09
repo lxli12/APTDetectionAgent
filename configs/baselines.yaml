@@ -3,6 +3,7 @@ nodlink:
   source_revision: 434dbe2d0be88bd034c4af0c819aed641d2b3758
   device: cuda
   cpu_threads: 8
+  blas_coretype: null  # Optional OpenBLAS CPU kernel override, e.g. Haswell.
 orthrus:
   source_revision: e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543
   device: cuda

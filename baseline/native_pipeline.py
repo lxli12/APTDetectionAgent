@@ -101,6 +101,8 @@ def run(args, config):
             WANDB_MODE="disabled",
             OMP_NUM_THREADS=str(snapshot["cpu_threads"]),
         )
+        if config.get("blas_coretype"):
+            environment["OPENBLAS_CORETYPE"] = config["blas_coretype"]
         started = time.perf_counter()
         try:
             atomic_json(
