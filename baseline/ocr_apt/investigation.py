@@ -56,12 +56,28 @@ class Investigator:
             chunk_size=config["chunk_size"], paragraph_separator="\n"
         )
         self.calls = 0
+        self.calls_dir = self.output / "calls" / str(time.time_ns())
+        self.calls_dir.mkdir(parents=True)
 
     def prompt_chat_engine(self, chat_engine, prompt):
         # 服务错误必须抛出，不能将缺失的报告标为完成。
-        response = chat_engine.chat(prompt)
         self.calls += 1
-        return response.response
+        path = self.calls_dir / f"{self.calls:04d}.json"
+        try:
+            response = chat_engine.chat(prompt).response
+        except Exception as error:
+            atomic_json(
+                path,
+                {
+                    "prompt": prompt,
+                    "error_type": type(error).__name__,
+                    "message": str(error),
+                },
+                indent=2,
+            )
+            raise
+        atomic_json(path, {"prompt": prompt, "response": response}, indent=2)
+        return response
 
     def index_documents(self, documents, index=None):
         nodes = self.splitter.get_nodes_from_documents(documents)
@@ -302,6 +318,8 @@ class Investigator:
             )
             if generated_reports[doc_id] is None:
                 del generated_reports[doc_id]
+            else:
+                (self.output / (doc_id + ".md")).write_text(generated_reports[doc_id])
             filtered_ioc_lsts[doc_id] = filtered_ioc_lst
             print("response times is: ", time.time() - respons_time)
         del filtered_ioc_lsts
