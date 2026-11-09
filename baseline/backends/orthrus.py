@@ -1,8 +1,12 @@
 """原始 ORTHRUS 的训练、校准、KMeans 与 DEPIMPACT。"""
 
 import json
+from functools import partial
 from pathlib import Path
 import sys
+
+from gensim.models import Word2Vec
+import numpy as np
 
 from baseline.common import readonly_store
 from baseline.native_io import (
@@ -21,6 +25,35 @@ from baseline.native_runtime import (
     seeded_kmeans,
     trace_without_labels,
 )
+
+
+def frozen_word_vectors(
+    indexid2msg, model_path, use_node_types, decline_percentage, *, native
+):
+    """原分词、位置权重与归一化；未知词按 PIDSMaker 约定使用零向量。"""
+    model = Word2Vec.load(model_path)
+    zeros = np.zeros(model.vector_size)
+    tokenizers = {
+        "subject": native.tokenize_subject,
+        "file": native.tokenize_file,
+        "netflow": native.tokenize_netflow,
+    }
+    output = {}
+    unknown, total = 0, 0
+    for index, (kind, label) in indexid2msg.items():
+        tokens = tokenizers[kind](f"{kind} {label}" if use_node_types else label)
+        total += len(tokens)
+        unknown += sum(word not in model.wv for word in tokens)
+        if tokens:
+            weights = native.cal_word_weight(len(tokens), decline_percentage)
+            vectors = [model.wv[word] if word in model.wv else zeros for word in tokens]
+            vector = np.mean([w * v for w, v in zip(weights, vectors)], axis=0)
+            norm = np.linalg.norm(vector)
+            output[int(index)] = vector / norm if norm else vector
+        else:
+            output[int(index)] = zeros.copy()
+    native.log(f"Frozen Word2Vec: {unknown}/{total} tokens outside training vocabulary")
+    return output
 
 
 def run(context):
@@ -104,6 +137,9 @@ def run(context):
         )
 
     build_feature_word2vec.load_corpus_from_database = normal_corpus
+    embed_edges_feature_word2vec.get_indexid2vec = partial(
+        frozen_word_vectors, native=embed_edges_feature_word2vec
+    )
     build_feature_word2vec.main(cfg)
     embed_edges_feature_word2vec.main(cfg)
     orthrus_gnn_training.main(cfg)
