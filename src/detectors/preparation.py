@@ -1478,7 +1478,12 @@ def prepare_reconstruction_detector(config):
             windows = groupby(
                 iter_visible_rows(raw, 2**63 - 1), key=lambda row: row["available_ns"]
             )
-            for view, (_, rows) in zip(views["test"], windows):
+            for view, (_, rows) in log_tqdm(
+                zip(views["test"], windows),
+                "Constructing OCR anomaly subgraphs",
+                total=len(views["test"]),
+                unit="window",
+            ):
                 scored = list(rows)
                 first = scored[0]
                 metadata = {

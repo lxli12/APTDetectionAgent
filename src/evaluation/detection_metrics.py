@@ -25,6 +25,7 @@ from detectors.artifacts import (
 )
 from evaluation.ground_truth import load_ground_truth
 from preprocessing.datasets import source_TRAIN as TRAIN
+from runtime_metrics import log_tqdm
 from storage import atomic_json, canonical, digest, file_hash
 
 
@@ -175,7 +176,17 @@ def summarize_ranked_scores(
             )
         ):
             raise ValueError("invalid calibrated threshold")
-        for row in iter_visible_rows(artifact, 2**63 - 1):
+        total = (
+            len(artifact["rows"])
+            if "rows" in artifact
+            else sum(shard["count"] for shard in artifact["shards"])
+        )
+        for row in log_tqdm(
+            iter_visible_rows(artifact, 2**63 - 1),
+            f"Evaluating {artifact['template_id']} scores",
+            total=total,
+            unit="row",
+        ):
             nodes = set(row["node_uuids"])
             event = row.get("score_event_time", row["event_ns"])
             event_max = row.get("event_time_max", event)

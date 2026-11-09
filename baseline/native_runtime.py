@@ -22,6 +22,7 @@ from baseline.common import readonly_store
 from detectors.artifacts import write_score_shards
 from preprocessing.datasets import get_rel2id
 from preprocessing.runtime import offline_nltk
+from runtime_metrics import log_tqdm
 from storage import atomic_json, file_hash
 
 
@@ -55,8 +56,6 @@ def native_bare_config(path):
     sys.modules["config"] = module
     spec.loader.exec_module(module)
     return module
-
-
 
 
 def trusted_native_load(output):
@@ -222,7 +221,11 @@ def export_node_predictions(context, predictions, final_nodes, *, calibration):
             ],
         )
         writer.writeheader()
-        for node in sorted(set(predictions) | set(final_nodes)):
+        for node in log_tqdm(
+            sorted(set(predictions) | set(final_nodes)),
+            f"Writing {context.system.upper()} node scores",
+            unit="node",
+        ):
             uuid = mapping[int(node)]
             if uuid not in evaluation_nodes:
                 continue
@@ -288,7 +291,11 @@ def export_edge_score_stream(context, validation, testing, graph_manifest, thres
                 for node, (score, edge, time) in sorted(maxima.items()):
                     yield record([names[node]], edge, time, score)
 
-        for path in sorted(Path(testing).glob("*.csv")):
+        for path in log_tqdm(
+            sorted(Path(testing).glob("*.csv")),
+            f"Linking {context.system.upper()} scores to events",
+            unit="batch",
+        ):
             for frame in pd.read_csv(path, chunksize=100000):
                 for row in frame.itertuples(index=False):
                     time = int(row.time)

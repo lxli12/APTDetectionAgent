@@ -4,7 +4,8 @@ import ast
 from collections import Counter, defaultdict
 import hashlib
 
-from baseline.common import readonly_store
+from baseline.common import SPLITS, readonly_store
+from runtime_metrics import log_tqdm
 
 from preprocessing.features.text import project_event
 
@@ -13,9 +14,16 @@ def projected_events(store, role, nodes, coverage, aliases):
     """事件保留原次序；别名只来自实际投影端点，不添加 UUID 到特征。"""
     by_uuid = {n["uuid"]: {**n, "id": int(i)} for i, n in nodes.items()}
     with readonly_store(store) as db:
-        for eid, source, target, relation, ns, source_row in db.execute(
+        split = {bit: name for name, bit in SPLITS.items()}[role]
+        total = db.execute(
+            "SELECT COUNT(*) FROM edges WHERE role=?", (role,)
+        ).fetchone()[0]
+        rows = db.execute(
             "SELECT id,src,dst,relation,ns,source_row_key FROM edges WHERE role=? ORDER BY ns,window_id,source_order",
             (role,),
+        )
+        for eid, source, target, relation, ns, source_row in log_tqdm(
+            rows, f"NODLINK {split} events", total=total, unit="event"
         ):
             projected, reason = project_event(
                 by_uuid[source], by_uuid[target], relation
