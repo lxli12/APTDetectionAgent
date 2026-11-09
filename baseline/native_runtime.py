@@ -313,7 +313,6 @@ def export_edge_score_stream(context, validation, testing, graph_manifest, thres
                             windows[current]["native_path"], weights_only=False
                         )
                         matches = defaultdict(deque)
-                        required, times = [], []
                         for src, dst, value in graph.edges(data=True):
                             key = (
                                 int(src),
@@ -322,8 +321,14 @@ def export_edge_score_stream(context, validation, testing, graph_manifest, thres
                                 value["label"],
                             )
                             matches[key].append(value["event_uuid"])
-                            required.append(value["event_uuid"])
-                            times.append(int(value["time"]))
+                        with readonly_store(context.store) as database:
+                            inputs = database.execute(
+                                "SELECT e.id,e.ns FROM edges e JOIN windows w ON e.window_id=w.id "
+                                "WHERE w.split='test' AND w.start_ns=? ORDER BY e.source_order",
+                                (current,),
+                            ).fetchall()
+                        required = [edge for edge, _ in inputs]
+                        times = [time for _, time in inputs]
                         observed_min, observed_max = min(times), max(times)
                         del graph
                     relation = row.edge_type

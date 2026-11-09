@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 import json
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
@@ -20,7 +19,7 @@ from baseline.ocr_apt.subgraphs import score_window_subgraphs
 from detectors.artifacts import iter_visible_rows, verify_score_artifact
 from evaluation.detection_metrics import summarize_ranked_scores
 from evaluation.system_metrics import comparison_summary
-from storage import digest
+from storage import digest, file_hash
 from detectors.models.ocr_apt import OCRAPTModel, TypedOCRAPTModel
 from detectors.training import OCRAPTTrainer
 from preprocessing.features.ocr_apt import ocr_features, fit_time_bounds
@@ -102,21 +101,29 @@ def test_time_scaling_is_train_only_and_reverse_relations_are_distinct(tmp_path)
 
 def test_original_edge_export_retains_exact_event_identity(tmp_path):
     _, index = public_run(tmp_path)
+    declaration = json.loads(index.read_text())
+    origin = int(pd.Timestamp("2018-04-02", tz="UTC").value)
+    for number, role in enumerate(("train", "validation", "test")):
+        path = index.parent / f"{role}.json"
+        view = json.loads(path.read_text())
+        begin = origin + number * 86_400_000_000_000
+        view.update(start_ns=begin, end_ns=begin + 900_000_000_000)
+        view["edges"][0]["event_ns"] = begin + 1
+        if role == "test":
+            duplicate = {
+                **view["edges"][0],
+                "event_ns": begin + 2,
+                "edge_id": "edge:test-duplicate",
+                "source_row_key": "test-duplicate",
+            }
+            view["edges"].append(duplicate)
+        path.write_text(json.dumps(view))
+        declaration["views"][role][0]["hash"] = file_hash(path)
+    index.write_text(json.dumps(declaration))
     store = tmp_path / "graph.sqlite"
     build_graph_store(index, store)
     native = native_nodes(store)
     graphs = tmp_path / "native/graphs"
-    # One source day per role, as required by the original date-based split API.
-    with sqlite3.connect(store) as db:
-        for number in range(3):
-            offset = number * (86_400_000_000_000 - 900_000_000_000)
-            db.execute(
-                "UPDATE edges SET ns=ns+? WHERE window_id=?", (offset, number + 1)
-            )
-            db.execute(
-                "UPDATE windows SET start_ns=start_ns+?,end_ns=end_ns+? WHERE id=?",
-                (offset, offset, number + 1),
-            )
     # Materialization uses the graph-store events, preserving source UUID IDs.
     materialize_graphs(
         store,
@@ -135,7 +142,7 @@ def test_original_edge_export_retains_exact_event_identity(tmp_path):
             dict(
                 srcnode=1,
                 dstnode=0,
-                time=172_800_000_000_001,
+                time=origin + 2 * 86_400_000_000_000 + 1,
                 edge_type="EVENT_READ",
                 loss=3.0,
             )
@@ -160,6 +167,8 @@ def test_original_edge_export_retains_exact_event_identity(tmp_path):
     rows = list(iter_visible_rows(artifact, 2**63 - 1))
     assert len(rows) == 1
     assert rows[0]["edge_ids"] == ["edge:test"]
+    assert rows[0]["required_edge_ids"] == ["edge:test", "edge:test-duplicate"]
+    assert rows[0]["event_time_max"] == origin + 2 * 86_400_000_000_000 + 2
     assert set(rows[0]["node_uuids"]) == {"node:process", "node:file"}
     assert rows[0]["is_anomalous"] is True
     assert rows[0]["percentile"] == 1.0
