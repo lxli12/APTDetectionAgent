@@ -19,7 +19,7 @@ import jsonschema
 import yaml
 
 from apt_agent.memory.triggers import TriggerIndex
-from config import CANDIDATE_METADATA, CORE
+from config import DetectorSpec
 from detectors.artifacts import iter_visible_rows
 from detectors.inference import validate_reference
 from env.event_store import DetectorWindowStore
@@ -155,7 +155,7 @@ def execution_resources(config, task):
             raise ValueError(
                 "training diagnostic requires real inference and no prior timing evidence"
             )
-    if set(execution) - {"training_diagnostic"} != {
+    if set(execution) - {"training_diagnostic", "detector_prefetch"} != {
         "profile",
         "hardware_profile",
         "concurrency_profile",
@@ -1259,7 +1259,12 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         raise ValueError("this entry is for Agent-Train only")
     root = Path(settings["data_root"])
     artifacts, descriptors, templates = {}, {}, {}
-    metadata = {**CORE, **CANDIDATE_METADATA}
+    configuration = yaml.safe_load(Path(settings["detector_configuration"]).read_text())
+    specifications = {
+        spec.template_id: spec
+        for spec in map(DetectorSpec.model_validate, configuration["detectors"])
+        if spec.enabled
+    }
     for method, template in settings["detectors"].items():
         path = (
             root
@@ -1280,7 +1285,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
             raise ValueError("detector identity differs from requested run")
         artifacts[template] = str(path)
         descriptors[template] = artifact["runtime_backend"]
-        templates[template] = metadata[template]
+        templates[template] = specifications[template].public_metadata()
     intervals = list(SourceCalendar.for_partition(partition).intervals)
     gpu = subprocess.check_output(
         [
@@ -1305,9 +1310,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
             "order": list(artifacts),
         },
     }
-    source = yaml.safe_load(Path(settings["detector_configuration"]).read_text())[
-        "partitions"
-    ][partition]
+    source = configuration["partitions"][partition]
     task = EpisodeTask(
         run_id=settings["run_id"],
         partition=partition,
