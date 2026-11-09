@@ -285,7 +285,7 @@ def validate_index(path, partition, expected_hash=None, source=None):
     for role, entries in index["views"].items():
         if not entries:
             raise ValueError("source index requires all nonempty splits")
-        for item in entries:
+        for item in log_tqdm(entries, f"Reading {role} source windows", unit="window"):
             view_path = Path(item["path"])
             if not view_path.is_absolute():
                 view_path = path.parent / view_path

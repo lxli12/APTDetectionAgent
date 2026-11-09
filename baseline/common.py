@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from runtime_metrics import Progress, log_tqdm
 from storage import atomic_json, file_hash
 
 TYPE_NAMES = {
@@ -102,7 +103,13 @@ def build_graph_store(index_path, destination):
                            FOREIGN KEY(dst) REFERENCES nodes(uuid));
         """)
         for number, (split, path, hash_, view) in enumerate(
-            iter_source_views(index_path), 1
+            log_tqdm(
+                iter_source_views(index_path),
+                "Building shared graph store",
+                total=sum(len(entries) for entries in index["views"].values()),
+                unit="window",
+            ),
+            1,
         ):
             bit = SPLITS[split]
             ids = {n["node_uuid"] for n in view["nodes"]}
@@ -160,36 +167,40 @@ def build_graph_store(index_path, destination):
                 )
             db.executemany("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?,?)", rows)
             db.commit()
-        db.executescript("""
-        CREATE INDEX edges_src ON edges(src);
-        CREATE INDEX edges_dst ON edges(dst);
-        CREATE INDEX edges_role ON edges(role);
-        CREATE INDEX edges_window ON edges(window_id,ns,source_order);
-        CREATE TABLE native_ids(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL);
-        INSERT INTO native_ids SELECT ROW_NUMBER() OVER (ORDER BY uuid)-1,uuid FROM nodes;
-        CREATE VIEW subject_node_table AS
-          SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
-                 JSON_EXTRACT(n.attrs,'$.path') AS path,
-                 JSON_EXTRACT(n.attrs,'$.cmd') AS cmd,i.id AS index_id
-          FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='SUBJECT_PROCESS';
-        CREATE VIEW file_node_table AS
-          SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
-                 JSON_EXTRACT(n.attrs,'$.path') AS path,i.id AS index_id
-          FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='FILE_OBJECT_FILE';
-        CREATE VIEW netflow_node_table AS
-          SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
-                 JSON_EXTRACT(n.attrs,'$.src_addr') AS src_addr,
-                 JSON_EXTRACT(n.attrs,'$.src_port') AS src_port,
-                 JSON_EXTRACT(n.attrs,'$.dst_addr') AS dst_addr,
-                 JSON_EXTRACT(n.attrs,'$.dst_port') AS dst_port,i.id AS index_id
-          FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='NetFlowObject';
-        CREATE VIEW event_table AS
-          SELECT SUBSTR(e.src,6) AS src_node,s.id AS src_index_id,e.relation AS operation,
-                 SUBSTR(e.dst,6) AS dst_node,d.id AS dst_index_id,e.id AS event_uuid,
-                 e.ns AS timestamp_rec,
-                 ROW_NUMBER() OVER (ORDER BY e.ns,e.window_id,e.source_order)-1 AS _id
-          FROM edges e JOIN native_ids s ON s.uuid=e.src JOIN native_ids d ON d.uuid=e.dst;
-        """)
+        with Progress(
+            total=1, desc="Indexing shared graph store", unit="stage"
+        ) as progress:
+            db.executescript("""
+            CREATE INDEX edges_src ON edges(src);
+            CREATE INDEX edges_dst ON edges(dst);
+            CREATE INDEX edges_role ON edges(role);
+            CREATE INDEX edges_window ON edges(window_id,ns,source_order);
+            CREATE TABLE native_ids(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL);
+            INSERT INTO native_ids SELECT ROW_NUMBER() OVER (ORDER BY uuid)-1,uuid FROM nodes;
+            CREATE VIEW subject_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.path') AS path,
+                     JSON_EXTRACT(n.attrs,'$.cmd') AS cmd,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='SUBJECT_PROCESS';
+            CREATE VIEW file_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.path') AS path,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='FILE_OBJECT_FILE';
+            CREATE VIEW netflow_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.src_addr') AS src_addr,
+                     JSON_EXTRACT(n.attrs,'$.src_port') AS src_port,
+                     JSON_EXTRACT(n.attrs,'$.dst_addr') AS dst_addr,
+                     JSON_EXTRACT(n.attrs,'$.dst_port') AS dst_port,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='NetFlowObject';
+            CREATE VIEW event_table AS
+              SELECT SUBSTR(e.src,6) AS src_node,s.id AS src_index_id,e.relation AS operation,
+                     SUBSTR(e.dst,6) AS dst_node,d.id AS dst_index_id,e.id AS event_uuid,
+                     e.ns AS timestamp_rec,
+                     ROW_NUMBER() OVER (ORDER BY e.ns,e.window_id,e.source_order)-1 AS _id
+              FROM edges e JOIN native_ids s ON s.uuid=e.src JOIN native_ids d ON d.uuid=e.dst;
+            """)
+            progress.update(1)
     atomic_json(
         destination.parent / "source.json",
         {
