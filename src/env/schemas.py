@@ -269,8 +269,8 @@ class AnomalyCard(Contract):
     event_time_max: int
     visible_until_exclusive: int
     raw_score: float
-    calibrated_percentile: float = Field(ge=0, le=1)
-    threshold: float
+    calibrated_percentile: float | None = Field(ge=0, le=1)
+    threshold: float | None
     node_uuids: list[str]
     edge_ids: list[str]
     raw_refs: list[str]

@@ -143,6 +143,14 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
     return {"score_root": str(root), "shards": shards, "score_hash": digest(shards)}
 
 
+def read_score_stream(path):
+    """评分目录相对索引文件定位，支持阶段产物的原子目录发布。"""
+    path = Path(path)
+    artifact = json.loads(path.read_text())
+    artifact["score_root"] = str((path.parent / artifact["score_root"]).resolve())
+    return artifact
+
+
 def iter_visible_rows(artifact, visible_until_exclusive):
     if "rows" in artifact:
         yield from artifact["rows"]
@@ -219,7 +227,8 @@ def verify_score_artifact(artifact):
             or previous is not None
             and row["available_ns"] < previous
             or not isfinite(row["score"])
-            or not 0 <= row["percentile"] <= 1
+            or row["percentile"] is not None
+            and not 0 <= row["percentile"] <= 1
             or not row["node_uuids"]
             or not all(n.startswith("node:") for n in row["node_uuids"])
             or not row["required_edge_ids"]

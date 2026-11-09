@@ -16,7 +16,13 @@ import time
 
 from artifacts import refresh_result_index, update_run
 from config import CANDIDATE_METADATA, CORE
-from detectors.artifacts import iter_visible_rows, load_deployment, score_release_end
+from detectors.inference import score_is_anomalous
+from detectors.artifacts import (
+    iter_visible_rows,
+    load_deployment,
+    read_score_stream,
+    score_release_end,
+)
 from evaluation.ground_truth import load_ground_truth
 from preprocessing.datasets import source_TRAIN as TRAIN
 from storage import atomic_json, canonical, digest, file_hash
@@ -126,7 +132,15 @@ def _rank_window(rows, executor):
     }
     return sorted(
         rows,
-        key=lambda value: (-value[1]["percentile"], value[0], hashes[id(value[1])]),
+        key=lambda value: (
+            -(
+                value[1]["percentile"]
+                if value[1]["percentile"] is not None
+                else value[1]["score"]
+            ),
+            value[0],
+            hashes[id(value[1])],
+        ),
     )
 
 
@@ -172,18 +186,17 @@ def summarize_ranked_scores(
                 or row["available_ns"] < event_max
                 or event_max < event
                 or not isfinite(row["score"])
-                or not isfinite(row["percentile"])
-                or not 0 <= row["percentile"] <= 1
+                or row["percentile"] is not None
+                and (not isfinite(row["percentile"]) or not 0 <= row["percentile"] <= 1)
             ):
                 raise ValueError(
                     "candidate lacks source UUID/time/input lineage or finite scores"
                 )
-            threshold = (
-                thresholds[row["node_type"]]
-                if isinstance(thresholds, dict)
-                else thresholds
-            )
-            if not row.get("is_anomalous", row["score"] > threshold):
+            if row["percentile"] is None and len(artifacts) > 1:
+                raise ValueError(
+                    "Cross-method ranking requires comparable calibration; native subgraphs have no group-score ECDF"
+                )
+            if not score_is_anomalous(row, thresholds):
                 continue
             release_end = score_release_end(row)
             by_window[release_end].append((artifact["template_id"], row))
@@ -238,8 +251,8 @@ def summarize_ranked_scores(
         "false_positive_nodes": sorted(predicted - truth),
         "candidate_count": card_count,
         **({"curve": curve} if include_curve else {}),
-        "ranking": "chronological_window_then_percentile_then_template_and_content_hash",
-        "selection": "strict_score_above_benign_calibrated_threshold_no_truncation",
+        "selection": "method_native_selection_or_benign_threshold_no_truncation",
+        "ranking": "Chronological windows; benign ECDF where defined, otherwise within-method native score; content-hash ties.",
     }
 
 
@@ -428,6 +441,15 @@ def evaluate_prepared(base, runs, *, workers=1):
             raise FileExistsError(target)
         start = time.perf_counter()
         result = summarize_ranked_scores([artifact], universe, attacks, workers=workers)
+        if artifact.get("stages"):
+            stages = {"native_subgraphs": result["node_metrics"]}
+            for name, path in artifact["stages"].items():
+                stage = summarize_ranked_scores(
+                    [read_score_stream(path)], universe, attacks, workers=workers
+                )
+                write_effectiveness(out / "stages" / name, stage)
+                stages[name] = stage["node_metrics"]
+            result["stages"] = stages
         write_effectiveness(out, result)
         update_run(
             run,

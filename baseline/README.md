@@ -26,7 +26,7 @@ Set `ocr_apt.model.gpu` to a visible CUDA device index (default `0`), or `-1` fo
 ## Validation protocols
 
 - `official`: sample 15% of evaluation nodes per type for validation and use their malicious fraction for contamination. Graph training is transductive. Validation nodes are excluded from reported evaluation, with population counts retained.
-- `normal_validation`: use independent normal validation dates without test labels for fitting or parameter selection. Test edges are not part of the training/validation graph. This is a project protocol, not an identical official reproduction.
+- `normal_validation`: train on the complete normal training graph and validate on a separate complete normal validation graph. UUIDs remain eligible in each time split even if they appear again later. No test UUID membership or labels filter normal training/validation nodes. The original per-type model, loss, native train-score threshold and TNR stopping routine remain in use; independent validation graphs are the project split adaptation. This is not an identical official transductive reproduction.
 
 Both protocols share the same implementation. The selected seed controls split, training and subgraph sampling. Public UUIDs, the relation allowlist and SQLite graph querying are integration choices and must be disclosed. A proxy API cannot guarantee immutable provider weights.
 
@@ -78,3 +78,5 @@ Predictions include only original graph alerts after propagation, Taylor merging
 NODLINK detector preparation uses the original VAE and 10-second graph updates, with benign-validation Q90; its complete baseline retains train Q80. OCR-APT detector preparation uses independent type optimizers on visible 900-second graphs, while its baseline retains whole-graph organization. Both use relation-degree and idle-time features, typed forward/reverse relations, and the same neural loss and subgraph implementation. The detector freezes time scaling on normal training windows; the baseline retains native per-graph scaling. The public type/operation vocabulary is fixed before scoring. These input/organization differences are disclosed adaptations, not claims of identical complete pipelines.
 
 Raw score exports are retained separately from native candidate and final-system predictions. No test label is used for fitting, model selection, threshold selection or tracing. A full-system score is not interchangeable with a detector score.
+
+OCR-APT retains its per-type train thresholds in every stage. Its aggregate subgraph score has no author-defined scalar threshold or benign ECDF: those card fields are `null`, and native subgraph selection remains explicit. Per-method reports include node candidates and selected subgraphs separately; a mixed-method cost ranking is unavailable without a comparable calibration policy.

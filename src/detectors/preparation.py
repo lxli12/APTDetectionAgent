@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 import fcntl
@@ -33,6 +34,7 @@ from baseline.native_io import verify_upstream
 from config import bind_work_paths, build_config, load_config, resource_root
 from detectors.artifacts import (
     detector_result_root,
+    iter_visible_rows,
     load_deployment,
     verify_score_artifact,
     write_score_shards,
@@ -1449,8 +1451,17 @@ def prepare_reconstruction_detector(config):
                     (resource_root() / "configs/baselines.yaml").read_text()
                 )["ocr_apt"]["subgraphs"]
             )
-            for (data, metadata), view in zip(read_features("test"), views["test"]):
-                scored = adapter.score_stream(data, metadata)["rows"]
+            windows = groupby(
+                iter_visible_rows(raw, 2**63 - 1), key=lambda row: row["available_ns"]
+            )
+            for view, (_, rows) in zip(views["test"], windows):
+                scored = list(rows)
+                first = scored[0]
+                metadata = {
+                    key: first[key]
+                    for key in ("event_time_min", "event_time_max", "available_ns")
+                }
+                metadata["input_edge_ids"] = first["required_edge_ids"]
                 yield from score_window_subgraphs(
                     scored,
                     metadata,
@@ -1469,6 +1480,7 @@ def prepare_reconstruction_detector(config):
                 path / "node-score-stream.json",
                 {
                     **raw,
+                    "score_root": "node-scores",
                     "template_id": template,
                     "partition": partition,
                     "threshold": adapter.threshold,
@@ -1477,6 +1489,9 @@ def prepare_reconstruction_detector(config):
                         calibration_path / "calibration.json"
                     ),
                     "stage": "node_candidates",
+                    "fit_split": "train",
+                    "calibration_split": "train",
+                    "seed": config["seed"],
                 },
             )
         shards = write_score_shards(
@@ -1498,9 +1513,7 @@ def prepare_reconstruction_detector(config):
                     else "qualification_candidate"
                 ),
                 "frozen_config_hash": index.get("frozen_config_hash"),
-                "threshold": (
-                    0.0 if template == "ocrapt_local_subgraph" else adapter.threshold
-                ),
+                "threshold": adapter.threshold,
                 "selection": (
                     "native_subgraph_selection"
                     if template == "ocrapt_local_subgraph"
@@ -1529,6 +1542,10 @@ def prepare_reconstruction_detector(config):
     artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
     artifact["production_data"] = True
     artifact["score_root"] = str(score_path / "scores")
+    if template == "ocrapt_local_subgraph":
+        artifact["stages"] = {
+            "node_candidates": str(score_path / "node-score-stream.json")
+        }
     artifact["dependency_hashes"] = {
         "weights": weights_key,
         "calibration": calibration_key,

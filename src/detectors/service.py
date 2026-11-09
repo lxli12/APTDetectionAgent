@@ -762,14 +762,21 @@ class FrozenDetectorRegistry:
                         raw_score=row["score"],
                         calibrated_percentile=row["percentile"],
                         threshold=(
-                            artifact["threshold"][row["node_type"]]
-                            if isinstance(artifact["threshold"], dict)
-                            else artifact["threshold"]
+                            row["threshold"]
+                            if "threshold" in row
+                            else (
+                                artifact["threshold"][row["node_type"]]
+                                if isinstance(artifact["threshold"], dict)
+                                else artifact["threshold"]
+                            )
                         ),
                         node_uuids=row["node_uuids"],
                         edge_ids=row["edge_ids"],
                         raw_refs=row["node_uuids"] + row["edge_ids"],
-                        observation="Observed deviation from the environment's normal reference.",
+                        observation=row.get(
+                            "observation",
+                            "Observed deviation from the environment's normal reference.",
+                        ),
                         artifact_hash=artifact["score_hash"],
                     )
                 )

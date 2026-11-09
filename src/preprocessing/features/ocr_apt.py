@@ -265,7 +265,7 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
             if (column not in sorted_edge_types) and (column != "node_uuid")
         ]
 
-        normalized_x_list_df = x_list_df[["node_uuid"]]
+        normalized_x_list_df = x_list_df[["node_uuid"]].copy()
 
         # Normalize L2 Unit vector normalization (L2) for actions , and MinMax
         normalized_data = normalize(x_list_df[sorted_edge_types], norm="l2", axis=1)

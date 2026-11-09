@@ -13,6 +13,16 @@ from env.tools.feedback import ContractError
 from storage import digest, load_tensor_artifact
 
 
+def score_is_anomalous(row, thresholds):
+    """原生分组选择优先；只有原生标量规则才比较分数阈值。"""
+    if "is_anomalous" in row:
+        return row["is_anomalous"]
+    cutoff = (
+        thresholds[row["node_type"]] if isinstance(thresholds, dict) else thresholds
+    )
+    return row["score"] > cutoff
+
+
 # ── 原生批次评分转换 ──
 # 离线评分与流式推理共用同一原生批次到评分行的转换。
 def core_score_rows(

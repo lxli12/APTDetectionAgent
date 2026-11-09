@@ -128,19 +128,41 @@ def _run(args, config, root, out):
             else:
                 # 正常验证协议在拟合阶段不读取任何评价标签，也不包含测试边。
                 graph, nodes, columns, relations = read_graph(
-                    store, [1, 2], config["features"], partition=args.dataset
+                    store, [1], config["features"], partition=args.dataset
                 )
                 graph.train_mask, graph.val_mask, graph.test_mask = masks(
                     nodes, "normal_validation", args.seed
+                )
+                validation_graph, validation_nodes, _, _ = read_graph(
+                    store, [2], config["features"], columns, partition=args.dataset
+                )
+                validation_graph.val_mask = torch.ones(
+                    len(validation_nodes), dtype=torch.bool
                 )
                 testing, test_nodes, _, _ = read_graph(
                     store, [4], config["features"], columns, partition=args.dataset
                 )
                 testing.test_mask = torch.ones(len(test_nodes), dtype=torch.bool)
                 train_models(
-                    graph, nodes, relations, config, args.seed, out, testing, test_nodes
+                    graph,
+                    nodes,
+                    relations,
+                    config,
+                    args.seed,
+                    out,
+                    testing,
+                    test_nodes,
+                    validation_graph,
+                    validation_nodes,
                 )
-                del graph, nodes, testing, test_nodes
+                del (
+                    graph,
+                    nodes,
+                    testing,
+                    test_nodes,
+                    validation_graph,
+                    validation_nodes,
+                )
             gc.collect()
             atomic_json(
                 out / "features.json",

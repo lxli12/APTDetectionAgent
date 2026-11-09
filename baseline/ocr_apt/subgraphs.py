@@ -43,7 +43,15 @@ class SubgraphDetector:
                     ),
                     edge,
                 )
-            for edge in distinct.values():
+            for edge in sorted(
+                distinct.values(),
+                key=lambda e: (
+                    e["event_ns"],
+                    e["src_uuid"],
+                    e["dst_uuid"],
+                    e["relation"],
+                ),
+            ):
                 if (
                     edge["src_uuid"] in self.anomalies_nodes_uuid
                     or edge["dst_uuid"] in self.anomalies_nodes_uuid
@@ -544,7 +552,9 @@ def score_window_subgraphs(
         reference = references[kind]
         span = reference[-1] - reference[0]
         probability = (
-            min(1.0, max(0.0, (row["score"] - reference[0]) / span)) if span else 0.0
+            min(1.0, max(0.0, (row["score"] - reference[0]) / span))
+            if span
+            else float(row["score"] > reference[0])
         )
         predictions.append(
             {
@@ -575,7 +585,9 @@ def score_window_subgraphs(
                 "event_time_max": metadata["event_time_max"],
                 "available_ns": metadata["available_ns"],
                 "score": float(values.subgraph_anomaly_score),
-                "percentile": float(values.subgraph_anomaly_score) / max(len(graph), 1),
+                "percentile": None,
+                "threshold": None,
+                "observation": f"Native OCR-APT subgraph; severity {values.severity_level}; selected={number in selected}. No group-score ECDF or scalar cutoff is defined.",
                 "severity": values.severity_level,
                 "is_anomalous": number in selected,
             }

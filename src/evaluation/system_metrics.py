@@ -17,6 +17,7 @@ import time
 import yaml
 
 from config import load_config
+from detectors.inference import score_is_anomalous
 from detectors.artifacts import (
     compact_score_rows,
     iter_visible_rows,
@@ -438,15 +439,21 @@ def comparison_summary(
     if not identity:
         return result
     finite = all(
-        math.isfinite(row[k])
+        math.isfinite(row["score"])
+        and (row["percentile"] is None or math.isfinite(row["percentile"]))
         for rows in (left, right)
         for row in rows
-        for k in ("score", "percentile")
     )
-    if not finite:
+    if not finite or any(
+        (a["percentile"] is None) != (b["percentile"] is None)
+        for a, b in zip(left, right)
+    ):
         return result
     result["max_absolute_error"] = {
-        k: max((abs(a[k] - b[k]) for a, b in zip(left, right)), default=0.0)
+        k: max(
+            (abs(a[k] - b[k]) for a, b in zip(left, right) if a[k] is not None),
+            default=None if left and k == "percentile" else 0.0,
+        )
         for k in ("score", "percentile")
     }
     fields = ("score", "percentile")
@@ -463,22 +470,29 @@ def comparison_summary(
                 raise ValueError("finite sorted nonempty calibration required")
         fields = ("score",)
         result["percentiles_valid"] = all(
-            row["percentile"] == bisect_right(values, row["score"]) / len(values)
+            row["percentile"] is None
+            or row["percentile"] == bisect_right(values, row["score"]) / len(values)
             for rows in (left, right)
             for row in rows
             for values in [
                 (
-                    calibration[row["node_type"]]
-                    if isinstance(calibration, dict)
-                    else calibration
+                    []
+                    if row["percentile"] is None
+                    else (
+                        calibration[row["node_type"]]
+                        if isinstance(calibration, dict)
+                        else calibration
+                    )
                 )
             ]
         )
+    if left and all(row["percentile"] is None for row in left):
+        result["percentiles_valid"] = None
     result["percentile_changed_rows"] = sum(
         a["percentile"] != b["percentile"] for a, b in zip(left, right)
     )
     result["numeric_equal"] = all(
-        abs(a[k] - b[k]) <= atol + rtol * abs(b[k])
+        a[k] is None or abs(a[k] - b[k]) <= atol + rtol * abs(b[k])
         for a, b in zip(left, right)
         for k in fields
     )
@@ -491,11 +505,8 @@ def comparison_summary(
         ):
             raise ValueError("nonfinite alarm threshold")
         result["alarm_decisions_equal"] = all(
-            (a["score"] > cutoff) == (b["score"] > cutoff)
+            score_is_anomalous(a, threshold) == score_is_anomalous(b, threshold)
             for a, b in zip(left, right)
-            for cutoff in [
-                threshold[a["node_type"]] if isinstance(threshold, dict) else threshold
-            ]
         )
     result["passed"] = (
         result["numeric_equal"]
@@ -545,7 +556,7 @@ def collect(
         "equivalence_rule": {
             "formula": "abs(cold-cached) <= absolute + relative*abs(cached)",
             "reference": "https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html",
-            "alarm_decisions": "strict score > threshold must agree",
+            "alarm_decisions": "native selection or strict scalar cutoff decisions must agree",
             "percentiles": "exact ECDF reconstruction using shared frozen calibration when available; otherwise numeric comparison",
             "percentile_reference": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html",
         },

@@ -20,10 +20,11 @@ from storage import atomic_json
 
 
 class RecordedOCRGCN(OCRAPTModel):
-    """仅观测官方训练，不修改损失、中心、半径或停止条件。"""
+    """复用原训练和停止规则；正常协议通过独立验证图适配时间划分。"""
 
-    def __init__(self, **kwargs):
+    def __init__(self, validation_data=None, **kwargs):
         super().__init__(**kwargs)
+        self.validation_data = validation_data
         self.history = []
         self._loss_sum = 0.0
         self._batches = 0
@@ -37,7 +38,31 @@ class RecordedOCRGCN(OCRAPTModel):
 
     def validate_model(self, data, **kwargs):
         start = time.perf_counter()
-        stop = super().validate_model(data, **kwargs)
+        if self.validation_data is None:
+            stop = super().validate_model(data, **kwargs)
+        else:
+            # 独立正常日期图；沿用原 loss_func_val/TNR，不按未来 UUID 筛节点。
+            with torch.no_grad():
+                embedding = self.model(
+                    data.x.to(self.device),
+                    data.edge_index.to(self.device),
+                    data.edge_attr.to(self.device),
+                )
+                _, scores = self.model.loss_func(
+                    embedding[data.active_mask.to(self.device)], train=False
+                )
+                threshold = np.percentile(scores.cpu(), 100 * (1 - self.contamination))
+                validation = self.validation_data
+                embedding = self.model(
+                    validation.x.to(self.device),
+                    validation.edge_index.to(self.device),
+                    validation.edge_attr.to(self.device),
+                )
+                stop = self.model.loss_func_val(
+                    embedding[validation.active_mask.to(self.device)],
+                    label=validation.y[validation.active_mask],
+                    threshold=threshold,
+                )
         self.history.append(
             {
                 "epoch": len(self.history) + 1,
@@ -68,6 +93,8 @@ def train_models(
     out,
     testing_graph=None,
     testing_nodes=None,
+    validation_graph=None,
+    validation_nodes=None,
 ):
     """官方单图上按类型划 active_mask；测试标签只由协议指定，不读取评价报告。"""
     out = Path(out)
@@ -78,7 +105,15 @@ def train_models(
     for kind in sorted(nodes.type.unique()):
         type_mask = torch.tensor(nodes.type.eq(kind).to_numpy())
         train = graph.train_mask & type_mask
-        valid = graph.val_mask & type_mask
+        if validation_graph is None:
+            valid = graph.val_mask & type_mask
+            validation_data = None
+        else:
+            valid = validation_graph.val_mask & torch.tensor(
+                validation_nodes.type.eq(kind).to_numpy()
+            )
+            validation_data = copy(validation_graph)
+            validation_data.active_mask = valid
         evaluation_graph = graph if testing_graph is None else testing_graph
         evaluation_nodes = nodes if testing_nodes is None else testing_nodes
         test = evaluation_graph.test_mask & torch.tensor(
@@ -91,29 +126,58 @@ def train_models(
         # PyG 浅复制只替换角色掩码；不为每个类型复制整张图。
         data = copy(graph)
         data.train_mask = train
-        data.val_mask = valid
+        data.val_mask = (
+            valid
+            if validation_graph is None
+            else torch.zeros(len(nodes), dtype=torch.bool)
+        )
         data.active_mask = train.clone()
-        malicious = float(data.y[valid].sum()) / int(valid.sum())
+        validation_labels = (
+            data.y[valid] if validation_data is None else validation_data.y[valid]
+        )
+        malicious = float(validation_labels.sum()) / int(valid.sum())
         contamination = min(
             max(round(malicious, 3), config["min_contamination"]),
             config["max_contamination"],
         )
         seed_all(seed)
         model = RecordedOCRGCN(
-            num_relations=num_relations, contamination=contamination, **config["model"]
+            validation_data=validation_data,
+            num_relations=num_relations,
+            contamination=contamination,
+            **config["model"],
         )
         start = time.perf_counter()
         model.fit(data, fig_title=str(out / "training" / kind))
         train_seconds = time.perf_counter() - start
+        model.validation_data = None
         torch.save(model, out / "model" / f"{kind}.pt")
         atomic_json(
             out / "training" / f"{kind}.json",
             {
                 "seed": seed,
                 "contamination": model.contamination,
+                "threshold": float(model.threshold_),
+                "threshold_source": "native_last_training_epoch_scores",
+                "training_score_count": len(model.decision_score_),
                 "epochs": len(model.history),
                 "training_seconds": train_seconds,
                 "history": model.history,
+                "normal_split": (
+                    "independent_temporal_graphs"
+                    if validation_data is not None
+                    else "native_transductive_masks"
+                ),
+                "training_nodes": int(train.sum()),
+                "validation_nodes": int(valid.sum()),
+                "train_validation_uuid_overlap": (
+                    len(
+                        set(nodes.loc[train.numpy(), "uuid"])
+                        & set(validation_nodes.loc[valid.numpy(), "uuid"])
+                    )
+                    if validation_nodes is not None
+                    else None
+                ),
             },
             indent=2,
         )
@@ -125,9 +189,13 @@ def train_models(
         fig.savefig(out / "training" / f"{kind}-loss.png", dpi=150, bbox_inches="tight")
         fig.clear()
         # 官方验证后再测试，predict 不更新权重/中心/半径。
-        for mask in (train, valid):
-            data.active_mask = mask
+        data.active_mask = train
+        model.predict(data)
+        if validation_data is None:
+            data.active_mask = valid
             model.predict(data)
+        else:
+            model.predict(validation_data)
         start = time.perf_counter()
         if test.any():
             evaluation_data = copy(evaluation_graph)

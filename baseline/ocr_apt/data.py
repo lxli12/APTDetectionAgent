@@ -107,8 +107,12 @@ def read_graph(store, roles, feature_config, columns=None, *, partition):
 
 
 def masks(nodes, protocol, seed, truth=frozenset(), validation_fraction=0.15):
-    """官方以测试节点优先移除同 UUID 训练节点；只有明确选择官方协议才使用标签划分。"""
+    """正常协议保留时间角色；official 单独保留作者节点优先级与标签划分。"""
     roles = nodes.roles.to_numpy()
+    if protocol == "normal_validation":
+        return tuple(
+            torch.tensor((roles & bit) != 0, dtype=torch.bool) for bit in (1, 2, 4)
+        )
     train = (roles & 1 != 0) & (roles & 4 == 0)
     test = roles & 4 != 0
     valid = (roles & 2 != 0) & ~test
