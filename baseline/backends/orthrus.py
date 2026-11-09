@@ -81,6 +81,11 @@ def run(context):
         if "ground_truth" in key or key == "attack_to_time_window":
             cfg.dataset[key] = [] if isinstance(cfg.dataset[key], list) else ""
     cfg.database.password = ""
+    cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = context.config[
+        "embedding_workers"
+    ]
+    if context.pipeline == "detector":
+        cfg.detection.evaluation.node_evaluation.use_kmeans = False
     (context.output / "native-config.yaml").write_text(cfg.dump())
     # 项目统一正常训练参考；原始文本算法、网络和损失均保持作者实现。
     with readonly_store(context.store) as db:
@@ -99,9 +104,6 @@ def run(context):
         )
 
     build_feature_word2vec.load_corpus_from_database = normal_corpus
-    cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = context.config[
-        "embedding_workers"
-    ]
     build_feature_word2vec.main(cfg)
     embed_edges_feature_word2vec.main(cfg)
     orthrus_gnn_training.main(cfg)
@@ -131,8 +133,6 @@ def run(context):
         / "public-native-graphs.json"
     )
     export_edge_score_stream(context, validation, testing, graph_manifest, reference)
-    if context.pipeline == "detector":
-        cfg.detection.evaluation.node_evaluation.use_kmeans = False
     predictions = node_evaluation.get_node_predictions(
         str(validation), str(testing), cfg
     )
