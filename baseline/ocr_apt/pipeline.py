@@ -84,7 +84,11 @@ def run(args, config):
                 {
                     "wall_seconds": time.perf_counter() - start,
                     "max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                    "model_device": "cpu",
+                    "requested_model_device": (
+                        "cpu"
+                        if config["model"]["gpu"] < 0
+                        else f"cuda:{config['model']['gpu']}"
+                    ),
                     "cpu_threads": torch.get_num_threads(),
                 },
                 indent=2,

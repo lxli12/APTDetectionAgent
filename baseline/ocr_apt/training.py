@@ -12,6 +12,8 @@ import time
 import numpy as np
 import pandas as pd
 import torch
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 
 from detectors.models.ocr_apt import OCRAPTModel
 from storage import atomic_json
@@ -100,10 +102,6 @@ def train_models(
         model = RecordedOCRGCN(
             num_relations=num_relations, contamination=contamination, **config["model"]
         )
-        if model.device != "cpu" and str(model.device) != "cpu":
-            raise ValueError(
-                "Official validation uses sklearn on CPU tensors; this baseline currently requires gpu=-1"
-            )
         start = time.perf_counter()
         model.fit(data, fig_title=str(out / "training" / kind))
         train_seconds = time.perf_counter() - start
@@ -119,16 +117,13 @@ def train_models(
             },
             indent=2,
         )
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        fig, ax = plt.subplots()
+        fig = Figure()
+        FigureCanvasAgg(fig)
+        ax = fig.subplots()
         ax.plot([h["epoch"] for h in model.history], [h["loss"] for h in model.history])
         ax.set(xlabel="Epoch", ylabel="Training loss", title=kind)
         fig.savefig(out / "training" / f"{kind}-loss.png", dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        fig.clear()
         # 官方验证后再测试，predict 不更新权重/中心/半径。
         for mask in (train, valid):
             data.active_mask = mask
@@ -153,6 +148,7 @@ def train_models(
                 )
             )
         timings[kind] = {
+            "model_device": str(model.device),
             "training_seconds": train_seconds,
             "inference_seconds": time.perf_counter() - start,
         }

@@ -38,7 +38,7 @@ ocr_apt:
     warmup: 2
     batch_size: 0
     num_neigh: -1
-    gpu: -1
+    gpu: 0  # Visible CUDA device index; use -1 for CPU.
     visualize: false
   subgraphs:
     number_of_hops: 1

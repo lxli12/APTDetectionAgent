@@ -138,6 +138,8 @@ bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 --seed 2026 \
 
 `official` and `normal_validation` are different validation protocols. See [baseline documentation](baseline/README.md).
 
+OCR-APT selects its device through `ocr_apt.model.gpu` in `configs/baselines.yaml`: `0` uses the first visible CUDA device and `-1` uses CPU. `CUDA_VISIBLE_DEVICES` controls which physical GPUs the process can see. Validation metrics are computed on detached CPU tensors while model computation stays on the configured device.
+
 ### Background execution and GPU allocation
 
 The public commands run in the foreground and return nonzero on failure. On a remote server, detach them with a shell wrapper that preserves both the log and actual exit status:

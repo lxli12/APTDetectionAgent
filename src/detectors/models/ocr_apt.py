@@ -1006,6 +1006,7 @@ class OCRGCNBase(nn.Module):
 
     # 计算模型验证目标。
     def loss_func_val(self, emb, label, threshold, fig_title=None, visualize=False):
+        label = label.detach().cpu()
         if self.first_epoch:
             self.malicious_percentage = sum(label) / len(label)
             self.f1_baseline = (self.malicious_percentage * 2) / (
@@ -1014,7 +1015,8 @@ class OCRGCNBase(nn.Module):
             print("Malicious Percentage: ", self.malicious_percentage)
             print("F1-Score baseline is: ", self.f1_baseline)
         validation_dist = torch.sum(torch.pow(emb - self.c, 2), 1)
-        validation_score = validation_dist - self.r**2
+        # sklearn 只接收 CPU 数据；距离与模型状态仍在原设备上计算。
+        validation_score = (validation_dist - self.r**2).detach().cpu()
         if sum(label) > 0:
             validation_auc = roc_auc_score(label, validation_score.detach())
             print("Validation AUC is:", validation_auc)

@@ -11,6 +11,8 @@ bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 \
 
 Configuration is in `configs/baselines.yaml`. Chat and embedding models are separately configurable; credentials are read from the configured environment or protected file. `--stage detect` performs detection, `--stage investigate` continues from saved subgraphs, and `all` runs both.
 
+Set `ocr_apt.model.gpu` to a visible CUDA device index (default `0`), or `-1` for CPU. For example, `CUDA_VISIBLE_DEVICES=1` with `gpu: 0` assigns the first device visible to that process. Training and forward passes use that device; only detached validation labels and scores cross to CPU for sklearn. The original F1/AUC/TNR stopping rules and contamination threshold remain unchanged. Per-type timing records contain the actual model device; the resource summary distinguishes the requested device.
+
 `--dataset` accepts the project's public dataset partitions. `--source-run` must contain fixed-window public graphs for that same partition. Set `--output-root /path/to/data-disk/baseline` (or `ocr_apt.output_root` in the YAML) to choose the products root; the default remains `<data-root>/result/baseline`. Dataset, system, seed and protocol subdirectories are retained under that root.
 
 ## Validation protocols
