@@ -65,6 +65,8 @@ class FrozenNativeBackend:
             **os.environ,
             "PYTHONPATH": os.pathsep.join((str(root / "src"), str(root))),
         }
+        if descriptor.get("blas_coretype"):
+            environment["OPENBLAS_CORETYPE"] = descriptor["blas_coretype"]
         log = Path(descriptor["log_path"])
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a") as stream:

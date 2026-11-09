@@ -474,6 +474,7 @@ class CoreAdapter:
         calibration = json.loads((root / "scores/calibration.json").read_text())
         stream = json.loads((root / "scores/score-stream.json").read_text())
         runtime = dict(params["runtime"])
+        runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
             runtime.update(
                 update_interval_ns=settings["update_interval_ns"],
