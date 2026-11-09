@@ -457,6 +457,8 @@ class Progress(tqdm):
         self.started_at = datetime.now(ZoneInfo(settings["timezone"])).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
+        self._last_logged_text = None
+        self._last_completed_frame = None
         self.log_mode = settings["mode"] == "log" or (
             settings["mode"] == "auto" and not sys.stderr.isatty()
         )
@@ -476,7 +478,15 @@ class Progress(tqdm):
         if self.log_mode:
             if msg == "":
                 return True
+            if self.total is not None and self.n >= self.total:
+                completed = (self.n, self.total, self.desc, self.postfix)
+                if completed == self._last_completed_frame:
+                    return True
+                self._last_completed_frame = completed
             text = msg if msg is not None else str(self)
+            if text == self._last_logged_text:
+                return True
+            self._last_logged_text = text
             self.fp.write(f"{self.started_at} - {text}\n")
             self.fp.flush()
             return True
