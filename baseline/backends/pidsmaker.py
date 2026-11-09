@@ -1,17 +1,15 @@
-"""PIDSMaker 原生流水线：方法配置、末轮冻结及独立预测导出。"""
+"""作者 VELOX 1.0.0：原始训练/验证时序与评分，独立导出末轮模型。"""
 
-import json
 from pathlib import Path
 import sys
 
 from baseline.native_io import install_database_bridge, materialize_graphs
 from baseline.native_runtime import (
     deny_ground_truth,
+    export_edge_score_stream,
     export_node_predictions,
     freeze_checkpoint,
-    last_checkpoint,
-    seeded_kmeans,
-    trace_without_labels,
+    seed_runtime,
 )
 
 
@@ -19,144 +17,122 @@ def run(context):
     sys.path.insert(0, str(context.source))
     install_database_bridge(context.store)
     from pidsmaker.config import pipeline
-    from pidsmaker.utils import labelling
+    from pidsmaker.utils import utils, labelling
 
-    # 此 guard 只检查 GT 是否存在；模型阶段明确不提供 GT。
-    labelling.ensure_ground_truth_available = lambda cfg: None
+    # 作者版本将 seed 硬编码为0；实验种子显式覆盖，调用位置保持不变。
+    utils.set_seed = lambda cfg: seed_runtime(context.seed, context.cpu_threads)
     labelling.get_ground_truth = deny_ground_truth
-    labelling.get_GP_of_each_attack = deny_ground_truth
-    profile = context.config["profile"]
     arguments = [
-        profile,
+        context.config["profile"],
         context.dataset,
-        "--artifact_dir",
+        "--artifact_dir_in_container",
         str(context.output / "native"),
-        "--save_for_viz",
-        "--training.seed",
-        str(context.seed),
-        "--featurization.seed",
-        str(context.seed),
     ]
     if context.device == "cpu":
         arguments.append("--cpu")
     arguments.extend(context.config.get("native_args", []))
     args, unknown = pipeline.get_runtime_required_args(True, arguments)
     if unknown:
-        raise ValueError(f"Unknown native PIDSMaker arguments: {unknown}")
+        raise ValueError(f"Unknown VELOX arguments: {unknown}")
     cfg = pipeline.get_yml_cfg(args)
+
+    # 上游模块在路径和随机设置完成后导入，不能提前绑定其他版本。
+    from pidsmaker.preprocessing.build_graph_methods import build_default_graphs
+    from pidsmaker.preprocessing import transformation
+    from pidsmaker.featurization import feat_training, feat_inference
+    from pidsmaker.featurization.feat_training_methods import feat_training_word2vec
+    from pidsmaker.detection import graph_preprocessing, gnn_training
+    from pidsmaker.detection.training_methods import inference_loop
+    from pidsmaker.detection.evaluation_methods import node_evaluation
+    from pidsmaker.utils.data_utils import save_model
+
     if (
-        cfg._from_weights
-        or cfg.training.seed != context.seed
-        or cfg.featurization.seed != context.seed
-    ):
-        raise ValueError(
-            "Native PIDSMaker requires fresh training with the requested seed"
-        )
-    if (
-        cfg.training.decoder.use_few_shot
+        cfg.detection.gnn_training.decoder.use_few_shot
         or cfg.training_loop.run_evaluation != "each_epoch"
     ):
-        raise ValueError(
-            "This adapter requires native unsupervised each_epoch training"
-        )
-    if cfg.evaluation.node_evaluation.threshold_method == "magic":
-        raise ValueError("Test-derived threshold is forbidden in normal_validation")
+        raise ValueError("VELOX requires unsupervised each_epoch training")
+    if cfg.detection.evaluation.node_evaluation.threshold_method == "magic":
+        raise ValueError("Test-derived threshold is forbidden")
+    cfg.featurization.feat_training.training_split = "train"
+    cfg.featurization.feat_training.word2vec.num_workers = context.config[
+        "embedding_workers"
+    ]
+    original_word2vec = feat_training_word2vec.Word2Vec
 
-    from pidsmaker.preprocessing.build_graph_methods import build_default_graphs
-    from pidsmaker.featurization.featurization_methods import featurization_word2vec
-    from pidsmaker.tasks import transformation, feat_inference, training
-    from pidsmaker.tasks.batching import get_preprocessed_graphs
-    from pidsmaker.factory import build_model
-    from pidsmaker.utils.data_utils import load_model
-    from pidsmaker.utils.utils import get_device, ns_time_to_datetime_US
-    from pidsmaker.detection.training_methods import inference_loop
-    from pidsmaker.detection.evaluation_methods import node_evaluation, evaluation_utils
+    def seeded_word2vec(*args, **kwargs):
+        kwargs["seed"] = context.seed
+        return original_word2vec(*args, **kwargs)
 
+    feat_training_word2vec.Word2Vec = seeded_word2vec
     messages = build_default_graphs.compute_indexid2msg(cfg)
     dates = materialize_graphs(
         context.store,
-        cfg.construction._graphs_dir,
+        cfg.preprocessing.build_graphs._graphs_dir,
         messages,
-        lambda ns: ns_time_to_datetime_US(ns, timezone=cfg.dataset.timezone),
-        full_dates=True,
-        fuse=cfg.construction.fuse_edge,
+        utils.ns_time_to_datetime_US,
+        full_dates=False,
+        fuse=cfg.preprocessing.build_graphs.fuse_edge,
     )
-    cfg.dataset.train_dates = dates["train"]
-    cfg.dataset.val_dates = dates["validation"]
-    cfg.dataset.test_dates = dates["test"]
+    cfg.dataset.train_files = [f"graph_{int(day[-2:])}" for day in dates["train"]]
+    cfg.dataset.val_files = [f"graph_{int(day[-2:])}" for day in dates["validation"]]
+    cfg.dataset.test_files = [f"graph_{int(day[-2:])}" for day in dates["test"]]
     cfg.database.password = ""
     (context.output / "native-config.yaml").write_text(cfg.dump())
     splits = build_default_graphs.compute_and_save_split2nodes(cfg)
     build_default_graphs.save_indexid2msg(messages, splits, cfg)
     transformation.main(cfg)
-    featurization_word2vec.main(cfg)
+    feat_training.main(cfg)
     feat_inference.main(cfg)
-    training.main(cfg)
+    graph_preprocessing.main(cfg)
 
-    epoch, checkpoint = last_checkpoint(cfg.training._trained_models_dir)
+    final_epoch = cfg.detection.gnn_training.num_epochs - 1
+    checkpoint = context.output / "training" / f"model_epoch_{final_epoch}"
+    original_inference = inference_loop.main
+
+    def record_final_model(cfg, model, val_data, test_data, epoch, split, logging=True):
+        # 只增加模型持久化；不更改训练/验证调用顺序或根据测试结果择优。
+        if epoch == final_epoch:
+            save_model(model, str(checkpoint), cfg)
+        return original_inference(
+            cfg, model, val_data, test_data, epoch, split, logging
+        )
+
+    inference_loop.main = record_final_model
+    gnn_training.main(cfg)
     freeze_checkpoint(
         context.output,
         checkpoint,
         rule="preregistered_last_native_epoch",
-        epoch=epoch,
-        additional=[cfg.featurization._model_dir],
+        epoch=final_epoch,
+        additional=[cfg.featurization.feat_training._model_dir],
     )
-    train, validation, testing, maximum = get_preprocessed_graphs(cfg)
-    model = build_model(
-        data_sample=train[0][0],
-        device=get_device(cfg),
-        cfg=cfg,
-        max_node_num=maximum,
-        all_data=(validation, testing),
-    )
-    load_model(model, str(checkpoint))
-    inference_loop.main(cfg, model, validation, testing, epoch, "all")
-    # 上游预测函数附带 GT 注释；预测数学不使用该注释，不输出空标签的假评估。
     node_evaluation.get_ground_truth_nids = lambda cfg: (set(), {})
-    seeded_kmeans(evaluation_utils, context.seed)
-    base = Path(cfg.training._edge_losses_dir)
-    predictions, threshold, _ = node_evaluation.get_node_predictions(
-        str(base / "val" / checkpoint.name),
-        str(base / "test" / checkpoint.name),
-        cfg,
+    base = Path(cfg.detection.gnn_training._edge_losses_dir)
+    validation = base / "val" / checkpoint.name
+    testing = base / "test" / checkpoint.name
+    predictions, threshold = node_evaluation.get_node_predictions(
+        str(validation), str(testing), cfg
     )
+    manifest = (
+        Path(cfg.preprocessing.build_graphs._graphs_dir).parent
+        / "public-native-graphs.json"
+    )
+    export_edge_score_stream(context, validation, testing, manifest, threshold)
     predictions = {
         int(k): {a: b for a, b in v.items() if a != "y_true"}
         for k, v in predictions.items()
     }
-    final = {k for k, v in predictions.items() if v["y_hat"]}
-    if cfg.triage.used_method == "depimpact":
-        from pidsmaker.triage.tracing_methods import depimpact
-
-        metadata = json.loads(
-            (
-                Path(cfg.construction._graphs_dir).parent / "public-native-graphs.json"
-            ).read_text()
-        )
-        final = trace_without_labels(
-            predictions,
-            [r for r in metadata["graphs"] if r["split"] == "test"],
-            depimpact,
-            cfg.triage.depimpact,
-            min(context.cpu_threads, cfg.triage.depimpact.workers),
-            context.output,
-        )
-    elif cfg.triage.used_method is not None:
-        raise ValueError(
-            f"Unsupported native PIDSMaker triage: {cfg.triage.used_method}"
-        )
     export_node_predictions(
         context,
         predictions,
-        final,
+        {node for node, row in predictions.items() if row["y_hat"]},
         calibration={
-            "source": "upstream_pidsmaker",
-            "profile": profile,
-            "selected_epoch": epoch,
-            "validation_threshold": float(threshold),
-            "triage": cfg.triage.used_method,
-            "embedding_training_split": cfg.featurization.training_split,
+            "source": "author_velox_1.0.0",
+            "pipeline": context.pipeline,
             "seed": context.seed,
+            "threshold": float(threshold),
+            "threshold_source": "benign_validation_maximum",
+            "selected_epoch": final_epoch,
             "test_metrics_used_for_selection": False,
         },
     )

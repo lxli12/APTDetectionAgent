@@ -224,6 +224,8 @@ def view_manifest(view, node_ids, extractor_hash):
         "input_edge_ids": view.get(
             "input_edge_ids", [edge["edge_id"] for edge in edges]
         ),
+        "start_ns": view["start_ns"],
+        "end_ns": view["end_ns"],
         "available_ns": view.get("available_ns", view["end_ns"]),
         "event_time_min": min(edge["event_ns"] for edge in edges),
         "event_time_max": max(edge["event_ns"] for edge in edges),

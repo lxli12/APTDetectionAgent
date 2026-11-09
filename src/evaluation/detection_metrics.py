@@ -183,7 +183,7 @@ def summarize_ranked_scores(
                 if isinstance(thresholds, dict)
                 else thresholds
             )
-            if row["score"] <= threshold:
+            if not row.get("is_anomalous", row["score"] > threshold):
                 continue
             release_end = score_release_end(row)
             by_window[release_end].append((artifact["template_id"], row))

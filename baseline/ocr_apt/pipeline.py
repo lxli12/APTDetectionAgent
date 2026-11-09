@@ -17,6 +17,7 @@ from baseline.common import baseline_root, prepare_shared_store
 from baseline.ocr_apt.training import seed_all, train_models
 from baseline.ocr_apt.subgraphs import SubgraphDetector
 from baseline.evaluation import labels, evaluate
+from evaluation.detection_metrics import node_metrics
 from storage import atomic_json
 
 
@@ -165,7 +166,7 @@ def _run(args, config, root, out):
             if args.protocol == "official"
             else set()
         )
-        evaluate(
+        evaluation = evaluate(
             out,
             universe,
             truth,
@@ -174,6 +175,18 @@ def _run(args, config, root, out):
             args.protocol,
             validation,
         )
+        evaluation["stages"] = {
+            "node_candidates": node_metrics(
+                universe,
+                truth & universe,
+                set(scores.loc[scores.prediction == 1, "node_uuid"]) & universe,
+            ),
+            "native_subgraphs": evaluation["metrics"],
+        }
+        evaluation["investigation_metrics"] = (
+            "Narrative investigation is retained separately; no inferred UUID decisions"
+        )
+        atomic_json(out / "evaluation/metrics.json", evaluation, indent=2)
         del detector, graphs
         gc.collect()
     if args.stage in ("all", "investigate"):

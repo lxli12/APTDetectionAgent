@@ -1,19 +1,20 @@
 # OCR-APT 官方完整系统；两种验证协议共用模型与调查流程。
 nodlink:
+  embedding_workers: 1
   source_revision: 434dbe2d0be88bd034c4af0c819aed641d2b3758
   device: cuda
   cpu_threads: 8
   blas_coretype: null  # Optional OpenBLAS CPU kernel override, e.g. Haswell.
 orthrus:
-  source_directory: velox
-  source_revision: 438a05a7c55256f639e5b5945cf4828fe3ee078e
-  profile: orthrus_non_snooped
+  source_revision: e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543
   device: cuda
   cpu_threads: 8
+  embedding_workers: 1
   native_args: []
 velox:
-  source_revision: 438a05a7c55256f639e5b5945cf4828fe3ee078e
+  source_revision: 91ba9a1ce20be8099dc9afea270b2031ce59607c
   profile: velox
+  embedding_workers: 1
   device: cuda
   cpu_threads: 8
   native_args: []

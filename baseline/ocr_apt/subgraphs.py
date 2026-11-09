@@ -12,7 +12,15 @@ import pandas as pd
 
 
 class SubgraphDetector:
-    def __init__(self, graph_store, predictions, config, seed):
+    def __init__(
+        self,
+        graph_store,
+        predictions,
+        config,
+        seed,
+        time_range=None,
+        observed_edges=None,
+    ):
         self.seed = seed
         self.args = SimpleNamespace(**config)
         self.max_edges = config["max_edges"]
@@ -22,22 +30,59 @@ class SubgraphDetector:
         )
         self.anomalies_nodes_uuid = set(self.anomalies_nodes.node_uuid)
         self.subgraph_obj = nx.MultiDiGraph()
-        # 与官方一跳前向/后向 SPARQL UNION 等价：至少一端异常，两端均在评价图。
-        with sqlite3.connect(graph_store) as db:
-            db.execute("CREATE TEMP TABLE anomalies(uuid TEXT PRIMARY KEY)")
-            db.executemany(
-                "INSERT INTO anomalies VALUES(?)",
-                [(u,) for u in sorted(self.anomalies_nodes_uuid)],
-            )
-            query = """SELECT DISTINCT e.src,e.dst,e.relation,e.ns FROM edges e
-                JOIN nodes s ON s.uuid=e.src JOIN nodes d ON d.uuid=e.dst
-                WHERE (s.roles & 4)!=0 AND (d.roles & 4)!=0
-                AND (e.src IN (SELECT uuid FROM anomalies) OR e.dst IN (SELECT uuid FROM anomalies))
-                ORDER BY e.ns,e.src,e.dst,e.relation"""
-            for source, target, action, timestamp in db.execute(query):
-                self.subgraph_obj.add_edge(
-                    source, target, action=action, timestamp=timestamp
+        if observed_edges is not None:
+            # 原 SPARQL DISTINCT 合并同端点/操作/时间的重复记录。
+            distinct = {}
+            for edge in sorted(observed_edges, key=lambda e: e["edge_id"]):
+                distinct.setdefault(
+                    (
+                        edge["src_uuid"],
+                        edge["dst_uuid"],
+                        edge["relation"],
+                        edge["event_ns"],
+                    ),
+                    edge,
                 )
+            for edge in distinct.values():
+                if (
+                    edge["src_uuid"] in self.anomalies_nodes_uuid
+                    or edge["dst_uuid"] in self.anomalies_nodes_uuid
+                ):
+                    self.subgraph_obj.add_edge(
+                        edge["src_uuid"],
+                        edge["dst_uuid"],
+                        action=edge["relation"],
+                        timestamp=edge["event_ns"],
+                        event_id=edge["edge_id"],
+                    )
+        else:
+            # 与官方一跳前向/后向 SPARQL UNION 等价：至少一端异常，两端均在评价图。
+            with sqlite3.connect(graph_store) as db:
+                db.execute("CREATE TEMP TABLE anomalies(uuid TEXT PRIMARY KEY)")
+                db.executemany(
+                    "INSERT INTO anomalies VALUES(?)",
+                    [(u,) for u in sorted(self.anomalies_nodes_uuid)],
+                )
+                query = """SELECT e.src,e.dst,e.relation,e.ns,MIN(e.id) FROM edges e
+                    JOIN nodes s ON s.uuid=e.src JOIN nodes d ON d.uuid=e.dst
+                    WHERE (e.role & 4)!=0 AND (s.roles & 4)!=0 AND (d.roles & 4)!=0
+                    AND (e.src IN (SELECT uuid FROM anomalies) OR e.dst IN (SELECT uuid FROM anomalies))
+                    GROUP BY e.src,e.dst,e.relation,e.ns
+                    ORDER BY e.ns,e.src,e.dst,e.relation"""
+                parameters = ()
+                if time_range is not None:
+                    query = query.replace("GROUP BY", "AND e.ns>=? AND e.ns<? GROUP BY")
+                    parameters = time_range
+                for source, target, action, timestamp, event_id in db.execute(
+                    query, parameters
+                ):
+                    self.subgraph_obj.add_edge(
+                        source,
+                        target,
+                        action=action,
+                        timestamp=timestamp,
+                        event_id=event_id,
+                    )
         self.subgraph_obj.add_nodes_from(sorted(self.anomalies_nodes_uuid))
 
     def detect(self):
@@ -482,3 +527,57 @@ class SubgraphDetector:
         else:
             type_order = 4
         return type_order
+
+
+def score_window_subgraphs(
+    scored, metadata, edges, config, seed, thresholds, references
+):
+    """离线准备和在线窗口共用真实子图构造与原始概率转换。"""
+    type_names = {
+        "subject": "SUBJECT_PROCESS",
+        "file": "FILE_OBJECT_FILE",
+        "netflow": "NetFlowObject",
+    }
+    predictions = []
+    for row in scored:
+        kind = row["node_type"]
+        reference = references[kind]
+        span = reference[-1] - reference[0]
+        probability = (
+            min(1.0, max(0.0, (row["score"] - reference[0]) / span)) if span else 0.0
+        )
+        predictions.append(
+            {
+                "node_uuid": row["node_uuids"][0],
+                "node_type": type_names[kind],
+                "score": row["score"],
+                "prediction": int(row["score"] > thresholds[kind]),
+                "probability": probability,
+            }
+        )
+    detector = SubgraphDetector(
+        None, pd.DataFrame(predictions), config, seed, observed_edges=edges
+    )
+    groups, statistics, selected = detector.detect()
+    rows = []
+    for number, graph in enumerate(groups):
+        values = statistics.iloc[number]
+        rows.append(
+            {
+                "node_uuids": sorted(graph.nodes),
+                "edge_ids": sorted(
+                    {attrs["event_id"] for _, _, attrs in graph.edges(data=True)}
+                ),
+                "required_edge_ids": metadata["input_edge_ids"],
+                "event_ns": metadata["event_time_max"],
+                "score_event_time": metadata["event_time_max"],
+                "event_time_min": metadata["event_time_min"],
+                "event_time_max": metadata["event_time_max"],
+                "available_ns": metadata["available_ns"],
+                "score": float(values.subgraph_anomaly_score),
+                "percentile": float(values.subgraph_anomaly_score) / max(len(graph), 1),
+                "severity": values.severity_level,
+                "is_anomalous": number in selected,
+            }
+        )
+    return rows

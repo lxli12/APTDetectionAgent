@@ -16,6 +16,7 @@ import os
 import platform
 import resource
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,6 +27,9 @@ import torch
 import yaml
 
 from artifacts import ArtifactStore, ResultStore, update_run
+from baseline.common import build_graph_store
+from baseline.ocr_apt.subgraphs import score_window_subgraphs
+from baseline.native_io import verify_upstream
 from config import bind_work_paths, build_config, load_config, resource_root
 from detectors.artifacts import (
     detector_result_root,
@@ -60,7 +64,11 @@ from preprocessing.datasets import (
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
-from preprocessing.features.ocr_apt import ocr_features
+from preprocessing.features.ocr_apt import (
+    ocr_features,
+    fit_time_bounds,
+    typed_relation_vocabulary,
+)
 from preprocessing.features.text import fit_nodlink_text, nodlink_features
 from preprocessing.features.views import input_identity, prepare_source
 from preprocessing.graph_data import (
@@ -121,6 +129,7 @@ def implementation_identity(spec):
         "controller": benchmark / "detectors",
         "datasets": benchmark / "preprocessing",
         "plugin": package_root,
+        "baseline": resource_root() / "baseline",
     }
     hashes = {
         name: file_hash(benchmark / name)
@@ -378,52 +387,105 @@ def _parameters(spec, partition, source):
 
 
 class CoreAdapter:
+    """原始评分核心的独立进程入口；完整系统通过同一方法驱动选择后续阶段。"""
+
     @staticmethod
     def input_identity(spec, partition, source):
-        return {"snapshot_id": source.snapshot_id, "dump_hash": source.dump_hash}
+        params = _parameters(spec, partition, source)
+        return {
+            **input_identity(params, partition, source),
+            "method_config": file_hash(resource_root() / params["method_config"]),
+        }
 
-    # 调用核心检测器缓存流水线构建部署产物。
     def prepare(self, spec, partition, seed, source, config, work):
         params = _parameters(spec, partition, source)
-        if set(params) - {"db", "use_cpu"}:
-            raise ValueError("unsupported core adapter parameters")
-        # 在训练锁内调用核心模型准备，避免共享运行状态冲突。
-        with _TRAIN_LOCK:
-            adapter = DetectorTrainer(
-                template_id=spec.template_id,
-                partition=partition,
-                work_root=work,
-                seed=seed,
-                db=params["db"],
-                use_cpu=params.get("use_cpu", False),
-                frozen_config_hash=config.frozen_config_hash,
-                frozen_inventory_path=config.frozen_inventory,
-                fit_config=spec.fit,
-                scoring_config=spec.scoring.model_dump(),
-                feature_view=spec.feature_view,
-            )
-            return prepare_temporal_detector(
-                adapter,
-                ResultStore(
-                    config.artifact_store,
-                    detector_result_root(
-                        config.data_root,
-                        partition,
-                        spec.template_id,
-                        seed,
-                        config.experiment,
-                        result_root=config.output_root,
-                    ),
-                    partition,
-                ),
+        index_path = prepare_source(params, partition, source, config, work)
+        index = json.loads(index_path.read_text())
+        root = work.parent
+        method = {
+            "velox_edge_semantic": "velox",
+            "orthrus_ano_temporal_node": "orthrus",
+            "nodlink_process_reconstruction": "nodlink",
+        }[spec.template_id]
+        settings = yaml.safe_load(
+            (resource_root() / params["method_config"]).read_text()
+        )[method]
+        settings = {**settings, **params.get("method", {})}
+        native_source = (
+            resource_root() / "baseline" / settings.get("source_directory", method)
+        )
+        identity = verify_upstream(native_source, settings["source_revision"])
+        shared = (
+            Path(config.artifact_store)
+            / "public_graphs"
+            / digest(
                 {
-                    "partition": partition,
-                    "upstream_commit": PIN,
-                    "snapshot_id": source.snapshot_id,
-                    "dump_hash": source.dump_hash,
-                    "source_config_hash": source.source_config_hash,
-                },
-            )
+                    "snapshot": index["source_snapshot_hash"],
+                    "views": index["views"],
+                    "window_ns": index["window_ns"],
+                }
+            )[7:]
+        )
+        shared.mkdir(parents=True, exist_ok=True)
+        graph_store = shared / "graph.sqlite"
+        with (shared / ".build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not graph_store.exists():
+                temporary = shared / "graph.building.sqlite"
+                temporary.unlink(missing_ok=True)
+                build_graph_store(index_path, temporary)
+                temporary.replace(graph_store)
+                atomic_json(
+                    shared / "source.json",
+                    {
+                        "partition": partition,
+                        "source_index_hash": file_hash(index_path),
+                        "source_snapshot_hash": index["source_snapshot_hash"],
+                    },
+                )
+        job = root / "native-job.json"
+        atomic_json(
+            job,
+            {
+                "system": method,
+                "dataset": partition,
+                "seed": seed,
+                "store": str(graph_store),
+                "output": str(root),
+                "source_root": str(native_source),
+                "source": identity,
+                "configuration": settings,
+                "pipeline": "detector",
+                "stage": "all",
+                "device": settings["device"],
+                "cpu_threads": settings["cpu_threads"],
+            },
+        )
+        environment = dict(os.environ, PYTHONHASHSEED=str(seed), WANDB_MODE="disabled")
+        if settings.get("blas_coretype"):
+            environment["OPENBLAS_CORETYPE"] = settings["blas_coretype"]
+        subprocess.run(
+            [sys.executable, "-m", "baseline.native_worker", "--job", str(job)],
+            env=environment,
+            check=True,
+        )
+        calibration = json.loads((root / "scores/calibration.json").read_text())
+        stream = json.loads((root / "scores/score-stream.json").read_text())
+        return {
+            **stream,
+            "partition": partition,
+            "template_id": spec.template_id,
+            "seed": seed,
+            "threshold": calibration["threshold"],
+            "fit_split": "train",
+            "calibration_split": "validation",
+            "production_data": True,
+            "upstream_commit": settings["source_revision"],
+            "stage": "native_score",
+            "source_identity": identity,
+            "weights_hash": file_hash(root / "training/model-selection.json"),
+            "calibration_hash": file_hash(root / "scores/calibration.json"),
+        }
 
 
 class StatisticalAdapter:
@@ -479,6 +541,10 @@ class ReconstructionPreparation:
     # 准备候选来源并调用模型缓存流水线。
     def prepare(self, spec, partition, seed, source, config, work):
         params = _parameters(spec, partition, source)
+        if spec.template_id == "ocrapt_local_subgraph":
+            params["subgraphs"] = yaml.safe_load(
+                (resource_root() / "configs/baselines.yaml").read_text()
+            )["ocr_apt"]["subgraphs"]
         allowed = {
             "source_index",
             "source_index_hash",
@@ -487,10 +553,13 @@ class ReconstructionPreparation:
             "embedding_epochs",
             "embedding_workers",
             "graph_mode",
+            "subgraphs",
+            "cpu_threads",
         }
         if set(params) - allowed:
             raise ValueError("unsupported candidate adapter parameters")
 
+        torch.set_num_threads(params.get("cpu_threads", 8))
         source_index = prepare_source(params, partition, source, config, work)
         params.pop("source_export", None)
         params.pop("source_index_hash", None)
@@ -1138,11 +1207,7 @@ def prepare_reconstruction_detector(config):
     if template == "ocrapt_local_subgraph":
 
         vocabulary = next(iter(vocabularies))
-        if profile.get("num_relations", len(vocabulary)) != len(vocabulary):
-            raise ValueError(
-                "OCRAPTModel relation count differs from frozen source vocabulary"
-            )
-        profile["num_relations"] = len(vocabulary)
+        profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
         adapter = OCRAPTTrainer(
             config["implementation_root"], partition, profile, config["seed"], **freeze
         )
@@ -1227,6 +1292,9 @@ def prepare_reconstruction_detector(config):
             "model": FastText.load(str(text_path / "fasttext.pkl")),
             "manifest_hash": file_hash(text_path / "text.json"),
         }
+    time_bounds = (
+        fit_time_bounds(views["train"]) if template == "ocrapt_local_subgraph" else None
+    )
     features = {}
     for role in views:
         dependencies = {"source": sources[role]}
@@ -1237,7 +1305,7 @@ def prepare_reconstruction_detector(config):
         def build_features(path, role=role):
             rows = [
                 (
-                    ocr_features(view)
+                    ocr_features(view, time_bounds)
                     if reference is None
                     else nodlink_features(view, reference)
                 )
@@ -1368,16 +1436,52 @@ def prepare_reconstruction_detector(config):
     def score(path):
         torch.manual_seed(adapter.seed)
 
-        # 逐批产生携带源节点关联的评分行。
-        def rows():
+        def raw_rows():
             for data, metadata in log_tqdm(
                 read_features("test"), "Scoring test windows"
             ):
                 yield from adapter.score_stream(data, metadata)["rows"]
 
+        def group_rows():
+            settings = (
+                config.get("subgraphs")
+                or yaml.safe_load(
+                    (resource_root() / "configs/baselines.yaml").read_text()
+                )["ocr_apt"]["subgraphs"]
+            )
+            for (data, metadata), view in zip(read_features("test"), views["test"]):
+                scored = adapter.score_stream(data, metadata)["rows"]
+                yield from score_window_subgraphs(
+                    scored,
+                    metadata,
+                    view["edges"],
+                    settings,
+                    config["seed"],
+                    adapter.threshold,
+                    adapter.benign_scores,
+                )
+
+        if template == "ocrapt_local_subgraph":
+            raw = write_score_shards(
+                path / "node-scores", raw_rows(), max_rows=10000, shard_by="event_day"
+            )
+            atomic_json(
+                path / "node-score-stream.json",
+                {
+                    **raw,
+                    "template_id": template,
+                    "partition": partition,
+                    "threshold": adapter.threshold,
+                    "weights_hash": file_hash(weights_path / "weights.pt"),
+                    "calibration_hash": file_hash(
+                        calibration_path / "calibration.json"
+                    ),
+                    "stage": "node_candidates",
+                },
+            )
         shards = write_score_shards(
             path / "scores",
-            rows(),
+            group_rows() if template == "ocrapt_local_subgraph" else raw_rows(),
             max_rows=config.get("scoring", {}).get("max_rows", 10000),
             shard_by=config.get("scoring", {}).get("shard_by", "rows"),
         )
@@ -1394,7 +1498,14 @@ def prepare_reconstruction_detector(config):
                     else "qualification_candidate"
                 ),
                 "frozen_config_hash": index.get("frozen_config_hash"),
-                "threshold": adapter.threshold,
+                "threshold": (
+                    0.0 if template == "ocrapt_local_subgraph" else adapter.threshold
+                ),
+                "selection": (
+                    "native_subgraph_selection"
+                    if template == "ocrapt_local_subgraph"
+                    else "node_threshold"
+                ),
                 "seed": config["seed"],
                 "profile": profile,
                 "weights_hash": file_hash(weights_path / "weights.pt"),
@@ -1454,6 +1565,11 @@ def prepare_reconstruction_detector(config):
         "frozen_config_hash": index.get("frozen_config_hash"),
         "resources": resources,
         "update_order": "score_before_update",
+        "time_bounds": time_bounds,
+        "subgraphs": config.get("subgraphs")
+        or yaml.safe_load((resource_root() / "configs/baselines.yaml").read_text())[
+            "ocr_apt"
+        ]["subgraphs"],
     }
     output = Path(config["output"]).resolve()
     atomic_json(output / "deployed_score_stream.json", artifact)

@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 
 from evaluation.ground_truth import load_ground_truth
@@ -80,6 +81,32 @@ def read_predictions(path):
     return positive, seen
 
 
+def evaluate_stages(path, universe, truth, threshold, *, inclusive=False):
+    """原始分数阈值候选与原生后处理分别评价，不用最终指标覆盖前级。"""
+    threshold_nodes, native_nodes, final_nodes = set(), set(), set()
+    with Path(path).open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            uuid = row["node_uuid"]
+            if row["score"]:
+                score = float(row["score"])
+                if not math.isfinite(score):
+                    raise ValueError("Nonfinite stage score")
+                if score >= threshold if inclusive else score > threshold:
+                    threshold_nodes.add(uuid)
+            if row["predicted_before_triage"] == "True":
+                native_nodes.add(uuid)
+            if row["predicted"] == "True":
+                final_nodes.add(uuid)
+    return {
+        name: node_metrics(universe, truth & universe, nodes & universe)
+        for name, nodes in (
+            ("threshold_candidates", threshold_nodes),
+            ("native_candidates", native_nodes),
+            ("native_full_system", final_nodes),
+        )
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate frozen baseline predictions")
     parser.add_argument("--data-root", type=Path, required=True)
@@ -109,6 +136,14 @@ def main(argv=None):
         (
             args.data_root / "data/evaluation/universes" / f"{args.dataset}.json"
         ).read_text()
+    )
+    calibration = json.loads((args.output / "scores/calibration.json").read_text())
+    report["stages"] = evaluate_stages(
+        prediction_file,
+        universe,
+        truth,
+        calibration["threshold"],
+        inclusive=calibration["source"] == "upstream_nodlink_sysdig",
     )
     report.update(
         {

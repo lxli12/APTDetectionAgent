@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from baseline.ocr_apt.subgraphs import score_window_subgraphs
+
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -1156,7 +1158,8 @@ class FrozenReconstructionBackend:
             "edges": [e.model_dump() for e in edges],
         }
         if self.reference is None:
-            return ocr_features(view)
+            data, metadata = ocr_features(view, self.descriptor["time_bounds"])
+            return data, metadata, view["edges"]
         return nodlink_features(view, self.reference)
 
     # 执行当前批次的真实模型评分。
@@ -1182,7 +1185,18 @@ class FrozenReconstructionBackend:
 
     def materialize_rows(self, features, scores):
 
-        return reconstruction_rows(scores, features[1], self.calibration)
+        rows = reconstruction_rows(scores, features[1], self.calibration)
+        if self.descriptor["template_id"] == "ocrapt_local_subgraph":
+            return score_window_subgraphs(
+                rows,
+                features[1],
+                features[2],
+                self.descriptor["subgraphs"],
+                self.descriptor["seed"],
+                self.threshold,
+                self.calibration,
+            )
+        return rows
 
 
 # ── 后端装配 ──

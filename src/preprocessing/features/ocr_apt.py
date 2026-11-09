@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +19,16 @@ import torch
 from preprocessing.features.views import validate_view, view_manifest
 from storage import digest, file_hash
 
+TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
+NODE_TYPES = ("file", "netflow", "subject")
 
-def ocr_features(view):
+
+def typed_relation_vocabulary(relations):
+    """固定公开类型/操作空间，避免用未来边决定 RGCN 维度。"""
+    return list(product(NODE_TYPES, sorted(relations), NODE_TYPES))
+
+
+def ocr_features(view, time_bounds=None):
     """Original incoming/outgoing relation-degree features with fixed columns.
 
     Upstream removes zero columns separately per graph. Reindex to the frozen
@@ -31,13 +40,14 @@ def ocr_features(view):
     args = SimpleNamespace(
         host=view["partition"],
         dataset="tc3",
-        get_timestamps_features=False,
+        get_timestamps_features=True,
         timestamps_in_minutes=False,
-        get_idle_time=False,
+        get_idle_time=True,
         get_cumulative_active_time=False,
         get_lifespan=False,
         fill_with_mean=False,
         normalize_features=True,
+        time_bounds=time_bounds,
     )
     feature_path = Path(__file__)
     frame = pd.DataFrame(
@@ -52,7 +62,8 @@ def ocr_features(view):
         ]
     )
     columns = order_x_features(view["partition"], view["relation_vocabulary"])
-    features = ocr_feature_engineering(args, frame, columns).set_index("node_uuid")
+    columns = [*columns, *TIME_COLUMNS]
+    features = ocr_feature_engineering(args, frame, columns[:-3]).set_index("node_uuid")
     node_ids = sorted(node.node_uuid for node in nodes)
     matrix = features.reindex(index=node_ids, columns=columns, fill_value=0).to_numpy(
         dtype="float32"
@@ -60,18 +71,29 @@ def ocr_features(view):
     indexes = {node: i for i, node in enumerate(node_ids)}
     types = {node.node_uuid: node.node_type for node in nodes}
     type_ids = {name: i for i, name in enumerate(("subject", "file", "netflow"))}
-    relations = {relation: i for i, relation in enumerate(view["relation_vocabulary"])}
+    relations = {
+        relation: i
+        for i, relation in enumerate(
+            typed_relation_vocabulary(view["relation_vocabulary"])
+        )
+    }
+    forward_types = [
+        relations[(types[e.src_uuid], e.relation, types[e.dst_uuid])] for e in edges
+    ]
+    src = [indexes[e.src_uuid] for e in edges]
+    dst = [indexes[e.dst_uuid] for e in edges]
     data = Data(
         x=torch.tensor(matrix),
         edge_index=torch.tensor(
             [
-                [indexes[e.src_uuid] for e in edges],
-                [indexes[e.dst_uuid] for e in edges],
+                src + dst,
+                dst + src,
             ],
             dtype=torch.long,
         ),
         edge_attr=torch.tensor(
-            [relations[e.relation] for e in edges], dtype=torch.long
+            forward_types + [kind + len(relations) for kind in forward_types],
+            dtype=torch.long,
         ),
         active_mask=torch.ones(len(nodes), dtype=torch.bool),
         node_type=torch.tensor([type_ids[types[node]] for node in node_ids]),
@@ -84,12 +106,48 @@ def ocr_features(view):
                 "extractor": file_hash(feature_path),
                 "ordering": file_hash(__file__),
                 "columns": columns,
-                "normalization": "original_l2_per_row",
-                "timestamps": False,
+                "normalization": "original_l2_and_idle_time",
+                "time_bounds": time_bounds,
             }
         ),
     )
     return data, manifest
+
+
+def fit_time_bounds(views):
+    """只在正常训练窗口拟合时间列，之后验证和测试复用。"""
+    bounds = {column: [float("inf"), float("-inf")] for column in TIME_COLUMNS}
+    for view in views:
+        _, edges = validate_view(view)
+        frame = pd.DataFrame(
+            [
+                {
+                    "source-id": e.src_uuid,
+                    "destination-id": e.dst_uuid,
+                    "edge-type": e.relation,
+                    "timestamp": e.event_ns,
+                }
+                for e in edges
+            ]
+        )
+        args = SimpleNamespace(
+            host=view["partition"],
+            dataset="tc3",
+            get_timestamps_features=True,
+            timestamps_in_minutes=False,
+            get_idle_time=True,
+            get_cumulative_active_time=False,
+            get_lifespan=False,
+            fill_with_mean=False,
+            normalize_features=False,
+        )
+        columns = order_x_features(view["partition"], view["relation_vocabulary"])
+        values = ocr_feature_engineering(args, frame, columns)
+        for column in TIME_COLUMNS:
+            series = values[column] if column in values else pd.Series([0.0])
+            bounds[column][0] = min(bounds[column][0], float(series.min()))
+            bounds[column][1] = max(bounds[column][1], float(series.max()))
+    return bounds
 
 
 def ocr_feature_engineering(args, graph_df, sorted_edge_types):
@@ -218,9 +276,16 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
             args.get_idle_time or args.get_cumulative_active_time or args.get_lifespan
         ):
 
-            scaler = MinMaxScaler()
+            bounds = getattr(args, "time_bounds", None)
+            if bounds is None:
+                scaled = MinMaxScaler().fit_transform(x_list_df[timestamp_features])
+            else:
+                scaled = x_list_df[timestamp_features].copy()
+                for column in timestamp_features:
+                    low, high = bounds[column]
+                    scaled[column] = (scaled[column] - low) / max(high - low, 1)
             normalized_x_list_df[timestamp_features] = pd.DataFrame(
-                scaler.fit_transform(x_list_df[timestamp_features]),
+                scaled,
                 columns=timestamp_features,
             )
         del x_list_df
@@ -376,12 +441,9 @@ def order_x_features(host, edge_types):
         ]
     elif host in {"SimulatedW10", "SimulatedWS12"}:
         edge_types = ["Write", "Read", "Send", "Recv", "Start", "Load"]
-    else:
-        print("Undefined dataset", host)
     sorted_edge_types = [
         direction + edge.replace("EVENT_", "").lower()
         for edge in edge_types
         for direction in ("out_", "in_")
     ]
-    print("Available edges for this host", sorted_edge_types)
     return sorted_edge_types

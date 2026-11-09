@@ -24,7 +24,7 @@ def get_device(cfg):
     return device
 
 
-def set_seed(cfg, seed=None):
+def set_seed(cfg=None, seed=None):
 
     seed = cfg.training.seed if seed is None else seed
     random.seed(seed)
@@ -35,5 +35,5 @@ def set_seed(cfg, seed=None):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    if cfg.training.deterministic:
+    if cfg is not None and cfg.training.deterministic:
         torch.use_deterministic_algorithms(True, warn_only=True)

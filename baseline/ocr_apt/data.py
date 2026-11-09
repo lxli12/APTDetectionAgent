@@ -13,10 +13,15 @@ import torch
 from sklearn.model_selection import train_test_split
 from torch_geometric.data import Data
 
-from preprocessing.features.ocr_apt import ocr_feature_engineering
+from preprocessing.features.ocr_apt import (
+    ocr_feature_engineering,
+    typed_relation_vocabulary,
+    NODE_TYPES,
+)
 from preprocessing.datasets import public_dataset
 from baseline.common import (
     TYPE_NAMES as TYPE_NAMES,
+    NATIVE_TYPES,
     source_index as source_index,
     build_graph_store as build_graph_store,
 )
@@ -39,15 +44,10 @@ def read_graph(store, roles, feature_config, columns=None, *, partition):
             db,
             params=(mask,),
         )
-    with sqlite3.connect(store) as db:
-        types = [
-            r[0] for r in db.execute("SELECT DISTINCT type FROM nodes ORDER BY type")
-        ]
-        typed_relations = list(
-            db.execute(
-                "SELECT DISTINCT s.type,e.relation,d.type FROM edges e JOIN nodes s ON e.src=s.uuid JOIN nodes d ON e.dst=d.uuid ORDER BY s.type,e.relation,d.type"
-            )
-        )
+    types = NODE_TYPES
+    typed_relations = typed_relation_vocabulary(
+        ["EVENT_" + relation.upper() for relation in feature_config["relations"]]
+    )
     uuids = nodes.uuid.tolist()
     mapping = {u: i for i, u in enumerate(uuids)}
     relations = feature_config["relations"]
@@ -75,11 +75,13 @@ def read_graph(store, roles, feature_config, columns=None, *, partition):
     x = torch.tensor(features.to_numpy(dtype=np.float32), dtype=torch.float32)
     del features
     type_index = {t: i for i, t in enumerate(types)}
-    node_type = torch.tensor([type_index[t] for t in nodes.type], dtype=torch.long)
+    node_type = torch.tensor(
+        [type_index[NATIVE_TYPES[t]] for t in nodes.type], dtype=torch.long
+    )
     src = edges["source-id"].map(mapping).to_numpy(dtype=np.int64)
     dst = edges["destination-id"].map(mapping).to_numpy(dtype=np.int64)
     relation_index = {r: i for i, r in enumerate(typed_relations)}
-    node_types = dict(zip(nodes.uuid, nodes.type))
+    node_types = dict(zip(nodes.uuid, nodes.type.map(NATIVE_TYPES)))
     edge_type = np.array(
         [
             relation_index[(node_types[a], r, node_types[b])]

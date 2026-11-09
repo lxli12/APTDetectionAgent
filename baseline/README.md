@@ -36,7 +36,7 @@ Both protocols share the same implementation. The selected seed controls split, 
 
 ## Native source adapters
 
-ORTHRUS and VELOX use the vendored PIDSMaker pipeline; NODLINK uses its original native system. These experimental adapters run in separate processes, use the shared fixed UTC 900-second public source graphs, and retain the selected source profile's feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
+ORTHRUS and NODLINK use their original native systems; VELOX uses the authors' `1.0.0` release (`91ba9a1ce20be8099dc9afea270b2031ce59607c`). These experimental adapters run in separate processes, use the shared fixed UTC 900-second public source graphs, and retain the selected source profile's feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
 
 Install `baseline/requirements-native.txt` alongside the project's supported PyTorch/PyG environment; do not replace the detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
 
@@ -47,11 +47,11 @@ PYTHON=/path/to/runtime/python-isolated bash scripts/run_baseline.sh \
   --data-root /path/to/data-disk --device cuda --cpu-threads 8
 ```
 
-Replace `velox` with `orthrus` or `nodlink`. ORTHRUS selects `profile: orthrus_non_snooped` and the pinned PIDSMaker source through `configs/baselines.yaml`; VELOX selects `profile: velox`. The shared PIDSMaker source snapshot is stored under `baseline/velox/`, selected by `source_directory` for ORTHRUS. NODLINK requires CUDA because its original VAE constructor allocates CUDA tensors. These adapters currently require `--stage all` and `normal_validation`. They use upstream default YAML parameters, with seed 42 supplied explicitly in this example; they do not claim to reproduce separately tuned paper hyperparameters. `native_args` in `configs/baselines.yaml` are recorded in the frozen configuration.
+Replace `velox` with `orthrus` or `nodlink`. ORTHRUS selects the pinned source under `baseline/orthrus/`; VELOX selects `profile: velox` in the author source under `baseline/velox/`. The same configured core serves detector preparation and full-system execution. NODLINK requires CUDA because its original VAE constructor allocates CUDA tensors. These adapters currently require `--stage all` and `normal_validation`. They use upstream default YAML parameters, with seed 42 supplied explicitly in this example; they do not claim to reproduce separately tuned paper hyperparameters. `native_args` in `configs/baselines.yaml` are recorded in the frozen configuration.
 
 Native baselines may set `blas_coretype` in their YAML configuration to select an OpenBLAS CPU kernel before the worker imports numerical libraries; `null` leaves the library default. For example, `nodlink.blas_coretype: Haswell` avoids a reproduced large-cosine-matrix heap failure in the installed OpenBLAS Sapphire Rapids path on the experiment host. This changes the numerical backend, not NODLINK's similarity threshold, training objective or alarm rules. The requested setting and actual thread-pool architecture are recorded with the run.
 
-The primary comparison forbids selecting an epoch from test metrics. ORTHRUS and VELOX preregister the final native epoch, freeze and hash its weights, then publish predictions. An independent evaluation process reads project labels only after the model process exits. Both PIDSMaker profiles retain train-only text embeddings and the benign-validation maximum-loss threshold. ORTHRUS non-snooped uses 12 epochs, Adam lr=1e-4, output dimension 128 and graph-attention dropout 0.3, with no KMeans or DEPIMPACT. Historical original-ORTHRUS runs used a different source, 6 epochs, lr=1e-5 and KMeans/DEPIMPACT; preserve their original directories and label them separately when comparing results. The original GT-dependent best-test-epoch reporting entry points are not invoked.
+The primary comparison forbids selecting an epoch from test metrics. ORTHRUS and VELOX preregister the final native epoch, freeze and hash its weights, then publish predictions. An independent evaluation process reads project labels only after the model process exits. Both methods fit text embeddings on normal training data. ORTHRUS retains its original 6 epochs, learning rate 1e-5, output dimension 64 and attention dropout 0.5. Its full system retains KMeans and DEPIMPACT, while the detector exposes window-local node scores and normal-validation threshold candidates. VELOX uses the configured author profile and normal-validation maximum-loss threshold. Thread counts are explicit resource settings. Prior adapted runs remain separate historical products. The original GT-dependent best-test-epoch reporting entry points are not invoked.
 
 The SQLite bridge supplies read-only native table shapes. Its integer node IDs are a bijection over public UUIDs; its `hash_id` field is the public UUID without the `node:` namespace, rather than the upstream database hash. Labels still come from actual public attributes. Graph manifests preserve source windows, event IDs, hashes and fused edge counts. Missing measurements remain absent, and nodes recovered only by tracing have no invented anomaly score.
 
@@ -59,7 +59,7 @@ Native outputs include `native-config.yaml`, `native-runtime.json`, `training/mo
 
 ## Imported original source snapshots
 
-- `orthrus`: original ORTHRUS source snapshot retained for historical attribution; the current ORTHRUS runner uses PIDSMaker non-snooped.
+- `orthrus`: original ORTHRUS source used by both current pipelines.
 - `velox`: authors' PIDSMaker package containing VELOX.
 - `nodlink`: original NODLINK source.
 
@@ -72,3 +72,9 @@ The adapter runs the original Sysdig preprocessing, both FastText scripts, IDF/s
 CADETS process labels use observed command text, falling back to observed executable path. File labels use observed paths, and network labels use observed addresses and available ports. Unsupported operations, missing parents/attributes and multiline labels are counted in `scores/input-coverage.json`; attributes are not invented. Original MD5(text) identity merging is retained and native alarms are expanded to all observed matching UUID aliases. Original 10-second wall-clock updates are replayed every 10 seconds of event time; empty intervals are omitted. This clock adaptation and text-identity mapping must be disclosed with results.
 
 Predictions include only original graph alerts after propagation, Taylor merging, cache filtering and the original Grubbs rule. VAE candidates alone are not final alerts. An observer records the original alert hook without providing GT. Objects recovered by graph alerts receive no invented VAE score. All fitted FastText sidecars, IDF/stability files and VAE weights are hashed before replay.
+
+## Shared core and output stages
+
+NODLINK detector preparation uses the original VAE and 10-second graph updates, with benign-validation Q90; its complete baseline retains train Q80. OCR-APT detector preparation uses independent type optimizers on visible 900-second graphs, while its baseline retains whole-graph organization. Both use relation-degree and idle-time features, typed forward/reverse relations, and the same neural loss and subgraph implementation. The detector freezes time scaling on normal training windows; the baseline retains native per-graph scaling. The public type/operation vocabulary is fixed before scoring. These input/organization differences are disclosed adaptations, not claims of identical complete pipelines.
+
+Raw score exports are retained separately from native candidate and final-system predictions. No test label is used for fitting, model selection, threshold selection or tracing. A full-system score is not interchangeable with a detector score.

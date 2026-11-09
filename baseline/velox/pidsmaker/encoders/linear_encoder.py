@@ -8,8 +8,7 @@ class LinearEncoder(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x, *args, **kwargs):
-        # Handle both tuples and lists (PyG batching may convert tuples to lists)
-        if isinstance(x, (tuple, list)):
+        if isinstance(x, tuple):
             h = self.dropout(self.lin1(x[0])), self.dropout(self.lin1(x[1]))
         else:
             h = self.dropout(self.lin1(x))

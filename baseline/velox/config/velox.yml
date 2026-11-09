@@ -2,9 +2,10 @@
 
 _include_yml: orthrus_non_snooped
 
-batching:
-  intra_graph_batching:
-    used_methods: edges
-training:
-  encoder:
-    used_methods: none # uses only a linear layer
+detection:
+  graph_preprocessing:
+    intra_graph_batching:
+      used_methods: edges
+  gnn_training:
+    encoder:
+      used_methods: none # uses only a linear layer

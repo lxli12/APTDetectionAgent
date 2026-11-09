@@ -49,6 +49,7 @@ def main(argv=None):
         job["device"],
         job["cpu_threads"],
         job["stage"],
+        job.get("pipeline", "baseline"),
     )
     seed_runtime(context.seed, context.cpu_threads)
     if context.device == "cuda" and not torch.cuda.is_available():

@@ -1,0 +1,5 @@
+featurization:
+  feat_training:
+    emb_dim: 16
+    training_split: train
+    used_method: hierarchical_hashing

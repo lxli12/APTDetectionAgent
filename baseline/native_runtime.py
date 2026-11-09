@@ -1,17 +1,27 @@
 """原生子进程的复现设置、模型冻结和无标签结果导出。"""
 
 from dataclasses import dataclass
+from collections import defaultdict, deque
 import csv
+import importlib
 import importlib.util
 import json
 import math
 import multiprocessing
 from pathlib import Path
+from types import SimpleNamespace
 import random
 import re
 import sys
 
+import numpy as np
+import nltk
+import pandas as pd
+import torch
+
 from baseline.common import readonly_store
+from detectors.artifacts import write_score_shards
+from preprocessing.datasets import get_rel2id
 from storage import atomic_json, file_hash
 
 
@@ -27,12 +37,10 @@ class NativeRun:
     device: str
     cpu_threads: int
     stage: str
+    pipeline: str = "baseline"
 
 
 def seed_runtime(seed, threads):
-    import numpy as np
-    import torch
-
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -50,8 +58,6 @@ def native_bare_config(path):
 
 
 def offline_nltk():
-    import nltk
-
     needed = {"punkt": "tokenizers/punkt", "punkt_tab": "tokenizers/punkt_tab/english"}
     for path in needed.values():
         nltk.data.find(path)
@@ -68,8 +74,6 @@ def offline_nltk():
 
 def trusted_native_load(output):
     """PyTorch 2.6+ 的完整对象读取只用于本次输出内的已生成图和模型。"""
-    import torch
-
     original = torch.load
     output = Path(output).resolve()
 
@@ -148,15 +152,11 @@ def _initialize_trace_worker(output):
 
 
 def _native_trace_worker(module_name, tasks, number):
-    import importlib
-
     return importlib.import_module(module_name).worker_func(tasks, number)
 
 
 def trace_without_labels(predictions, graphs, depimpact, parameters, workers, output):
     """调用原始追踪 worker；不执行依赖 GT 的报告和择优入口。"""
-    import torch
-
     tasks = []
     for number, ref in enumerate(graphs):
         graph = torch.load(ref["native_path"])
@@ -254,3 +254,103 @@ def export_node_predictions(context, predictions, final_nodes, *, calibration):
             )
     atomic_json(context.output / "scores/calibration.json", calibration, indent=2)
     check_frozen_checkpoint(context.output)
+
+
+def export_edge_score_stream(context, validation, testing, graph_manifest, threshold):
+    """共享原生边评分出口：按真实输入窗口发布，节点方法只聚合本窗入射边。"""
+    reference = np.sort(
+        np.concatenate(
+            [
+                pd.read_csv(p, usecols=["loss"])["loss"].to_numpy()
+                for p in sorted(Path(validation).glob("*.csv"))
+            ]
+        )
+    )
+    relations = get_rel2id(
+        SimpleNamespace(dataset=SimpleNamespace(name=context.dataset))
+    )
+    metadata = json.loads(Path(graph_manifest).read_text())
+    windows = {
+        row["start_ns"]: row for row in metadata["graphs"] if row["split"] == "test"
+    }
+    with readonly_store(context.store) as db:
+        names = dict(db.execute("SELECT id,uuid FROM native_ids"))
+
+    def rows():
+        current, matches, required, maxima = None, None, None, {}
+        observed_min = observed_max = None
+
+        def record(nodes, edge, time, score):
+            return {
+                "node_uuids": nodes,
+                "edge_ids": [edge],
+                "required_edge_ids": required,
+                "event_ns": time,
+                "score_event_time": time,
+                "event_time_min": observed_min,
+                "event_time_max": observed_max,
+                "available_ns": windows[current]["end_ns"],
+                "score": score,
+                "percentile": int(np.searchsorted(reference, score, side="right"))
+                / len(reference),
+                "is_anomalous": score > threshold,
+            }
+
+        def node_rows():
+            if context.system == "orthrus":
+                for node, (score, edge, time) in sorted(maxima.items()):
+                    yield record([names[node]], edge, time, score)
+
+        for path in sorted(Path(testing).glob("*.csv")):
+            for frame in pd.read_csv(path, chunksize=100000):
+                for row in frame.itertuples(index=False):
+                    time = int(row.time)
+                    window = time // 900_000_000_000 * 900_000_000_000
+                    if window != current:
+                        yield from node_rows()
+                        current, maxima = window, {}
+                        graph = torch.load(
+                            windows[current]["native_path"], weights_only=False
+                        )
+                        matches = defaultdict(deque)
+                        required, times = [], []
+                        for src, dst, value in graph.edges(data=True):
+                            key = (
+                                int(src),
+                                int(dst),
+                                int(value["time"]),
+                                value["label"],
+                            )
+                            matches[key].append(value["event_uuid"])
+                            required.append(value["event_uuid"])
+                            times.append(int(value["time"]))
+                        observed_min, observed_max = min(times), max(times)
+                        del graph
+                    relation = row.edge_type
+                    if not isinstance(relation, str) or relation.isdigit():
+                        relation = relations[int(relation)]
+                    key = (int(row.srcnode), int(row.dstnode), time, relation)
+                    if not matches[key]:
+                        raise ValueError("Native score has no matching observed event")
+                    edge = matches[key].popleft()
+                    score = float(row.loss)
+                    if context.system == "velox":
+                        yield record([names[key[0]], names[key[1]]], edge, time, score)
+                    else:
+                        for node in key[:2]:
+                            if node not in maxima or score > maxima[node][0]:
+                                maxima[node] = (score, edge, time)
+        yield from node_rows()
+
+    artifact = write_score_shards(
+        context.output / "scores/stream", rows(), max_rows=10000, shard_by="event_day"
+    )
+    artifact.update(
+        threshold=float(threshold),
+        fit_split="train",
+        calibration_split="validation",
+        partition=context.dataset,
+        seed=context.seed,
+    )
+    atomic_json(context.output / "scores/score-stream.json", artifact)
+    return artifact

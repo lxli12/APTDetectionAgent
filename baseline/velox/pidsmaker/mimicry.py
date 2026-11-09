@@ -110,8 +110,8 @@ def random_timestamp(start_ns, end_ns):
 
 
 def save_mimicry_nodes(cfg, cur, nodes, attack):
-    os.makedirs(cfg.construction._mimicry_dir, exist_ok=True)
-    save_dir = os.path.join(cfg.construction._mimicry_dir, attack.split("/")[-1])
+    os.makedirs(cfg.preprocessing.build_graphs._mimicry_dir, exist_ok=True)
+    save_dir = os.path.join(cfg.preprocessing.build_graphs._mimicry_dir, attack.split("/")[-1])
 
     data = []
     sql1 = "SELECT node_uuid, index_id, path FROM file_node_table;"
@@ -150,7 +150,7 @@ def gen_mimicry_edges(cfg):
 
     rel2id = get_rel2id(cfg)
 
-    mimicry_edge_num = cfg.construction.mimicry_edge_num
+    mimicry_edge_num = cfg.preprocessing.build_graphs.mimicry_edge_num
     attack_num = len(cfg.dataset.ground_truth_relative_path)
     num_each_att = divide_integer(mimicry_edge_num, attack_num)
 
@@ -159,8 +159,8 @@ def gen_mimicry_edges(cfg):
     attack_mimicry_events = {}
     for attack_tuple in cfg.dataset.attack_to_time_window:
         attack = attack_tuple[0]
-        start_time = datetime_to_ns_time_US(attack_tuple[1], timezone=cfg.dataset.timezone)
-        end_time = datetime_to_ns_time_US(attack_tuple[2], timezone=cfg.dataset.timezone)
+        start_time = datetime_to_ns_time_US(attack_tuple[1])
+        end_time = datetime_to_ns_time_US(attack_tuple[2])
 
         # Obtain mimicry-connected nodes as new malicious nodes
         mimicry_GPs = set()

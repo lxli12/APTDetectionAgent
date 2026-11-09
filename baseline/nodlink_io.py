@@ -93,10 +93,17 @@ def projected_events(store, role, nodes, coverage, aliases):
             if reason:
                 continue
             key, row, pairs = projected
+            event_aliases = defaultdict(set)
             for native_id, text in pairs:
-                aliases[hashlib.md5(text.encode("utf8")).hexdigest()].add(native_id)
+                hashed = hashlib.md5(text.encode("utf8")).hexdigest()
+                aliases[hashed].add(native_id)
+                event_aliases[hashed].add(native_id)
             coverage["included_events"] += 1
-            yield ns, key, row, {"edge_id": eid, "source_row_key": source_row}
+            yield ns, key, row, {
+                "edge_id": eid,
+                "source_row_key": source_row,
+                "aliases": event_aliases,
+            }
 
 
 def training_prefix(source):

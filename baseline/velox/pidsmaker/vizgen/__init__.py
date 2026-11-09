@@ -1,1 +1,0 @@
-"""Embedding visualization generation package."""

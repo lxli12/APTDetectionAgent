@@ -1,3 +1,188 @@
-"""ORTHRUS non_snooped 的完整 PIDSMaker 流水线入口。"""
+"""原始 ORTHRUS 的训练、校准、KMeans 与 DEPIMPACT。"""
 
-from baseline.backends.pidsmaker import run as run
+import json
+from pathlib import Path
+import sys
+
+from baseline.common import readonly_store
+from baseline.native_io import (
+    SnapshotConnection,
+    install_database_bridge,
+    materialize_graphs,
+    native_nodes,
+)
+from baseline.native_runtime import (
+    deny_ground_truth,
+    export_node_predictions,
+    freeze_checkpoint,
+    export_edge_score_stream,
+    last_checkpoint,
+    native_bare_config,
+    seeded_kmeans,
+    trace_without_labels,
+)
+
+
+def run(context):
+    sys.path.insert(0, str(context.source / "src"))
+    config = native_bare_config(context.source / "src/config.py")
+    config.ROOT_ARTIFACT_DIR = str(context.output / "native")
+    arguments = [context.dataset, "--seed", str(context.seed)]
+    if context.device == "cpu":
+        arguments.append("--cpu")
+    arguments.extend(context.config.get("native_args", []))
+    args, unknown = config.get_runtime_required_args(True, arguments)
+    if unknown:
+        raise ValueError(f"Unknown native ORTHRUS arguments: {unknown}")
+    cfg = config.get_yml_cfg(args)
+    if cfg._from_weights or cfg._seed != context.seed:
+        raise ValueError(
+            "Native ORTHRUS requires fresh training with the requested seed"
+        )
+    install_database_bridge(context.store)
+
+    from graph_construction import build_orthrus_graphs
+    from edge_featurization import build_feature_word2vec, embed_edges_feature_word2vec
+    from detection import (
+        orthrus_gnn_training,
+        orthrus_gnn_testing,
+        node_evaluation,
+        evaluation_utils,
+    )
+    from attack_reconstruction.tracing_methods import depimpact
+    import labelling
+    import provnet_utils
+
+    labelling.get_ground_truth = deny_ground_truth
+    # 原函数同时附加 y_true；这里只取不依赖标签的预测，并立即移除该注释字段。
+    node_evaluation.get_ground_truth_nids = lambda cfg: (set(), {})
+    seeded_kmeans(evaluation_utils, context.seed)
+    connection = SnapshotConnection(context.store)
+    try:
+        messages = build_orthrus_graphs.get_node_list(connection.cursor(), cfg)
+    finally:
+        connection.close()
+    nodes = native_nodes(context.store)
+    node_messages = {
+        i: messages[row["uuid"].removeprefix("node:")] for i, row in nodes.items()
+    }
+    dates = materialize_graphs(
+        context.store,
+        cfg.graph_construction.build_graphs._graphs_dir,
+        node_messages,
+        provnet_utils.ns_time_to_datetime_US,
+        full_dates=False,
+        fuse=True,
+    )
+    cfg.dataset.train_files = [f"graph_{int(d[-2:])}" for d in dates["train"]]
+    cfg.dataset.val_files = [f"graph_{int(d[-2:])}" for d in dates["validation"]]
+    cfg.dataset.test_files = [f"graph_{int(d[-2:])}" for d in dates["test"]]
+    for key in list(cfg.dataset):
+        if "ground_truth" in key or key == "attack_to_time_window":
+            cfg.dataset[key] = [] if isinstance(cfg.dataset[key], list) else ""
+    cfg.database.password = ""
+    (context.output / "native-config.yaml").write_text(cfg.dump())
+    # 项目统一正常训练参考；原始文本算法、网络和损失均保持作者实现。
+    with readonly_store(context.store) as db:
+        train_ids = {
+            int(r[0])
+            for r in db.execute(
+                "SELECT i.id FROM native_ids i JOIN nodes n ON n.uuid=i.uuid WHERE (n.roles & 1)!=0"
+            )
+        }
+    original_corpus = build_feature_word2vec.load_corpus_from_database
+
+    def normal_corpus(indexid2msg, use_node_types):
+        return original_corpus(
+            {key: value for key, value in indexid2msg.items() if int(key) in train_ids},
+            use_node_types,
+        )
+
+    build_feature_word2vec.load_corpus_from_database = normal_corpus
+    cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = context.config[
+        "embedding_workers"
+    ]
+    build_feature_word2vec.main(cfg)
+    embed_edges_feature_word2vec.main(cfg)
+    orthrus_gnn_training.main(cfg)
+    epoch, checkpoint = last_checkpoint(cfg.detection.gnn_training._trained_models_dir)
+    freeze_checkpoint(
+        context.output,
+        checkpoint,
+        rule="preregistered_last_native_epoch",
+        epoch=epoch,
+        additional=[cfg.edge_featurization.embed_nodes.feature_word2vec._model_dir],
+    )
+    selected = context.output / "native/selected-models"
+    selected.mkdir(exist_ok=True)
+    link = selected / checkpoint.name
+    if not link.exists():
+        link.symlink_to(checkpoint.resolve(), target_is_directory=True)
+    cfg.detection.gnn_training._trained_models_dir = str(selected)
+    orthrus_gnn_testing.main(cfg)
+    base = Path(cfg.detection.gnn_testing._edge_losses_dir)
+    validation = base / "val" / checkpoint.name
+    testing = base / "test" / checkpoint.name
+    reference = evaluation_utils.get_threshold(
+        str(validation), cfg.detection.evaluation.node_evaluation.threshold_method
+    )
+    graph_manifest = (
+        Path(cfg.graph_construction.build_graphs._graphs_dir).parent
+        / "public-native-graphs.json"
+    )
+    export_edge_score_stream(context, validation, testing, graph_manifest, reference)
+    if context.pipeline == "detector":
+        cfg.detection.evaluation.node_evaluation.use_kmeans = False
+    predictions = node_evaluation.get_node_predictions(
+        str(validation), str(testing), cfg
+    )
+    for row in predictions.values():
+        row.pop("y_true", None)
+    predictions = {int(k): v for k, v in predictions.items()}
+    graph_meta = json.loads(
+        (
+            Path(cfg.graph_construction.build_graphs._graphs_dir).parent
+            / "public-native-graphs.json"
+        ).read_text()
+    )
+    graphs = [r for r in graph_meta["graphs"] if r["split"] == "test"]
+    if context.pipeline == "baseline":
+        final = trace_without_labels(
+            predictions,
+            graphs,
+            depimpact,
+            cfg.attack_reconstruction.tracing.depimpact,
+            min(
+                context.cpu_threads, cfg.attack_reconstruction.tracing.depimpact.workers
+            ),
+            context.output,
+        )
+    else:
+        final = {node for node, value in predictions.items() if value["y_hat"]}
+    use_kmeans = cfg.detection.evaluation.node_evaluation.use_kmeans
+    export_node_predictions(
+        context,
+        predictions,
+        final,
+        calibration={
+            "source": "upstream_orthrus",
+            "threshold": float(reference),
+            "embedding_training_split": "train",
+            "pipeline": context.pipeline,
+            "selected_epoch": epoch,
+            "validation_reference_threshold": float(reference),
+            "threshold_used_for_labels": not use_kmeans,
+            "decision_rule": (
+                "native_topk_kmeans_then_depimpact"
+                if use_kmeans
+                else "native_validation_threshold"
+            ),
+            "kmeans_top_k": (
+                cfg.detection.evaluation.node_evaluation.kmeans_top_K
+                if use_kmeans
+                else None
+            ),
+            "seed": context.seed,
+            "test_metrics_used_for_selection": False,
+        },
+    )

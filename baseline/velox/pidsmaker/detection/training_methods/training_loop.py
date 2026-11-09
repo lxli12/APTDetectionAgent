@@ -1,16 +1,4 @@
-"""Training loop for PIDS models.
-
-Handles model training with:
-- Self-supervised pretraining with multiple objectives
-- Optional few-shot fine-tuning for attack detection
-- Gradient accumulation for large graphs
-- Early stopping with patience
-- Memory tracking (GPU and CPU)
-- Validation-based model selection
-"""
-
 import copy
-import os
 import tracemalloc
 from time import perf_counter as timer
 
@@ -18,34 +6,20 @@ import numpy as np
 import torch
 import wandb
 
+from pidsmaker.detection.graph_preprocessing import get_preprocessed_graphs
 from pidsmaker.factory import (
     build_model,
-    early_stop_tracker_factory,
     optimizer_factory,
     optimizer_few_shot_factory,
 )
-from pidsmaker.tasks.batching import get_preprocessed_graphs
-from pidsmaker.utils.data_utils import save_model
 from pidsmaker.utils.utils import get_device, log, log_start, log_tqdm, set_seed
 
 from . import inference_loop
 
 
 def main(cfg):
-    """Main training loop executing self-supervised pretraining and optional few-shot fine-tuning.
+    set_seed(cfg)
 
-    Training process:
-    1. Self-supervised pretraining on reconstruction/prediction objectives
-    2. Optional few-shot fine-tuning on labeled attack data
-    3. Validation-based model selection (best epoch or each epoch)
-    4. Early stopping with configurable patience
-
-    Args:
-        cfg: Configuration with training hyperparameters (epochs, lr, patience, etc.)
-
-    Returns:
-        float: Best validation score achieved during training
-    """
     log_start(__file__)
     device = get_device(cfg)
     use_cuda = device == torch.device("cuda")
@@ -56,31 +30,11 @@ def main(cfg):
     tracemalloc.start()
 
     train_data, val_data, test_data, max_node_num = get_preprocessed_graphs(cfg)
-    log("Graph data loaded.")
-    # Seed must be after `get_preprocessed_graphs` as this function may perform random operations
-    set_seed(cfg, seed=cfg.training.seed)
-
-    # Opt-in (`--save_for_viz`): cache the test graphs so the embedding visualizer
-    # can reload them instead of recomputing the whole batching pipeline. Off by
-    # default — the cache is large and most runs never open the viewer; when it is
-    # absent the exporter recomputes the graphs on demand. Only test_data is ever
-    # read back, so there is no need to persist the train/val graphs too.
-    if cfg._save_for_viz:
-        viz_cache_dir = cfg.batching._preprocessed_graphs_dir
-        os.makedirs(viz_cache_dir, exist_ok=True)
-        viz_cache_file = os.path.join(viz_cache_dir, "viz_test_graphs.pkl")
-        if not os.path.exists(viz_cache_file):
-            log("Caching test graphs to disk for visualization reuse...")
-            torch.save((test_data, max_node_num), viz_cache_file)
 
     model = build_model(
-        data_sample=train_data[0][0], device=device, cfg=cfg, max_node_num=max_node_num,
-        all_data=(val_data, test_data),
+        data_sample=train_data[0][0], device=device, cfg=cfg, max_node_num=max_node_num
     )
-    if cfg._from_weights:
-        model.load_state_dict(torch.load(os.path.join(cfg._from_weights_path, "state_dict.pkl")))
     optimizer = optimizer_factory(cfg, parameters=set(model.parameters()))
-    stable_optim = cfg.training.stable_optim
 
     run_evaluation = cfg.training_loop.run_evaluation
     assert run_evaluation in ["best_epoch", "each_epoch"], (
@@ -88,30 +42,18 @@ def main(cfg):
     )
     best_epoch_mode = run_evaluation == "best_epoch"
 
-    num_epochs = 1 if cfg._from_weights else cfg.training.num_epochs
+    num_epochs = cfg.detection.gnn_training.num_epochs
     tot_loss = 0.0
     epoch_times = []
     peak_train_cpu_mem = 0
     peak_train_gpu_mem = 0
     test_stats = None
-    patience = cfg.training.patience
+    patience = cfg.detection.gnn_training.patience
     patience_counter = 0
     all_test_stats = []
     global_best_val_score = float("-inf")
-    use_few_shot = cfg.training.decoder.use_few_shot
-    grad_acc = cfg.training.grad_accumulation
-
-    es_tracker = early_stop_tracker_factory(cfg)
-    # Stable optim: warmup cosine scheduler (computed over total training steps)
-    scheduler = None
-    if stable_optim:
-        total_graphs = sum(len(ds) for ds in train_data)
-        steps_per_epoch = max(1, total_graphs // grad_acc)
-        total_steps = steps_per_epoch * num_epochs
-        warmup_steps = max(1, total_steps // 20)
-        from pidsmaker.pretrained.training_utils import WarmupCosineScheduler
-
-        scheduler = WarmupCosineScheduler(optimizer, warmup_steps, total_steps)
+    use_few_shot = cfg.detection.gnn_training.decoder.use_few_shot
+    grad_acc = cfg.detection.gnn_training.grad_accumulation
 
     if use_few_shot:
         num_epochs += 1  # in few-shot, the first epoch is without ssl training
@@ -119,7 +61,7 @@ def main(cfg):
     for epoch in range(0, num_epochs):
         best_val_score, best_model, best_epoch = float("-inf"), None, None
 
-        if not cfg._from_weights and (not use_few_shot or (use_few_shot and epoch > 0)):
+        if not use_few_shot or (use_few_shot and epoch > 0):
             start = timer()
             tracemalloc.start()
 
@@ -133,7 +75,6 @@ def main(cfg):
                 for i, g in enumerate(log_tqdm(dataset, "Training")):
                     g.to(device=device)
                     g = remove_attacks_if_needed(g, cfg)
-
                     model.train()
                     optimizer.zero_grad()
 
@@ -144,11 +85,7 @@ def main(cfg):
 
                     if (i + 1) % grad_acc == 0:
                         loss_acc.backward()
-                        if stable_optim:
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                         optimizer.step()
-                        if scheduler is not None:
-                            scheduler.step()
                         loss_acc = torch.zeros(1, device=device)
 
                     g.to("cpu")
@@ -158,11 +95,7 @@ def main(cfg):
                 # Last batch
                 if loss_acc > 0:
                     loss_acc.backward()
-                    if stable_optim:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
-                    if scheduler is not None:
-                        scheduler.step()
 
             tot_loss /= sum(len(dataset) for dataset in train_data)
             epoch_times.append(timer() - start)
@@ -188,8 +121,8 @@ def main(cfg):
             model.to_fine_tuning(True)
             optimizer = optimizer_few_shot_factory(cfg, parameters=set(model.parameters()))
 
-            num_epochs_few_shot = cfg.training.decoder.few_shot.num_epochs_few_shot
-            patience_few_shot = cfg.training.decoder.few_shot.patience_few_shot
+            num_epochs_few_shot = cfg.detection.gnn_training.decoder.few_shot.num_epochs_few_shot
+            patience_few_shot = cfg.detection.gnn_training.decoder.few_shot.patience_few_shot
 
             for tuning_epoch in range(0, num_epochs_few_shot):
                 model.reset_state()
@@ -200,7 +133,6 @@ def main(cfg):
                     for g in log_tqdm(dataset, "Fine-tuning"):
                         if 1 in g.y:
                             g.to(device=device)
-
                             model.train()
                             optimizer.zero_grad()
 
@@ -261,13 +193,8 @@ def main(cfg):
             model.load_state_dict(best_model)
             model.to_device(device)
 
-        # Per-epoch checkpoints are only needed by the visualizer's epoch selector.
-        # Opt-in via `--save_for_viz`; otherwise skip — the pipeline evaluates from
-        # the in-memory best model and never reloads these from disk.
-        if cfg._save_for_viz:
-            gnn_models_dir = cfg.training._trained_models_dir
-            model_path = os.path.join(gnn_models_dir, f"model_epoch_{epoch}")
-            save_model(model, model_path)
+        # model_path = os.path.join(gnn_models_dir, f"model_epoch_{epoch}")
+        # save_model(model, model_path, cfg)
 
         # Test
         if (epoch + 1) % 2 == 0 or epoch == 0:
@@ -291,8 +218,6 @@ def main(cfg):
                     "test_loss": round(test_stats["test_loss"], 4),
                 }
             )
-            if es_tracker is not None and es_tracker.after_eval_epoch(cfg, model, train_data, epoch):
-                break
 
     # After training
     if best_epoch_mode:
@@ -329,16 +254,7 @@ def main(cfg):
 
 
 def remove_attacks_if_needed(graph, cfg):
-    """Remove attack edges from graph for self-supervised training if configured.
-
-    Args:
-        graph: Graph batch with labels in graph.y
-        cfg: Configuration with few_shot.include_attacks_in_ssl_training setting
-
-    Returns:
-        graph: Original graph or filtered graph without attacks (y=1)
-    """
-    if not cfg.training.decoder.few_shot.include_attacks_in_ssl_training:
+    if not cfg.detection.gnn_training.decoder.few_shot.include_attacks_in_ssl_training:
         if 1 in graph.y:
             return graph.clone()[graph.y != 1]
     return graph

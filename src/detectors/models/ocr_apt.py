@@ -2108,33 +2108,18 @@ class TypedOCRAPTModel(nn.Module):
         self.models = nn.ModuleDict()
         self.frozen_types = set()
 
-    def initialize(self, in_dim, type_ids):
+    def initialize(self, in_dim, type_ids, seed=None):
         self.in_dim = in_dim
         self.prototype.in_dim = in_dim
-        self.models = nn.ModuleDict(
-            {
-                str(type_id): self.prototype.init_model(**self.prototype.kwargs)
-                for type_id in sorted(type_ids)
-            }
-        )
+        self.models = nn.ModuleDict()
+        for type_id in sorted(type_ids):
+            if seed is not None:
+                torch.manual_seed(seed)
+                torch.cuda.manual_seed_all(seed)
+            self.models[str(type_id)] = self.prototype.init_model(
+                **self.prototype.kwargs
+            )
         self.frozen_types.clear()
-
-    def forward(self, graph):
-        """各类型独立球面目标，按当前活跃节点数量合并窗口损失。"""
-        total, count = None, 0
-        for key, model in self.models.items():
-            type_id = int(key)
-            if type_id in self.frozen_types:
-                continue
-            mask = graph.node_type == type_id
-            nodes = int(mask.sum())
-            if nodes:
-                emb = model(graph.x, graph.edge_index, graph.edge_attr)
-                loss, _ = model.loss_func(emb[mask], train=True)
-                weighted = loss * nodes
-                total = weighted if total is None else total + weighted
-                count += nodes
-        return total / count if count else None
 
     def freeze_type(self, type_id):
         self.frozen_types.add(type_id)

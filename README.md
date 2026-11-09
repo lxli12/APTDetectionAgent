@@ -102,7 +102,7 @@ Evaluate existing detector scores without training:
 apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run --workers 8
 ```
 
-The internal ORTHRUS detector and current ORTHRUS baseline use PIDSMaker's `orthrus_non_snooped` profile. Historical original-ORTHRUS baseline results used different training parameters and KMeans/DEPIMPACT postprocessing; keep those results separate from the non-snooped comparison.
+Detector preparation and full-system baselines share each method's configured core. ORTHRUS uses the original author repository; VELOX uses the authors' PIDSMaker implementation; NODLINK uses the original Sysdig implementation. Detector outputs are released at closed UTC windows. Baselines retain native grouping/tracing, and comparisons distinguish raw scores, threshold candidates and final system predictions. OCR-APT trains its type-specific networks independently, uses normal-validation TNR stopping and train Q99.9 thresholds, then constructs actual observed-window subgraphs.
 
 OCR-APT retains an independent RGCN and hypersphere for each node type, trained jointly with one Adam optimizer. Each window's loss is the mean over active nodes; gradients accumulate across training windows before one update per epoch. Benign validation TNR freezes each type independently. Early stopping and final calibration both aggregate each UUID's maximum score across windows; the final threshold remains the per-type normal-training Q99.9 at contamination 0.001. Window inference emits the current window's scores. Changed training code requires new weights and calibration artifacts.
 

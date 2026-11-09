@@ -30,6 +30,7 @@ def test_edge_level(
 ):
     model.eval()
 
+    edge_list = None
     start_time = data.t[0]
     all_losses = []
 
@@ -62,17 +63,21 @@ def test_edge_level(
             "edge_type": edge_types.astype(int),
         }
     )
+    if edge_list is None:
+        edge_list = edge_df
+    else:
+        edge_list = pd.concat([edge_list, edge_df])
 
     # Here is a checkpoint, which records all edge losses in the current time window
     time_interval = (
-        ns_time_to_datetime_US(start_time, timezone=cfg.dataset.timezone) + "~" + ns_time_to_datetime_US(edge_df["time"].max(), timezone=cfg.dataset.timezone)
+        ns_time_to_datetime_US(start_time) + "~" + ns_time_to_datetime_US(edge_list["time"].max())
     )
 
-    logs_dir = os.path.join(cfg.training._edge_losses_dir, split, model_epoch_file)
+    logs_dir = os.path.join(cfg.detection.gnn_training._edge_losses_dir, split, model_epoch_file)
     os.makedirs(logs_dir, exist_ok=True)
     csv_file = os.path.join(logs_dir, time_interval + ".csv")
 
-    edge_df.to_csv(csv_file, sep=",", header=True, index=False, encoding="utf-8")
+    edge_list.to_csv(csv_file, sep=",", header=True, index=False, encoding="utf-8")
     return all_losses
 
 
@@ -102,7 +107,7 @@ def test_node_level(
     n_id = getattr(data, "original_n_id_tgn", getattr(data, "original_n_id"))
 
     # ThreaTrace code
-    if cfg.evaluation.node_evaluation.threshold_method == "threatrace":
+    if cfg.detection.evaluation.node_evaluation.threshold_method == "threatrace":
         out = results["out"]
         pred = out.max(1)[1]
         pro = F.softmax(out, dim=1)
@@ -132,7 +137,7 @@ def test_node_level(
             node_list.append(temp_dic)
 
     # Flash code
-    elif cfg.evaluation.node_evaluation.threshold_method == "flash":
+    elif cfg.detection.evaluation.node_evaluation.threshold_method == "flash":
         out = results["out"]
         pred = out.max(1)[1]
         sorted, indices = out.sort(dim=1, descending=True)
@@ -156,10 +161,10 @@ def test_node_level(
             node_list.append(temp_dic)
 
     # Magic codes
-    elif cfg.evaluation.node_evaluation.threshold_method == "magic":
-        os.makedirs(cfg.training._magic_dir, exist_ok=True)
+    elif cfg.detection.evaluation.node_evaluation.threshold_method == "magic":
+        os.makedirs(cfg.detection.gnn_training._magic_dir, exist_ok=True)
         if split == "val":
-            x_train, *_ = model.embed(data, inference=True)
+            x_train, _, _ = model.embed(data, inference=True)
             x_train = x_train.cpu().numpy()
             num_nodes = x_train.shape[0]
             sample_size = 5000 if num_nodes > 5000 else num_nodes
@@ -189,7 +194,9 @@ def test_node_level(
             if mean_distance_train == 0:
                 mean_distance_train = 1e-9
 
-            train_distance_file = os.path.join(cfg.training._magic_dir, "train_distance.txt")
+            train_distance_file = os.path.join(
+                cfg.detection.gnn_training._magic_dir, "train_distance.txt"
+            )
             with open(train_distance_file, "a") as f:
                 f.write(f"{mean_distance_train}\n")
 
@@ -201,10 +208,12 @@ def test_node_level(
                 node_list.append(temp_dic)
 
         elif split == "test":
-            train_distance_file = os.path.join(cfg.training._magic_dir, "train_distance.txt")
+            train_distance_file = os.path.join(
+                cfg.detection.gnn_training._magic_dir, "train_distance.txt"
+            )
             mean_distance_train = calculate_average_from_file(train_distance_file)
 
-            x_test, *_ = model.embed(data, inference=True)
+            x_test, _, _ = model.embed(data, inference=True)
             x_test = x_test.cpu().numpy()
             num_nodes = x_test.shape[0]
             sample_size = 5000 if num_nodes > 5000 else num_nodes
@@ -243,9 +252,9 @@ def test_node_level(
             }
             node_list.append(temp_dic)
 
-    time_interval = ns_time_to_datetime_US(start_time, timezone=cfg.dataset.timezone) + "~" + ns_time_to_datetime_US(end_time, timezone=cfg.dataset.timezone)
+    time_interval = ns_time_to_datetime_US(start_time) + "~" + ns_time_to_datetime_US(end_time)
 
-    logs_dir = os.path.join(cfg.training._edge_losses_dir, split, model_epoch_file)
+    logs_dir = os.path.join(cfg.detection.gnn_training._edge_losses_dir, split, model_epoch_file)
     os.makedirs(logs_dir, exist_ok=True)
     csv_file = os.path.join(logs_dir, time_interval + ".csv")
 
@@ -254,7 +263,7 @@ def test_node_level(
     return losses
 
 
-def main(cfg, model, val_data, test_data, epoch, split, logging=True, train_data=None):
+def main(cfg, model, val_data, test_data, epoch, split, logging=True):
     set_seed(cfg)
 
     if split == "all":
@@ -263,16 +272,14 @@ def main(cfg, model, val_data, test_data, epoch, split, logging=True, train_data
         splits = [(val_data, "val")]
     elif split == "test":
         splits = [(test_data, "test")]
-    elif split == "train":
-        splits = [(train_data, "train")]
     else:
         raise ValueError(f"Invalid split {split}")
 
-    inference_device = cfg.training.inference_device
+    inference_device = cfg.detection.gnn_training.inference_device
     if inference_device is not None:
-        if inference_device not in ["cpu", "cuda"]:
-            raise ValueError(f"Invalid inference device {inference_device}")
-        device = torch.device(inference_device)
+        if device not in ["cpu", "cuda"]:
+            raise ValueError(f"Invalid inference device {device}")
+        device = torch.device(device)
     else:
         device = get_device(cfg)
     use_cuda = device == torch.device("cuda")
@@ -299,7 +306,7 @@ def main(cfg, model, val_data, test_data, epoch, split, logging=True, train_data
                 g.to(device=device)
 
                 s = time.time()
-                test_fn = test_node_level if (cfg._is_node_level and not cfg._is_hybrid_loss) else test_edge_level
+                test_fn = test_node_level if cfg._is_node_level else test_edge_level
                 losses = test_fn(
                     data=g,
                     model=model,

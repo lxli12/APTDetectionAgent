@@ -1,15 +1,3 @@
-"""General utility functions for PIDSMaker.
-
-Provides commonly used utilities including:
-- Timestamp conversion (nanoseconds ↔ datetime)
-- Hashing and string manipulation
-- Database connection handling
-- File I/O and path management
-- Logging and progress tracking (log, log_tqdm)
-- Statistical functions (mean, std, percentile)
-- Random seed setting for reproducibility
-"""
-
 import csv
 import hashlib
 import os
@@ -36,14 +24,6 @@ from pidsmaker.config import update_cfg_for_multi_dataset
 
 
 def stringtomd5(originstr):
-    """Convert string to MD5 hash (using SHA256).
-
-    Args:
-        originstr: String to hash
-
-    Returns:
-        str: Hexadecimal hash digest
-    """
     originstr = originstr.encode("utf-8")
     signaturemd5 = hashlib.sha256()
     signaturemd5.update(originstr)
@@ -61,24 +41,24 @@ def ns_time_to_datetime(ns):
     return s
 
 
-def ns_time_to_datetime_US(ns, timezone="US/Eastern"):
+def ns_time_to_datetime_US(ns):
     """
     :param ns: int nano timestamp
     :return: datetime   format: 2013-10-10 23:40:00.000000000
     """
-    tz = pytz.timezone(timezone)
+    tz = pytz.timezone("US/Eastern")
     dt = pytz.datetime.datetime.fromtimestamp(int(ns) // 1000000000, tz)
     s = dt.strftime("%Y-%m-%d %H:%M:%S")
     s += "." + str(int(int(ns) % 1000000000)).zfill(9)
     return s
 
 
-def time_to_datetime_US(s, timezone="US/Eastern"):
+def time_to_datetime_US(s):
     """
     :param ns: int nano timestamp
     :return: datetime   format: 2013-10-10 23:40:00
     """
-    tz = pytz.timezone(timezone)
+    tz = pytz.timezone("US/Eastern")
     dt = pytz.datetime.datetime.fromtimestamp(int(s), tz)
     s = dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -96,12 +76,12 @@ def datetime_to_ns_time(date):
     return timeStamp
 
 
-def datetime_to_ns_time_US(date, timezone="US/Eastern"):
+def datetime_to_ns_time_US(date):
     """
     :param date: str   format: %Y-%m-%d %H:%M:%S   e.g. 2013-10-10 23:40:00
     :return: nano timestamp
     """
-    tz = pytz.timezone(timezone)
+    tz = pytz.timezone("US/Eastern")
     timeArray = time.strptime(date, "%Y-%m-%d %H:%M:%S")
     dt = datetime.fromtimestamp(mktime(timeArray))
     timestamp = tz.localize(dt)
@@ -110,12 +90,12 @@ def datetime_to_ns_time_US(date, timezone="US/Eastern"):
     return int(timeStamp)
 
 
-def datetime_to_timestamp_US(date, timezone="US/Eastern"):
+def datetime_to_timestamp_US(date):
     """
     :param date: str   format: %Y-%m-%d %H:%M:%S   e.g. 2013-10-10 23:40:00
     :return: nano timestamp
     """
-    tz = pytz.timezone(timezone)
+    tz = pytz.timezone("US/Eastern")
     timeArray = time.strptime(date, "%Y-%m-%d %H:%M:%S")
     dt = datetime.fromtimestamp(mktime(timeArray))
     timestamp = tz.localize(dt)
@@ -124,24 +104,8 @@ def datetime_to_timestamp_US(date, timezone="US/Eastern"):
     return int(timeStamp)
 
 
-def OPTC_datetime_to_timestamp_US(date, timezone="Etc/GMT+4"):
-    """convert OPTC datetime string to timestamp in nanoseconds"""
-    date = date.replace("-04:00", "")
-    if "." in date:
-        date, ms = date.split(".")
-    else:
-        ms = 0
-    tz = pytz.timezone("Etc/GMT+4")
-    timeArray = time.strptime(date, "%Y-%m-%dT%H:%M:%S")
-    dt = datetime.fromtimestamp(mktime(timeArray))
-    timestamp = tz.localize(dt)
-    timestamp = timestamp.timestamp()
-    timeStamp = timestamp * 1000 + int(ms)
-    return int(timeStamp) * 1000000
-
-
 def init_database_connection(cfg):
-    if cfg.construction.use_all_files:
+    if cfg.preprocessing.build_graphs.use_all_files:
         database_name = cfg.dataset.database_all_file
     else:
         database_name = cfg.dataset.database
@@ -334,26 +298,11 @@ def get_all_files_from_folders(base_dir: str, folders: list[str]):
     return paths
 
 
-def get_all_graphs_for_dates(base_dir: str, dates: list[str]):
-    return get_all_files_from_folders(base_dir, [f"graph_{date}" for date in dates])
-
-
-def load_graphs_for_dates(base_dir: str, dates: list[str]):
-    """Loads all graph snapshots for a given list of dates."""
+def load_graphs_for_days(base_dir, days):
+    """Loads all graph snapshots for a given list of days."""
     return [
-        torch.load(path) for date in dates for path in get_all_graphs_for_dates(base_dir, [date])
+        torch.load(path) for day in days for path in get_all_files_from_folders(base_dir, [day])
     ]
-
-
-def get_all_filelist(filepath):
-    """get all file paths under the given filepath recursively"""
-    file_paths = []
-    for root, dirs, files in os.walk(filepath):
-        for file in files:
-            full_path = os.path.join(root, file)
-            abs_path = os.path.abspath(full_path)
-            file_paths.append(abs_path)
-    return file_paths
 
 
 def listdir_sorted(path: str):
@@ -436,6 +385,47 @@ def get_device(cfg):
         log("Warning: the device is CPU instead of CUDA")
     return device
 
+
+def get_node_to_path_and_type(cfg):
+    out_path = cfg.preprocessing.build_graphs._node_id_to_path
+    out_file = os.path.join(out_path, "node_to_paths.pkl")
+
+    if not os.path.exists(out_file):
+        os.makedirs(out_path, exist_ok=True)
+        cur, connect = init_database_connection(cfg)
+
+        queries = {
+            "file": "SELECT index_id, path FROM file_node_table;",
+            "netflow": "SELECT index_id, src_addr, dst_addr, src_port, dst_port FROM netflow_node_table;",
+            "subject": "SELECT index_id, path, cmd FROM subject_node_table;",
+        }
+        node_to_path_type = {}
+        for node_type, query in queries.items():
+            cur.execute(query)
+            rows = cur.fetchall()
+            for row in rows:
+                if node_type == "netflow":
+                    index_id, src_addr, dst_addr, src_port, dst_port = row
+                    node_to_path_type[index_id] = {
+                        "path": f"{str(src_addr)}:{str(src_port)}->{str(dst_addr)}:{str(dst_port)}",
+                        "type": node_type,
+                    }
+                elif node_type == "file":
+                    index_id, path = row
+                    node_to_path_type[index_id] = {"path": str(path), "type": node_type}
+                elif node_type == "subject":
+                    index_id, path, cmd = row
+                    node_to_path_type[index_id] = {"path": str(path), "type": node_type, "cmd": cmd}
+
+        torch.save(node_to_path_type, out_file)
+        connect.close()
+
+    else:
+        node_to_path_type = torch.load(out_file)
+
+    return node_to_path_type
+
+
 def copy_directory(src_path, dest_path):
     if not os.path.isdir(src_path):
         log(f"The source path '{src_path}' does not exist or is not a directory.")
@@ -452,39 +442,17 @@ def copy_directory(src_path, dest_path):
         log(f"An error occurred while copying the directory: {e}")
 
 
-def symlink_directory(src_path, dest_path):
-    src_path = src_path.rstrip("/")
-    dest_path = dest_path.rstrip("/")
-
-    if not os.path.isdir(src_path):
-        log(f"The source path '{src_path}' does not exist or is not a directory.")
-        return
-
-    if os.path.islink(dest_path):
-        os.remove(dest_path)
-    elif os.path.exists(dest_path):
-        log(f"The destination path '{dest_path}' already exists. Removing it.")
-        shutil.rmtree(dest_path)
-
-    src_path = os.path.abspath(src_path)
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    os.symlink(src_path, dest_path)
-    log(f"Symlinked '{dest_path}' -> '{src_path}'.")
-
-
 def get_split_to_files(cfg, base_dir):
     return {
-        "train": get_all_graphs_for_dates(base_dir, cfg.dataset.train_dates),
-        "val": get_all_graphs_for_dates(base_dir, cfg.dataset.val_dates),
-        "test": get_all_graphs_for_dates(base_dir, cfg.dataset.test_dates),
+        "train": get_all_files_from_folders(base_dir, cfg.dataset.train_files),
+        "val": get_all_files_from_folders(base_dir, cfg.dataset.val_files),
+        "test": get_all_files_from_folders(base_dir, cfg.dataset.test_files),
     }
 
 
 def gen_relation_onehot(rel2id):
-    num_rels = len(rel2id.keys()) // 2
-    max_id = max(v for v in rel2id.values() if type(v) is int)
     relvec = torch.nn.functional.one_hot(
-        torch.arange(0, max_id), num_classes=max_id
+        torch.arange(0, len(rel2id.keys()) // 2), num_classes=len(rel2id.keys()) // 2
     )
     rel2vec = {}
     for i in rel2id.keys():
@@ -496,7 +464,9 @@ def gen_relation_onehot(rel2id):
 
 def get_indexid2msg(cfg, gather_multi_dataset=False):
     def load_file(cfg):
-        indexid2msg_file = os.path.join(cfg.construction._dicts_dir, "indexid2msg.pkl")
+        indexid2msg_file = os.path.join(
+            cfg.preprocessing.build_graphs._dicts_dir, "indexid2msg.pkl"
+        )
         indexid2msg = torch.load(indexid2msg_file)
         return indexid2msg
 
@@ -518,17 +488,19 @@ def get_indexid2msg(cfg, gather_multi_dataset=False):
             all_indexid2msg = {**all_indexid2msg, **indexid2msg}
         return all_indexid2msg
 
-    return load_file(cfg)
+    indexid2msg = load_file(cfg)
+    indexid2msg = dict(sorted(indexid2msg.items(), key=lambda item: int(item[0])))
+    return indexid2msg
 
 
 def get_split2nodes(cfg, gather_multi_dataset=False):
     def load_file(cfg):
-        path = os.path.join(cfg.construction._dicts_dir, "split2nodes.pkl")
+        path = os.path.join(cfg.preprocessing.build_graphs._dicts_dir, "split2nodes.pkl")
         split2nodes = torch.load(path)
         return split2nodes
 
     multi_datasets = get_multi_datasets(cfg)
-    use_multi_dataset = "none" not in cfg.construction.multi_dataset
+    use_multi_dataset = "none" not in cfg.preprocessing.build_graphs.multi_dataset
 
     if gather_multi_dataset and use_multi_dataset:
         all_split2nodes = defaultdict(set)
@@ -679,24 +651,24 @@ def log_dataset_stats(datasets):
             log_helper(label, dataset)
 
 
-def set_seed(cfg, seed=None):
-    seed = seed or cfg.training.seed
-    random.seed(seed)
-    np.random.seed(seed)
+def set_seed(cfg):
+    if cfg.detection.gnn_training.use_seed:
+        seed = 0
+        random.seed(seed)
+        np.random.seed(seed)
 
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    
-    if cfg.training.deterministic:
-        # NOTE: must do `export CUBLAS_WORKSPACE_CONFIG=:4096:8`
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        
+    if cfg.detection.gnn_training.deterministic:
         torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 def get_multi_datasets(cfg):
     # The main dataset should be always the first one
-    multi_dataset = cfg.construction.multi_dataset
+    multi_dataset = cfg.preprocessing.build_graphs.multi_dataset
     multi_datasets = list(
         map(lambda x: x.strip(), multi_dataset.split("," if "," in multi_dataset else "-"))
     )

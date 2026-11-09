@@ -8,11 +8,19 @@ from pathlib import Path
 import runpy
 import sys
 
+import numpy as np
+import scipy.sparse.linalg
+from gensim.models import FastText
+import torch
+
+from detectors.artifacts import write_score_shards
+
 from baseline.native_io import native_nodes
 from baseline.native_runtime import (
     export_node_predictions,
     freeze_checkpoint,
     native_bare_config,
+    seed_runtime,
 )
 from baseline.nodlink_io import coverage_dict, projected_events, training_prefix
 from storage import atomic_json
@@ -34,10 +42,6 @@ def native_script(path, arguments, *, train_only=False):
 
 
 def run(context):
-    import scipy.sparse.linalg
-    from gensim.models import FastText
-    import torch
-
     if context.device != "cuda" or not torch.cuda.is_available():
         raise ValueError(
             "Original NODLINK training requires CUDA; CPU substitution is unsupported"
@@ -55,7 +59,7 @@ def run(context):
 
     def seeded_fasttext(self, *args, **kwargs):
         kwargs["seed"] = context.seed
-        kwargs["workers"] = min(kwargs.get("workers", 30), context.cpu_threads)
+        kwargs["workers"] = context.config["embedding_workers"]
         return original_fasttext(self, *args, **kwargs)
 
     FastText.__init__ = seeded_fasttext
@@ -137,37 +141,132 @@ def run(context):
                 alarm_records.append({"native_nodes": sorted(selected)})
                 return []
 
-        graph = ObservedGraph(context.dataset)
-        measured = {}
-        infer = graph.AS.VAEInfer
+        def replay(role, threshold, records=None):
+            # Validation and test start from independent native graph/RNG states.
+            seed_runtime(context.seed, context.cpu_threads)
+            graph = ObservedGraph(context.dataset)
+            measured, window_scores = {}, {}
+            infer = graph.AS.VAEInfer
 
-        def observe_scores(*args, **kwargs):
-            values = infer(*args, **kwargs)
-            for node, value in values.items():
-                value = float(value)
-                if not math.isfinite(value):
-                    raise ValueError("Native NODLINK returned a nonfinite score")
-                measured[node] = max(measured.get(node, value), value)
-            return values
+            def observe_scores(*args, **kwargs):
+                values = infer(*args, **kwargs)
+                for node, value in values.items():
+                    value = float(value)
+                    if not math.isfinite(value):
+                        raise ValueError("Native NODLINK returned a nonfinite score")
+                    measured[node] = max(measured.get(node, value), value)
+                    window_scores[node] = max(window_scores.get(node, value), value)
+                return values
 
-        graph.AS.VAEInfer = observe_scores
-        coverage, aliases = coverage_dict()
-        bucket = None
-        updates = 0
-        for ns, key, row, _ in projected_events(
-            context.store, 4, nodes, coverage, aliases
-        ):
-            current = ns // 10_000_000_000
-            if bucket is not None and current != bucket:
+            graph.AS.VAEInfer = observe_scores
+            coverage, aliases = coverage_dict()
+            _, window_aliases = coverage_dict()
+            _, observed_aliases = coverage_dict()
+            bucket = window = None
+            updates = 0
+            required = []
+            first = last = None
+
+            def update():
+                nonlocal updates
                 graph.thread_lock.acquire()
-                graph.update(cutoff)
+                graph.update(threshold)
                 updates += 1
-            graph.graph_add_node_mgr(row, key, row["evt.type"])
-            bucket = current
-        if bucket is not None:
-            graph.thread_lock.acquire()
-            graph.update(cutoff)
-            updates += 1
+
+            def publish():
+                for hashed, value in sorted(window_scores.items()):
+                    for native_id in sorted(window_aliases.get(hashed, ())):
+                        yield {
+                            "node_uuids": [nodes[str(native_id)]["uuid"]],
+                            "edge_ids": [],
+                            "required_edge_ids": required,
+                            "event_ns": last,
+                            "score_event_time": last,
+                            "event_time_min": first,
+                            "event_time_max": last,
+                            "available_ns": (window + 1) * 900_000_000_000,
+                            "score": value,
+                            "percentile": float(
+                                np.searchsorted(reference, value, side="right")
+                            )
+                            / len(reference),
+                            "is_anomalous": value >= threshold,
+                        }
+
+            for ns, key, row, evidence in projected_events(
+                context.store, role, nodes, coverage, observed_aliases
+            ):
+                current = ns // 10_000_000_000
+                if bucket is not None and current != bucket:
+                    update()
+                current_window = ns // 900_000_000_000
+                if window is not None and current_window != window:
+                    yield from publish()
+                    for hashed, ids in window_aliases.items():
+                        aliases[hashed].update(ids)
+                    window_aliases.clear()
+                    window_scores = {}
+                    required = []
+                    first = None
+                window = current_window
+                if first is None:
+                    first = ns
+                last = ns
+                required.append(evidence["edge_id"])
+                graph.graph_add_node_mgr(row, key, row["evt.type"])
+                # Native labels are MD5(text); the same mapping is used by the reader.
+                for hashed, ids in evidence["aliases"].items():
+                    window_aliases[hashed].update(ids)
+                bucket = current
+            if bucket is not None:
+                update()
+                yield from publish()
+            for hashed, ids in window_aliases.items():
+                aliases[hashed].update(ids)
+            if records is not None:
+                records.update(
+                    graph=graph,
+                    measured=measured,
+                    coverage=coverage,
+                    aliases=aliases,
+                    updates=updates,
+                )
+
+        reference = np.array([0.0])
+        validation_scores = np.array([row["score"] for row in replay(2, cutoff)])
+        if not len(validation_scores):
+            raise ValueError(
+                "Native NODLINK benign validation produced no process scores"
+            )
+        reference = np.sort(validation_scores)
+        if context.pipeline == "detector":
+            cutoff = float(np.quantile(validation_scores, 0.9))
+        # Validation alarms are diagnostics, never test predictions.
+        alarm_nodes.clear()
+        alarm_records.clear()
+        records = {}
+        artifact = write_score_shards(
+            context.output / "scores/stream",
+            replay(4, cutoff, records),
+            max_rows=10000,
+            shard_by="event_day",
+        )
+        artifact.update(
+            threshold=cutoff,
+            fit_split="train",
+            calibration_split=(
+                "validation" if context.pipeline == "detector" else "train"
+            ),
+            partition=context.dataset,
+            seed=context.seed,
+        )
+        atomic_json(context.output / "scores/score-stream.json", artifact)
+        graph, measured = records["graph"], records["measured"]
+        coverage, aliases, updates = (
+            records["coverage"],
+            records["aliases"],
+            records["updates"],
+        )
 
         def representative_of(hashed):
             representative = hashed
@@ -224,7 +323,12 @@ def run(context):
                 "source": "upstream_nodlink_sysdig",
                 "seed": context.seed,
                 "threshold": cutoff,
-                "threshold_source": "native_train_Q80",
+                "threshold_source": (
+                    "benign_validation_Q90"
+                    if context.pipeline == "detector"
+                    else "native_train_Q80"
+                ),
+                "pipeline": context.pipeline,
                 "selection_rule": "native_min_training_loss",
                 "selected_epoch": selected_epoch,
                 "decision_rule": "native_VAE_propagation_Taylor_cache_Grubbs_alert",

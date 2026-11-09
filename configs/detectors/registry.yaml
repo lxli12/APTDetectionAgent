@@ -12,61 +12,14 @@ executor: process
 
 detectors:
   - <<: &detector_defaults
-
       supported_partitions:
         [CADETS_E3, THEIA_E3, CLEARSCOPE_E3, FIVEDIRECTIONS_E3, TRACE_E3,
-         FIVEDIRECTIONS_E5, optc_h201, optc_h501,
-         CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
+         FIVEDIRECTIONS_E5, optc_h201, optc_h501, CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
       seeds: [12, 42, 3407, 2026, 2027]
-      fit: {}
       scoring: {shard_by: event_day, state_policy: frozen, max_rows: 10000}
-    template_id: velox_edge_semantic
-    adapter: &core_adapter detectors.preparation:CoreAdapter
-    feature_view: semantic
-    anomaly_view: semantic
-    output_granularity: edge
-    parameters: &core_parameters
-      db: {host: 127.0.0.1, port: 5432, user: apt_prepare_readonly}
-      use_cpu: false
-
-  - <<: *detector_defaults
-    template_id: orthrus_ano_temporal_node
-    adapter: *core_adapter
-    feature_view: temporal_neighborhood
-    anomaly_view: temporal_neighborhood
-    output_granularity: node
-    parameters: *core_parameters
-
-  - <<: *detector_defaults
-    template_id: statistical_profile
-    enabled: false  # 设计符合性审查未通过：评分公式/原生窗口待确认，逐事件输出不符合 entity-window。
-    adapter: detectors.preparation:StatisticalAdapter
-    feature_view: partition_local_normal
-    anomaly_view: statistical
-    output_granularity: entity_window
-    parameters: {dsn_env: APT_DATASET_DSN, interval_ns: 300000000000}
-    # 每个 DSN 环境变量必须指向对应分区的不可变快照；候选导出复用这些连接声明。
-    partition_parameters:
-      CADETS_E3: &cadets_e3_db {dsn_env: APT_DSN_CADETS_E3}
-      THEIA_E3: &theia_e3_db {dsn_env: APT_DSN_THEIA_E3}
-      CLEARSCOPE_E3: &clearscope_e3_db {dsn_env: APT_DSN_CLEARSCOPE_E3}
-      FIVEDIRECTIONS_E3: &fivedirections_e3_db {dsn_env: APT_DSN_FIVEDIRECTIONS_E3}
-      TRACE_E3: &trace_e3_db {dsn_env: APT_DSN_TRACE_E3}
-      FIVEDIRECTIONS_E5: &fivedirections_e5_db {dsn_env: APT_DSN_FIVEDIRECTIONS_E5}
-      optc_h201: &optc_h201_db {dsn_env: APT_DSN_OPTC_H201}
-      optc_h501: &optc_h501_db {dsn_env: APT_DSN_OPTC_H501}
-      CADETS_E5: &cadets_e5_db {dsn_env: APT_DSN_CADETS_E5}
-      THEIA_E5: &theia_e5_db {dsn_env: APT_DSN_THEIA_E5}
-      CLEARSCOPE_E5: &clearscope_e5_db {dsn_env: APT_DSN_CLEARSCOPE_E5}
-      optc_h051: &optc_h051_db {dsn_env: APT_DSN_OPTC_H051}
-
-  - <<: &candidate_defaults
-      <<: *detector_defaults
-
-      enabled: false  # 通过训练侧配对资格测试后才启用。
-      adapter: detectors.preparation:ReconstructionPreparation
-      feature_view: source_features
-      anomaly_view: reconstruction
+    adapter: detectors.preparation:ReconstructionPreparation
+    feature_view: source_features
+    anomaly_view: reconstruction
     template_id: ocrapt_local_subgraph
     output_granularity: local_subgraph
     # OCR-APT train_gnn_models.py 的训练入口默认值，而不是 OCRGCN 类默认值。
@@ -86,6 +39,7 @@ detectors:
       early_stopping: {patience: 5}
     parameters:
       implementation_root: /root/APTDetectionAgent/src
+      cpu_threads: 8
     # 两个候选共享相同源视图；算法特征和 fit 仍各自独立。
     # 也可将某分区的 source_export 替换为 source_index + source_index_hash。
     partition_parameters: &feature_sources
@@ -96,129 +50,87 @@ detectors:
             public_source_manifest_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
             window_ns: 900000000000
           database:
-            <<: *cadets_e3_db
+            <<: {dsn_env: APT_DSN_CADETS_E3}
             relations: &darpa_relations
               [EVENT_CLONE, EVENT_CONNECT, EVENT_EXECUTE, EVENT_OPEN, EVENT_READ,
                EVENT_RECVFROM, EVENT_RECVMSG, EVENT_SENDMSG, EVENT_SENDTO, EVENT_WRITE]
       THEIA_E3:
         source_export:
           <<: *export_defaults
-          database: {<<: *theia_e3_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_THEIA_E3}, relations: *darpa_relations}
       CLEARSCOPE_E3:
         source_export:
           <<: *export_defaults
-          database: {<<: *clearscope_e3_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_CLEARSCOPE_E3}, relations: *darpa_relations}
       FIVEDIRECTIONS_E3:
         source_export:
           <<: *export_defaults
-          database: {<<: *fivedirections_e3_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_FIVEDIRECTIONS_E3}, relations: *darpa_relations}
       TRACE_E3:
         source_export:
           <<: *export_defaults
-          database: {<<: *trace_e3_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_TRACE_E3}, relations: *darpa_relations}
       FIVEDIRECTIONS_E5:
         source_export:
           <<: *export_defaults
-          database: {<<: *fivedirections_e5_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_FIVEDIRECTIONS_E5}, relations: *darpa_relations}
       optc_h201:
         source_export:
           <<: *export_defaults
           database:
-            <<: *optc_h201_db
+            <<: {dsn_env: APT_DSN_OPTC_H201}
             relations: &optc_relations
               [CREATE, DELETE, MESSAGE, MODIFY, OPEN, READ, RENAME, START, TERMINATE, WRITE]
       optc_h501:
         source_export:
           <<: *export_defaults
-          database: {<<: *optc_h501_db, relations: *optc_relations}
+          database: {<<: {dsn_env: APT_DSN_OPTC_H501}, relations: *optc_relations}
       CADETS_E5:
         source_export:
           <<: *export_defaults
-          database: {<<: *cadets_e5_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_CADETS_E5}, relations: *darpa_relations}
       THEIA_E5:
         source_export:
           <<: *export_defaults
-          database: {<<: *theia_e5_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_THEIA_E5}, relations: *darpa_relations}
       CLEARSCOPE_E5:
         source_export:
           <<: *export_defaults
-          database: {<<: *clearscope_e5_db, relations: *darpa_relations}
+          database: {<<: {dsn_env: APT_DSN_CLEARSCOPE_E5}, relations: *darpa_relations}
       optc_h051:
         source_export:
           <<: *export_defaults
-          database: {<<: *optc_h051_db, relations: *optc_relations}
+          database: {<<: {dsn_env: APT_DSN_OPTC_H051}, relations: *optc_relations}
 
-  - <<: *candidate_defaults
-    template_id: nodlink_process_reconstruction
-    # PIDSMaker 图级 MSE，最低训练损失选模；benign val Q90。
-    fit: {epochs: 12, learning_rate: 0.001, weight_decay: 0.00001}
+  # 原始训练核心与完整系统共用 configs/baselines.yaml，pipeline 只决定可见性和后处理。
+  - <<: *detector_defaults
+    template_id: velox_edge_semantic
+    adapter: &native_adapter detectors.preparation:CoreAdapter
+    feature_view: semantic
+    anomaly_view: semantic
+    output_granularity: edge
+    parameters: &native_parameters
+      method_config: configs/baselines.yaml
+    partition_parameters: *feature_sources
+
+  - <<: *detector_defaults
+    template_id: orthrus_ano_temporal_node
+    adapter: *native_adapter
+    feature_view: temporal_neighborhood
+    anomaly_view: temporal_neighborhood
     output_granularity: node
-    parameters:
-      implementation_root: /root/APTDetectionAgent/src
-      # PIDSMaker 固定配置：正常训练节点标签训练 FastText 100轮。
-      embedding_epochs: 100
-      graph_mode: pidsmaker
-    partition_parameters:
-      CADETS_E3:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *cadets_e3_db, relations: *darpa_relations}
-      THEIA_E3:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *theia_e3_db, relations: *darpa_relations}
-      CLEARSCOPE_E3:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *clearscope_e3_db, relations: *darpa_relations}
-      FIVEDIRECTIONS_E3:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *fivedirections_e3_db, relations: *darpa_relations}
-      TRACE_E3:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *trace_e3_db, relations: *darpa_relations}
-      FIVEDIRECTIONS_E5:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *fivedirections_e5_db, relations: *darpa_relations}
-      optc_h201:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *optc_h201_db, relations: *optc_relations}
-      optc_h501:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *optc_h501_db, relations: *optc_relations}
-      CADETS_E5:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *cadets_e5_db, relations: *darpa_relations}
-      THEIA_E5:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *theia_e5_db, relations: *darpa_relations}
-      CLEARSCOPE_E5:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *clearscope_e5_db, relations: *darpa_relations}
-      optc_h051:
-        source_export:
-          <<: *export_defaults
-          window_ns: 900000000000
-          database: {<<: *optc_h051_db, relations: *optc_relations}
+    parameters: *native_parameters
+    partition_parameters: *feature_sources
+
+  - <<: *detector_defaults
+    template_id: nodlink_process_reconstruction
+    adapter: *native_adapter
+    feature_view: process_behavior
+    anomaly_view: reconstruction
+    output_granularity: node
+    # 原始 Sysdig VAE/10秒图更新；detector 正常 val Q90，baseline 原生 train Q80。
+    parameters: *native_parameters
+    partition_parameters: *feature_sources
 
 
 # 官方 source_config_hash 相同；实际 snapshot_id/dump_hash 各分区独立，不能混用。

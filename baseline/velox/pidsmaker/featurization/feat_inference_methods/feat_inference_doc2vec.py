@@ -10,12 +10,13 @@ def main(cfg):
     log_start(__file__)
     indexid2msg = get_indexid2msg(cfg)
 
-    doc2vec_model_path = os.path.join(cfg.featurization._model_dir, "doc2vec_model.model")
+    doc2vec_model_path = os.path.join(
+        cfg.featurization.feat_training._model_dir, "doc2vec_model.model"
+    )
     model = Doc2Vec.load(doc2vec_model_path)
 
     indexid2vec = {}
-    sorted_indexid2msg = dict(sorted(indexid2msg.items(), key=lambda item: int(item[0])))
-    for indexid, msg in log_tqdm(sorted_indexid2msg.items(), desc="Embedding all nodes in the dataset"):
+    for indexid, msg in log_tqdm(indexid2msg.items(), desc="Embeding all nodes in the dataset"):
         node_type, node_label = msg[0], msg[1]
         tokens = tokenize_label(node_label, node_type)
 
