@@ -246,6 +246,32 @@ class APIClient(StatelessPolicy):
 
 
 # ── 本地模型：随机状态、生成与输出解析 ──
+class TokenLogprobs:
+    """不修改采样分数，只在下一步已知选中 token 后保留 CPU 标量。"""
+
+    def __init__(self, temperature):
+        self.temperature = temperature
+        self.pending = None
+        self.values = []
+        self.dtype = None
+
+    def _record(self, token):
+        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
+        self.pending = None
+
+    def __call__(self, input_ids, scores):
+        if self.pending is not None:
+            self._record(input_ids[0, -1])
+        # 自定义处理器在温度 warper 之前；其余采样变换已显式关闭。
+        self.pending = (scores[0] / self.temperature).detach().cpu()
+        self.dtype = self.pending.dtype
+        return scores
+
+    def finish(self, last_token):
+        self._record(last_token)
+        return self.values
+
+
 class LocalPolicy(StatelessPolicy):
     def __init__(
         self,
@@ -346,6 +372,7 @@ class LocalPolicy(StatelessPolicy):
                     prefilled = self.model(**prepared, return_dict=True)
                     cache = prefilled.past_key_values
                     del prepared, prefilled
+            logprobs = TokenLogprobs(self.temperature)
             generated = self.model.generate(
                 **inputs,
                 past_key_values=cache,
@@ -357,17 +384,14 @@ class LocalPolicy(StatelessPolicy):
                 top_p=1.0,
                 repetition_penalty=1.0,
                 return_dict_in_generate=True,
-                output_scores=True,
+                output_scores=False,
+                logits_processor=[logprobs],
                 pad_token_id=self.tokenizer.eos_token_id,
             )
             prefix = inputs.input_ids.shape[1]
             tokens = generated.sequences[0, prefix:].cpu()
-            # 生成已结束；概率归一化在 CPU 逐条完成，避免满显存时再分配词表张量。
-            old = self._torch.stack(
-                [
-                    self._torch.log_softmax(s[0].cpu(), dim=-1)[token]
-                    for s, token in zip(generated.scores, tokens)
-                ]
+            old = self._torch.tensor(
+                logprobs.finish(tokens[-1]), dtype=logprobs.dtype
             )
         gpu_usage = {}
         if gpu_start is not None:
