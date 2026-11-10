@@ -43,6 +43,7 @@ class LoopControl:
 
     def route(self, now, budgets):
         """Yield a bounded local attempt without changing any investigation verdict."""
+        self.recovery = {}
         if self.window != now:
             self.window = now
             self.yielded_cases = []
