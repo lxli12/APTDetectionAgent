@@ -1095,21 +1095,7 @@ class APTStreamEnv:
         self.detectors = self._detector_runtime
         self.replay = TimeGatedReplayEngine(self.adapter, self.task)
         source_root = Path(state["detector_store"])
-        destination = self._storage_root
-        if (
-            destination is not None
-            and destination.resolve() != source_root.resolve()
-            and state["task"]["budgets"] == self.task.budgets.model_dump()
-        ):
-            # 审阅重执行使用新运行目录，不能推进来源运行的 detector 状态。
-
-            identity = WindowPipeline.identity(self.task, self._detector_runtime)
-            source = DetectorWindowStore(source_root, identity)
-            try:
-                source.fork(destination, identity).close()
-            finally:
-                source.close()
-            source_root = destination
+        # 同一运行直接续用已提交窗口；独立后续任务由 start_from_snapshot 显式 fork。
         self._window_pipeline = WindowPipeline(self, store_root=source_root)
         sequence = state["replay"]["sequence"]
         prepared = self._window_pipeline.take(sequence)
