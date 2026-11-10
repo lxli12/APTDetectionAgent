@@ -18,11 +18,6 @@ from preprocessing.datasets import (
 from storage import digest, file_hash, path_component, resource_root
 
 
-class Calibration(Strict):
-    method: Literal["max_val_loss", "empirical_quantile", "original"] = "max_val_loss"
-    quantile: float = Field(default=0.995, gt=0, le=1)
-
-
 class Scoring(Strict):
     shard_by: Literal["event_day", "rows"] = "rows"
     state_policy: Literal["frozen"] = "frozen"
@@ -40,21 +35,10 @@ class DetectorSpec(Strict):
     output_granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
     seeds: list[int] = Field(min_length=1)
     fit: dict[str, Any] = Field(default_factory=dict)
-    calibration: Calibration | None = None
     scoring: Scoring = Field(default_factory=Scoring)
     parameters: dict[str, Any] = Field(default_factory=dict)
 
     partition_parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def calibration_owner(self):
-        if self.template_id == "statistical_profile":
-            self.calibration = self.calibration or Calibration()
-        elif self.calibration is not None:
-            raise ValueError(
-                "detector owns its threshold policy; remove shared calibration override"
-            )
-        return self
 
     # 提取允许向 Agent 公开的检测器能力描述。
     def public_metadata(self):
@@ -337,11 +321,4 @@ CANDIDATE_METADATA = {
         "architecture": "vae",
         "upstream_config": "nodlink",
     },
-}
-
-
-STATISTICAL_METADATA = {
-    "granularity": "entity_window",
-    "anomaly_view": "statistical",
-    "profile": "partition_local_normal",
 }

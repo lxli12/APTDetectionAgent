@@ -207,9 +207,6 @@ class ActionValidator:
                 if name == "advance_time"
                 else "investigate" if focus else "monitor"
             ),
-            target_level="entity" if "node_uuid" in args else "window",
-            temporal_scope="released_history",
-            knowledge_level="none",
         )
         return InternalDecisionEnvelope.model_validate(
             {

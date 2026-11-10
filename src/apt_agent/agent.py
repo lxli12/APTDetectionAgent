@@ -56,7 +56,6 @@ class APTDetectionAgent:
         memory_factory: MemoryFactory,
         validator,
         ablations=None,
-        memory_lifecycle=None,
         retain_checkpoints=False,
         component_config=None,
     ):
@@ -68,19 +67,11 @@ class APTDetectionAgent:
         self._recorder = None
         self.task = None
         self.builder = context_builder
-        self.memory_lifecycle = memory_lifecycle
         if type(retain_checkpoints) is not bool:
             raise ValueError("retain_checkpoints must be boolean")
         self.retain_checkpoints = retain_checkpoints
-        if memory_lifecycle is not None:
-            if set(memory_lifecycle) - {"archive_after_ns"}:
-                raise ValueError("memory lifecycle accepts archive_after_ns only")
-            duration = memory_lifecycle.get("archive_after_ns")
-            if duration is not None and (type(duration) is not int or duration <= 0):
-                raise ValueError("archive_after_ns must be positive or null")
         self.ablations = {
-            name: False
-            for name in ("disable_knowledge", "disable_memory", "disable_detector")
+            name: False for name in ("disable_memory", "disable_detector")
         }
         supplied = ablations or {}
         if set(supplied) - self.ablations.keys() or any(
@@ -145,7 +136,6 @@ class APTDetectionAgent:
             "context_budget": self.builder.token_budget,
             "tool_exposure": self.builder.tool_exposure,
             "model_context": self.builder.model_context,
-            "memory_lifecycle": self.memory_lifecycle,
             "components": self.component_config,
             "memory_contract": memory.capabilities(),
             "memory_implementation": type(memory).__module__
@@ -622,11 +612,7 @@ class APTDetectionAgent:
         if decision:
             run.window_summary = decision.decision_summary
             if result and result.status == "ok":
-                alerts = [
-                    op
-                    for op in decision.memory_ops
-                    if op.op in {"emit_alert", "update_alert"}
-                ]
+                alerts = [op for op in decision.memory_ops if op.op == "manage_alert"]
                 for alert in alerts:
                     logger.warning(
                         "⚠️ %s: %s",
@@ -736,9 +722,6 @@ class APTDetectionAgent:
             run.meter.window_started = env.window_started_monotonic
             memory.ingest(env)
             wake = {} if self.ablations["disable_memory"] else memory.wake(env)
-            memory.maintain_lifecycle(
-                env.visible_until, **(self.memory_lifecycle or {})
-            )
             run.recorder.append(
                 "window_opened", {"window": run.observation.get("window"), "wake": wake}
             )

@@ -27,6 +27,12 @@ The model emits one `{decision_summary, next_action: {tool_name, arguments}}` ob
 
 Knowledge tool registration and runtime initialization are disabled; their implementation is retained. This is an interface-breaking change for **new runs**. Historical traces/checkpoints require their archived source and configuration; do not resume old experiments under the new contract. Public synthetic checks validate interfaces and continuation, not model detection quality.
 
+## Investigation prompt
+
+`prompts/agent.txt` separates mission and submission criteria, evidence gathering, node-level reporting, data visibility, memory continuation, and the action protocol. A confirmed attack must be represented by the supported process/file/netflow UUIDs in the alert's `nodes`; prose alone does not submit nodes. Alert updates replace the full node set. Unknown branches remain questions until supported or rejected.
+
+The organization draws on the explicit task/observation separation in [SWE-agent's configuration](https://github.com/SWE-agent/SWE-agent/blob/main/config/default.yaml) and task/context/output examples in [Agentless's prompts](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/repair.py). Domain criteria and tool contracts here are specific to provenance investigation. These references do not establish detection performance for this prompt.
+
 ## Installation
 
 Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.3 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.

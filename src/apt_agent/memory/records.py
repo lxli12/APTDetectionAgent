@@ -6,11 +6,7 @@ from storage import digest
 
 MAPPINGS = (
     "cases",
-    "hypotheses",
-    "gaps",
     "alerts",
-    "entities",
-    "candidates",
     "notes",
     "tasks",
 )

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
@@ -12,7 +11,6 @@ import fcntl
 import importlib
 import importlib.util
 import json
-import math
 import os
 import platform
 import resource
@@ -40,9 +38,8 @@ from detectors.artifacts import (
     write_score_shards,
 )
 from detectors.inference import (
-    StatisticalProfile,
+    NormalReference,
     reference_profile,
-    validate_reference,
 )
 from detectors.models.temporal import build_model
 from detectors.native import runtime_descriptor
@@ -514,48 +511,6 @@ class CoreAdapter:
         }
 
 
-class StatisticalAdapter:
-    @staticmethod
-    def input_identity(spec, partition, source):
-        return {"snapshot_id": source.snapshot_id, "dump_hash": source.dump_hash}
-
-    # 调用统计检测器缓存流水线构建部署产物。
-    def prepare(self, spec, partition, seed, source, config, work):
-        params = _parameters(spec, partition, source)
-        if spec.fit or set(params) - {"dsn_env", "interval_ns"}:
-            raise ValueError(
-                "statistics accepts dsn_env/interval_ns and no fit hyperparameters"
-            )
-        result = prepare_statistical_detector(
-            {
-                **params,
-                "partition": partition,
-                "seed": seed,
-                "snapshot_id": source.snapshot_id,
-                "dump_hash": source.dump_hash,
-                "source_config_hash": source.source_config_hash,
-                "artifact_store": str(config.artifact_store),
-                "result_run": str(
-                    detector_result_root(
-                        config.data_root,
-                        partition,
-                        spec.template_id,
-                        seed,
-                        config.experiment,
-                        result_root=config.output_root,
-                    )
-                ),
-                "output": str(work),
-                "frozen_inventory": config.frozen_inventory,
-                "frozen_config_hash": config.frozen_config_hash,
-                "calibration": spec.calibration.model_dump(),
-                "scoring": spec.scoring.model_dump(),
-                "feature_view": spec.feature_view,
-            }
-        )
-        return json.loads(Path(result["score_stream"]).read_text())
-
-
 class ReconstructionPreparation:
     # 计算候选来源对缓存身份的贡献。
     @staticmethod
@@ -704,7 +659,7 @@ def prepare_normal_reference(config, output, adapter=None):
     source["production_data"] = adapter.production
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        profile = StatisticalProfile(source["partition"], interval)
+        profile = NormalReference(source["partition"], interval)
         total = len(source["dates"]["train"]) * 86_400_000_000_000 // interval
         windows = log_tqdm(
             iter_windows(adapter, source["dates"]["train"], interval),
@@ -724,230 +679,6 @@ def prepare_normal_reference(config, output, adapter=None):
     finally:
         if owned:
             adapter.close()
-
-
-def prepare_statistical_detector(config, adapter=None):
-    source = public_source(config)
-    interval = int(config["interval_ns"])
-    seed = int(config["seed"])
-    if interval <= 0 or 900_000_000_000 % interval:
-        raise ValueError("statistics interval must divide the 900-second agent window")
-    owned = adapter is None
-    if owned:
-        adapter = source_adapter(config, source, source["dates"])
-    if adapter.partition != source["partition"]:
-        raise ValueError("source adapter partition mismatch")
-    source["production_data"] = adapter.production
-    store = (
-        ResultStore(
-            config["artifact_store"],
-            config["result_run"],
-            source["partition"],
-        )
-        if config.get("result_run")
-        else ArtifactStore(config["artifact_store"])
-    )
-    identity = {
-        "partition": source["partition"],
-        "interval_ns": interval,
-        "seed": seed,
-        "feature_view": config.get("feature_view", "statistical_features"),
-        "profile_code": file_hash(Path(__file__).parent / "inference.py"),
-        "pipeline_code": file_hash(__file__),
-        "score_store_code": file_hash(Path(__file__).parent / "../storage.py"),
-    }
-
-    # 记录统计产物准备的阶段进度。
-    def progress(value):
-        atomic_json(
-            Path(config["output"]) / "progress.json",
-            {**value, "partition": source["partition"], "complete": False},
-        )
-
-    # 按依赖身份封装单阶段产物构建。
-    def stage(kind, parameters, dependencies, builder):
-        return materialize_stage(
-            store, kind, {**identity, **parameters}, dependencies, builder
-        )
-
-    try:
-        source_key, _ = stage(
-            "statistics_source",
-            source,
-            {},
-            lambda p: atomic_json(p / "source.json", source),
-        )
-
-        # 仅从正常训练窗口拟合统计参考。
-        def fit(path):
-            profile = StatisticalProfile(source["partition"], interval)
-            profile.fit_windows(
-                iter_windows(adapter, source["dates"]["train"], interval),
-                path / "fit-window-summaries.jsonl",
-                progress=progress,
-            )
-            atomic_json(
-                path / "normal_profiles.json",
-                reference_profile(
-                    profile.profile, source, seed, profile.feature_distributions
-                ),
-            )
-
-        profile_key, profile_path = stage(
-            "normal_statistics", {"fit_split": "train"}, {"source": source_key}, fit
-        )
-        normal = validate_reference(
-            json.loads((profile_path / "normal_profiles.json").read_text()),
-            source["partition"],
-        )
-        scorer = StatisticalProfile(source["partition"], interval)
-        scorer.profile = normal["profile"]
-
-        # 使用验证窗口校准异常阈值。
-        def calibrate(path):
-            seen = set()
-            scores = []
-            for start, _, rows in iter_windows(
-                adapter, source["dates"]["validation"], interval
-            ):
-                scores.extend(row["score"] for row in scorer.score(rows, seen=seen))
-                progress(
-                    {
-                        "phase": "benign_calibration",
-                        "window_start_ns": start,
-                        "scores": len(scores),
-                    }
-                )
-            scores.sort()
-            if not scores:
-                raise ValueError("empty benign validation split")
-            atomic_json(
-                path / "calibration.json",
-                {
-                    "scores": scores,
-                    "threshold": (
-                        scores[-1]
-                        if config.get("calibration", {}).get("method", "max_val_loss")
-                        == "max_val_loss"
-                        else scores[
-                            max(
-                                0,
-                                math.ceil(
-                                    config["calibration"]["quantile"] * len(scores)
-                                )
-                                - 1,
-                            )
-                        ]
-                    ),
-                    "sample_size": len(scores),
-                    "split": "validation",
-                    "profile_hash": normal["profile_hash"],
-                },
-            )
-
-        calibration_key, calibration_path = stage(
-            "statistics_calibration",
-            {"split": "validation", "calibration": config.get("calibration", {})},
-            {"source": source_key, "profile": profile_key},
-            calibrate,
-        )
-        calibration = json.loads((calibration_path / "calibration.json").read_text())
-
-        # 发布混合事件流评分及在线资源。
-        def score(path):
-            seen = set()
-
-            # 逐窗口产生统计评分行。
-            def rows():
-                for start, end, edges in iter_windows(
-                    adapter, source["dates"]["test"], interval
-                ):
-                    required = [e.edge_id for e in edges]
-                    for row in scorer.score(edges, seen=seen):
-                        row.update(
-                            available_ns=end,
-                            window_start_ns=start,
-                            required_edge_ids=required,
-                            percentile=bisect_right(calibration["scores"], row["score"])
-                            / len(calibration["scores"]),
-                        )
-                        yield row
-                    progress({"phase": "mixed_scoring", "window_start_ns": start})
-
-            shards = write_score_shards(
-                path / "scores",
-                rows(),
-                max_rows=config.get("scoring", {}).get("max_rows", 10000),
-                shard_by=config.get("scoring", {}).get("shard_by", "rows"),
-            )
-            atomic_json(
-                path / "score_stream.json",
-                {
-                    **shards,
-                    "score_root": "scores",
-                    "partition": source["partition"],
-                    "template_id": "statistical_profile",
-                    "threshold": calibration["threshold"],
-                    "seed": seed,
-                    "fit_split": "train",
-                    "calibration_split": "validation",
-                    "profile_hash": normal["profile_hash"],
-                    "weights_hash": normal["profile_hash"],
-                    "calibration_hash": file_hash(
-                        calibration_path / "calibration.json"
-                    ),
-                    "production_data": adapter.production,
-                    "source": source,
-                },
-            )
-
-        score_key, score_path = stage(
-            "statistics_scores",
-            {"split": "test", "scoring": config.get("scoring", {})},
-            {
-                "source": source_key,
-                "profile": profile_key,
-                "calibration": calibration_key,
-            },
-            score,
-        )
-        artifact = json.loads((score_path / "score_stream.json").read_text())
-        artifact["score_root"] = str(score_path / "scores")
-        artifact["runtime_backend"] = {
-            "kind": "statistical",
-            "profile": normal["profile"],
-            "sorted_benign_scores": calibration["scores"],
-            "threshold": calibration["threshold"],
-            "update_order": "score_before_update",
-        }
-        artifact["dependency_hashes"] = {
-            "source": source_key,
-            "profile": profile_key,
-            "calibration": calibration_key,
-            "score_stream": score_key,
-        }
-        output = Path(config["output"])
-        output.mkdir(parents=True, exist_ok=True)
-        atomic_json(output / "normal_profiles.json", normal)
-        atomic_json(output / "statistical_score_stream.json", artifact)
-        atomic_json(output / "calibration.json", calibration)
-        atomic_json(
-            output / "progress.json",
-            {"phase": "complete", "complete": True, "partition": source["partition"]},
-        )
-        return {
-            "normal_profiles": str(output / "normal_profiles.json"),
-            "score_stream": str(output / "statistical_score_stream.json"),
-            "profile_hash": normal["profile_hash"],
-            "dependency_hashes": artifact["dependency_hashes"],
-        }
-    finally:
-        if owned:
-            adapter.close()
-
-
-def prepare(config):
-    return prepare_reconstruction_detector(config)
 
 
 def prepare_temporal_detector(adapter, store_root, source_manifest):

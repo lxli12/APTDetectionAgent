@@ -1,4 +1,4 @@
-"""评分读取、数值比较和统计检测计算。"""
+"""原生检测器评分、正常训练参考及取证比较。"""
 
 from __future__ import annotations
 
@@ -63,54 +63,11 @@ def core_score_rows(
 
 # ── 统计参考拟合与评分 ──
 # 管理正常训练活动分布与辅助异常评分。
-class StatisticalProfile:
-    """Deterministic partition-local auxiliary; no maliciousness inference."""
+class NormalReference:
+    """正常训练活动参考，供 compare_normal_profile 取证比较使用。"""
 
     def __init__(self, partition, interval_ns):
         self.partition, self.interval_ns = partition, interval_ns
-
-    # 从训练事件拟合活动统计参考。
-    def fit(self, train_edges, split_role="train"):
-        if split_role != "train":
-            raise ValueError("profile fit requires normal train")
-        relations = Counter()
-        destinations = Counter()
-        counts = Counter()
-        fanout = defaultdict(set)
-        window_relations = defaultdict(Counter)
-        for e in train_edges:
-            relations[e.relation] += 1
-            destinations[e.dst_uuid] += 1
-            key = (e.src_uuid, e.event_ns // self.interval_ns)
-            counts[key] += 1
-            fanout[key].add(e.dst_uuid)
-            window_relations[key][e.relation] += 1
-        if not relations:
-            raise ValueError("empty normal profile")
-        self.profile = {
-            "partition": self.partition,
-            "interval_ns": self.interval_ns,
-            "relation_counts": dict(relations),
-            "destination_counts": dict(destinations),
-            "total": sum(relations.values()),
-            "window_counts": sorted(counts.values()),
-            "window_fanout": sorted(len(x) for x in fanout.values()),
-            "fit_split": "train",
-        }
-        self.feature_distributions = {
-            "event_count": list(counts.values()),
-            "fanout": [len(fanout[key]) for key in counts],
-            "rarity": [
-                sum(
-                    number * (1 - relations[relation] / self.profile["total"])
-                    for relation, number in window_relations[key].items()
-                )
-                / counts[key]
-                for key in counts
-            ],
-            "destination_novelty": [0.0 for key in counts],
-        }
-        return self.profile
 
     # 逐窗口拟合精确统计以限制内存占用。
     def fit_windows(self, windows, scratch, progress=None):
@@ -198,81 +155,6 @@ class StatisticalProfile:
         finally:
             if owned:
                 scratch.unlink(missing_ok=True)
-
-    # 计算单组活动特征相对于训练分布的偏离程度。
-    def score(self, edges, seen=None):
-        counts = Counter()
-        fanout = defaultdict(set)
-        rows = []
-        seen = set() if seen is None else seen
-        # 累积每个事件对节点活动统计的贡献。
-        for e in edges:
-            key = (e.src_uuid, e.event_ns // self.interval_ns)
-            counts[key] += 1
-            fanout[key].add(e.dst_uuid)
-            p = self.profile
-            rarity = 1 - p["relation_counts"].get(e.relation, 0) / p["total"]
-            burst = bisect_right(p["window_counts"], counts[key]) / max(
-                1, len(p["window_counts"])
-            )
-            fan = bisect_right(p["window_fanout"], len(fanout[key])) / max(
-                1, len(p["window_fanout"])
-            )
-            novelty = float(e.dst_uuid not in p["destination_counts"])
-            first = float(e.src_uuid not in seen)
-            seen.add(e.src_uuid)
-            rows.append(
-                {
-                    "event_ns": e.event_ns,
-                    "score_event_time": e.event_ns,
-                    "available_ns": e.event_ns,
-                    "node_uuids": [e.src_uuid, e.dst_uuid],
-                    "edge_ids": [e.edge_id],
-                    "required_edge_ids": [e.edge_id],
-                    "score": max(rarity, burst, fan, novelty),
-                    "features": {
-                        "burst": burst,
-                        "rarity": rarity,
-                        "fanout": fan,
-                        "destination_novelty": novelty,
-                        "first_seen_in_stream": first,
-                    },
-                }
-            )
-        return rows
-
-    # 根据验证评分冻结辅助统计阈值。
-    def calibrate(self, validation_edges, split_role="validation"):
-        if split_role != "validation":
-            raise ValueError("calibration requires benign validation")
-        scores = sorted(r["score"] for r in self.score(validation_edges))
-        if not scores:
-            raise ValueError("empty benign calibration")
-        self.calibration = scores
-        return {
-            "threshold": scores[-1],
-            "sample_size": len(scores),
-            "split": "validation",
-        }
-
-    # 按原生统计窗口生成带来源关联的评分。
-    def score_stream(self, test_edges):
-        rows = self.score(test_edges)
-        for r in rows:
-            r["percentile"] = bisect_right(self.calibration, r["score"]) / len(
-                self.calibration
-            )
-        return {
-            "partition": self.partition,
-            "template_id": "statistical_profile",
-            "rows": rows,
-            "score_hash": digest(rows),
-            "threshold": self.calibration[-1],
-            "profile_hash": digest(self.profile),
-        }
-
-
-FEATURE_ALIASES = {"burst": "event_count"}
 
 
 # ── 统计基线对比 ──
@@ -362,9 +244,7 @@ def current_features(edges, profile):
 
 # 比较当前活动与冻结正常参考分布。
 def compare_reference(edges, reference, requested, coverage):
-    if not requested or any(
-        FEATURE_ALIASES.get(x, x) not in BASELINE_FEATURES for x in requested
-    ):
+    if not requested or any(x not in BASELINE_FEATURES for x in requested):
         raise ContractError("baseline_feature_unsupported")
     valid = bool(reference)
     measured = (
@@ -375,7 +255,7 @@ def compare_reference(edges, reference, requested, coverage):
     output = {}
     # 逐项计算请求特征与冻结正常参考的差异。
     for label in requested:
-        name = FEATURE_ALIASES.get(label, label)
+        name = label
         distribution = reference.get("features", {}).get(name, {}) if valid else {}
         values = distribution.get("values", [])
         current = measured.get(name)

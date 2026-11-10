@@ -39,7 +39,6 @@ def apply_public(memory, op, env):
                 "question": a["question"],
                 "priority": a.get("priority", 5),
                 "seed_entities": nodes,
-                "candidate_id": None,
             },
             now,
             set(refs) & memory.evidence.keys(),

@@ -479,12 +479,6 @@ class APTStreamEnv:
                 "production_data"
             ):
                 raise ValueError("production baseline cannot use fixture profiles")
-            artifact = detectors.artifacts.get("statistical_profile")
-            if (
-                artifact
-                and artifact.get("profile_hash") != self.profiles["profile_hash"]
-            ):
-                raise ValueError("statistical scorer and normal reference differ")
         self.registry = registry or default_registry()
         self.memory_reader = None
         self.ablations = {}
@@ -744,7 +738,7 @@ class APTStreamEnv:
             self.stop("retrieved_edge_limit", "evidence")
 
     # 校验并解析与查询条件绑定的分页游标。
-    def _cursor(self, args, offset=None):
+    def _page_token(self, args, offset=None):
         identity = digest(
             {
                 "run": self.task.run_id,
@@ -770,14 +764,14 @@ class APTStreamEnv:
         try:
             data = json.loads(base64.urlsafe_b64decode(args["page_token"]))
         except Exception:
-            raise ContractError("invalid_cursor") from None
+            raise ContractError("invalid_page_token") from None
         if (
             not isinstance(data, dict)
             or data.get("identity") != identity
             or type(data.get("offset")) is not int
             or data["offset"] < 0
         ):
-            raise ContractError("invalid_cursor")
+            raise ContractError("invalid_page_token")
         return data["offset"]
 
     # 在执行前校验工具参数、时间范围和可见性。
@@ -787,53 +781,12 @@ class APTStreamEnv:
         now = self.replay.visible.event_ns
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
             raise ContractError("event_not_observed")
-        for field, records in (
-            ("evidence_ids", self.evidence),
-            ("anomaly_ids", self.anomalies),
-            ("knowledge_ids", self.knowledge),
-        ):
-            if field in a and not set(a[field]) <= records.keys():
-                raise PublicValidationError(
-                    "unknown_retrieval_record: Requested saved records do not exist in this run. "
-                    "Use actual presented or indexed IDs; obtain detector leads or audit evidence when the index is empty."
-                )
         if "record_ids" in a and not set(a["record_ids"]) <= (
             self.evidence.keys() | self.anomalies.keys()
         ):
             raise PublicValidationError(
                 "unknown_retrieval_record: use existing record IDs and the returned page token"
             )
-        # 校验显式目标引用是否属于当前可见调查上下文。
-        if "target_refs" in a:
-            targets = set(a["target_refs"])
-            if not targets or len(targets) != len(a["target_refs"]):
-                raise ContractError("invalid_target_refs")
-            identity_field = next(
-                (
-                    key
-                    for key in ("seed_uuid", "node_uuid", "case_id", "attack_id")
-                    if key in a
-                ),
-                None,
-            )
-            id_list_field = next(
-                (
-                    key
-                    for key in ("evidence_ids", "anomaly_ids", "knowledge_ids")
-                    if key in a
-                ),
-                None,
-            )
-            if identity_field and targets != {a[identity_field]}:
-                raise ContractError("target_refs_differ_from_tool_target")
-            elif id_list_field and targets != set(a[id_list_field]):
-                raise ContractError("target_refs_mismatch")
-            elif (
-                identity_field is None
-                and id_list_field is None
-                and not targets <= self.observed_nodes
-            ):
-                raise ContractError("target_node_not_observed")
         if call.tool_name == "search_attack_knowledge" and self.knowledge_service:
             relations = {
                 r.lower().removeprefix("event_")
@@ -855,9 +808,8 @@ class APTStreamEnv:
             or tr["start"] < self.task.start_ns
         ):
             raise ContractError("invalid_visible_time_range")
-        for key in ("seed_uuid", "node_uuid"):
-            if key in a and a[key] not in self.observed_nodes:
-                raise ContractError("seed_not_observed")
+        if "node_uuid" in a and a["node_uuid"] not in self.observed_nodes:
+            raise ContractError("node_not_observed")
 
     # 执行单次工具动作并更新预算、结果与终止状态。
     def step(self, call, forced_error=None, *, memory_committed=False):
@@ -1213,7 +1165,7 @@ class APTStreamEnv:
     def match_triggers(self, records):
 
         index = TriggerIndex(records)
-        matches = index.match(self.replay.batch, self.visible_until, self.node)
+        matches = index.match(self.replay.batch, self.visible_until)
         return {"records": index.records, "matches": matches}
 
     def close(self):
@@ -1362,9 +1314,6 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
             for k in (
                 "policy",
                 "context",
-                "context_budget",
-                "context_limits",
-                "memory_lifecycle",
                 "artifacts",
                 "components",
             )

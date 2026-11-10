@@ -179,7 +179,6 @@ def get_agent(config, *, env, policy, output, builder, registry=None):
             memory_factory=memory_factory,
             validator=ActionValidator(),
             ablations=config.get("ablations"),
-            memory_lifecycle=config.get("memory_lifecycle"),
             retain_checkpoints=config.get("artifacts", {}).get(
                 "retain_checkpoints", False
             ),

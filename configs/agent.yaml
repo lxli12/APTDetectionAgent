@@ -36,7 +36,6 @@ defaults:
     safety_margin_tokens: 1024  # 为服务端模板差异预留；API usage 才是实际计费 token。
   # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。
   artifacts: {retain_checkpoints: false}
-  memory_lifecycle: {archive_after_ns: null}
   components:
     agent: {kind: apt}
     memory:

@@ -165,7 +165,6 @@ def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
 # 限定公开训练任务支持的构造方式。
 CONSTRUCTORS = {
     "calendar_monitor",
-    "detector_candidate_triage",
     "case_continuation",
     "deferred_wakeup",
     "multi_case_queue",
@@ -289,26 +288,6 @@ def continuation(checkpoint_path, constructor, run_id=None, end_ns=None):
     }
 
 
-# 根据检查点中的高分异常卡构建候选调查任务。
-def detector_candidate_tasks(checkpoint_path, rank_limit):
-
-    if rank_limit < 1:
-        raise ValueError("rank limit must be positive")
-    bundle = load_checkpoint(checkpoint_path)
-    cards = sorted(
-        bundle["state"]["memory"]["anomalies"].values(),
-        key=lambda c: (-c["raw_score"], c["anomaly_id"]),
-    )[:rank_limit]
-    for card in cards:
-        task = continuation(checkpoint_path, "detector_candidate_triage")
-        # 产生当前迭代结果，供调用方继续处理。
-        yield {
-            **task,
-            "initial_anomaly_id": card["anomaly_id"],
-            "initial_seed_uuids": card["node_uuids"],
-        }
-
-
 # 筛选满足指定构造条件的检查点并生成续跑任务。
 def checkpoint_tasks(checkpoint_paths, constructor):
 
@@ -316,9 +295,7 @@ def checkpoint_tasks(checkpoint_paths, constructor):
         bundle = load_checkpoint(path)
         memory = bundle["state"]["memory"]
         if constructor == "deferred_wakeup" and not any(
-            c["status"] == "deferred"
-            and (c["wake_triggers"] or c["review_at"] is not None)
-            for c in memory["cases"].values()
+            task["state"] == "waiting" for task in memory["tasks"].values()
         ):
             continue
         if (
@@ -429,7 +406,6 @@ def plan_batch(protocol, episodes, output):
             "constructor",
             "components",
             "ablations",
-            "memory_lifecycle",
         }:
             raise ValueError("episode contains unsupported fields")
         env = episode["environment"]
@@ -747,7 +723,6 @@ def main():
         "--constructor",
         choices=[
             "calendar_monitor",
-            "detector_candidate_triage",
             "case_continuation",
             "deferred_wakeup",
             "multi_case_queue",
@@ -755,7 +730,6 @@ def main():
         ],
         required=True,
     )
-    construct.add_argument("--rank-limit", type=int, default=10)
     construct.add_argument("--output", required=True)
     args = parser.parse_args()
     # 处理批次计划与配对教师执行命令。
@@ -784,13 +758,7 @@ def main():
     if args.command == "construct":
 
         paths = json.loads(Path(args.checkpoints).read_text())
-        if args.constructor == "detector_candidate_triage":
-            rows = [
-                row
-                for path in paths
-                for row in detector_candidate_tasks(path, args.rank_limit)
-            ]
-        elif args.constructor == "calendar_monitor":
+        if args.constructor == "calendar_monitor":
             rows = [continuation(path, args.constructor) for path in paths]
         else:
             rows = list(checkpoint_tasks(paths, args.constructor))

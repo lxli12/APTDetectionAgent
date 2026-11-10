@@ -213,10 +213,6 @@ class ToolRegistry:
                 "top_k",
                 "limit",
                 "sample_size",
-                "node_limit",
-                "edge_limit",
-                "max_depth",
-                "offset",
             }
         }
         if "page_token" in args and len(args) > 1:
@@ -437,14 +433,6 @@ def default_registry(limits=None):
                 if name in limits
                 else ""
             ),
-            allowed_phases=["MONITOR", "INVESTIGATE", "WAIT"],
-            target_levels=["window", "entity", "case"],
-            temporal_scopes=[
-                "current_window",
-                "case_lifetime",
-                "released_history",
-                "normal_baseline",
-            ],
             input_schema=schema,
             output_schema=outputs.get(
                 name, object_schema({"evidence": {"type": "array"}}, ("evidence",))
@@ -455,7 +443,7 @@ def default_registry(limits=None):
     return ToolRegistry(specs, {n: DEFAULT_EXECUTORS[n] for n in definitions})
 
 
-def model_tools(registry, exposure, focus, has_basis, availability=None):
+def model_tools(registry, exposure, focus, availability=None):
     allowed = set(exposure["focused" if focus else "monitor"]) | {"manage_case"}
     if focus:
         allowed |= MEMORY_TOOLS

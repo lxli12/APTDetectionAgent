@@ -28,7 +28,6 @@ def model_view(value):
         "query_id",
         "artifact_hash",
         "query_hash",
-        "basis_refs",
         "produced_by_call_id",
         "state_version_before",
         "state_version_after",
@@ -40,7 +39,6 @@ def model_view(value):
         "nodes": "entities",
         "edges": "events",
         "edge_id": "event_id",
-        "cursor": "next_page_token",
         "payload": "data",
         "cards": "records",
         "anomalies": "records",
@@ -169,7 +167,7 @@ class ContextBuilder:
         )
         if monitor_due:
             focus = None
-        tools = model_tools(registry, self.tool_exposure, focus, bool(memory.evidence))
+        tools = model_tools(registry, self.tool_exposure, focus)
         registry.model_tools = tools
         case = memory.cases.get(focus)
         selected = self.retriever.retrieve(observation, memory, case)
@@ -229,6 +227,8 @@ class ContextBuilder:
                             "question",
                             "status",
                             "event_time_start",
+                            "source_refs",
+                            "seed_entities",
                             "links",
                         )
                         if k in case

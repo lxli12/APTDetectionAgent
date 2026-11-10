@@ -228,7 +228,7 @@ def test_alert_has_node_evidence_without_forced_hypothesis_pair(runtime):
     alert = next(iter(runtime[1].alerts.values()))
     assert alert["predicted_malicious_nodes"] == ["node:0"]
     assert alert["nodes"][0]["sources"][0]["record_id"] == ref
-    assert not runtime[1].hypotheses
+    assert not [n for n in runtime[1].notes.values() if n["kind"] == "hypothesis"]
     act(
         runtime,
         "manage_alert",
@@ -710,3 +710,98 @@ def test_event_id_pages_and_direction_contract(runtime):
             env,
             memory,
         )
+
+
+def test_current_contract_rejects_removed_operations_and_snapshot_fields(runtime):
+    from env.schemas import MemoryOp, ToolCall
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        MemoryOp.model_validate({"op": "create_hypothesis", "arguments": {}})
+    with pytest.raises(ValidationError):
+        ToolCall(tool_name="read_audit_events", arguments={}, target_level="window")
+    memory = runtime[1]
+    state = memory.snapshot()
+    assert not (
+        {"candidates", "hypotheses", "gaps", "conflicts", "entities"} & state.keys()
+    )
+    state["hypotheses"] = {}
+    with pytest.raises(ValueError, match="fields differ"):
+        memory.restore(state)
+
+
+def test_alert_update_submits_full_process_file_flow_set(runtime):
+    env, memory = runtime
+    env.adapter.nodes["node:3"].node_type = "netflow"
+    ref = opened(runtime)
+
+    def member(index):
+        return {
+            "node_uuid": f"node:{index}",
+            "reason": "synthetic participation evidence",
+            "sources": [{"record_id": ref}],
+        }
+
+    act(
+        runtime,
+        "manage_alert",
+        operation="publish",
+        summary="initial supported branch",
+        nodes=[member(0)],
+    )
+    alert_id = next(iter(memory.alerts))
+    act(
+        runtime,
+        "manage_alert",
+        operation="update",
+        alert_id=alert_id,
+        summary="expanded supported branches",
+        nodes=[member(i) for i in range(4)],
+    )
+    assert memory.alerts[alert_id]["predicted_malicious_nodes"] == [
+        f"node:{i}" for i in range(4)
+    ]
+    assert memory.alert_history[0]["predicted_malicious_nodes"] == ["node:0"]
+    assert memory.active_alerts()[0]["version"] == 2
+
+
+def test_normal_reference_survives_statistical_detector_removal(runtime, tmp_path):
+    from detectors.inference import (
+        NormalReference,
+        reference_profile,
+        validate_reference,
+        compare_reference,
+    )
+
+    edges = runtime[0].adapter.edges
+    model = NormalReference("fixture", 900_000_000_000)
+    model.fit_windows([(0, 900_000_000_000, edges)], tmp_path / "reference.jsonl")
+    reference = reference_profile(
+        model.profile,
+        {"snapshot_id": "fixture", "dump_hash": "fixture"},
+        0,
+        model.feature_distributions,
+    )
+    validate_reference(reference, "fixture")
+    result = compare_reference(
+        edges,
+        reference,
+        ["event_count", "fanout"],
+        {"truncated": False, "start_ns": 0, "end_ns": 900_000_000_000},
+    )
+    assert result["current"]["event_count"] == len(edges)
+    assert result["reference"]["fanout"]["comparison_complete"]
+
+
+def test_credit_consumes_explicit_anomaly_sources():
+    from learning.dec_grpo import evidence_credit
+
+    credit = evidence_credit(
+        [0, 1], [[], []], [[], []], [["ANOM-a"], []], [[], ["ANOM-a"]]
+    )
+    assert credit["lead"][0] > 0
+    assert credit["anomaly_lead_links"][0] == {
+        "producer": 0,
+        "update": 1,
+        "credit": 0.8,
+    }

@@ -25,23 +25,12 @@ class TriggerLimits(BaseModel):
         ]["per_run"],
         gt=0,
     )
-    attribute_fields: list[str] = Field(
-        default_factory=lambda: [
-            "path",
-            "cmd",
-            "src_addr",
-            "src_port",
-            "dst_addr",
-            "dst_port",
-        ]
-    )
 
 
 class TriggerIndex:
     def __init__(self, records=None):
         self.records = copy.deepcopy(records or {})
         self.entities = defaultdict(set)
-        self.attributes = defaultdict(set)
         self.deadlines = []
         for key, row in self.records.items():
             if row["status"] == "active":
@@ -51,8 +40,6 @@ class TriggerIndex:
         p = row["predicate"]
         if p["type"] == "entity_activity":
             self.entities[p["node_uuid"]].add(key)
-        elif p["type"] == "attribute_match":
-            self.attributes[(p["field"], p["value_hash"])].add(key)
         else:
             heapq.heappush(self.deadlines, (p["review_at"], key))
 
@@ -61,17 +48,8 @@ class TriggerIndex:
         validated = {}
         for owner, case_id, predicate in desired:
             p = Trigger.model_validate(predicate).model_dump()
-            if p["type"] not in ("entity_activity", "attribute_match", "time_deadline"):
-                raise ValueError("relation is a filter of entity_activity")
             if p["type"] == "entity_activity" and p["node_uuid"] not in observed_nodes:
                 raise ContractError("trigger_entity_must_already_be_observed")
-            if (
-                p["type"] == "attribute_match"
-                and p["field"] not in limits.attribute_fields
-            ):
-                raise ContractError(
-                    "trigger_attribute_is_not_in_the_configured_whitelist"
-                )
             key = "TRG-" + digest([owner, p])[7:27]
             old = self.records.get(key)
             if (
@@ -103,8 +81,6 @@ class TriggerIndex:
                 p = row["predicate"]
                 if p["type"] == "entity_activity":
                     self.entities[p["node_uuid"]].discard(key)
-                elif p["type"] == "attribute_match":
-                    self.attributes[(p["field"], p["value_hash"])].discard(key)
         for key, row in validated.items():
             if key not in self.records:
                 self.records[key] = {
@@ -137,7 +113,7 @@ class TriggerIndex:
             version=row["version"] + 1,
         )
 
-    def match(self, edges, now, node_reader):
+    def match(self, edges, now):
         hits = defaultdict(set)
         while self.deadlines and self.deadlines[0][0] <= now:
             _, key = heapq.heappop(self.deadlines)
@@ -145,33 +121,15 @@ class TriggerIndex:
                 hits[key].add(
                     "deadline:" + str(self.records[key]["predicate"]["review_at"])
                 )
-        fields = {field for field, _ in self.attributes}
-        seen_nodes = set()
         for edge in edges:
             for node in (edge.src_uuid, edge.dst_uuid):
                 for key in self.entities.get(node, ()):
                     row = self.records[key]
-                    relation = row["predicate"].get("relation")
                     if (
                         row["status"] == "active"
                         and edge.event_ns >= row["activated_at"]
-                        and (relation is None or relation == edge.relation)
                     ):
                         hits[key].add(edge.edge_id)
-                if node not in seen_nodes:
-                    attrs = node_reader(node).attributes if fields else {}
-                    for field in fields:
-                        if field not in attrs:
-                            continue
-                        for key in self.attributes.get(
-                            (field, digest(attrs[field])), ()
-                        ):
-                            if (
-                                self.records[key]["status"] == "active"
-                                and edge.event_ns >= self.records[key]["activated_at"]
-                            ):
-                                hits[key].add(edge.edge_id)
-                    seen_nodes.add(node)
         result = defaultdict(list)
         for key, refs in sorted(hits.items()):
             row = self.records[key]
@@ -186,33 +144,7 @@ class TriggerIndex:
         return dict(result)
 
 
-def subscriptions(cases, gaps, alerts, tasks=None):
-    for case in cases.values():
-        if case["status"] not in (
-            "deferred",
-            "ready_for_review",
-            "investigating",
-            "open",
-            "alerted",
-        ):
-            continue
-        cid = case["case_id"]
-        for p in case["wake_triggers"]:
-            yield "case:" + cid, cid, p
-        if case.get("review_at") is not None:
-            yield "case-deadline:" + cid, cid, {
-                "type": "time_deadline",
-                "review_at": case["review_at"],
-            }
-    for gid, gap in gaps.items():
-        if gap["status"] == "open" and cases[gap["case_id"]]["status"] not in (
-            "closed_benign",
-            "closed_inconclusive",
-            "merged",
-        ):
-            for p in gap["wake_triggers"]:
-                yield "gap:" + gid, gap["case_id"], p
-
+def subscriptions(alerts, tasks):
     # 告警归属独立于案件调度状态；同一告警实体保持稳定订阅身份。
     for aid, alert in alerts.items():
         if alert["status"] == "active":
@@ -222,7 +154,7 @@ def subscriptions(cases, gaps, alerts, tasks=None):
                     "node_uuid": node,
                 }
 
-    for tid, task in (tasks or {}).items():
+    for tid, task in tasks.items():
         if task["state"] != "waiting":
             continue
         wake = task["wake"]

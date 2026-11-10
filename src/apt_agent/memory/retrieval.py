@@ -16,8 +16,7 @@ def task_ready(task, memory, now):
     wake = task["wake"]
     if "after" in wake:
         return now >= utc_ns(wake["after"])
-    node = memory.entities.get(wake["node_uuid"], {})
-    return (node.get("last_seen_event_time") or 0) >= task["waiting_since"]
+    return False  # 实体活动由 MemoryController.wake 实际匹配后变为 ready。
 
 
 def current_task(memory, cid, now):

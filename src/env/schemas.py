@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Union
+from typing import Any, Literal
 import copy
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import TypedDict
 
 from env.tools.feedback import ContractError
@@ -14,7 +14,7 @@ from storage import agent_defaults
 CLOSED_CASE_STATUSES = frozenset(
     {"closed_benign", "closed_inconclusive", "closed_malicious"}
 )
-TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
+TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES
 
 
 # ── 基础类型与任务预算 ──
@@ -166,38 +166,15 @@ class EpisodeTask(Contract):
 class ToolCall(Contract):
     tool_name: str
     arguments: dict
-    basis_refs: list[str] = Field(
-        default_factory=list,
-        description="Action justification: IDs from context.references.basis_refs only. Retrieval targets belong in arguments, not here. Omit when no basis is needed.",
-    )
-    expected_information: str = ""
     workflow_phase: str | None = None
-    target_level: str | None = None
-    temporal_scope: str | None = None
-    knowledge_level: str | None = None
 
 
 class ToolSpec(Contract):
     name: str
     description: str
     category: Literal["detector", "provenance", "knowledge", "memory_read", "control"]
-    allowed_phases: list[str] = Field(default_factory=list)
-    target_levels: list[str] = Field(min_length=1)
-    temporal_scopes: list[str] = Field(min_length=1)
     input_schema: dict
     output_schema: dict = Field(default_factory=lambda: {"type": "object"})
-
-    def model_descriptor(self):
-        """Only actionable contract fields; execution bookkeeping stays private."""
-        return {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.input_schema,
-            "returns": self.output_schema,
-            "allowed_phases": [phase.lower() for phase in self.allowed_phases],
-            "target_levels": self.target_levels,
-            "temporal_scopes": self.temporal_scopes,
-        }
 
 
 # ── 观测、异常和知识卡片 ──
@@ -205,7 +182,6 @@ class EvidenceCard(Contract):
     evidence_id: str
     query_id: str
     produced_by_call_id: str
-    basis_refs: list[str]
     event_time_min: int | None
     event_time_max: int | None
     visible_until_exclusive: int
@@ -325,198 +301,23 @@ class ToolResult(Contract):
     anomaly_card_ids: list[str] = Field(default_factory=list)
     knowledge_card_ids: list[str] = Field(default_factory=list)
     evidence_card_ids: list[str] = Field(default_factory=list)
-    page: dict = Field(default_factory=lambda: {"cursor": None, "truncated": False})
+    page: dict = Field(
+        default_factory=lambda: {"next_page_token": None, "truncated": False}
+    )
     usage: dict = Field(default_factory=dict)
     artifact_refs: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
 # ── 记忆操作参数 ──
-class CaseArgs(Contract):
-    case_id: str
-    seed_entities: list[str] = Field(default_factory=list)
-    candidate_id: str | None = None
-    priority: int = Field(default=0, ge=0, le=10)
-    question: str = ""
-
-
-class CandidateArgs(Contract):
-    candidate_id: str
-    node_uuids: list[str] = Field(default_factory=list)
-    case_id: str | None = None
-    reason: str = ""
-    review_at: int | None = None
-
-
-class HypothesisArgs(Contract):
-    case_id: str
-    hypothesis_id: str
-    kind: Literal["attack", "benign"]
-    claim: str
-    status: Literal["open", "weakened", "supported", "rejected"] = "open"
-    unresolved_questions: list[str] = Field(default_factory=list)
-
-
 class Trigger(Contract):
-    type: Literal["entity_activity", "attribute_match", "time_deadline", "relation"]
+    type: Literal["entity_activity", "time_deadline"]
     node_uuid: str | None = None
-    field: str | None = None
-    value_hash: str | None = None
     review_at: int | None = None
-    relation: str | None = None
-
-
-class GapArgs(Contract):
-    case_id: str
-    gap_id: str
-    question: str = ""
-    frontier_entities: list[str] = Field(default_factory=list)
-    expected_relations: list[str] = Field(default_factory=list)
-    wait_until: int | None = None
-    wake_triggers: list[Trigger] = Field(default_factory=list)
-    status: Literal["open", "resolved"] = "open"
-
-
-class AttachKnowledgeArgs(Contract):
-    case_id: str
-    reason: str
 
 
 class StructuredAction(ToolCall):
-    workflow_phase: (
-        Literal[
-            "bootstrap",
-            "monitor",
-            "triage",
-            "investigate",
-            "explain",
-            "corroborate",
-            "decide",
-            "wait",
-        ]
-        | None
-    ) = None
-    target_level: (
-        Literal[
-            "window",
-            "candidate_set",
-            "entity",
-            "event",
-            "local_subgraph",
-            "causal_path",
-            "case",
-        ]
-        | None
-    ) = None
-    temporal_scope: (
-        Literal[
-            "current_window",
-            "case_lifetime",
-            "released_history",
-            "normal_baseline",
-        ]
-        | None
-    ) = None
-    knowledge_level: (
-        Literal[
-            "none",
-            "tactic",
-            "technique",
-            "sub_technique",
-            "data_component",
-            "observable",
-        ]
-        | None
-    ) = None
-
-
-class LifecycleArgs(Contract):
-    case_id: str
-    reason: str = Field(min_length=1)
-    review_at: int | None = None
-    wake_triggers: list[Trigger] = Field(default_factory=list)
-    insufficient_evidence_boundary: str | None = Field(default=None, min_length=1)
-
-
-class CloseCaseArgs(LifecycleArgs):
-    outcome: Literal["benign", "inconclusive"]
-
-    @model_validator(mode="after")
-    def closure_boundary(self):
-        if self.outcome == "inconclusive" and not self.insufficient_evidence_boundary:
-            raise ContractError("closure_boundary_required")
-        if self.outcome == "benign" and self.insufficient_evidence_boundary:
-            raise ContractError("benign_closure_requires_support")
-        return self
-
-
-class AssessmentArgs(Contract):
-    case_id: str
-    claim: str
-    relation: Literal[
-        "supporting",
-        "refuting",
-        "conflicting",
-        "unresolved",
-        "relevant",
-        "irrelevant",
-        "needs_corroboration",
-    ]
-    hypothesis_id: str | None = None
-
-
-class ProvisionalArgs(Contract):
-    case_id: str
-    provisional_malicious_nodes: list[str]
-    provisional_incident_status: Literal[
-        "unresolved", "suspected", "likely_benign", "ready_to_alert"
-    ]
-    unresolved_gaps: list[str] = Field(default_factory=list)
-
-
-class AlertArgs(Contract):
-    case_id: str
-    alert_id: str
-    predicted_malicious_nodes: list[str] = Field(default_factory=list)
-    evidence_edge_ids: list[str] = Field(default_factory=list)
-    anchor_nodes: list[str] = Field(default_factory=list)
-    summary: str
-    techniques: list[str] = Field(default_factory=list)
-
-
-class MergeArgs(Contract):
-    case_id: str
-    other_case_id: str
-    reason: str
-
-
-class SplitArgs(Contract):
-    case_id: str
-    new_case_id: str
-    node_uuids: list[str]
-    reason: str
-
-
-class StoryArgs(Contract):
-    case_id: str
-    story_edge_id: str
-    source_ref: str
-    target_ref: str
-    relation: Literal["precedes", "executed", "read", "wrote", "connected", "supports"]
-    edge_id: str | None = None
-    inferred: bool = False
-    unresolved_gap_id: str | None = None
-
-
-class ConflictArgs(Contract):
-    case_id: str
-    conflict_index: int = Field(ge=0)
-    resolution: str
-
-
-class ChoiceArgs(Contract):
-    template_id: str
-    reason: str
+    workflow_phase: Literal["monitor", "investigate", "wait"] | None = None
 
 
 class PublicMemoryArgs(Contract):
@@ -525,56 +326,11 @@ class PublicMemoryArgs(Contract):
     data: dict
 
 
-INTERNAL_OP_ARGS = {
-    "manage_case": PublicMemoryArgs,
-    "update_investigation": PublicMemoryArgs,
-    "manage_alert": PublicMemoryArgs,
-    "attach_knowledge": AttachKnowledgeArgs,
-    "append_story_edge": StoryArgs,
-    "resolve_conflict": ConflictArgs,
-    "create_candidate": CandidateArgs,
-    "ignore_candidate": CandidateArgs,
-    "defer_candidate": CandidateArgs,
-    "attach_candidate": CandidateArgs,
-    "open_case": CaseArgs,
-    "set_focus_case": CaseArgs,
-    "create_hypothesis": HypothesisArgs,
-    "revise_hypothesis": HypothesisArgs,
-    "add_benign_alternative": HypothesisArgs,
-    "add_causal_gap": GapArgs,
-    "resolve_causal_gap": GapArgs,
-    "add_or_resolve_causal_gap": GapArgs,
-    "defer_case": LifecycleArgs,
-    "close_case": CloseCaseArgs,
-    "reopen_case": LifecycleArgs,
-    "resume_case": LifecycleArgs,
-    "set_wake_trigger": LifecycleArgs,
-    "set_review_at": LifecycleArgs,
-    "record_anomaly_assessment": AssessmentArgs,
-    "record_evidence_assessment": AssessmentArgs,
-    "update_case_assessment": ProvisionalArgs,
-    "add_or_remove_provisional_node": ProvisionalArgs,
-    "emit_alert": AlertArgs,
-    "update_alert": AlertArgs,
-    "retract_alert": AlertArgs,
-    "merge_cases": MergeArgs,
-    "split_case": SplitArgs,
-    "record_detector_choice": ChoiceArgs,
-}
-models = []
-for name, args in INTERNAL_OP_ARGS.items():
-    models.append(
-        create_model(
-            name.title().replace("_", "") + "Op",
-            __base__=Contract,
-            op=(Literal[name], ...),
-            arguments=(args, ...),
-            evidence_refs=(list[str], Field(default_factory=list)),
-            anomaly_refs=(list[str], Field(default_factory=list)),
-            knowledge_refs=(list[str], Field(default_factory=list)),
-        )
-    )
-MemoryOp = Annotated[Union[tuple(models)], Field(discriminator="op")]
+class MemoryOp(Contract):
+    op: Literal["manage_case", "update_investigation", "manage_alert"]
+    arguments: PublicMemoryArgs
+    evidence_refs: list[str] = Field(default_factory=list)
+    anomaly_refs: list[str] = Field(default_factory=list)
 
 
 # ── 模型决策合同 ──

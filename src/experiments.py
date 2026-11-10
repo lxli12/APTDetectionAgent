@@ -211,8 +211,7 @@ def plan(config, selected=None):
                 agent["task"] = task
                 agent["policy"]["seed"] = seed
                 agent["ablations"] = {
-                    k: False
-                    for k in ("disable_knowledge", "disable_memory", "disable_detector")
+                    k: False for k in ("disable_memory", "disable_detector")
                 }
                 agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
                 launch = deepcopy(launch_template)
@@ -272,7 +271,6 @@ def plan(config, selected=None):
 
 AGENT_ABLATIONS = {
     "full": {},
-    "no_knowledge": {"disable_knowledge": True},
     "no_memory": {"disable_memory": True},
     "no_detector": {"disable_detector": True},
 }

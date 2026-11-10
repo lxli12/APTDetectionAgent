@@ -18,11 +18,6 @@ class Artifacts(BaseModel):
     retain_checkpoints: bool = False
 
 
-class MemoryLifecycle(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    archive_after_ns: int | None = Field(default=None, gt=0)
-
-
 class RuntimeConfig(BaseModel):
     """组件私有选项由各工厂验证；运行层拒绝未声明顶层字段。"""
 
@@ -33,7 +28,6 @@ class RuntimeConfig(BaseModel):
     context: dict = Field(default_factory=dict)
     components: Components = Field(default_factory=Components)
     artifacts: Artifacts = Field(default_factory=Artifacts)
-    memory_lifecycle: MemoryLifecycle = Field(default_factory=MemoryLifecycle)
     ablations: dict[str, bool] = Field(default_factory=dict)
     source_checkpoint: str | None = None
 

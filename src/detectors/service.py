@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
 
-from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import groupby
@@ -26,10 +25,9 @@ from pydantic import BaseModel, ConfigDict
 import numpy as np
 import torch
 
-from config import CORE, STATISTICAL_METADATA, as_config
+from config import CORE, as_config
 from detectors.artifacts import iter_visible_rows, load_deployment
 from detectors.inference import (
-    StatisticalProfile,
     core_score_rows,
     score_is_anomalous,
     load_reconstruction_model,
@@ -480,11 +478,6 @@ class FrozenDetectorRegistry:
             raise ValueError("explicit detector execution profile required")
         self.partition = partition
         self.templates = dict(CORE if templates is None else templates)
-        if (
-            "statistical_profile" in artifacts
-            and "statistical_profile" not in self.templates
-        ):
-            self.templates["statistical_profile"] = STATISTICAL_METADATA
         self.artifacts = deepcopy(artifacts)
         self.hash = digest(self.templates)
         self.profile = profile
@@ -713,10 +706,8 @@ class FrozenDetectorRegistry:
         start,
         end,
         visible,
-        released_edges,
         call_id,
         *,
-        target_refs=None,
         limit=None,
     ):
         if self.qualification_mode:
@@ -733,15 +724,12 @@ class FrozenDetectorRegistry:
             if getattr(self, "score_store", None) is not None
             else self.rows[detector_id]
         )
-        targets = set(target_refs or ())
         candidates = []
         for row in rows:
             event = row.get("score_event_time", row["event_ns"])
             if not start <= event < end or row["available_ns"] > boundary:
                 continue
             if not score_is_anomalous(row, artifact["threshold"]):
-                continue
-            if targets and not targets.intersection(row["node_uuids"]):
                 continue
             anomaly_id = (
                 "ANOM-"
@@ -916,106 +904,6 @@ def measure_window(backend, detector_id, start, end, edges):
 
 # ── 统计流式后端 ──
 # 按原生统计间隔运行冻结统计模型。
-class FrozenStatisticalBackend:
-    """Real frozen statistical inference, at its own native interval, without fitting."""
-
-    uses_precomputed_scores = False
-    update_order = "score_before_update"
-
-    def __init__(self, profile, sorted_benign_scores, threshold):
-        if (
-            profile.get("fit_split") != "train"
-            or not sorted_benign_scores
-            or sorted_benign_scores != sorted(sorted_benign_scores)
-        ):
-            raise ValueError("frozen train profile and validation calibration required")
-        if 900_000_000_000 % profile["interval_ns"]:
-            raise ValueError("native interval must divide the agent window")
-        self.profile = deepcopy(profile)
-        self.calibration = list(sorted_benign_scores)
-        self.threshold = threshold
-        self.identity = digest(
-            {
-                "profile": profile,
-                "calibration": sorted_benign_scores,
-                "threshold": threshold,
-            }
-        )
-        self.reset()
-
-    # 清空此前已出现的源节点集合。
-    def reset(self):
-        self.seen = set()
-
-    # 导出冻结资源身份与已出现节点集合。
-    def snapshot(self):
-        return {"identity": self.identity, "seen": sorted(self.seen)}
-
-    # 从快照恢复统计后端状态。
-    def restore(self, state):
-        if state["identity"] != self.identity:
-            raise ValueError("statistical state identity differs")
-        self.seen = set(state["seen"])
-
-    # 提供无需设备同步的统计后端统一接口。
-    def synchronize(self):
-        pass
-
-    # 返回统计后端的设备内存计量结果。
-    def memory_usage(self):
-        return {"peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
-
-    # 按冻结原生间隔分组当前已释放事件，空输入也返回一个批次。
-    def native_batches(self, start, end, edges):
-        interval = self.profile["interval_ns"]
-        group = []
-        last = None
-        for edge in edges:
-            bucket = edge.event_ns // interval
-            if last is not None and bucket != last:
-                yield group
-                group = []
-            group.append(edge)
-            last = bucket
-        yield group
-
-    # 将当前批次事件固定为元组，交给统计评分步骤。
-    def feature_update(self, batch):
-        return tuple(batch)
-
-    # 使用冻结参考计算当前窗口异常分数。
-    def infer(self, features):
-
-        scorer = StatisticalProfile(
-            self.profile["partition"], self.profile["interval_ns"]
-        )
-        scorer.profile = self.profile
-        # Score-before-update: local seen copy, then commit only in update_state.
-        return scorer.score(features, seen=set(self.seen))
-
-    # 评分完成后登记当前批次中已出现的源节点。
-    def update_state(self, features, scores):
-        self.seen.update(edge.src_uuid for edge in features)
-
-    # 把统计推理结果整理为公共评分行。
-    def materialize_rows(self, features, scores):
-        if not features:
-            return []
-        interval = self.profile["interval_ns"]
-        start = features[0].event_ns // interval * interval
-        if any(not start <= edge.event_ns < start + interval for edge in features):
-            raise ValueError("native statistics batch crosses its frozen interval")
-        required = [edge.edge_id for edge in features]
-        rows = deepcopy(scores)
-        for row in rows:
-            row.update(
-                available_ns=start + interval,
-                window_start_ns=start,
-                required_edge_ids=required,
-                percentile=bisect_right(self.calibration, row["score"])
-                / len(self.calibration),
-            )
-        return rows
 
 
 # OCR采样与VAE使用PyTorch随机流；后端独立保存，回滚不改变下一次评分。
@@ -1250,12 +1138,6 @@ def load_backends(descriptors, dataset):
             backend = FrozenCoreBackend(descriptor, CoreNodeResolver(dataset))
         elif descriptor["kind"] == "reconstruction":
             backend = FrozenReconstructionBackend(descriptor, dataset)
-        elif descriptor["kind"] == "statistical":
-            backend = FrozenStatisticalBackend(
-                descriptor["profile"],
-                descriptor["sorted_benign_scores"],
-                descriptor["threshold"],
-            )
         else:
             raise ValueError(
                 "native cold backend is not implemented/admitted for this descriptor"

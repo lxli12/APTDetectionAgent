@@ -290,7 +290,6 @@ class ToolWorker:
             matches = index.match(
                 e.replay.batch,
                 e.replay.visible.event_ns,
-                lambda node: e.adapter.node(node, e.replay.visible),
             )
             result = {"records": index.records, "matches": matches}
         else:

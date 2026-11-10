@@ -39,13 +39,10 @@ def semantic_signature(calls):
                 if k
                 not in {
                     "decision_summary",
-                    "expected_information",
                     "summary",
-                    "claim",
+                    "text",
                     "question",
                     "reason",
-                    "resolution",
-                    "insufficient_evidence_boundary",
                     "decision_id",
                 }
             }
@@ -56,7 +53,7 @@ def semantic_signature(calls):
         if isinstance(value, str) and (
             key.endswith("_id")
             or key.endswith("_refs")
-            or value.startswith(("EV-", "ANOM-", "GAP-", "case-", "alert-"))
+            or value.startswith(("EV-", "ANOM-", "NOTE-", "TASK-", "CASE-", "ALERT-"))
         ):
             # 保留源节点、边及产物指纹，仅归一化生成的调查记录标识。
             if value.startswith(("node:", "edge:", "sha256:")):
@@ -111,13 +108,11 @@ def assess(records):
         if c["valid"]:
             for op in c["operations"]:
                 used.update(op["evidence_refs"] + op["anomaly_refs"])
-            if c.get("result", {}).get("status") == "ok":
-                action = c["end"]["decision"]["next_action"]
-                used.update(action.get("basis_refs", []))
     effective = []
     seen_cards = set()
     seen_updates = set()
     names = set()
+    hypothesis_judgments = set()
     recovered = False
     wake_cases = set()
     deferred_cases = set()
@@ -132,16 +127,15 @@ def assess(records):
         seen_cards.update(initial["evidence"])
         seen_cards.update(initial["anomalies"])
         deferred_cases.update(
-            k
-            # 逐项遍历下面的集合，保持结果与来源记录对齐。
-            for k, c in initial["cases"].items()
-            if c["status"] == "deferred"
+            task["case_id"]
+            for task in initial["tasks"].values()
+            if task["state"] == "waiting"
         )
     # 仅依据实际成功执行的动作统计调查技能和有效性。
     for i, c in enumerate(calls):
         success = c.get("result", {}).get("status") == "ok"
         ops = c["operations"]
-        opnames = {o["op"] for o in ops}
+        opnames = {o["op"] + ":" + o["arguments"]["operation"] for o in ops}
         names |= opnames
         raw_ids = {x["evidence_id"] for x in c["cards"]["evidence"]} | {
             x["anomaly_id"]
@@ -160,19 +154,21 @@ def assess(records):
                     }
                 ]
             )
-            if (
-                sig not in seen_updates
-                and (op["evidence_refs"] or op["anomaly_refs"])
-                and op["op"] not in ("record_detector_choice", "set_focus_case")
-            ):
+            if sig not in seen_updates and (op["evidence_refs"] or op["anomaly_refs"]):
                 changed = True
             seen_updates.add(sig)
-            if op["op"] == "defer_case":
-                deferred_cases.add(op["arguments"]["case_id"])
-            if (
-                op["op"] == "resume_case"
-                and op["arguments"]["case_id"] in wake_cases & deferred_cases
-            ):
+            data = op["arguments"]["data"]
+            if op["op"] == "update_investigation":
+                if data["operation"] == "task" and data.get("state") == "waiting":
+                    deferred_cases.add(op["arguments"]["case_id"])
+                if data["operation"] == "note":
+                    hypothesis_judgments.update(
+                        n["judgment"]
+                        for n in data["notes"]
+                        if n.get("kind") == "hypothesis"
+                        and n.get("judgment") in {"benign", "malicious"}
+                    )
+            if op["arguments"]["case_id"] in wake_cases & deferred_cases:
                 long_memory = True
                 changed = True
         wake_cases.update(c.get("wake", {}))
@@ -180,10 +176,7 @@ def assess(records):
             success and i > 0 and calls[i - 1].get("result", {}).get("status") != "ok"
         )
         recovered |= recovery
-        if (
-            opnames & {"set_focus_case", "merge_cases", "split_case"}
-            and new & later_refs[i]
-        ):
+        if opnames & {"update_investigation:link"} and new & later_refs[i]:
             focus_improved = True
             changed = True
         effective.append(
@@ -198,12 +191,18 @@ def assess(records):
         primary = "multi_case_scheduling"
     elif recovered:
         primary = "error_recovery"
-    elif names & {"update_alert", "retract_alert", "emit_alert"}:
+    elif names & {
+        "manage_alert:publish",
+        "manage_alert:update",
+        "manage_alert:retract",
+    }:
         primary = "alert_lifecycle"
-    elif "add_benign_alternative" in names and "record_evidence_assessment" in names:
+    elif hypothesis_judgments == {"benign", "malicious"}:
         primary = "competing_hypotheses"
     elif any(
-        c["valid"] and c.get("result", {}).get("tool_name") == "trace_provenance"
+        c["valid"]
+        and c.get("result", {}).get("tool_name") == "query_entity_events"
+        and c["end"]["decision"]["next_action"]["arguments"]["operation"] == "neighbors"
         for c in calls
     ):
         primary = "causal_investigation"

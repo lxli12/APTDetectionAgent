@@ -17,8 +17,8 @@ def evidence_credit(
     referenced_evidence,
     # 参数 produced_anomaly：各决策新产异常。
     produced_anomaly,
-    # 参数 basis_refs：工具动作依据。
-    basis_refs,
+    # 参数 referenced_anomaly：各决策记忆更新引用的异常来源。
+    referenced_anomaly,
     # 参数 trainable：可训练决策掩码。
     trainable=None,
     # 参数 H：信用回溯步数。
@@ -37,7 +37,12 @@ def evidence_credit(
     T = len(deltas)
     if any(
         len(x) != T
-        for x in [produced_evidence, referenced_evidence, produced_anomaly, basis_refs]
+        for x in [
+            produced_evidence,
+            referenced_evidence,
+            produced_anomaly,
+            referenced_anomaly,
+        ]
     ):
         raise ValueError("unaligned call trace")
     if H < 0 or not 0 <= kappa <= 1 or alpha < 0 or gamma < 0 or alpha + gamma > 1:
@@ -64,22 +69,14 @@ def evidence_credit(
             value = kappa ** (k - t) * delta / max(1, len(producers))
             direct[t] += value
             links.append({"producer": t, "update": k, "credit": value})
-        # 每次状态更新只给同一异常生产动作分配一次线索信用，即使
-        # 多次证据查询引用它；异常分数及相似度不参与信用计算。
-        lead_producers = {}
-        for t in eligible:
-            via = [
-                u
-                for u in range(t + 1, k + 1)
-                if set(produced_anomaly[t]) & set(basis_refs[u])
-                and set(produced_evidence[u]) & set(referenced_evidence[k])
-            ]
-            if via:
-                lead_producers[t] = via
-        for t, via in lead_producers.items():
-            value = kappa ** (k - t) * delta / max(1, len(lead_producers))
+        # 只按本次记忆更新显式引用的异常来源分配信用，不猜测查询意图。
+        lead_producers = [
+            t for t in eligible if set(produced_anomaly[t]) & set(referenced_anomaly[k])
+        ]
+        for t in lead_producers:
+            value = kappa ** (k - t) * delta / len(lead_producers)
             lead[t] += value
-            lead_links.append({"producer": t, "via": via, "update": k, "credit": value})
+            lead_links.append({"producer": t, "update": k, "credit": value})
     combined = [
         alpha * l + gamma * a + (1 - alpha - gamma) * e
         for l, a, e in zip(direct, lead, temporal)
@@ -124,7 +121,7 @@ def trace_credit(run, reward, **parameters):
     produced_evidence = []
     produced_anomaly = []
     referenced = []
-    basis = []
+    referenced_anomaly = []
     initial = next(
         (s["payload"] for s in run["spans"] if s["kind"] == "initial_state"),
         # 没有匹配记录时明确返回空值。
@@ -148,7 +145,13 @@ def trace_credit(run, reward, **parameters):
                 for r in op.get("evidence_refs", [])
             }
         )
-        basis.append(set(decision.get("next_action", {}).get("basis_refs", [])))
+        referenced_anomaly.append(
+            {
+                ref
+                for op in decision.get("memory_ops", [])
+                for ref in op.get("anomaly_refs", [])
+            }
+        )
     if len(reward["deltas"]) != len(rows):
         raise ValueError("hidden reward trace mismatch")
     # 返回evidence_credit 的返回值。
@@ -157,6 +160,6 @@ def trace_credit(run, reward, **parameters):
         produced_evidence,
         referenced,
         produced_anomaly,
-        basis,
+        referenced_anomaly,
         **parameters,
     )

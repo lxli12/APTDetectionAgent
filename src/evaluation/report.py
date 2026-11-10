@@ -8,7 +8,7 @@ from statistics import mean, pstdev
 import argparse
 import json
 
-from env.schemas import KnowledgeCard
+from env.schemas import KnowledgeCard, TERMINAL_CASE_STATUSES
 from env.trace import read_investigation, read_trace_document, run_metadata_path
 from evaluation.detection_metrics import confusion_metrics, ratio
 from evaluation.ground_truth import load_ground_truth
@@ -193,7 +193,7 @@ def read_completed_run(path):
     ablations = manifest.get("ablations")
     if (
         not isinstance(ablations, dict)
-        or set(ablations) != {"disable_knowledge", "disable_memory", "disable_detector"}
+        or set(ablations) != {"disable_memory", "disable_detector"}
         or any(type(v) is not bool for v in ablations.values())
     ):
         raise ValueError("completed run requires explicit ablation identity")
@@ -246,8 +246,7 @@ def read_completed_run(path):
                 case["provisional_malicious_nodes"]
                 for case in memory["cases"].values()
                 if case["provisional_malicious_nodes"]
-                and case["status"]
-                not in ("closed_benign", "closed_inconclusive", "merged")
+                and case["status"] not in TERMINAL_CASE_STATUSES
             ]
             if state["initial_incidents"] != initial_incidents:
                 raise ValueError("initial incidents differ from public warm memory")

@@ -65,7 +65,7 @@ def fetch_knowledge(env, call, call_id):
 
 def fetch_records(env, call, call_id):
     a = dict(call.arguments)
-    offset = env._cursor(a)
+    offset = env._page_token(a)
     limit = env.task.tool_limits["read_records"]["limit"]
     cards = []
     more = False
@@ -98,7 +98,7 @@ def fetch_records(env, call, call_id):
     return (
         {"cards": cards},
         {
-            "next_page_token": env._cursor(a, offset + limit) if more else None,
+            "next_page_token": env._page_token(a, offset + limit) if more else None,
             "truncated": more,
         },
         [],
@@ -137,15 +137,13 @@ def query_detector(env, call, call_id):
     visible = env.replay.visible
     page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
-    offset = env._cursor(a)
+    offset = env._page_token(a)
     cards = env.detectors.query(
         a["detector_id"],
         tr["start"],
         tr["end"],
         visible,
-        None,
         call_id,
-        target_refs=a.get("target_refs"),
         limit=None if a.get("entity_types") else offset + a["top_k"] + 1,
     )
     if a.get("entity_types"):
@@ -157,12 +155,10 @@ def query_detector(env, call, call_id):
                 for n in c.node_uuids
             )
         ]
-    if a.get("target_refs"):
-        cards = [c for c in cards if set(c.node_uuids) & set(a["target_refs"])]
     selected = cards[offset : offset + a["top_k"]]
     if offset + len(selected) < len(cards):
         page = {
-            "next_page_token": env._cursor(a, offset + len(selected)),
+            "next_page_token": env._page_token(a, offset + len(selected)),
             "truncated": True,
         }
     selected = [env.anomalies.get(c.anomaly_id, c) for c in selected]
@@ -176,7 +172,7 @@ def query_detector(env, call, call_id):
             for n in view.get("node_uuids", [])
         ]
         if view.get("page", {}).get("next_offset") is not None:
-            view["page"]["next_page_token"] = env._cursor(
+            view["page"]["next_page_token"] = env._page_token(
                 {"record_ids": [card.anomaly_id]}, view["page"]["next_offset"]
             )
         view["events"] = [
@@ -248,18 +244,18 @@ def search_entities(env, call, call_id):
     page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     nodes = []
-    for uuid in sorted(set(a.get("target_refs", env.observed_nodes))):
+    for uuid in sorted(env.observed_nodes):
         node = env.adapter.node(uuid, visible)
         if str(node.attributes.get(a["attribute_name"])) == a[
             "attribute_value"
         ] and env.adapter.query(visible, tr["start"], tr["end"], {uuid}, limit=1):
             nodes.append(node)
-    offset = env._cursor(a)
+    offset = env._page_token(a)
     more = offset + a["limit"] < len(nodes)
     nodes = nodes[offset : offset + a["limit"]]
     if more:
         page = {
-            "next_page_token": env._cursor(a, offset + len(nodes)),
+            "next_page_token": env._page_token(a, offset + len(nodes)),
             "truncated": True,
         }
     rows = []
@@ -295,12 +291,12 @@ def query_graph(env, call, call_id):
     tr = a["time_range"]
     if name == "read_audit_events" and a.get("event_ids"):
         requested = a["event_ids"]
-        offset = env._cursor(a)
+        offset = env._page_token(a)
         chosen = requested[offset : offset + a["sample_size"]]
         rows = [env.adapter.edge(key, visible) for key in chosen]
         if offset + len(chosen) < len(requested):
             page = {
-                "next_page_token": env._cursor(a, offset + len(chosen)),
+                "next_page_token": env._page_token(a, offset + len(chosen)),
                 "truncated": True,
             }
         if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
@@ -319,19 +315,13 @@ def query_graph(env, call, call_id):
             page,
             rows,
         )
-    offset = env._cursor(a)
-    limit = a.get(
-        "edge_limit",
-        a.get(
-            "limit",
-            a.get("sample_size", env.task.tool_limits[name].get("limit")),
-        ),
-    )
-    seed = a.get("seed_uuid", a.get("node_uuid"))
+    offset = env._page_token(a)
+    limit = a["sample_size"] if name == "read_audit_events" else a["limit"]
+    seed = a.get("node_uuid")
     after = None
     if offset:
         if not isinstance(offset, int):
-            raise ContractError("invalid_cursor")
+            raise ContractError("invalid_page_token")
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "page_token"}),
@@ -339,7 +329,7 @@ def query_graph(env, call, call_id):
             offset,
         )
         if key not in env.page_keys:
-            raise ContractError("unknown_cursor")
+            raise ContractError("invalid_page_token")
         after = env.page_keys[key]
     rows = []
     scan_after = after
@@ -391,7 +381,7 @@ def query_graph(env, call, call_id):
             cursor_rows[-1].event_ns,
             cursor_rows[-1].edge_id,
         )
-        page = {"next_page_token": env._cursor(a, next_offset), "truncated": True}
+        page = {"next_page_token": env._page_token(a, next_offset), "truncated": True}
     node_views = [env.adapter.node(n, visible).model_dump() for n in nodes]
     payload = {
         "nodes": node_views,
@@ -425,7 +415,6 @@ def _evidence_result(env, call, call_id, payload, page, rows):
         evidence_id=card_id,
         query_id="QRY-" + digest(body)[7:27],
         produced_by_call_id=call_id,
-        basis_refs=call.basis_refs,
         event_time_min=min(event_times, default=None),
         event_time_max=max(event_times, default=None),
         visible_until_exclusive=visible.event_ns,

@@ -67,19 +67,14 @@ class Memory(Protocol):
     version: int
     focus: str | None
     cases: dict
-    candidates: dict
     notes: dict
     tasks: dict
     presented_records: set
     presented_members: dict
     summaries: dict
-    hypotheses: dict
-    gaps: dict
     alerts: dict
     evidence: dict
     anomalies: dict
-    entities: dict
-    knowledge: dict
     queries: list
     alert_history: list
     provisional_snapshots: list
@@ -97,11 +92,8 @@ class Memory(Protocol):
     def record_query(
         self, decision, result, context, visible_until, requested=None
     ): ...
-    def query_summary(self, case_id, visible_until, limit=None): ...
     def wake(self, env): ...
-    def maintain_lifecycle(self, now, **options): ...
     def active_alerts(self): ...
-    def case_digest(self, case_id: str) -> dict | None: ...
     def read_memory(self, arguments: dict, size: int = 100) -> dict: ...
 
 
@@ -126,7 +118,6 @@ class Environment(Protocol):
     observed_edges: set
     evidence: dict
     anomalies: dict
-    knowledge: dict
     window_started_monotonic: float
     previous_window_finished_monotonic: float | None
     detector_window_timings: list[dict]

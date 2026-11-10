@@ -17,7 +17,7 @@ def context_and_environment():
     """固定合成可见窗口，用于检验格式边界及机械补全。"""
     defaults = agent_defaults()
     registry = default_registry(defaults["tool_limits"])
-    tools = model_tools(registry, defaults["context"]["tool_exposure"], None, False)
+    tools = model_tools(registry, defaults["context"]["tool_exposure"], None)
     context = {
         "decision_schema": model_schema(tools),
         "body": {
@@ -133,7 +133,6 @@ def test_empty_state_exposes_no_entity_or_saved_record_tools():
         default_registry(),
         defaults["context"]["tool_exposure"],
         None,
-        False,
         {
             "query_entity_events": False,
             "compare_normal_profile": False,
