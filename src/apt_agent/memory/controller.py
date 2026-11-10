@@ -13,6 +13,7 @@ from env.schemas import (
     TERMINAL_CASE_STATUSES,
 )
 from env.tools.feedback import ContractError, validate_references
+from env.tools.feedback import PublicValidationError
 from storage import agent_defaults, digest
 
 
@@ -89,6 +90,11 @@ class MemoryController:
         self.focus = None
         self.cases = {}
         self.candidates = {}
+        self.summaries = {}
+        self.notes = {}
+        self.tasks = {}
+        self.presented_records = set()
+        self.presented_members = {}
         self.hypotheses = {}
         self.gaps = {}
         self.alerts = {}
@@ -121,7 +127,22 @@ class MemoryController:
         memory.alerts = {
             k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases
         }
-        memory.queries = []
+        for field in ("notes", "tasks"):
+            setattr(
+                memory,
+                field,
+                {
+                    k: v
+                    for k, v in getattr(memory, field).items()
+                    if v["case_id"] in memory.cases
+                },
+            )
+        memory.summaries = {
+            k: v for k, v in memory.summaries.items() if k in memory.cases
+        }
+        memory.queries = [
+            q for q in memory.queries if q["visible_until_exclusive"] > start
+        ]
         return memory
 
     def case_digest(self, case_id):
@@ -166,6 +187,105 @@ class MemoryController:
             **{key: sorted(values) for key, values in refs.items()},
         }
 
+    def read_memory(self, arguments, size=100):
+        import base64
+        import json
+
+        from env.tools.registry import restore_page_arguments
+
+        arguments = restore_page_arguments(arguments)
+        identity = digest(
+            {
+                "run": self.run_id,
+                "state": digest([self.cases, self.notes, self.tasks, self.alerts]),
+                "args": {k: v for k, v in arguments.items() if k != "page_token"},
+            }
+        )
+        offset = 0
+        if arguments.get("page_token"):
+            try:
+                token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
+                if (
+                    token["identity"] != identity
+                    or type(token["offset"]) is not int
+                    or token["offset"] < 0
+                ):
+                    raise ValueError()
+                offset = token["offset"]
+            except (ValueError, KeyError, TypeError):
+                raise PublicValidationError(
+                    "invalid_memory_page_token: use existing record IDs and the returned page token"
+                ) from None
+        if arguments["operation"] == "case":
+            cid = arguments["case_id"]
+            case = self._case(cid)
+            rows = (
+                [
+                    {"kind": "note", **n}
+                    for n in self.notes.values()
+                    if n["case_id"] == cid
+                ]
+                + [
+                    {"kind": "task", **t}
+                    for t in self.tasks.values()
+                    if t["case_id"] == cid
+                ]
+                + [{"kind": "link", **x} for x in case.get("links", [])]
+                + [
+                    {"kind": "alert", **x}
+                    for x in self.alerts.values()
+                    if x["case_id"] == cid
+                ]
+            )
+            result = {
+                "case_id": cid,
+                "question": case["question"],
+                "state": case["status"],
+            }
+        else:
+            query = arguments["query"].casefold()
+            rows = []
+            for store in (
+                self.cases,
+                self.notes,
+                self.tasks,
+                self.evidence,
+                self.anomalies,
+            ):
+                for key, value in store.items():
+                    if query in str(value).casefold():
+                        rows.append(
+                            {
+                                "record_id": key,
+                                **{
+                                    k: value[k]
+                                    for k in (
+                                        "case_id",
+                                        "question",
+                                        "source",
+                                        "event_time_min",
+                                        "event_time_max",
+                                    )
+                                    if k in value
+                                },
+                            }
+                        )
+            result = {}
+        result["records"] = rows[offset : offset + size]
+        if offset + size < len(rows):
+            result["next_page_token"] = base64.urlsafe_b64encode(
+                json.dumps(
+                    {
+                        "identity": identity,
+                        "offset": offset + size,
+                        "arguments": {
+                            k: v for k, v in arguments.items() if k != "page_token"
+                        },
+                    }
+                ).encode()
+            ).decode()
+        return result
+
     def set_focus(self, case_id, now):
         """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
         self._case(case_id)
@@ -180,8 +300,13 @@ class MemoryController:
     def snapshot(self):
         return {
             **copy.deepcopy(
-                {k: v for k, v in vars(self).items() if k != "_trigger_index"}
+                {
+                    k: v
+                    for k, v in vars(self).items()
+                    if k not in {"_trigger_index", "presented_records"}
+                }
             ),
+            "presented_records": sorted(self.presented_records),
             "trigger_records": copy.deepcopy(self._trigger_index.records),
         }
 
@@ -196,6 +321,7 @@ class MemoryController:
         self.__dict__.update(
             copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"})
         )
+        self.presented_records = set(data.get("presented_records", []))
         self._trigger_index = TriggerIndex(data.get("trigger_records", {}))
         self.knowledge = ImmutableKnowledgeStore()
         for card in data["knowledge"].values():
@@ -248,11 +374,22 @@ class MemoryController:
             }
         )
 
+        cid = decision.focus_case_id if decision else context.get("focus_case_id")
+        if cid in self.cases and result and result.status == "ok":
+            refs = self.queries[-1]["card_refs"]
+            if refs:
+                self.cases[cid]["last_result_pages"] = {
+                    card.get("evidence_id", card.get("anomaly_id")): copy.deepcopy(card)
+                    for field in ("cards", "evidence", "anomalies")
+                    for card in result.payload.get(field, [])
+                }
+                self._publish_views("query_result", visible_until)
+
     # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
     def query_summary(self, case_id, visible_until, limit=None):
         if limit is None:
 
-            limit = agent_defaults()["context"]["limits"]["recent_actions"]
+            limit = agent_defaults()["tool_limits"]["read_memory"]["limit"]
         groups = {}
         for row in self.queries:
             if (
@@ -470,7 +607,7 @@ class MemoryController:
             raise ContractError("unobserved_knowledge")
         validate_references(
             set(op.evidence_refs) | set(op.anomaly_refs) | set(op.knowledge_refs),
-            context_ids,
+            set(context_ids) | self.presented_records,
             field=f"memory_ops.{op.op}.references",
             addressable=set(self.evidence) | set(self.anomalies) | set(self.knowledge),
         )
@@ -520,20 +657,8 @@ class MemoryController:
                         ),
                     }
                 )
-            for cid in {getattr(op.arguments, "case_id", None) for op in operations} - {
-                None
-            }:
-                hypotheses = [
-                    h for h in self.hypotheses.values() if h["case_id"] == cid
-                ]
-                if any(h["kind"] == "attack" for h in hypotheses) and not any(
-                    h["kind"] == "benign" for h in hypotheses
-                ):
-                    raise ContractError(
-                        "an_attack_hypothesis_requires_a_competing_benign_explanation_in_the_same_case"
-                    )
             self._trigger_index.synchronize(
-                list(subscriptions(self.cases, self.gaps, self.alerts)),
+                list(subscriptions(self.cases, self.gaps, self.alerts, self.tasks)),
                 env.visible_until,
                 self.trigger_limits,
                 env.observed_nodes,
@@ -573,6 +698,10 @@ class MemoryController:
 
     def _apply(self, op, env):
         name = op.op
+        if name in {"manage_case", "update_investigation", "manage_alert"}:
+            from apt_agent.memory.public import apply_public
+
+            return apply_public(self, op, env)
         a = op.arguments.model_dump()
         now = env.visible_until
         evidence = set(op.evidence_refs)
@@ -1026,6 +1155,13 @@ class MemoryController:
         self._trigger_index = TriggerIndex(result["records"])
         matches = result["matches"]
         for cid, hits in matches.items():
+            for hit in hits:
+                owner = result["records"][hit["trigger_id"]]["owner"]
+                if owner.startswith("task:"):
+                    task = self.tasks[owner.removeprefix("task:")]
+                    task["state"] = "ready"
+                    task.pop("wake", None)
+                    task.pop("waiting_since", None)
             self.cases[cid].update(
                 status="ready_for_review",
                 temperature="warm",

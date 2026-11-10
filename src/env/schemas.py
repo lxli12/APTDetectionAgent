@@ -11,37 +11,10 @@ from typing_extensions import TypedDict
 from env.tools.feedback import ContractError
 from storage import agent_defaults
 
-CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive"})
+CLOSED_CASE_STATUSES = frozenset(
+    {"closed_benign", "closed_inconclusive", "closed_malicious"}
+)
 TERMINAL_CASE_STATUSES = CLOSED_CASE_STATUSES | {"merged"}
-
-
-# State requirements are shared by the model view and transition validator.
-PHASE_REQUIREMENTS = {
-    "investigate": ["focused_case"],
-    "explain": ["focused_case", "prior_evidence_or_open_case_gap"],
-    "corroborate": ["focused_case", "case_hypothesis"],
-    "decide": ["focused_case"],
-}
-INVESTIGATION_BASIS_TOOLS = frozenset(
-    {"trace_provenance", "get_entity_timeline", "compare_normal_profile"}
-)
-
-
-TEMPORAL_SCOPE_RULES = {
-    "current_window": "The current released window only.",
-    "short_horizon": "Released data within short_horizon_ns of the visible frontier.",
-    "case_lifetime": "From focus_case.event_time_start to the visible frontier; requires a focus case.",
-    "released_history": "All selected source dates in the released run prefix, across cases; excludes unselected intervals and future data.",
-    "normal_baseline": "Frozen normal-training reference, not incident history.",
-}
-HISTORY_QUERY_TOOLS = frozenset(
-    {
-        "inspect_entity",
-        "get_entity_timeline",
-        "trace_provenance",
-        "search_observed_entities",
-    }
-)
 
 
 # ── 基础类型与任务预算 ──
@@ -69,6 +42,10 @@ class Strict(BaseModel):
 
 
 class Budgets(Contract):
+    format_repair_attempts: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["format_repair_attempts"],
+        ge=0,
+    )
     policy_decision_limit: int = Field(
         default_factory=lambda: agent_defaults()["budgets"]["policy_decision_limit"],
         gt=0,
@@ -125,9 +102,6 @@ class EpisodeTask(Contract):
     split_role: Literal["agent_train", "agent_test"]
     start_ns: int
     end_ns: int
-    short_horizon_ns: int = Field(
-        default_factory=lambda: agent_defaults()["short_horizon_ns"], gt=0
-    )
     interval_ns: Literal[900_000_000_000] = AGENT_WINDOW_NS
     tool_limits: dict[str, dict[str, int]] = Field(default_factory=default_tool_limits)
     budgets: Budgets = Field(default_factory=Budgets)
@@ -152,11 +126,6 @@ class EpisodeTask(Contract):
             for name, fields in defaults.items()
         ):
             raise ContractError("task_must_freeze_complete_positive_tool_limits")
-        if (
-            self.tool_limits["trace_provenance"]["max_depth"] != 1
-            or self.tool_limits["expand_attack_relations"]["depth"] != 1
-        ):
-            raise ContractError("relationship_expansion_is_one_hop_per_call")
         if any(
             x is not None
             for x in (
@@ -442,7 +411,6 @@ class StructuredAction(ToolCall):
     temporal_scope: (
         Literal[
             "current_window",
-            "short_horizon",
             "case_lifetime",
             "released_history",
             "normal_baseline",
@@ -551,7 +519,16 @@ class ChoiceArgs(Contract):
     reason: str
 
 
+class PublicMemoryArgs(Contract):
+    case_id: str
+    operation: str
+    data: dict
+
+
 INTERNAL_OP_ARGS = {
+    "manage_case": PublicMemoryArgs,
+    "update_investigation": PublicMemoryArgs,
+    "manage_alert": PublicMemoryArgs,
     "attach_knowledge": AttachKnowledgeArgs,
     "append_story_edge": StoryArgs,
     "resolve_conflict": ConflictArgs,
@@ -609,417 +586,6 @@ class InternalDecisionEnvelope(Contract):
     next_action: StructuredAction
 
 
-# ── Policy 高层调查操作；存储/index/执行细节不进入模型动作空间 ──
-class EntityWakeTrigger(Contract):
-    type: Literal["entity_activity"]
-    node_uuid: str = Field(min_length=1)
-    relation: str | None = None
-
-
-class AttributeWakeTrigger(Contract):
-    type: Literal["attribute_match"]
-    field: str = Field(min_length=1)
-    value: str | int
-
-
-class DeadlineWakeTrigger(Contract):
-    type: Literal["time_deadline"]
-    review_at: int
-
-
-WakeTrigger = Annotated[
-    Union[EntityWakeTrigger, AttributeWakeTrigger, DeadlineWakeTrigger],
-    Field(discriminator="type"),
-]
-
-
-class HypothesisChange(Contract):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "if": {
-                "properties": {
-                    "status": {"enum": ["supported", "rejected", "weakened"]}
-                },
-                "required": ["status"],
-            },
-            "then": {
-                "required": ["evidence_refs"],
-                "properties": {"evidence_refs": {"minItems": 1}},
-            },
-        }
-    )
-    kind: Literal["hypothesis"]
-    action: Literal["create", "revise"]
-    hypothesis_id: str
-    hypothesis_kind: Literal["attack", "benign"]
-    claim: str
-    status: Literal["open", "weakened", "supported", "rejected"] = "open"
-    unresolved_questions: list[str] = Field(default_factory=list)
-    evidence_refs: list[str] = Field(default_factory=list)
-    anomaly_refs: list[str] = Field(default_factory=list)
-    knowledge_refs: list[str] = Field(default_factory=list)
-
-
-class EvidenceAssessmentChange(Contract):
-    kind: Literal["evidence_assessment"]
-    claim: str
-    relation: Literal[
-        "supporting",
-        "refuting",
-        "conflicting",
-        "unresolved",
-        "relevant",
-        "irrelevant",
-        "needs_corroboration",
-    ]
-    hypothesis_id: str | None = None
-    evidence_refs: list[str] = Field(min_length=1)
-    anomaly_refs: list[str] = Field(default_factory=list)
-
-
-class AnomalyAssessmentChange(Contract):
-    kind: Literal["anomaly_assessment"]
-    claim: str
-    relation: Literal["relevant", "irrelevant", "needs_corroboration"]
-    hypothesis_id: str | None = None
-    evidence_refs: list[str] = Field(default_factory=list)
-    anomaly_refs: list[str] = Field(min_length=1)
-
-
-class ProvisionalChange(Contract):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "if": {
-                "properties": {
-                    "provisional_incident_status": {"const": "ready_to_alert"}
-                },
-                "required": ["provisional_incident_status"],
-            },
-            "then": {
-                "required": ["evidence_refs"],
-                "properties": {
-                    "evidence_refs": {"minItems": 1},
-                    "provisional_malicious_nodes": {"minItems": 1},
-                },
-            },
-        }
-    )
-    kind: Literal["provisional"]
-    provisional_malicious_nodes: list[str]
-    provisional_incident_status: Literal[
-        "unresolved", "suspected", "likely_benign", "ready_to_alert"
-    ]
-    unresolved_gaps: list[str] = Field(default_factory=list)
-    evidence_refs: list[str] = Field(default_factory=list)
-    anomaly_refs: list[str] = Field(default_factory=list)
-
-
-class KnowledgeChange(Contract):
-    kind: Literal["knowledge"]
-    reason: str
-    knowledge_refs: list[str] = Field(min_length=1)
-
-
-CaseChange = Annotated[
-    Union[
-        HypothesisChange,
-        EvidenceAssessmentChange,
-        AnomalyAssessmentChange,
-        ProvisionalChange,
-        KnowledgeChange,
-    ],
-    Field(discriminator="kind"),
-]
-
-
-class UpdateCaseArgs(Contract):
-    case_id: str
-    changes: list[CaseChange] = Field(min_length=1)
-
-
-class AddGapArgs(Contract):
-    action: Literal["add"]
-    case_id: str
-    gap_id: str
-    question: str = Field(min_length=1)
-    frontier_entities: list[str] = Field(default_factory=list)
-    expected_relations: list[str] = Field(default_factory=list)
-    wait_until: int | None = None
-    wake_triggers: list[WakeTrigger] = Field(default_factory=list)
-
-
-class ResolveGapArgs(Contract):
-    action: Literal["resolve"]
-    case_id: str
-    gap_id: str
-
-
-GapOperationArgs = Annotated[
-    Union[AddGapArgs, ResolveGapArgs], Field(discriminator="action")
-]
-
-
-class DeferCaseArgs(Contract):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "anyOf": [
-                {
-                    "required": ["review_at"],
-                    "properties": {"review_at": {"type": "integer"}},
-                },
-                {
-                    "required": ["wake_triggers"],
-                    "properties": {"wake_triggers": {"minItems": 1}},
-                },
-            ]
-        }
-    )
-    action: Literal["defer"]
-    case_id: str
-    reason: str = Field(min_length=1)
-    review_at: int | None = None
-    wake_triggers: list[WakeTrigger] = Field(default_factory=list)
-    insufficient_evidence_boundary: str | None = Field(default=None, min_length=1)
-
-
-class ResumeCaseArgs(Contract):
-    action: Literal["resume", "reopen"]
-    case_id: str
-    reason: str = Field(min_length=1)
-
-
-CaseLifecycleArgs = Annotated[
-    Union[DeferCaseArgs, ResumeCaseArgs], Field(discriminator="action")
-]
-
-
-class BenignCloseArgs(Contract):
-    case_id: str
-    reason: str = Field(min_length=1)
-    outcome: Literal["benign"]
-
-
-class InconclusiveCloseArgs(Contract):
-    case_id: str
-    reason: str = Field(min_length=1)
-    outcome: Literal["inconclusive"]
-    insufficient_evidence_boundary: str = Field(min_length=1)
-
-
-PublicCloseArgs = Annotated[
-    Union[BenignCloseArgs, InconclusiveCloseArgs], Field(discriminator="outcome")
-]
-
-
-OP_ARGS = {
-    "open_case": CaseArgs,
-    "update_case": UpdateCaseArgs,
-    "add_or_resolve_gap": GapOperationArgs,
-    "defer_or_resume_case": CaseLifecycleArgs,
-    "close_case": PublicCloseArgs,
-    "emit_alert": AlertArgs,
-    "update_alert": AlertArgs,
-    "retract_alert": AlertArgs,
-}
-public_models = []
-for name, args in OP_ARGS.items():
-    refs = (
-        {}
-        if name == "update_case"
-        else {
-            key: (list[str], Field(default_factory=list))
-            for key in ("evidence_refs", "anomaly_refs", "knowledge_refs")
-        }
-    )
-    public_models.append(
-        create_model(
-            "Public" + name.title().replace("_", "") + "Op",
-            __base__=Contract,
-            op=(Literal[name], ...),
-            arguments=(args, ...),
-            **refs,
-        )
-    )
-for model in public_models:
-    name = model.model_fields["op"].annotation.__args__[0]
-    constraints = []
-    if name in {"emit_alert", "update_alert", "retract_alert"}:
-        constraints.append(
-            {
-                "required": ["evidence_refs"],
-                "properties": {"evidence_refs": {"minItems": 1}},
-            }
-        )
-    if name in {"emit_alert", "update_alert"}:
-        constraints.append(
-            {
-                "properties": {
-                    "arguments": {
-                        "required": ["predicted_malicious_nodes"],
-                        "properties": {"predicted_malicious_nodes": {"minItems": 1}},
-                    }
-                }
-            }
-        )
-    if name == "open_case":
-        constraints.append(
-            {
-                "properties": {
-                    "arguments": {
-                        "required": ["seed_entities"],
-                        "properties": {"seed_entities": {"minItems": 1}},
-                    }
-                }
-            }
-        )
-        constraints.append(
-            {
-                "anyOf": [
-                    {"required": [key], "properties": {key: {"minItems": 1}}}
-                    for key in ("evidence_refs", "anomaly_refs")
-                ]
-                + [
-                    {
-                        "properties": {
-                            "arguments": {
-                                "required": ["candidate_id"],
-                                "properties": {"candidate_id": {"type": "string"}},
-                            }
-                        }
-                    }
-                ]
-            }
-        )
-    if name == "add_or_resolve_gap":
-        constraints.append(
-            {
-                "if": {
-                    "properties": {
-                        "arguments": {"properties": {"action": {"const": "resolve"}}}
-                    }
-                },
-                "then": {
-                    "required": ["evidence_refs"],
-                    "properties": {"evidence_refs": {"minItems": 1}},
-                },
-            }
-        )
-    if constraints:
-        model.model_config["json_schema_extra"] = {"allOf": constraints}
-
-PublicMemoryOp = Annotated[Union[tuple(public_models)], Field(discriminator="op")]
-
-
-class DecisionEnvelope(Contract):
-    decision_id: str = ""
-    focus_case_id: str | None = None
-    decision_summary: str
-    memory_ops: list[PublicMemoryOp] = Field(default_factory=list)
-    next_action: StructuredAction
-
-
-def decision_schema(registry=None):
-    """One public contract for prompts, structured responses and request validation."""
-    schema = DecisionEnvelope.model_json_schema()
-    if registry is not None:
-        schema["properties"]["next_action"] = {
-            "allOf": [
-                schema["properties"]["next_action"],
-                {
-                    "oneOf": [
-                        {
-                            "properties": {
-                                "tool_name": {"const": spec.name},
-                                "arguments": spec.input_schema,
-                                **(
-                                    {"basis_refs": {"minItems": 1}}
-                                    if spec.name in INVESTIGATION_BASIS_TOOLS
-                                    else {}
-                                ),
-                                "workflow_phase": {
-                                    "enum": [
-                                        None,
-                                        *[p.lower() for p in spec.allowed_phases],
-                                    ]
-                                },
-                                "target_level": {"enum": [None, *spec.target_levels]},
-                                "temporal_scope": {
-                                    "enum": [None, *spec.temporal_scopes]
-                                },
-                                "knowledge_level": {
-                                    "enum": (
-                                        [
-                                            "tactic",
-                                            "technique",
-                                            "sub_technique",
-                                            "data_component",
-                                            "observable",
-                                        ]
-                                        if spec.category == "knowledge"
-                                        else (
-                                            [
-                                                None,
-                                                "none",
-                                                "tactic",
-                                                "technique",
-                                                "sub_technique",
-                                                "data_component",
-                                                "observable",
-                                            ]
-                                            if spec.name == "fetch_knowledge"
-                                            else [None, "none"]
-                                        )
-                                    )
-                                },
-                            },
-                            "required": ["tool_name", "arguments"]
-                            + (
-                                ["basis_refs"]
-                                if spec.name in INVESTIGATION_BASIS_TOOLS
-                                else []
-                            )
-                            + (
-                                ["knowledge_level"]
-                                if spec.category == "knowledge"
-                                else []
-                            ),
-                        }
-                        for spec in registry.specs.values()
-                    ]
-                },
-            ],
-        }
-    if registry is not None:
-        schema["properties"]["next_action"]["allOf"].extend(
-            {
-                "if": {
-                    "properties": {
-                        "tool_name": {
-                            "enum": ["query_detector", "scan_statistical_anomalies"]
-                        },
-                        "target_level": {"const": level},
-                    },
-                    "required": ["tool_name", "target_level"],
-                },
-                "then": {
-                    "properties": {
-                        "arguments": {
-                            "required": ["target_refs"],
-                            "properties": {
-                                "target_refs": {
-                                    "minItems": 1,
-                                    **({"maxItems": 1} if level == "entity" else {}),
-                                }
-                            },
-                        }
-                    },
-                },
-            }
-            for level in ("entity", "local_subgraph")
-        )
-    return schema
-
-
 # ── 展示层：不可变卡片的分页视图 ──
 
 
@@ -1027,7 +593,7 @@ def decision_schema(registry=None):
 def card_view(card, offset=0, limit=None):
     """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
     if limit is None:
-        limit = agent_defaults()["context"]["limits"]["card_page_size"]
+        limit = agent_defaults()["tool_limits"]["read_records"]["limit"]
     view = copy.deepcopy(card)
     for key in ("raw_refs", "query_id", "artifact_hash", "query_hash"):
         view.pop(key, None)
@@ -1083,138 +649,34 @@ def card_view(card, offset=0, limit=None):
     return view
 
 
-REFERENCE_FIELDS = ("evidence_refs", "anomaly_refs", "knowledge_refs")
-
-
 def model_schema(tools, *, prompt_view=False):
-    """当前公开提议；内部决策和领域事务不作为模型输出格式。"""
-    schema = copy.deepcopy(decision_schema())
-    definitions = schema["$defs"]
-    for definition in definitions.values():
-        if "hypothesis_id" in definition.get("required", []):
-            definition["required"].remove("hypothesis_id")
-            definition.setdefault("allOf", []).append(
-                {
-                    "if": {
-                        "properties": {"action": {"const": "revise"}},
-                        "required": ["action"],
-                    },
-                    "then": {"required": ["hypothesis_id"]},
-                }
-            )
-    for name, definition in definitions.items():
-        if not name.startswith("Public") or "op" not in definition.get(
-            "properties", {}
-        ):
-            continue
-        props = definition["properties"]
-        operation = props.pop("op")
-        refs = {key: props.pop(key) for key in REFERENCE_FIELDS if key in props}
-
-        def arguments(value):
-            value = copy.deepcopy(value)
-            if "$ref" in value:
-                value = copy.deepcopy(definitions[value["$ref"].split("/")[-1]])
-            if "oneOf" in value:
-                value["oneOf"] = [arguments(v) for v in value["oneOf"]]
-            else:
-                value.setdefault("properties", {}).update(refs)
-                value["required"] = [
-                    k
-                    for k in value.get("required", [])
-                    if k != "case_id"
-                    and not (
-                        k == "gap_id"
-                        and value.get("properties", {}).get("action", {}).get("const")
-                        == "add"
-                    )
-                    and not (k == "alert_id" and operation["const"] == "emit_alert")
-                ]
-            return value
-
-        props["operation"] = operation
-        props["arguments"] = arguments(props["arguments"])
-        definition["required"] = ["operation", "arguments"]
-        definition.pop("allOf", None)
-        name_value = operation["const"]
-        if name_value in {"emit_alert", "update_alert", "retract_alert"}:
-            args = props["arguments"]
-            args.setdefault("required", []).append("evidence_refs")
-            args["properties"]["evidence_refs"]["minItems"] = 1
-            if name_value != "retract_alert":
-                args["required"].append("predicted_malicious_nodes")
-                args["properties"]["predicted_malicious_nodes"]["minItems"] = 1
-        if name_value == "add_or_resolve_gap":
-            props["arguments"].setdefault("allOf", []).append(
-                {
-                    "if": {
-                        "properties": {"action": {"const": "resolve"}},
-                        "required": ["action"],
-                    },
-                    "then": {
-                        "required": ["evidence_refs"],
-                        "properties": {"evidence_refs": {"minItems": 1}},
-                    },
-                }
-            )
-        if name_value == "open_case":
-            props["arguments"]["properties"]["seed_entities"]["minItems"] = 1
-            props["arguments"].update(
-                anyOf=[
-                    {"required": [key], "properties": {key: {"minItems": 1}}}
-                    for key in ("evidence_refs", "anomaly_refs")
-                ]
-                + [
+    """模型只选择一个动作，读取与记忆写入共享实际注册合同。"""
+    return {
+        "type": "object",
+        "properties": {
+            "decision_summary": {"type": "string", "minLength": 1},
+            "next_action": {
+                "oneOf": [
                     {
-                        "required": ["candidate_id"],
-                        "properties": {"candidate_id": {"type": "string"}},
+                        "type": "object",
+                        "properties": {
+                            "tool_name": {"const": tool["name"]},
+                            "arguments": (
+                                {
+                                    "type": "object",
+                                    "description": "Use selected tool parameters.",
+                                }
+                                if prompt_view
+                                else tool["parameters"]
+                            ),
+                        },
+                        "required": ["tool_name", "arguments"],
+                        "additionalProperties": False,
                     }
+                    for tool in tools
                 ]
-            )
-    schema["properties"]["memory_ops"]["items"]["discriminator"][
-        "propertyName"
-    ] = "operation"
-    for name in ("decision_id", "focus_case_id"):
-        schema["properties"].pop(name, None)
-    schema["properties"]["next_action"] = {
-        "oneOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "tool_name": {"const": tool["name"]},
-                    "arguments": tool["parameters"],
-                },
-                "required": ["tool_name", "arguments"],
-                "additionalProperties": False,
-            }
-            for tool in tools
-        ]
+            },
+        },
+        "required": ["decision_summary", "next_action"],
+        "additionalProperties": False,
     }
-    # 只保留根合同实际引用的定义，避免发送已隐藏的路由和旧工具结构。
-    needed = set()
-
-    def references(value):
-        if isinstance(value, dict):
-            if "$ref" in value:
-                name = value["$ref"].split("/")[-1]
-                if name not in needed:
-                    needed.add(name)
-                    references(definitions[name])
-            for key, item in value.items():
-                if key != "$defs":
-                    references(item)
-        elif isinstance(value, list):
-            for item in value:
-                references(item)
-
-    references(schema)
-    schema["$defs"] = {
-        name: value for name, value in definitions.items() if name in needed
-    }
-    if prompt_view:
-        for branch in schema["properties"]["next_action"]["oneOf"]:
-            branch["properties"]["arguments"] = {
-                "type": "object",
-                "description": "Use the selected tool's parameters in the tools catalog.",
-            }
-    return schema

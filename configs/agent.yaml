@@ -14,42 +14,26 @@ defaults:
   normal_profiles: null  # compare_normal_profile 的正常训练参考，由 prepare-reference 产生。
   tool_timeout_seconds: 3600
   generation: {temperature: 0.7, max_output_tokens: 4096, prefill_chunk_size: 2048}
-  short_horizon_ns: 3600000000000
-  # 工具限额由任务冻结；单跳关系是接口语义，调用可减小页面大小。
+  # 工具限额由任务冻结；单跳关系是接口语义，模型只填写查询内容，页面大小由配置统一决定。
   tool_limits:
     query_detector: {top_k: 100}
-    scan_statistical_anomalies: {top_k: 100}
-    sample_background: {sample_size: 100}
-    inspect_entity: {limit: 100}
-    get_entity_timeline: {limit: 100}
-    trace_provenance: {max_depth: 1, node_limit: 200, edge_limit: 100}
+    read_audit_events: {sample_size: 100}
+    query_entity_events: {limit: 100}
     compare_normal_profile: {limit: 100}
     search_observed_entities: {limit: 100}
-    search_attack_knowledge: {top_k: 10}
-    expand_attack_relations: {depth: 1, limit: 20}
-    fetch_evidence: {limit: 100}
-    fetch_anomalies: {limit: 100}
-    fetch_knowledge: {limit: 100}
+    read_records: {limit: 100}
+    read_memory: {limit: 100}
   # context_window 默认读取 API /models；无容量信息的服务需显式填写 model_info。
   # 输入/输出单位均为 token；不是 UTF-8 字节。null 表示根据模型容量自动计算。
   context:
     # 阶段入口属于实验配置；保留取证和时间推进出口，案件解释按前置条件开放。
     tool_exposure:
-      monitor: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, fetch_case_digest, advance_time]
-      focused: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, query_attack_knowledge, fetch_case_digest, advance_time]
+      monitor: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, read_memory, advance_time]
+      focused: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, read_memory, advance_time]
     max_input_tokens: null
     max_output_tokens: 16384  # 单次生成预算；不得超过模型公布的输出上限。
     model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。
     safety_margin_tokens: 1024  # 为服务端模板差异预留；API usage 才是实际计费 token。
-    limits:
-      cases: 20
-      cards: 30
-      entities: 40
-      alerts: 20
-      candidates: 20
-      hypotheses: 4
-      recent_actions: 12  # 先淘汰最早动作，至少保留最新动作和错误。
-      card_page_size: 20  # 每页证据边数；fetch_evidence 用 offset/limit 继续取回。
   # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。
   artifacts: {retain_checkpoints: false}
   memory_lifecycle: {archive_after_ns: null}
@@ -71,6 +55,7 @@ defaults:
     retrieved_node_limit: 200000
     retrieved_edge_limit: 1000000
     consecutive_rejection_limit: 3
+    format_repair_attempts: 2
     phase_action_limit: 5
 models:
   deepseek-v4-pro:

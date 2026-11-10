@@ -2,12 +2,12 @@
 
 from detectors.inference import compare_reference
 from env.schemas import EvidenceCard, card_view
-from env.tools.feedback import ContractError
+from env.tools.feedback import ContractError, PublicValidationError
 from storage import digest
 
 
 def advance_time(env, call, call_id):
-    page = {"cursor": None, "truncated": False}
+    page = {"next_page_token": None, "truncated": False}
     env.pending_advance = True
     return (
         {
@@ -25,25 +25,8 @@ def advance_time(env, call, call_id):
     )
 
 
-def describe_detector(env, call, call_id):
-    a = call.arguments
-    page = {"cursor": None, "truncated": False}
-    return (
-        {
-            "capability": next(
-                t
-                for t in env.detectors.capabilities()
-                if t["template_id"] == a["template_id"]
-            )
-        },
-        page,
-        [],
-        [],
-    )
-
-
 def query_knowledge(env, call, call_id):
-    a = call.arguments
+    a = dict(call.arguments)
     name = call.tool_name
     if env.knowledge_service is None:
         raise FileNotFoundError("frozen knowledge service unavailable")
@@ -66,8 +49,8 @@ def query_knowledge(env, call, call_id):
 
 
 def fetch_knowledge(env, call, call_id):
-    a = call.arguments
-    page = {"cursor": None, "truncated": False}
+    a = dict(call.arguments)
+    page = {"next_page_token": None, "truncated": False}
     return (
         {
             "knowledge_cards": [
@@ -81,45 +64,78 @@ def fetch_knowledge(env, call, call_id):
 
 
 def fetch_records(env, call, call_id):
-    a = call.arguments
-    name = call.tool_name
-    page = {"cursor": None, "truncated": False}
-    if name == "fetch_evidence":
-        cards = [env.evidence[x] for x in a["evidence_ids"]]
-    elif name == "fetch_anomalies":
-        cards = [env.anomalies[x] for x in a["anomaly_ids"]]
-    else:
-        if env.memory_reader is None:
-            raise ValueError("memory reader unavailable")
-        return {"case": env.memory_reader(a["case_id"])}, page, [], []
+    a = dict(call.arguments)
+    offset = env._cursor(a)
+    limit = env.task.tool_limits["read_records"]["limit"]
+    cards = []
+    more = False
+    for key in a["record_ids"]:
+        card = env.evidence.get(key) or env.anomalies.get(key)
+        if card is None:
+            raise PublicValidationError(
+                "unknown_retrieval_record: use existing record IDs and the returned page token"
+            )
+        raw = card.model_dump()
+        total = (
+            max(len(raw.get("node_uuids", [])), len(raw.get("edge_ids", [])))
+            if "anomaly_id" in raw
+            else len(raw.get("observation", {}).get("edges", []))
+        )
+        if offset and offset >= total:
+            continue
+        view = card_view(raw, offset, limit)
+        if "anomaly_id" in raw:
+            view["entities"] = [
+                env.adapter.node(n, env.replay.visible).model_dump()
+                for n in view.get("node_uuids", [])
+            ]
+            view["events"] = [
+                env.adapter.edge(e, env.replay.visible).model_dump()
+                for e in view.get("edge_ids", [])
+            ]
+        more |= view.get("page", {}).get("next_offset") is not None
+        cards.append(view)
+    return (
+        {"cards": cards},
+        {
+            "next_page_token": env._cursor(a, offset + limit) if more else None,
+            "truncated": more,
+        },
+        [],
+        [],
+    )
+
+
+def read_memory(env, call, call_id):
+    if env.memory_reader is None:
+        raise PublicValidationError(
+            "memory_reader_unavailable: use existing record IDs and the returned page token"
+        )
+    return (
+        env.memory_reader(call.arguments),
+        {"next_page_token": None, "truncated": False},
+        [],
+        [],
+    )
+
+
+def memory_receipt(env, call, call_id):
+    # Agent负责事务；工具进程只记录同名操作的预算和回执。
     return (
         {
-            "cards": [
-                (
-                    card_view(
-                        c.model_dump(),
-                        a.get("offset", 0),
-                        a.get("limit", env.task.tool_limits[name]["limit"]),
-                    )
-                )
-                for c in cards
-            ],
+            "operation": call.arguments["operation"],
+            "case_id": call.arguments.get("case_id"),
         },
-        page,
+        {"next_page_token": None, "truncated": False},
         [],
         [],
     )
 
 
 def query_detector(env, call, call_id):
-    a = call.arguments
-    name = call.tool_name
+    a = dict(call.arguments)
     visible = env.replay.visible
-    page = {"cursor": None, "truncated": False}
-    if name == "scan_statistical_anomalies":
-        if a["profile_id"] != "statistical_profile":
-            raise ContractError("unknown_profile")
-        a = {**a, "detector_id": "statistical_profile"}
+    page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     offset = env._cursor(a)
     cards = env.detectors.query(
@@ -146,22 +162,33 @@ def query_detector(env, call, call_id):
     selected = cards[offset : offset + a["top_k"]]
     if offset + len(selected) < len(cards):
         page = {
-            "cursor": env._cursor(a, offset + len(selected)),
+            "next_page_token": env._cursor(a, offset + len(selected)),
             "truncated": True,
         }
     selected = [env.anomalies.get(c.anomaly_id, c) for c in selected]
+    views = []
+    for card in selected:
+        view = card_view(
+            card.model_dump(), limit=env.task.tool_limits["read_records"]["limit"]
+        )
+        view["entities"] = [
+            env.adapter.node(n, visible).model_dump()
+            for n in view.get("node_uuids", [])
+        ]
+        if view.get("page", {}).get("next_offset") is not None:
+            view["page"]["next_page_token"] = env._cursor(
+                {"record_ids": [card.anomaly_id]}, view["page"]["next_offset"]
+            )
+        view["events"] = [
+            env.adapter.edge(e, visible).model_dump() for e in view.get("edge_ids", [])
+        ]
+        views.append(view)
     processing = (
         env.detector_window_timings[-1].get("processing", {}).get(a["detector_id"], {})
     )
     return (
         {
-            "anomalies": [
-                card_view(
-                    c.model_dump(),
-                    limit=env.task.tool_limits["fetch_anomalies"]["limit"],
-                )
-                for c in selected
-            ],
+            "anomalies": views,
             "processing": processing,
         },
         page,
@@ -171,10 +198,10 @@ def query_detector(env, call, call_id):
 
 
 def compare_normal_profile(env, call, call_id):
-    a = call.arguments
+    a = dict(call.arguments)
     name = call.tool_name
     visible = env.replay.visible
-    page = {"cursor": None, "truncated": False}
+    page = {"next_page_token": None, "truncated": False}
 
     node = env.adapter.node(a["node_uuid"], visible)
     interval = env.profiles.get("interval_ns", env.task.interval_ns)
@@ -192,7 +219,7 @@ def compare_normal_profile(env, call, call_id):
     rows = found[:limit]
     truncated = len(found) > limit
     if truncated:
-        page = {"cursor": None, "truncated": True}
+        page = {"next_page_token": None, "truncated": True}
     coverage = {
         "start_ns": start,
         "end_ns": end,
@@ -216,9 +243,9 @@ def compare_normal_profile(env, call, call_id):
 
 
 def search_entities(env, call, call_id):
-    a = call.arguments
+    a = dict(call.arguments)
     visible = env.replay.visible
-    page = {"cursor": None, "truncated": False}
+    page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     nodes = []
     for uuid in sorted(set(a.get("target_refs", env.observed_nodes))):
@@ -232,7 +259,7 @@ def search_entities(env, call, call_id):
     nodes = nodes[offset : offset + a["limit"]]
     if more:
         page = {
-            "cursor": env._cursor(a, offset + len(nodes)),
+            "next_page_token": env._cursor(a, offset + len(nodes)),
             "truncated": True,
         }
     rows = []
@@ -246,12 +273,12 @@ def search_entities(env, call, call_id):
 
 
 def query_graph(env, call, call_id):
-    a = call.arguments
+    a = dict(call.arguments)
     name = call.tool_name
     visible = env.replay.visible
-    page = {"cursor": None, "truncated": False}
-    tr = a["time_range"]
-    if name == "inspect_entity":
+    page = {"next_page_token": None, "truncated": False}
+    operation = a.get("operation")
+    if operation == "entities":
         node = env.adapter.node(a["node_uuid"], visible)
         return _evidence_result(
             env,
@@ -265,11 +292,17 @@ def query_graph(env, call, call_id):
             page,
             [],
         )
-    if name == "sample_background" and a.get("event_ids"):
+    tr = a["time_range"]
+    if name == "read_audit_events" and a.get("event_ids"):
         requested = a["event_ids"]
-        if a.get("cursor") or a.get("node_types") or len(requested) > a["sample_size"]:
-            raise ContractError("exact_event_lookup_parameters")
-        rows = [env.adapter.edge(key, visible) for key in requested]
+        offset = env._cursor(a)
+        chosen = requested[offset : offset + a["sample_size"]]
+        rows = [env.adapter.edge(key, visible) for key in chosen]
+        if offset + len(chosen) < len(requested):
+            page = {
+                "next_page_token": env._cursor(a, offset + len(chosen)),
+                "truncated": True,
+            }
         if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
             raise ContractError("event_outside_visible_query_range")
         nodes = sorted({n for e in rows for n in (e.src_uuid, e.dst_uuid)})
@@ -301,58 +334,56 @@ def query_graph(env, call, call_id):
             raise ContractError("invalid_cursor")
         key = (
             name,
-            digest({k: v for k, v in a.items() if k != "cursor"}),
+            digest({k: v for k, v in a.items() if k != "page_token"}),
             env.replay.sequence,
             offset,
         )
         if key not in env.page_keys:
             raise ContractError("unknown_cursor")
         after = env.page_keys[key]
-    rows = env.adapter.query(
-        visible,
-        tr["start"],
-        tr["end"],
-        {seed} if seed else None,
-        a.get("direction", "both"),
-        a.get("relation_types", ()),
-        after,
-        limit + 1,
-    )
-    more = len(rows) > limit
-    rows = rows[:limit]
-    scanned_rows = rows
-    if name == "sample_background" and a.get("node_types"):
-        rows = [
+    rows = []
+    scan_after = after
+    while len(rows) <= limit:
+        batch = env.adapter.query(
+            visible,
+            tr["start"],
+            tr["end"],
+            {seed} if seed else None,
+            {"outgoing": "forward", "incoming": "backward"}.get(
+                a.get("direction"), "both"
+            ),
+            a.get("relation_types", ()),
+            scan_after,
+            limit + 1,
+        )
+        if not batch:
+            break
+        rows.extend(
             e
-            for e in rows
-            if any(
+            for e in batch
+            if not a.get("node_types")
+            or any(
                 env.adapter.node(n, visible).node_type in a["node_types"]
                 for n in (e.src_uuid, e.dst_uuid)
             )
-        ]
+        )
+        scan_after = (batch[-1].event_ns, batch[-1].edge_id)
+        if len(batch) < limit + 1:
+            break
+    more = len(rows) > limit
+    rows = rows[:limit]
     nodes = sorted(
         {n for e in rows for n in (e.src_uuid, e.dst_uuid)}
         | ({seed} if seed else set())
     )
-    if name == "trace_provenance" and len(nodes) > a["node_limit"]:
-        kept = []
-        seen = {seed}
-        for e in rows:
-            if len(seen | {e.src_uuid, e.dst_uuid}) > a["node_limit"]:
-                more = True
-                break
-            kept.append(e)
-            seen |= {e.src_uuid, e.dst_uuid}
-        rows = kept
-        nodes = sorted(seen)
-    cursor_rows = scanned_rows if name == "sample_background" else rows
+    cursor_rows = rows
     if more:
-        page = {"cursor": None, "truncated": True}
+        page = {"next_page_token": None, "truncated": True}
     if more and cursor_rows:
         next_offset = offset + len(cursor_rows)
         key = (
             name,
-            digest({k: v for k, v in a.items() if k != "cursor"}),
+            digest({k: v for k, v in a.items() if k != "page_token"}),
             env.replay.sequence,
             next_offset,
         )
@@ -360,13 +391,8 @@ def query_graph(env, call, call_id):
             cursor_rows[-1].event_ns,
             cursor_rows[-1].edge_id,
         )
-        page = {"cursor": env._cursor(a, next_offset), "truncated": True}
+        page = {"next_page_token": env._cursor(a, next_offset), "truncated": True}
     node_views = [env.adapter.node(n, visible).model_dump() for n in nodes]
-    if name == "get_entity_timeline":
-        node_views = [
-            {"node_uuid": n["node_uuid"], "node_type": n["node_type"]}
-            for n in node_views
-        ]
     payload = {
         "nodes": node_views,
         "edges": [e.model_dump() for e in rows],
@@ -378,7 +404,7 @@ def query_graph(env, call, call_id):
 
 
 def _evidence_result(env, call, call_id, payload, page, rows):
-    a = call.arguments
+    a = dict(call.arguments)
     name = call.tool_name
     visible = env.replay.visible
     tr = a.get("time_range")
@@ -390,7 +416,7 @@ def _evidence_result(env, call, call_id, payload, page, rows):
     body = {
         "visible_until_exclusive": visible.event_ns,
         "tool": name,
-        "args": {k: v for k, v in a.items() if k != "cursor"},
+        "args": {k: v for k, v in a.items() if k != "page_token"},
         "payload": payload,
         "page": {"truncated": page["truncated"]},
     }
@@ -425,22 +451,17 @@ def _evidence_result(env, call, call_id, payload, page, rows):
     return {"evidence": [card.model_dump()]}, page, [card], []
 
 
+# 知识实现留存，运行入口不注册。
 DEFAULT_EXECUTORS = {
     "advance_time": advance_time,
-    "describe_detector": describe_detector,
-    "search_attack_knowledge": query_knowledge,
-    "get_attack_object": query_knowledge,
-    "expand_attack_relations": query_knowledge,
-    "fetch_knowledge": fetch_knowledge,
-    "fetch_evidence": fetch_records,
-    "fetch_anomalies": fetch_records,
-    "fetch_case_digest": fetch_records,
     "query_detector": query_detector,
-    "scan_statistical_anomalies": query_detector,
+    "read_records": fetch_records,
+    "read_memory": read_memory,
     "compare_normal_profile": compare_normal_profile,
     "search_observed_entities": search_entities,
-    "sample_background": query_graph,
-    "inspect_entity": query_graph,
-    "get_entity_timeline": query_graph,
-    "trace_provenance": query_graph,
+    "read_audit_events": query_graph,
+    "query_entity_events": query_graph,
+    "manage_case": memory_receipt,
+    "update_investigation": memory_receipt,
+    "manage_alert": memory_receipt,
 }

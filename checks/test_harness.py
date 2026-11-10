@@ -7,7 +7,7 @@ import pytest
 
 from env.schemas import model_schema
 from env.tools.registry import model_tools
-from apt_agent.validation import resolve_proposal
+from apt_agent.validation import ActionValidator
 from env.tools.feedback import PublicValidationError
 from env.tools.registry import default_registry
 from storage import agent_defaults
@@ -36,27 +36,16 @@ def test_original_proposal_is_preserved_and_only_mechanical_fields_are_filled():
     context, env, _ = context_and_environment()
     proposal = {
         "decision_summary": "Read the synthetic window",
-        "memory_ops": [
-            {
-                "operation": "open_case",
-                "arguments": {
-                    "seed_entities": ["node:test"],
-                    "question": "Inspect events",
-                    "anomaly_refs": ["ANOM-test"],
-                },
-            }
-        ],
         "next_action": {"tool_name": "read_audit_events", "arguments": {}},
     }
     original = deepcopy(proposal)
-    resolved = resolve_proposal(proposal, context, env)
+    resolved = ActionValidator().resolve(proposal, context, env).model_dump()
     assert proposal == original
-    assert resolved["memory_ops"][0]["arguments"]["case_id"] == "CASE-000001-0"
-    assert resolved["memory_ops"][0]["anomaly_refs"] == ["ANOM-test"]
-    assert resolved["next_action"]["tool_name"] == "sample_background"
+    assert resolved["memory_ops"] == []
+    assert resolved["next_action"]["tool_name"] == "read_audit_events"
     assert resolved["next_action"]["arguments"] == {
         "time_range": {"start": 10, "end": 20},
-        "sample_size": env.task.tool_limits["sample_background"]["sample_size"],
+        "sample_size": env.task.tool_limits["read_audit_events"]["sample_size"],
     }
 
 
@@ -81,7 +70,7 @@ def test_hidden_tools_and_old_reference_shape_are_rejected():
         },
     }
     with pytest.raises(PublicValidationError):
-        resolve_proposal(proposal, context, env)
+        ActionValidator().resolve(proposal, context, env)
 
 
 def test_historical_scope_cannot_silently_default_to_current_window():
@@ -98,8 +87,8 @@ def test_historical_scope_cannot_silently_default_to_current_window():
             },
         },
     }
-    with pytest.raises(PublicValidationError, match="time_range_required"):
-        resolve_proposal(proposal, context, env)
+    with pytest.raises(PublicValidationError, match="Required shape"):
+        ActionValidator().resolve(proposal, context, env)
 
 
 def test_published_context_configuration_reaches_model_factory():
@@ -132,7 +121,7 @@ def test_unknown_saved_id_is_a_request_error_before_any_execution():
     with pytest.raises(PublicValidationError, match="unknown_retrieval_record"):
         env.validate(
             ToolCall(
-                tool_name="fetch_anomalies", arguments={"anomaly_ids": ["<anomaly_id>"]}
+                tool_name="read_records", arguments={"record_ids": ["<anomaly_id>"]}
             )
         )
 
@@ -147,14 +136,15 @@ def test_empty_state_exposes_no_entity_or_saved_record_tools():
         False,
         {
             "query_entity_events": False,
-            "compare_baseline": False,
+            "compare_normal_profile": False,
             "search_observed_entities": False,
             "read_records": False,
-            "fetch_case_digest": False,
+            "read_memory": False,
         },
     )
     assert {tool["name"] for tool in tools} == {
         "query_detector",
         "read_audit_events",
         "advance_time",
+        "manage_case",
     }

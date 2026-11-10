@@ -192,6 +192,12 @@ def validate_trace(records):
             ):
                 raise ValueError("future warm-start facts")
             continue
+        if kind == "context_compaction":
+            if pending is not None or recovery is not None:
+                raise ValueError("compaction must precede a decision")
+            if p["accepted"] and not isinstance(p["response"].get("summary"), str):
+                raise ValueError("invalid compaction response")
+            continue
         if kind == "local_recovery":
             if (
                 pending is not None
@@ -268,15 +274,15 @@ def validate_trace(records):
             inputs = p["harness_inputs"]
             limits = inputs["tool_limits"]
             l0 = context["body"]["L0"]
-            if limits != l0["tool_limits"]:
+            if limits != context["tool_limits"]:
                 raise ValueError("harness limits differ from serialized context")
             replay_env = SimpleNamespace(
                 decisions=inputs["decision_number"],
+                visible_until=context["visible_until_exclusive"],
                 registry=default_registry(limits),
                 task=SimpleNamespace(
                     tool_limits=limits,
                     start_ns=l0["history_start_ns"],
-                    short_horizon_ns=l0["short_horizon_ns"],
                 ),
             )
             supplied = ActionValidator().resolve(raw, context, replay_env).model_dump()
@@ -286,7 +292,9 @@ def validate_trace(records):
             operations = supplied["memory_ops"]
             if operations != p["operations"]:
                 raise ValueError("transaction differs from policy output")
-            context_ids = set(context["included_record_ids"])
+            context_ids = set(context["included_record_ids"]) | set(
+                context.get("read_record_ids", [])
+            )
             for op in p["operations"]:
                 if (
                     not (
@@ -361,11 +369,38 @@ def validate_trace(records):
                         > result["visible_until_exclusive"]
                     ):
                         raise ValueError("future evidence")
-                    if (
-                        card[key] not in payload_cards
-                        or payload_cards[card[key]] != card
-                    ):
-                        raise ValueError("fabricated card span")
+                    shown = payload_cards.get(card[key])
+                    if shown != card:
+                        from env.schemas import card_view
+
+                        if not shown:
+                            raise ValueError("fabricated card span")
+                        page = shown.get("page", {})
+                        expected = card_view(
+                            card, page.get("offset", 0), page.get("limit")
+                        )
+                        actual = {
+                            k: v
+                            for k, v in shown.items()
+                            if k not in {"entities", "events"}
+                        }
+                        if "page" in actual:
+                            actual["page"] = {
+                                k: v
+                                for k, v in actual["page"].items()
+                                if k != "next_page_token"
+                            }
+                        if actual != expected:
+                            raise ValueError("card view differs from immutable source")
+                        if any(
+                            n["node_uuid"] not in card["node_uuids"]
+                            for n in shown.get("entities", [])
+                        ) or any(
+                            e["edge_id"] not in card["edge_ids"]
+                            or e["event_ns"] >= card["visible_until_exclusive"]
+                            for e in shown.get("events", [])
+                        ):
+                            raise ValueError("semantic detail outside card members")
                     if card[key] in store:
                         if store[card[key]] != card:
                             raise ValueError("immutable card changed")

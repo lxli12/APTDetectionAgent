@@ -52,7 +52,7 @@ class Model(Protocol):
 
 class Retriever(Protocol):
     def retrieve(
-        self, observation: dict, memory: "Memory", case: dict | None, limits: dict
+        self, observation: dict, memory: "Memory", case: dict | None
     ) -> RetrievalResult: ...
 
 
@@ -68,6 +68,11 @@ class Memory(Protocol):
     focus: str | None
     cases: dict
     candidates: dict
+    notes: dict
+    tasks: dict
+    presented_records: set
+    presented_members: dict
+    summaries: dict
     hypotheses: dict
     gaps: dict
     alerts: dict
@@ -97,6 +102,7 @@ class Memory(Protocol):
     def maintain_lifecycle(self, now, **options): ...
     def active_alerts(self): ...
     def case_digest(self, case_id: str) -> dict | None: ...
+    def read_memory(self, arguments: dict, size: int = 100) -> dict: ...
 
 
 MemoryFactory = Callable[[str, str], Memory]

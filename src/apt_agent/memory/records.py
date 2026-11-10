@@ -4,7 +4,16 @@ import copy
 
 from storage import digest
 
-MAPPINGS = ("cases", "hypotheses", "gaps", "alerts", "entities", "candidates")
+MAPPINGS = (
+    "cases",
+    "hypotheses",
+    "gaps",
+    "alerts",
+    "entities",
+    "candidates",
+    "notes",
+    "tasks",
+)
 
 
 def append_versions(records, state, *, source, event_time):

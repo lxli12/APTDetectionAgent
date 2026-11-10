@@ -7,7 +7,6 @@ import logging
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
-from apt_agent.context import resolve_limits
 from apt_agent.factory import Components
 from config import merge
 from env.schemas import EpisodeTask, task_inputs
@@ -57,7 +56,6 @@ def load_runtime(paths, overrides=()):
         combined = merge(combined, layer)
     resolved = RuntimeConfig.model_validate(combined)
     resolved.context = merge(agent_defaults()["context"], resolved.context)
-    resolved.context["limits"] = resolve_limits(resolved.context.get("limits"))
     return resolved
 
 

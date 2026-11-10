@@ -232,10 +232,10 @@ class ToolWorker:
                 args.get("forced_error"),
                 memory_committed=args.get("memory_committed", False),
             )
-        elif method == "case_digest":
+        elif method == "read_memory":
             case = args["case"]
             prior_reader = e.memory_reader
-            e.memory_reader = lambda cid: case if cid == case["case_id"] else None
+            e.memory_reader = lambda arguments: case
             try:
                 result = e.step(
                     args["call"], memory_committed=args.get("memory_committed", False)
@@ -585,14 +585,14 @@ class RemoteEnvironment:
         call = call.model_dump() if hasattr(call, "model_dump") else call
         # Memory read is resolved against the current local structured state, never
         # served by the DB worker which intentionally does not own case memory.
-        if call["tool_name"] == "fetch_case_digest":
+        if call["tool_name"] == "read_memory":
             if self.memory_reader is None:
                 raise ValueError("missing memory reader")
-            case = self.memory_reader(call["arguments"]["case_id"])
+            case = self.memory_reader(call["arguments"])
             # Worker counts the attempt via its regular method; case payload is
             # provided in a bounded, typed public request, no database access.
             return self.rpc(
-                "case_digest", call=call, case=case, memory_committed=memory_committed
+                "read_memory", call=call, case=case, memory_committed=memory_committed
             )
         return self.rpc(
             "step",

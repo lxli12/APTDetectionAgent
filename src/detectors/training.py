@@ -70,10 +70,10 @@ def fit_native_velox(cfg, native, output):
         model.reset_state()
         model.to_fine_tuning(False)
         total = count = 0
-        for graphs in train:
+        for graph_batch in train:
             accumulated = torch.zeros(1, device=device)
             for index, graph in enumerate(
-                log_tqdm(graphs, f"VELOX epoch {epoch + 1} train", leave=False)
+                log_tqdm(graph_batch, f"VELOX epoch {epoch + 1} train", leave=False)
             ):
                 graph.to(device)
                 model.train()

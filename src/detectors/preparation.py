@@ -48,7 +48,6 @@ from detectors.models.temporal import build_model
 from detectors.native import runtime_descriptor
 from detectors.service import _neighbor_snapshot, _tgn_graph
 from detectors.training import (
-    DetectorTrainer,
     NODLINKTrainer,
     OCRAPTTrainer,
     SourceLineageResolver,
@@ -80,7 +79,7 @@ from preprocessing.graph_data import (
     load_data_set,
 )
 from preprocessing.runtime import get_device
-from runtime_metrics import Progress, log, log_tqdm, record_run
+from runtime_metrics import Progress, log_tqdm, record_run
 from storage import (
     atomic_json,
     digest,

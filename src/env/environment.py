@@ -23,7 +23,6 @@ from config import DetectorSpec
 from detectors.artifacts import iter_visible_rows
 from detectors.inference import validate_reference
 from env.event_store import DetectorWindowStore
-from env.knowledge import verify_artifact
 from env.schemas import (
     AGENT_WINDOW_NS,
     AnomalyCard,
@@ -118,12 +117,7 @@ def build_environment(config, task=None):
         )
         profile_path = config.get("normal_profiles")
         profiles = read_json(profile_path) if profile_path else {}
-        from env.knowledge import FrozenAttackKnowledgeService
-
-        knowledge = FrozenAttackKnowledgeService(
-            config["knowledge_artifact_dir"],
-            task.resource_hashes.get("knowledge_manifest_hash"),
-        )
+        knowledge = None  # 已停用ATT&CK初始化，保留归档实现。
         env = APTStreamEnv(
             adapter,
             manager,
@@ -535,15 +529,6 @@ class APTStreamEnv:
                 or source["dump_hash"] != self.adapter.dump_hash
             ):
                 raise ValueError("normal reference snapshot differs from runtime")
-        if self.knowledge_service:
-            knowledge_limits = self.knowledge_service.config
-            if (
-                task.tool_limits["search_attack_knowledge"]["top_k"]
-                > knowledge_limits["max_top_k"]
-                or task.tool_limits["expand_attack_relations"]["limit"]
-                > knowledge_limits["max_relation_limit"]
-            ):
-                raise ValueError("tool contract exceeds deployed knowledge limits")
         self.registry = self._custom_registry or default_registry(task.tool_limits)
         if (
             self._custom_registry
@@ -561,8 +546,7 @@ class APTStreamEnv:
             and expected != self.knowledge_service.manifest_hash
         ):
             raise ValueError("task must pin knowledge manifest hash")
-        if self.adapter.production and self.knowledge_service is None:
-            raise FileNotFoundError("frozen knowledge artifact required")
+        # 当前合同不要求知识资源；知识模块只保留给归档读取。
         if self.adapter.production:
 
             if task.platform != public_platform(task.partition):
@@ -647,10 +631,6 @@ class APTStreamEnv:
                 name
                 for name, spec in self.registry.specs.items()
                 if not (spec.category == "knowledge" and self.knowledge_service is None)
-                and not (
-                    name == "scan_statistical_anomalies"
-                    and "statistical_profile" not in self.detectors.artifacts
-                )
             ],
             "catalog": self.detectors.catalog(),
             "schema": {
@@ -677,7 +657,6 @@ class APTStreamEnv:
                 "knowledge_manifest_hash"
             ),
             "tool_limits": self.task.tool_limits,
-            "short_horizon_ns": self.task.short_horizon_ns,
             "history_start_ns": self.replay.windows[0][0],
             "run_id": self.task.run_id,
             "partition": self.task.partition,
@@ -769,19 +748,27 @@ class APTStreamEnv:
         identity = digest(
             {
                 "run": self.task.run_id,
-                "args": {k: v for k, v in args.items() if k != "cursor"},
+                "args": {k: v for k, v in args.items() if k != "page_token"},
                 "visible": vars(self.replay.visible),
                 "sequence": self.replay.sequence,
             }
         )
         if offset is not None:
             return base64.urlsafe_b64encode(
-                canonical({"identity": identity, "offset": offset}).encode()
+                canonical(
+                    {
+                        "identity": identity,
+                        "offset": offset,
+                        "arguments": {
+                            k: v for k, v in args.items() if k != "page_token"
+                        },
+                    }
+                ).encode()
             ).decode()
-        if not args.get("cursor"):
+        if not args.get("page_token"):
             return 0
         try:
-            data = json.loads(base64.urlsafe_b64decode(args["cursor"]))
+            data = json.loads(base64.urlsafe_b64decode(args["page_token"]))
         except Exception:
             raise ContractError("invalid_cursor") from None
         if (
@@ -810,6 +797,12 @@ class APTStreamEnv:
                     "unknown_retrieval_record: Requested saved records do not exist in this run. "
                     "Use actual presented or indexed IDs; obtain detector leads or audit evidence when the index is empty."
                 )
+        if "record_ids" in a and not set(a["record_ids"]) <= (
+            self.evidence.keys() | self.anomalies.keys()
+        ):
+            raise PublicValidationError(
+                "unknown_retrieval_record: use existing record IDs and the returned page token"
+            )
         # 校验显式目标引用是否属于当前可见调查上下文。
         if "target_refs" in a:
             targets = set(a["target_refs"])
@@ -986,12 +979,7 @@ class APTStreamEnv:
             self.version += 1
             if category in ("provenance", "detector", "knowledge"):
                 self.successful_queries += 1
-                if (
-                    not nodes
-                    and not edges
-                    and not new_knowledge
-                    and name not in ("describe_detector",)
-                ):
+                if not nodes and not edges and not new_knowledge:
                     self.empty_queries += 1
         except Exception as exc:
             if execution_phase != "request" or not is_contract_error(exc):
@@ -1150,7 +1138,6 @@ class APTStreamEnv:
                 "host",
                 "platform",
                 "interval_ns",
-                "short_horizon_ns",
                 "seed",
             )
         ):
@@ -1328,13 +1315,11 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         end_ns=max(b for a, b in intervals),
         budgets=settings["budgets"],
         tool_limits=settings["tool_limits"],
-        short_horizon_ns=settings["short_horizon_ns"],
         resource_hashes={},
     )
     task.resource_hashes.update(
         detector_registry=digest(templates),
         tool_registry=default_registry(task.tool_limits).hash,
-        knowledge_manifest_hash=digest(verify_artifact(knowledge)),
         execution_profile=digest({**execution, "backend_descriptors": descriptors}),
     )
     if settings["normal_profiles"]:
@@ -1355,7 +1340,6 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         "detector_registry": str(job / "detectors.json"),
         "detector_artifacts": artifacts,
         "detector_backends": descriptors,
-        "knowledge_artifact_dir": str(knowledge),
         "normal_profiles": settings["normal_profiles"],
         "database": {
             "dsn_env": "APT_DATABASE_DSN",

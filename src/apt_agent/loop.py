@@ -36,6 +36,7 @@ class LoopControl:
     focus_case_id: str | None = None
     phase_action_count: int = 0
     consecutive_rejection_count: int = 0
+    format_rejection_count: int = 0
     yielded_case_ids: list[str] = field(default_factory=list)
     window_end_ns: int | None = None
 
@@ -44,14 +45,21 @@ class LoopControl:
         if self.window_end_ns != window_end_ns:
             self.window_end_ns = window_end_ns
             self.yielded_case_ids = []
-            self.phase_action_count = self.consecutive_rejection_count = 0
+            self.phase_action_count = self.consecutive_rejection_count = (
+                self.format_rejection_count
+            ) = 0
         reason = (
-            "consecutive_rejection_limit"
-            if self.consecutive_rejection_count >= budgets.consecutive_rejection_limit
+            "format_repair_attempts"
+            if self.format_rejection_count > budgets.format_repair_attempts
             else (
-                "phase_action_limit"
-                if self.phase_action_count >= budgets.phase_action_limit
-                else None
+                "consecutive_rejection_limit"
+                if self.consecutive_rejection_count
+                >= budgets.consecutive_rejection_limit
+                else (
+                    "phase_action_limit"
+                    if self.phase_action_count >= budgets.phase_action_limit
+                    else None
+                )
             )
         )
         if reason is None:
@@ -64,12 +72,18 @@ class LoopControl:
             "memory_updates": "Proposals rejected before execution were not committed; existing evidence and unresolved cases are retained.",
         }
         self.workflow_phase = self.focus_case_id = None
-        self.phase_action_count = self.consecutive_rejection_count = 0
+        self.phase_action_count = self.consecutive_rejection_count = (
+            self.format_rejection_count
+        ) = 0
         return transition
 
-    def record_rejection(self, focus_case_id):
+    def record_rejection(self, focus_case_id, format_error=False):
         # Count consecutive corrections, including malformed proposals with no resolved action.
-        self.consecutive_rejection_count += 1
+        if format_error:
+            self.format_rejection_count += 1
+        else:
+            self.format_rejection_count = 0
+            self.consecutive_rejection_count += 1
         if self.focus_case_id != focus_case_id:
             self.phase_action_count = 0
             self.workflow_phase = None
@@ -82,7 +96,7 @@ class LoopControl:
         )
 
     def record_success(self, decision):
-        self.consecutive_rejection_count = 0
+        self.consecutive_rejection_count = self.format_rejection_count = 0
         self.phase_action_count = (
             self.phase_action_count + 1 if self.same_scope(decision) else 1
         )
@@ -96,5 +110,6 @@ class LoopControl:
         return {
             **self.snapshot(),
             "phase_action_limit": budgets.phase_action_limit,
+            "format_repair_attempts": budgets.format_repair_attempts,
             "consecutive_rejection_limit": budgets.consecutive_rejection_limit,
         }

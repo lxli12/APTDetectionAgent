@@ -10,7 +10,6 @@ flowchart LR
     P --> M[Velox / ORTHRUS / OCR-APT / NODLINK]
     P --> E[Environment and tools]
     M --> E
-    K[Knowledge retrieval] --> E
     A[Agent: policy, context, memory] <--> E
     E --> T[Traces and evidence]
     T --> G[Teacher filtering and SFT data]
@@ -22,7 +21,11 @@ flowchart LR
 ```
 
 
-The model interface exposes nine investigation entry points, a phase catalog, `operation`, and references within arguments. The harness fills deterministic execution fields. Historical runs use their archived source; current code supports only the current contract.
+The model emits one `{decision_summary, next_action: {tool_name, arguments}}` object per step. Eight read/control tools use their execution names: `query_detector`, `read_audit_events`, `query_entity_events`, `compare_normal_profile`, `search_observed_entities`, `read_records`, `read_memory`, and `advance_time`. Three memory tools handle cases, investigation notes/tasks/links, and alerts: `manage_case`, `update_investigation`, and `manage_alert`. The runtime derives IDs, time boundaries and configured page sizes; model-side `memory_ops` and separate context card limits are removed.
+
+`time` selects current/case/history, an explicit UTC range, or a saved record's range. Complete result pages enter context, with entity properties and event details; `page_token` continues a query. Case continuation restores the actual last page, relevant notes, competing explanations and the selected unfinished task. Waiting tasks wake on a deadline or new entity activity; budget yield retains them. Context is counted before submission; older findings may be summarized when necessary, with originals retained and summaries invalidated after source changes. Malformed-output retries use `budgets.format_repair_attempts`, independently of successful investigation steps.
+
+Knowledge tool registration and runtime initialization are disabled; their implementation is retained. This is an interface-breaking change for **new runs**. Historical traces/checkpoints require their archived source and configuration; do not resume old experiments under the new contract. Public synthetic checks validate interfaces and continuation, not model detection quality.
 
 ## Installation
 
@@ -37,7 +40,7 @@ python -m pip install -e .
 For real detector/Agent training, install the required extras in the selected runtime:
 
 ```bash
-python -m pip install -e '.[native,knowledge,runtime]'
+python -m pip install -e '.[native,runtime]'
 ```
 
 Code, configuration and prompts are read directly from this checkout. Keep it at the installed path; after moving it, repeat the editable installation. Restart processes after changing code. Standalone wheel deployment is not supported, and private design documents are not runtime inputs.
@@ -122,7 +125,7 @@ Prepare one run using a reusable model profile and existing detector artifacts:
 ```bash
 bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro \
   --seed 42 --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
-  --job /path/to/job --knowledge /path/to/knowledge --tool-uid TOOL_UID \
+  --job /path/to/job --tool-uid TOOL_UID \
   --set normal_profiles=/path/to/normal_profiles.json \
   --output /path/to/result
 ```

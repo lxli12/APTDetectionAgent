@@ -24,7 +24,6 @@ context:
   max_output_tokens: 4096
   safety_margin_tokens: 256
   # 本地模型容量读取model.config，tokenizer复用训练实例，不单独加载。
-  limits: {recent_actions: 12, card_page_size: 20}
 evaluator_command:
   - /CONFIRMED_DATA_DISK/apt/envs/agent/bin/python
   - -I

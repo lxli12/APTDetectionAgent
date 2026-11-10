@@ -81,7 +81,7 @@ def agent_setup_main(argv=None):
         help="Override an existing parameter, e.g. context.max_input_tokens=32768",
     )
     parser.add_argument("--job", type=Path)
-    parser.add_argument("--knowledge", type=Path)
+    # 知识服务入口暂不公开；实现保留在 env.knowledge。
     parser.add_argument("--tool-uid", type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -94,7 +94,6 @@ def agent_setup_main(argv=None):
             "detector_run",
             "detector_config",
             "job",
-            "knowledge",
             "tool_uid",
         )
         missing = [
@@ -107,7 +106,7 @@ def agent_setup_main(argv=None):
         settings = resolve_settings(yaml.safe_load(args.config.read_text()), args)
         settings["runtime"] = {
             "job": str(args.job.resolve()),
-            "knowledge": str(args.knowledge.resolve()),
+            "knowledge": None,  # 当前新运行不初始化知识服务。
             "tool_uid": args.tool_uid,
             "output": str(output),
         }
@@ -118,7 +117,7 @@ def agent_setup_main(argv=None):
         ) != task_inputs(settings):
             parser.error("output already contains a different experiment configuration")
         task = prepare_agent_environment(
-            settings, args.job.resolve(), args.knowledge.resolve(), args.tool_uid
+            settings, args.job.resolve(), None, args.tool_uid
         )
         save_settings(settings, output)
         print(task.run_id)

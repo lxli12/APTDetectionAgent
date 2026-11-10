@@ -12,7 +12,7 @@ COMMANDS = {
     "agent-jobs": ("apt_agent.commands", "agent_jobs_main"),
     "detector": ("detectors.commands", "detectorctl_main"),
     "control": ("env.commands", "control_main"),
-    "knowledge": ("env.commands", "build_knowledge_main"),
+    # "knowledge": ("env.commands", "build_knowledge_main"),  # 暂停公开入口
 }
 
 

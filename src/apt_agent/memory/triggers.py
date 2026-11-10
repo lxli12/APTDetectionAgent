@@ -186,7 +186,7 @@ class TriggerIndex:
         return dict(result)
 
 
-def subscriptions(cases, gaps, alerts):
+def subscriptions(cases, gaps, alerts, tasks=None):
     for case in cases.values():
         if case["status"] not in (
             "deferred",
@@ -221,3 +221,15 @@ def subscriptions(cases, gaps, alerts):
                     "type": "entity_activity",
                     "node_uuid": node,
                 }
+
+    for tid, task in (tasks or {}).items():
+        if task["state"] != "waiting":
+            continue
+        wake = task["wake"]
+        if "after" in wake:
+            from apt_agent.validation import utc_ns
+
+            predicate = {"type": "time_deadline", "review_at": utc_ns(wake["after"])}
+        else:
+            predicate = {"type": "entity_activity", "node_uuid": wake["node_uuid"]}
+        yield "task:" + tid, task["case_id"], predicate

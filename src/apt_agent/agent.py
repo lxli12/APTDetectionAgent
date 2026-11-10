@@ -143,7 +143,6 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_budget": self.builder.token_budget,
-            "context_limits": self.builder.limits,
             "tool_exposure": self.builder.tool_exposure,
             "model_context": self.builder.model_context,
             "memory_lifecycle": self.memory_lifecycle,
@@ -226,7 +225,12 @@ class APTDetectionAgent:
             raise ValueError("source checkpoint required by task")
         elif resume:
             initial_decisions = state["initial_decisions"]
-        env.configure_investigation(self.ablations, memory.case_digest)
+        env.configure_investigation(
+            self.ablations,
+            lambda arguments: memory.read_memory(
+                arguments, task.tool_limits["read_memory"]["limit"]
+            ),
+        )
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
@@ -357,8 +361,14 @@ class APTDetectionAgent:
         try:
             context = self.builder.build(observation, memory, env.registry)
         except ContextBudgetExceeded:
-            env.stop("context_budget", "token")
-            return
+            if not self._summarize_context(run):
+                env.stop("context_budget", "token")
+                return
+            try:
+                context = self.builder.build(observation, memory, env.registry)
+            except ContextBudgetExceeded:
+                env.stop("context_budget", "token")
+                return
         context_seconds = time.perf_counter() - started
         if not env.invocation():
             return
@@ -417,7 +427,11 @@ class APTDetectionAgent:
                     "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."
                 )
                 observation = env.reject(intended, error)
-                run.loop_control.record_rejection(context.get("focus_case_id"))
+                run.loop_control.record_rejection(
+                    context.get("focus_case_id"),
+                    format_error=isinstance(response, dict)
+                    and "invalid_raw_response" in response,
+                )
                 result = env.last_result
                 recorder.append(
                     "validation_error",
@@ -481,6 +495,79 @@ class APTDetectionAgent:
             prior_window,
             observation,
         )
+
+    def _summarize_context(self, run):
+        """仅在完整当前输入装不下时概括旧发现；不改原笔记或判断状态。"""
+        memory, env = run.memory, self.env
+        focus = self.builder.scheduler.select(
+            memory, env.visible_until, excluded=run.loop_control.yielded_case_ids
+        )
+        if focus is None:
+            return False
+        eligible = [
+            n
+            for n in memory.notes.values()
+            if n["case_id"] == focus and n["kind"] == "finding" and not n.get("task_id")
+        ]
+        old = eligible[:-2]
+        if not old:
+            return False
+        source_hash = digest(old)
+        if memory.summaries.get(focus, {}).get("source_hash") == source_hash:
+            return False
+        schema = {
+            "type": "object",
+            "properties": {"summary": {"type": "string", "minLength": 1}},
+            "required": ["summary"],
+            "additionalProperties": False,
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": "Compress these older investigation findings into a concise factual summary. Preserve counterevidence, uncertainty, entity identity and unresolved distinctions. Do not infer new facts or verdicts. Return only a JSON object with summary.",
+            },
+            {"role": "user", "content": json.dumps(old, ensure_ascii=False)},
+        ]
+        count = (
+            self.builder.message_counter(messages)
+            if self.builder.message_counter
+            else self.builder.count(json.dumps(messages))
+        )
+        if count > self.builder.token_budget or not env.invocation():
+            return False
+        output = self.policy.act({"messages": messages, "decision_schema": schema})
+        import jsonschema
+
+        valid = True
+        try:
+            jsonschema.validate(output.decision, schema)
+        except jsonschema.ValidationError:
+            valid = False
+        env.record_input_tokens(output.usage.get("input_tokens", 0))
+        run.recorder.append(
+            "context_compaction",
+            {
+                "case_id": focus,
+                "source_hash": source_hash,
+                "note_ids": [n["note_id"] for n in old],
+                "messages": messages,
+                "raw_response": output.raw_response,
+                "response": output.decision,
+                "usage": output.usage,
+                "accepted": valid,
+            },
+        )
+        if not valid:
+            return False
+        memory.summaries[focus] = {
+            "source_hash": source_hash,
+            "note_ids": [n["note_id"] for n in old],
+            "text": output.decision["summary"],
+            "sources": list(
+                dict.fromkeys(s["record_id"] for n in old for s in n["sources"])
+            ),
+        }
+        return True
 
     @staticmethod
     def _rpc_error_fields(error):
@@ -796,7 +883,7 @@ class APTDetectionAgent:
         }
         for event in events:
             payload, kind = event["payload"], event["kind"]
-            if kind == "llm":
+            if kind in {"llm", "context_compaction"}:
                 for key in totals["usage"]:
                     totals["usage"][key] += payload.get("usage", {}).get(key, 0)
             elif kind == "memory_transaction":
