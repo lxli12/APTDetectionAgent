@@ -15,7 +15,7 @@ from apt_agent.context import ContextBudgetExceeded
 from apt_agent.interfaces import Environment, Memory, MemoryFactory, Model, StepResult
 from apt_agent.loop import LoopControl
 from env.event_store import EventRecorder, durable_json, sync_directory
-from env.schemas import TERMINAL_CASE_STATUSES, ToolCall
+from env.schemas import TERMINAL_CASE_STATUSES, ToolCall, task_inputs
 from env.tools.feedback import (
     PublicValidationError,
     is_contract_error,
@@ -238,7 +238,7 @@ class APTDetectionAgent:
             initial_decisions,
             observation,
             resume,
-            LoopControl(**state["loop_control"]) if resume else LoopControl(),
+            LoopControl(),
         )
         if not resume:
             self._save_checkpoint(run)
@@ -260,7 +260,7 @@ class APTDetectionAgent:
         current_settings = settings
         if previous_settings != current_settings:
             raise ValueError("resume changes context or memory settings")
-        if state["environment"]["task"] != task.model_dump():
+        if task_inputs(state["environment"]["task"]) != task_inputs(task.model_dump()):
             raise ValueError("resume task mismatch")
         if state.get("ablations") != self.ablations:
             raise ValueError("resume changes ablations")
@@ -287,7 +287,7 @@ class APTDetectionAgent:
         recovery = run.loop_control.route(env.visible_until, task.budgets)
         if recovery:
             next_case = self.builder.scheduler.select(
-                memory, env.visible_until, excluded=run.loop_control.yielded_cases
+                memory, env.visible_until, excluded=run.loop_control.yielded_case_ids
             )
             recovery["next_case_id"] = next_case
             recovery["action"] = "switch_case" if next_case else "advance_window"
@@ -387,8 +387,7 @@ class APTDetectionAgent:
                 raise ValueError("input token budget exceeded")
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
-            phase_prefix = env.observe()["visible_until_exclusive"]
-            if decision.focus_case_id in run.loop_control.yielded_cases:
+            if decision.focus_case_id in run.loop_control.yielded_case_ids:
                 raise PublicValidationError(
                     "This case yielded for the current window. Work on the selected case; "
                     "its evidence and unresolved questions are retained for a later window."
@@ -401,9 +400,9 @@ class APTDetectionAgent:
             )
             result = env.last_result
             if result.status == "ok":
-                run.loop_control.record_success(decision, phase_prefix)
+                run.loop_control.record_success(decision)
             elif result.status in {"invalid", "not_ready"}:
-                run.loop_control.record_rejection(decision.focus_case_id, phase_prefix)
+                run.loop_control.record_rejection(decision.focus_case_id)
             if result.status == "tool_error":
                 env.stop("tool_error")
             if decision.focus_case_id:
@@ -418,9 +417,7 @@ class APTDetectionAgent:
                     "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."
                 )
                 observation = env.reject(intended, error)
-                run.loop_control.record_rejection(
-                    context.get("focus_case_id"), env.visible_until
-                )
+                run.loop_control.record_rejection(context.get("focus_case_id"))
                 result = env.last_result
                 recorder.append(
                     "validation_error",
@@ -621,7 +618,6 @@ class APTDetectionAgent:
         state = {
             "policy_hash": self.policy.policy_hash,
             "runner_settings": settings,
-            "loop_control": run.loop_control.snapshot(),
             "ablations": self.ablations,
             "trace_sequence": recorder.sequence,
             "environment": env.snapshot(),

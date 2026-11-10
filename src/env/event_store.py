@@ -14,6 +14,7 @@ import shutil
 import sys
 import uuid
 
+from env.schemas import task_inputs
 from runtime_metrics import measured
 from storage import atomic_json, canonical, digest, file_hash
 
@@ -435,7 +436,13 @@ class DetectorWindowStore:
         self.cache_lock = Lock()
         manifest = self.root / "identity.json"
         if manifest.exists():
-            if json.loads(manifest.read_text()) != identity:
+            saved = json.loads(manifest.read_text())
+            if "task" in saved:
+                saved["task"] = task_inputs(saved["task"])
+            expected = dict(identity)
+            if "task" in expected:
+                expected["task"] = task_inputs(expected["task"])
+            if saved != expected:
                 raise ValueError("detector window store identity differs")
         else:
             durable_json(manifest, identity)

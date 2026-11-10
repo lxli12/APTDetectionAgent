@@ -32,65 +32,62 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    phase: str | None = None
-    case_id: str | None = None
-    visible_until: int | None = None
-    completed: int = 0
-    rejected: int = 0
-    yielded_cases: list[str] = field(default_factory=list)
-    window: int | None = None
-    recovery: dict = field(default_factory=dict)
+    workflow_phase: str | None = None
+    focus_case_id: str | None = None
+    phase_action_count: int = 0
+    consecutive_rejection_count: int = 0
+    yielded_case_ids: list[str] = field(default_factory=list)
+    window_end_ns: int | None = None
 
-    def route(self, now, budgets):
+    def route(self, window_end_ns, budgets):
         """Yield a bounded local attempt without changing any investigation verdict."""
-        self.recovery = {}
-        if self.window != now:
-            self.window = now
-            self.yielded_cases = []
-            self.completed = self.rejected = 0
+        if self.window_end_ns != window_end_ns:
+            self.window_end_ns = window_end_ns
+            self.yielded_case_ids = []
+            self.phase_action_count = self.consecutive_rejection_count = 0
         reason = (
-            "correction_limit"
-            if self.rejected >= budgets.max_consecutive_invalid
+            "consecutive_rejection_limit"
+            if self.consecutive_rejection_count >= budgets.consecutive_rejection_limit
             else (
-                "phase_limit"
-                if self.completed >= budgets.max_consecutive_phase_steps
+                "phase_action_limit"
+                if self.phase_action_count >= budgets.phase_action_limit
                 else None
             )
         )
         if reason is None:
             return None
-        if self.case_id and self.case_id not in self.yielded_cases:
-            self.yielded_cases.append(self.case_id)
-        self.recovery = {
+        if self.focus_case_id and self.focus_case_id not in self.yielded_case_ids:
+            self.yielded_case_ids.append(self.focus_case_id)
+        transition = {
             "reason": reason,
-            "yielded_case_id": self.case_id,
+            "yielded_case_id": self.focus_case_id,
             "memory_updates": "Proposals rejected before execution were not committed; existing evidence and unresolved cases are retained.",
         }
-        self.phase = self.case_id = self.visible_until = None
-        self.completed = self.rejected = 0
-        return self.recovery
+        self.workflow_phase = self.focus_case_id = None
+        self.phase_action_count = self.consecutive_rejection_count = 0
+        return transition
 
-    def record_rejection(self, case_id, visible_until):
+    def record_rejection(self, focus_case_id):
         # Count consecutive corrections, including malformed proposals with no resolved action.
-        self.rejected += 1
-        self.case_id = case_id
-        self.visible_until = visible_until
+        self.consecutive_rejection_count += 1
+        if self.focus_case_id != focus_case_id:
+            self.phase_action_count = 0
+            self.workflow_phase = None
+        self.focus_case_id = focus_case_id
 
-    def same_scope(self, decision, visible_until):
-        return (self.phase, self.case_id, self.visible_until) == (
+    def same_scope(self, decision):
+        return (self.workflow_phase, self.focus_case_id) == (
             decision.next_action.workflow_phase,
             decision.focus_case_id,
-            visible_until,
         )
 
-    def record_success(self, decision, visible_until):
-        self.rejected = 0
-        self.completed = (
-            self.completed + 1 if self.same_scope(decision, visible_until) else 1
+    def record_success(self, decision):
+        self.consecutive_rejection_count = 0
+        self.phase_action_count = (
+            self.phase_action_count + 1 if self.same_scope(decision) else 1
         )
-        self.phase = decision.next_action.workflow_phase
-        self.case_id = decision.focus_case_id
-        self.visible_until = visible_until
+        self.workflow_phase = decision.next_action.workflow_phase
+        self.focus_case_id = decision.focus_case_id
 
     def snapshot(self):
         return asdict(self)
@@ -98,6 +95,6 @@ class LoopControl:
     def observation(self, budgets):
         return {
             **self.snapshot(),
-            "max_consecutive_phase_steps": budgets.max_consecutive_phase_steps,
-            "max_consecutive_invalid": budgets.max_consecutive_invalid,
+            "phase_action_limit": budgets.phase_action_limit,
+            "consecutive_rejection_limit": budgets.consecutive_rejection_limit,
         }

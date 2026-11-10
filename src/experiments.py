@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
 from config import merge
+from env.schemas import task_inputs
 from preprocessing.datasets import source_TEST as TEST
 from storage import digest, file_hash, path_component
 
@@ -278,13 +279,12 @@ AGENT_ABLATIONS = {
 
 
 def save_settings(settings, output):
-    """结果目录保存解析后的参数；不覆盖另一组实验的配置。"""
+    """保存解析后的参数；同一任务续跑仅允许调整执行额度。"""
     path = output / "config.yaml"
     if path.exists():
-        if yaml.safe_load(path.read_text()) != settings:
+        if task_inputs(yaml.safe_load(path.read_text())) != task_inputs(settings):
             raise ValueError(
                 "output already contains a different experiment configuration"
             )
-        return
     output.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(settings, allow_unicode=True, sort_keys=False))

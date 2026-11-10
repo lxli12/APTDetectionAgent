@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import logging
 
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
@@ -9,8 +10,8 @@ import yaml
 from apt_agent.context import resolve_limits
 from apt_agent.factory import Components
 from config import merge
-from env.schemas import EpisodeTask
-from storage import agent_defaults, atomic_json, digest
+from env.schemas import EpisodeTask, task_inputs
+from storage import agent_defaults, atomic_json
 
 
 class Artifacts(BaseModel):
@@ -65,10 +66,18 @@ def freeze_runtime(config, output, resume=False):
     value = config.model_dump(mode="json")
     if path.exists():
 
-        if not resume or digest(json.loads(path.read_text())) != digest(value):
+        saved = json.loads(path.read_text())
+        previous = {**saved, "task": task_inputs(saved["task"])}
+        current = {**value, "task": task_inputs(value["task"])}
+        if not resume or previous != current:
             raise ValueError(
                 "effective configuration changed; start a separate episode"
             )
-    else:
-        atomic_json(path, value)
+        if saved["task"]["budgets"] != value["task"]["budgets"]:
+            logging.getLogger("apt_agent.configuration").info(
+                "Resuming with execution limits: previous=%s current=%s",
+                saved["task"]["budgets"],
+                value["task"]["budgets"],
+            )
+    atomic_json(path, value)
     return config.model_dump(mode="python")

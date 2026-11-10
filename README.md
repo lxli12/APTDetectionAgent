@@ -164,6 +164,9 @@ tail -f /path/to/job/run.log
 
 Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts and evaluation. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
 
+
+`defaults.budgets.phase_action_limit` defaults to `5`; `defaults.budgets.consecutive_rejection_limit` defaults to `3`. For a prepared Agent task, override `task.budgets.phase_action_limit` with `--set`. Existing runs accept updated execution limits with `--resume`: completed windows remain committed, and the next window starts with a fresh phase counter. No checkpoint conversion is required.
+
 Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. Set `context.model_info.context_window`, `context.max_input_tokens` and `context.max_output_tokens` explicitly when comparing models under the same context budget. These limits do not grow with the model's advertised capacity.
 
 ### Teacher generation, SFT and RL

@@ -32,6 +32,7 @@ from env.schemas import (
     KnowledgeCard,
     ToolCall,
     ToolResult,
+    task_inputs,
 )
 from env.tools.feedback import (
     ContractError,
@@ -52,6 +53,11 @@ from preprocessing.datasets import (
 )
 from runtime_metrics import verify_timing_evidence
 from storage import atomic_json, canonical, digest, read_json
+
+
+class BudgetExceeded(ValueError):
+    """A declared execution limit prevented committing the tool result."""
+
 
 # 从显式公开配置构造调查环境并验证冻结运行资源。
 
@@ -496,8 +502,8 @@ class APTStreamEnv:
 
     def record_input_tokens(self, count):
         self.input_tokens += count
-        if self.input_tokens >= self.task.budgets.max_input_tokens:
-            self.stop("token_budget", "token")
+        if self.input_tokens >= self.task.budgets.total_input_token_limit:
+            self.stop("total_input_token_limit", "token")
             return False
         return True
 
@@ -692,12 +698,12 @@ class APTStreamEnv:
     def remaining(self):
         b = self.task.budgets
         return {
-            "policy_decisions": b.max_policy_decisions - self.decisions,
-            "total_tool_calls": b.max_total_tool_calls - self.calls,
-            "input_tokens": b.max_input_tokens - self.input_tokens,
-            "tool_output_bytes": b.max_tool_output_bytes - self.output_bytes,
-            "unique_nodes": b.max_unique_nodes_retrieved - len(self.observed_nodes),
-            "unique_edges": b.max_unique_edges_retrieved - len(self.observed_edges),
+            "policy_decisions": b.policy_decision_limit - self.decisions,
+            "total_tool_calls": b.tool_call_limit - self.calls,
+            "input_tokens": b.total_input_token_limit - self.input_tokens,
+            "tool_output_bytes": b.tool_output_byte_limit - self.output_bytes,
+            "unique_nodes": b.retrieved_node_limit - len(self.observed_nodes),
+            "unique_edges": b.retrieved_edge_limit - len(self.observed_edges),
         }
 
     # 标记调查结束并保存终止原因。
@@ -711,13 +717,13 @@ class APTStreamEnv:
     def invocation(self, input_tokens=0):
         if self.done:
             raise ValueError("run has ended")
-        if self.decisions >= self.task.budgets.max_policy_decisions:
-            self.stop("decision_budget", "decision")
+        if self.decisions >= self.task.budgets.policy_decision_limit:
+            self.stop("policy_decision_limit", "decision")
             return False
         self.decisions += 1
         self.input_tokens += input_tokens
-        if self.input_tokens >= self.task.budgets.max_input_tokens:
-            self.stop("token_budget", "token")
+        if self.input_tokens >= self.task.budgets.total_input_token_limit:
+            self.stop("total_input_token_limit", "token")
             return False
         return True
 
@@ -747,17 +753,16 @@ class APTStreamEnv:
 
     # 检查是否达到调查终止条件或资源上限。
     def _end_limits(self):
-        if self.decisions >= self.task.budgets.max_policy_decisions:
-            self.stop("decision_budget", "decision")
-        if self.calls >= self.task.budgets.max_total_tool_calls:
-            self.stop("tool_budget", "tool")
-        if self.output_bytes >= self.task.budgets.max_tool_output_bytes:
-            self.stop("output_budget", "evidence")
-        if (
-            len(self.observed_nodes) >= self.task.budgets.max_unique_nodes_retrieved
-            or len(self.observed_edges) >= self.task.budgets.max_unique_edges_retrieved
-        ):
-            self.stop("evidence_budget", "evidence")
+        if self.decisions >= self.task.budgets.policy_decision_limit:
+            self.stop("policy_decision_limit", "decision")
+        if self.calls >= self.task.budgets.tool_call_limit:
+            self.stop("tool_call_limit", "tool")
+        if self.output_bytes >= self.task.budgets.tool_output_byte_limit:
+            self.stop("tool_output_byte_limit", "evidence")
+        if len(self.observed_nodes) >= self.task.budgets.retrieved_node_limit:
+            self.stop("retrieved_node_limit", "evidence")
+        if len(self.observed_edges) >= self.task.budgets.retrieved_edge_limit:
+            self.stop("retrieved_edge_limit", "evidence")
 
     # 校验并解析与查询条件绑定的分页游标。
     def _cursor(self, args, offset=None):
@@ -937,11 +942,14 @@ class APTStreamEnv:
                 edges.update(c.edge_ids)
             if (
                 len(self.observed_nodes | nodes)
-                > self.task.budgets.max_unique_nodes_retrieved
-                or len(self.observed_edges | edges)
-                > self.task.budgets.max_unique_edges_retrieved
+                > self.task.budgets.retrieved_node_limit
             ):
-                raise OverflowError("evidence budget exceeded")
+                raise BudgetExceeded("retrieved_node_limit")
+            if (
+                len(self.observed_edges | edges)
+                > self.task.budgets.retrieved_edge_limit
+            ):
+                raise BudgetExceeded("retrieved_edge_limit")
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
@@ -963,8 +971,8 @@ class APTStreamEnv:
                 usage={"nodes": len(nodes), "edges": len(edges)},
             )
             size = len(canonical(result.payload).encode())
-            if self.output_bytes + size > self.task.budgets.max_tool_output_bytes:
-                raise OverflowError("output budget exceeded")
+            if self.output_bytes + size > self.task.budgets.tool_output_byte_limit:
+                raise BudgetExceeded("tool_output_byte_limit")
             self.observed_nodes |= nodes
             self.observed_edges |= edges
             for c in new_evidence:
@@ -994,8 +1002,8 @@ class APTStreamEnv:
                 self.pending_advance = pending_before
                 self.manifest = manifest_before
                 self.done, self.reason = done_before, reason_before
-            if isinstance(exc, OverflowError):
-                status, error = "budget_exceeded", "budget_exceeded"
+            if isinstance(exc, BudgetExceeded):
+                status, error = "budget_exceeded", str(exc)
             elif execution_phase == "result":
                 status, error = "tool_error", "tool returned an invalid result"
             elif isinstance(exc, FileNotFoundError):
@@ -1018,7 +1026,7 @@ class APTStreamEnv:
             self.failed += 1
             self.invalid_streak += 1
             if status == "budget_exceeded":
-                self.stop("evidence_budget", "evidence")
+                self.stop(error, "evidence")
         result.feedback = rejection_feedback(
             result.error or "ok", raw, result.visible_until_exclusive
         )
@@ -1082,13 +1090,17 @@ class APTStreamEnv:
     # 校验资源身份并恢复完整环境快照。
     def restore(self, state, retry_execution_error=False):
         self._stop_prefetch()
-        if state["task"] != self.task.model_dump():
+        if task_inputs(state["task"]) != task_inputs(self.task.model_dump()):
             raise ValueError("resume task mismatch")
         self.detectors = self._detector_runtime
         self.replay = TimeGatedReplayEngine(self.adapter, self.task)
         source_root = Path(state["detector_store"])
         destination = self._storage_root
-        if destination is not None and destination.resolve() != source_root.resolve():
+        if (
+            destination is not None
+            and destination.resolve() != source_root.resolve()
+            and state["task"]["budgets"] == self.task.budgets.model_dump()
+        ):
             # 审阅重执行使用新运行目录，不能推进来源运行的 detector 状态。
 
             identity = WindowPipeline.identity(self.task, self._detector_runtime)
@@ -1427,7 +1439,7 @@ class WindowPipeline:
     @staticmethod
     def identity(task, runtime):
         return {
-            "task": task.model_dump(),
+            "task": task_inputs(task.model_dump()),
             "registry": runtime.hash,
             "profile": runtime.profile_hash,
         }

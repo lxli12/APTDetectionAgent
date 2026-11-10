@@ -131,7 +131,7 @@ class ContextBuilder:
         focus = self.scheduler.select(
             memory,
             observation["visible_until_exclusive"],
-            excluded=observation.get("loop_control", {}).get("yielded_cases", ()),
+            excluded=observation.get("loop_control", {}).get("yielded_case_ids", ()),
         )
         # 模型目录与响应 Schema 共用同一筛选结果，保留底层执行器身份。
         has_basis = bool(memory.evidence) or any(

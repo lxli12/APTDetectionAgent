@@ -14,7 +14,7 @@ from apt_agent.factory import get_agent, get_environment, get_model
 from apt_agent.logging import attach_file_handler, detach_file_handler
 from apt_agent.loop import AgentRunner
 from env.environment import prepare_agent_environment
-from env.schemas import EpisodeTask
+from env.schemas import EpisodeTask, task_inputs
 from env.trace import iter_artifact_records
 from evaluation.report import evaluate_agent_output
 from experiments import (
@@ -113,7 +113,9 @@ def agent_setup_main(argv=None):
         }
         # 先检查已有快照，避免覆盖旧任务；真正准备成功后再发布运行参数。
         saved = output / "config.yaml"
-        if saved.exists() and yaml.safe_load(saved.read_text()) != settings:
+        if saved.exists() and task_inputs(
+            yaml.safe_load(saved.read_text())
+        ) != task_inputs(settings):
             parser.error("output already contains a different experiment configuration")
         task = prepare_agent_environment(
             settings, args.job.resolve(), args.knowledge.resolve(), args.tool_uid

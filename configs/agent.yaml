@@ -64,14 +64,14 @@ defaults:
     formatter: {kind: json}
   # 全时段调查的明确上限；触及预算则报告部分运行，不能声称全流完成。
   budgets:
-    max_policy_decisions: 10000
-    max_total_tool_calls: 10000
-    max_input_tokens: 50000000
-    max_tool_output_bytes: 500000000
-    max_unique_nodes_retrieved: 200000
-    max_unique_edges_retrieved: 1000000
-    max_consecutive_invalid: 3
-    max_consecutive_phase_steps: 3
+    policy_decision_limit: 10000
+    tool_call_limit: 10000
+    total_input_token_limit: 50000000
+    tool_output_byte_limit: 500000000
+    retrieved_node_limit: 200000
+    retrieved_edge_limit: 1000000
+    consecutive_rejection_limit: 3
+    phase_action_limit: 5
 models:
   deepseek-v4-pro:
     policy:

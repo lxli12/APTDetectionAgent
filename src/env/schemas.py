@@ -69,41 +69,38 @@ class Strict(BaseModel):
 
 
 class Budgets(Contract):
-    max_policy_decisions: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["max_policy_decisions"],
+    policy_decision_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["policy_decision_limit"],
         gt=0,
     )
-    max_total_tool_calls: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["max_total_tool_calls"],
+    tool_call_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["tool_call_limit"],
         gt=0,
     )
-    max_input_tokens: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["max_input_tokens"], gt=0
-    )
-    max_tool_output_bytes: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["max_tool_output_bytes"],
+    total_input_token_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["total_input_token_limit"],
         gt=0,
     )
-    max_unique_nodes_retrieved: int = Field(
+    tool_output_byte_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["tool_output_byte_limit"],
+        gt=0,
+    )
+    retrieved_node_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["retrieved_node_limit"],
+        gt=0,
+    )
+    retrieved_edge_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["retrieved_edge_limit"],
+        gt=0,
+    )
+    consecutive_rejection_limit: int = Field(
         default_factory=lambda: agent_defaults()["budgets"][
-            "max_unique_nodes_retrieved"
+            "consecutive_rejection_limit"
         ],
         gt=0,
     )
-    max_unique_edges_retrieved: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"][
-            "max_unique_edges_retrieved"
-        ],
-        gt=0,
-    )
-    max_consecutive_invalid: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["max_consecutive_invalid"],
-        gt=0,
-    )
-    max_consecutive_phase_steps: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"][
-            "max_consecutive_phase_steps"
-        ],
+    phase_action_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["phase_action_limit"],
         gt=0,
     )
 
@@ -113,6 +110,11 @@ def default_tool_limits():
 
 
 AGENT_WINDOW_NS = 900_000_000_000
+
+
+def task_inputs(task: dict) -> dict:
+    """执行额度可在续跑时调整，不改变数据、模型或窗口输入。"""
+    return {key: value for key, value in task.items() if key != "budgets"}
 
 
 class EpisodeTask(Contract):

@@ -480,7 +480,7 @@ class RemoteEnvironment:
                     while True:
                         response = read_json_line(
                             stream,
-                            self.task.budgets.max_tool_output_bytes + MAX_REQUEST,
+                            self.task.budgets.tool_output_byte_limit + MAX_REQUEST,
                             size_error="RPC response size",
                         )
                         if isinstance(response, dict) and set(response) == {
