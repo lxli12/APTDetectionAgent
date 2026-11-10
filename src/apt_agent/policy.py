@@ -282,6 +282,7 @@ class LocalPolicy(StatelessPolicy):
         seed=0,
         max_new_tokens=None,
         temperature=None,
+        enable_thinking=False,
     ):
         # API-only installations do not require the local tensor backend.
         import torch
@@ -299,6 +300,9 @@ class LocalPolicy(StatelessPolicy):
             temperature,
         )
         self.calls = []
+        if type(enable_thinking) is not bool:
+            raise ValueError("enable_thinking must be boolean")
+        self.enable_thinking = enable_thinking
 
     def reset(self, task):
         self._torch.manual_seed(self.seed)
@@ -340,7 +344,7 @@ class LocalPolicy(StatelessPolicy):
             context["messages"],
             tokenize=False,
             add_generation_prompt=True,
-            enable_thinking=False,
+            enable_thinking=self.enable_thinking,
         )
         inputs = self.tokenizer(
             prompt,
@@ -419,7 +423,15 @@ class LocalPolicy(StatelessPolicy):
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
         del generated, inputs, tokens, old, cache
         release_gpu_cache(self._torch)
-        decision = parse_decision(text)
+        # Qwen 的 thinking 起始标记可能已在输入模板中；只有闭合后才解析最终答案。
+        if self.enable_thinking:
+            _, closed, answer = text.partition("</think>")
+            decision = (
+                parse_decision(answer.strip())
+                if closed else {"invalid_raw_response": text}
+            )
+        else:
+            decision = parse_decision(text)
         return ModelResponse(
             decision=decision,
             token_trace=record,

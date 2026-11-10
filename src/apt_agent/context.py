@@ -483,9 +483,12 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             )
         name = getattr(tokenizer, "name_or_path", token_options.get("name", "local"))
         kwargs = token_options.get("chat_template_kwargs", {"enable_thinking": False})
-        if model is not None and kwargs != {"enable_thinking": False}:
+        if model is not None and (
+            set(kwargs) != {"enable_thinking"}
+            or type(kwargs["enable_thinking"]) is not bool
+        ):
             raise ValueError(
-                "local context template must match LocalPolicy/SFT enable_thinking=False"
+                "local context template requires boolean enable_thinking"
             )
         if getattr(tokenizer, "chat_template", None):
 

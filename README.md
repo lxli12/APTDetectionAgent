@@ -178,6 +178,8 @@ Run this from the source checkout. Use a separate job directory and configuratio
 
 Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. Set `context.model_info.context_window`, `context.max_input_tokens` and `context.max_output_tokens` explicitly when comparing models under the same context budget. These limits do not grow with the model's advertised capacity.
 
+For local Qwen thinking, pass `--set 'context.tokenizer={chat_template_kwargs: {enable_thinking: true}}'`. The same template option controls generation and input counting. Thinking tokens share the configured output limit; the raw response and token trace retain them. Only the answer after a completed `</think>` is parsed as a decision. An unfinished thinking response is rejected by the normal validation path. The default remains thinking disabled.
+
 ### Teacher generation, SFT and RL
 
 ```bash

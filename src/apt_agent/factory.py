@@ -93,6 +93,9 @@ def _local_model(config, context_components, resources=None):
                     "temperature", agent_defaults()["generation"]["temperature"]
                 ),
                 max_new_tokens=output_limit,
+                enable_thinking=builder.model_context["chat_template_kwargs"][
+                    "enable_thinking"
+                ],
             ),
             builder,
         )
@@ -112,6 +115,9 @@ def _local_model(config, context_components, resources=None):
             seed=policy.seed,
             temperature=policy.temperature,
             max_new_tokens=output_limit,
+            enable_thinking=builder.model_context["chat_template_kwargs"][
+                "enable_thinking"
+            ],
         ),
         builder,
     )
