@@ -67,6 +67,7 @@ from preprocessing.graph_data import (
 from runtime_metrics import (
     WINDOW_NS,
     gpu_memory_usage,
+    release_gpu_cache,
     measured,
     profile_identity,
     verify_timing_evidence,
@@ -703,6 +704,7 @@ class FrozenDetectorRegistry:
             },
         }
         self.windows = [telemetry]
+        release_gpu_cache(torch)
         return telemetry
 
     def query(

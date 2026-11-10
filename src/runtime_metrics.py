@@ -547,6 +547,14 @@ def embedding_progress(model_class, description, total_epochs=None):
 # ── 进程和设备资源采样 ──
 
 
+def release_gpu_cache(torch_module):
+    """归还各可见GPU的空闲缓存；保留活动张量、模型状态和RNG。"""
+    if torch_module.cuda.is_initialized():
+        for device in range(torch_module.cuda.device_count()):
+            with torch_module.cuda.device(device):
+                torch_module.cuda.empty_cache()
+
+
 # 采样指定设备的峰值显存；CPU 路径保持无 GPU 依赖。
 def gpu_memory_usage(device):
     if str(device).startswith("cuda"):

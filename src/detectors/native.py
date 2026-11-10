@@ -34,7 +34,7 @@ from env.schemas import Edge
 from preprocessing.datasets import Visibility, fuse_window
 from preprocessing.features.text import project_event
 from preprocessing.runtime import offline_nltk
-from runtime_metrics import gpu_memory_usage
+from runtime_metrics import gpu_memory_usage, release_gpu_cache
 from storage import resource_root
 
 
@@ -210,6 +210,7 @@ def _worker(connection, descriptor):
                         result = model.reset()
                     else:
                         raise ValueError("Unknown native inference operation")
+                    release_gpu_cache(torch)
                     connection.send({"result": result})
                 except Exception:
                     connection.send({"error": traceback.format_exc()})

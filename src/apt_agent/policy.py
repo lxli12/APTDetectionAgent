@@ -9,6 +9,7 @@ import os
 import urllib.request
 
 from apt_agent.interfaces import ModelResponse
+from runtime_metrics import release_gpu_cache
 from storage import agent_defaults, canonical, digest, file_hash
 
 
@@ -390,9 +391,7 @@ class LocalPolicy(StatelessPolicy):
             )
             prefix = inputs.input_ids.shape[1]
             tokens = generated.sequences[0, prefix:].cpu()
-            old = self._torch.tensor(
-                logprobs.finish(tokens[-1]), dtype=logprobs.dtype
-            )
+            old = self._torch.tensor(logprobs.finish(tokens[-1]), dtype=logprobs.dtype)
         gpu_usage = {}
         if gpu_start is not None:
             with self._torch.cuda.device(self.model.device):
@@ -419,9 +418,7 @@ class LocalPolicy(StatelessPolicy):
         self.calls.append(record)
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
         del generated, inputs, tokens, old, cache
-        if self.model.device.type == "cuda":
-            with self._torch.cuda.device(self.model.device):
-                self._torch.cuda.empty_cache()
+        release_gpu_cache(self._torch)
         decision = parse_decision(text)
         return ModelResponse(
             decision=decision,
