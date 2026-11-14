@@ -544,6 +544,28 @@ class APTDetectionAgent:
                     "text": output.decision["summary"],
                 }
                 return True
+            # 重试必须带上失败反馈；不重放可能已耗尽输出预算的原始推理。
+            # 只修正输出要求，原历史、来源哈希及正式记忆保持不变。
+            messages = [
+                *messages[:2],
+                {
+                    "role": "user",
+                    "content": (
+                        "The previous summary was rejected: it did not produce a "
+                        "complete JSON object matching the supplied schema. "
+                        "Keep reasoning brief; return a concise summary under "
+                        "300 words, finish the final JSON within the output "
+                        "budget, and do not investigate or enumerate every row."
+                    ),
+                },
+            ]
+            count = (
+                self.builder.message_counter(messages)
+                if self.builder.message_counter
+                else self.builder.count(json.dumps(messages))
+            )
+            if count > self.builder.token_budget:
+                return False
         return False
 
     @staticmethod

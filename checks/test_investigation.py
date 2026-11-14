@@ -505,6 +505,48 @@ def test_history_summary_is_used_and_bound_to_original_history(runtime, tmp_path
     assert events[0][0] == "context_compaction"
 
 
+def test_history_compaction_retry_receives_feedback_without_committing_rejection(runtime, tmp_path):
+    from apt_agent.agent import APTDetectionAgent
+    from apt_agent.interfaces import ModelResponse
+    from types import SimpleNamespace
+    import copy
+
+    ref = opened(runtime)
+    for i in range(4):
+        act(runtime, "update_investigation", operation="note", notes=[{
+            "kind": "finding", "text": f"observed write {i}",
+            "sources": [{"record_id": ref}],
+        }])
+    env, mem = runtime
+    before = copy.deepcopy(mem.snapshot())
+    seen, events = [], []
+
+    def respond(context):
+        seen.append(copy.deepcopy(context))
+        assert mem.snapshot() == before
+        return ModelResponse(decision=(
+            {"invalid_raw_response": "unfinished reasoning"}
+            if len(seen) == 1 else {"summary": "Writes observed; intent unresolved."}
+        ))
+
+    agent = object.__new__(APTDetectionAgent)
+    agent.env, agent.output = env, tmp_path
+    agent.builder = ContextBuilder(100000)
+    agent.policy = SimpleNamespace(act=respond)
+    run = SimpleNamespace(memory=mem, recorder=SimpleNamespace(
+        append=lambda kind, payload: events.append((kind, payload))
+    ))
+    assert agent._summarize_context(run)
+    assert len(seen) == 2
+    assert seen[0]["messages"] == seen[1]["messages"][:2]
+    assert "previous summary was rejected" in seen[1]["messages"][-1]["content"]
+    assert "unfinished reasoning" not in str(seen[1]["messages"])
+    assert [p["accepted"] for _, p in events] == [False, True]
+    assert events[0][1]["source_hash"] == events[1][1]["source_hash"]
+    assert mem.summaries["history"]["text"] == "Writes observed; intent unresolved."
+    assert len(mem.notes) == 4
+
+
 from storage import digest
 
 

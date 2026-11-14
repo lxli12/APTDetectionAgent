@@ -3,3 +3,5 @@ Summarize this chronological investigation history and previous summary.
 Preserve findings, competing normal/attack explanations, counterevidence, unresolved questions, entity IDs and record IDs. Do not create facts, task states or alerts.
 
 Return only one JSON object matching the supplied response schema.
+
+This is a compact historical index, not a new investigation. Keep the summary under 300 words. Group repeated detector rows and operations; retain record IDs for retrieving omitted detail rather than copying every score, attribute or event. Preserve uncertainty and distinguish rejected proposals from executed actions. Keep reasoning brief and leave enough of the output budget for the complete final JSON.
