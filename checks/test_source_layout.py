@@ -4,7 +4,7 @@ import importlib.util
 import json
 import shutil
 
-from apt_agent.context import load_policy_prompt
+from apt_agent.context import load_prompt
 from config import bundled_identity, load_profile
 import storage
 
@@ -18,7 +18,8 @@ def test_runtime_resources_without_private_docs(tmp_path, monkeypatch):
     try:
         assert storage.agent_defaults()
         assert load_profile("velox")
-        assert load_policy_prompt()
+        assert load_prompt("agent")
+        assert load_prompt("history_compaction")
         identity = bundled_identity()
         assert identity["source_hash"]
         assert identity["profiles"]
@@ -41,6 +42,7 @@ def test_release_staging_excludes_private_docs(tmp_path, monkeypatch):
         "src/main.py",
         "configs/agent.yaml",
         "prompts/agent.txt",
+        "prompts/history_compaction.txt",
         "docs/detector-source-manifest.json",
         "docs/private.md",
     ):
@@ -48,6 +50,11 @@ def test_release_staging_excludes_private_docs(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture")
     manifest = sync.stage_source(source, release)
-    assert set(manifest) == {"src/main.py", "configs/agent.yaml", "prompts/agent.txt"}
+    assert set(manifest) == {
+        "src/main.py",
+        "configs/agent.yaml",
+        "prompts/agent.txt",
+        "prompts/history_compaction.txt",
+    }
     assert not (release / "docs").exists()
     assert json.loads((release / "source-manifest.json").read_text()) == manifest

@@ -90,11 +90,18 @@ class Memory(Protocol):
         self, operations, env, context_ids, decision_id=None, decision_index=None
     ): ...
     def record_query(
-        self, decision, result, context, visible_until, requested=None
+        self,
+        decision,
+        result,
+        context,
+        visible_until,
+        requested=None,
+        result_ref=None,
+        memory_changes=None,
     ): ...
     def wake(self, env): ...
     def active_alerts(self): ...
-    def read_memory(self, arguments: dict, size: int = 100) -> dict: ...
+    def read_memory(self, arguments: dict, size: int | None = None) -> dict: ...
 
 
 MemoryFactory = Callable[[str, str], Memory]

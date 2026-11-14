@@ -32,12 +32,11 @@ def current_task(memory, cid, now):
 
 
 class Scheduler:
-    def select(self, memory, now, excluded=()):
+    def select(self, memory, now):
         cases = [
             c
             for c in memory.cases.values()
             if c["status"] not in TERMINAL_CASE_STATUSES
-            and c["case_id"] not in excluded
         ]
         cases = [
             c
@@ -69,9 +68,6 @@ class CaseRetriever:
                 key = card.get("evidence_id", card.get("anomaly_id"))
                 if key:
                     cards[key] = deepcopy(card)
-        if case:
-            for key, page in case.get("last_result_pages", {}).items():
-                cards.setdefault(key, deepcopy(page))
         refs = set(cards)
         return RetrievalResult(
             cards=cards,

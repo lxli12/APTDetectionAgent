@@ -11,19 +11,24 @@ import json
 import logging
 import time
 
-from apt_agent.context import ContextBudgetExceeded
+from apt_agent.context import ContextBudgetExceeded, load_prompt
 from apt_agent.interfaces import Environment, Memory, MemoryFactory, Model, StepResult
 from apt_agent.loop import LoopControl
-from env.event_store import EventRecorder, durable_json, sync_directory
+from env.event_store import (
+    EventRecorder,
+    durable_json,
+    sync_directory,
+    store_payload,
+    hydrate,
+)
 from env.schemas import TERMINAL_CASE_STATUSES, ToolCall, task_inputs
 from env.tools.feedback import (
-    PublicValidationError,
     is_contract_error,
     public_validation_error,
 )
 from env.trace import load_checkpoint
 from runtime_metrics import ResourceMeter, timed
-from storage import digest
+from storage import canonical, digest
 
 logger = logging.getLogger("apt_agent.agent")
 
@@ -134,7 +139,6 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_budget": self.builder.token_budget,
-            "tool_exposure": self.builder.tool_exposure,
             "model_context": self.builder.model_context,
             "components": self.component_config,
             "memory_contract": memory.capabilities(),
@@ -232,7 +236,7 @@ class APTDetectionAgent:
             initial_decisions,
             observation,
             resume,
-            LoopControl(),
+            LoopControl(**state["loop_control"]) if resume else LoopControl(),
         )
         if not resume:
             self._save_checkpoint(run)
@@ -278,69 +282,30 @@ class APTDetectionAgent:
     def _step(self, task, run):
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
+        self.builder.artifact_root = Path(self.output)
         recovery = run.loop_control.route(env.visible_until, task.budgets)
         if recovery:
-            next_case = self.builder.scheduler.select(
-                memory, env.visible_until, excluded=run.loop_control.yielded_case_ids
-            )
-            recovery["next_case_id"] = next_case
-            recovery["action"] = "switch_case" if next_case else "advance_window"
             parent = recorder.append("local_recovery", recovery)
             try:
-                if next_case:
-                    memory.set_focus(next_case, env.visible_until)
-                    recorder.append(
-                        "recovery_result",
-                        {
-                            "result": None,
-                            "next_case_id": next_case,
-                            "memory_hash": digest(memory.snapshot()),
-                        },
-                        parent,
-                    )
-                else:
-                    # Scheduling only: do not invent a closure, verdict, hypothesis or model decision.
-                    prior_window = observation.get("window")
-                    observation = env.step(
-                        ToolCall(tool_name="advance_time", arguments={})
-                    )
-                    result = env.last_result
-                    memory.ingest(env)
-                    wake = {}
-                    if result.status != "ok" and not env.done:
-                        env.stop(
-                            "tool_error"
-                            if result.status == "tool_error"
-                            else "recovery_error"
-                        )
-                    recorder.append(
-                        "recovery_result",
-                        {
-                            "result": result.model_dump(),
-                            "prior_window": prior_window,
-                            "window": observation.get("window"),
-                            "wake": wake,
-                            "memory_hash": digest(memory.snapshot()),
-                        },
-                        parent,
-                    )
-            except Exception as exc:
-                logger.exception("Episode stopped during local recovery")
+                env.step(ToolCall(tool_name="advance_time", arguments={}))
                 recorder.append(
                     "recovery_result",
                     {
-                        "result": None,
-                        "error_type": type(exc).__name__,
-                        **self._rpc_error_fields(exc),
+                        "result": env.last_result.model_dump(),
+                        "memory_updates": "none; window submission failed",
                         "memory_hash": digest(memory.snapshot()),
                     },
                     parent,
                 )
-                observation = self._error_observation("runtime_error", exc)
-            run.observation = observation = env.observe()
-            if not next_case and env.last_result and env.last_result.status == "ok":
-                self._save_checkpoint(run)
-                self._open_next_window(run)
+                if env.last_result.status == "ok":
+                    self._save_checkpoint(run)
+                    self._open_next_window(run)
+                else:
+                    env.stop("recovery_error")
+            except Exception as exc:
+                self._error_observation("runtime_error", exc)
+                raise
+            run.observation = env.observe()
             return
         observation = {
             **observation,
@@ -351,12 +316,13 @@ class APTDetectionAgent:
         try:
             context = self.builder.build(observation, memory, env.registry)
         except ContextBudgetExceeded:
-            if not self._summarize_context(run):
-                env.stop("context_budget", "token")
-                return
-            try:
-                context = self.builder.build(observation, memory, env.registry)
-            except ContextBudgetExceeded:
+            while self._summarize_context(run):
+                try:
+                    context = self.builder.build(observation, memory, env.registry)
+                    break
+                except ContextBudgetExceeded:
+                    continue
+            else:
                 env.stop("context_budget", "token")
                 return
         context_seconds = time.perf_counter() - started
@@ -374,6 +340,7 @@ class APTDetectionAgent:
         decision = None
         policy_meta = {}
         result = None
+        memory_changes = []
         stage = "policy"
         policy_started = time.perf_counter()
         policy_seconds = None
@@ -386,14 +353,15 @@ class APTDetectionAgent:
             if not env.record_input_tokens(policy_meta.get("input_tokens", 0)):
                 raise ValueError("input token budget exceeded")
             stage = "validation"
+            if (
+                isinstance(response, dict)
+                and isinstance(response.get("next_action"), dict)
+                and response["next_action"].get("tool_name") == "advance_time"
+            ):
+                run.loop_control.begin_submission()
             decision = self.validator.validate(response, context, memory, env)
-            if decision.focus_case_id in run.loop_control.yielded_case_ids:
-                raise PublicValidationError(
-                    "This case yielded for the current window. Work on the selected case; "
-                    "its evidence and unresolved questions are retained for a later window."
-                )
             stage = "memory"
-            self._commit_memory(run, decision, context, parent)
+            memory_changes = self._commit_memory(run, decision, context, parent)
             stage = "tool"
             observation = env.step(
                 decision.next_action, memory_committed=bool(decision.memory_ops)
@@ -402,7 +370,7 @@ class APTDetectionAgent:
             if result.status == "ok":
                 run.loop_control.record_success(decision)
             elif result.status in {"invalid", "not_ready"}:
-                run.loop_control.record_rejection(decision.focus_case_id)
+                run.loop_control.record_rejection()
             if result.status == "tool_error":
                 env.stop("tool_error")
             if decision.focus_case_id:
@@ -414,11 +382,10 @@ class APTDetectionAgent:
                 )
                 error = public_validation_error(exc) + (
                     " No proposed memory updates were committed and the tool was not executed. "
-                    "Correct the indicated fields using the current context; the scheduler will move on after the local correction allowance."
+                    "Correct the indicated fields using the current context; after bounded correction, submit window progress with advance_time."
                 )
                 observation = env.reject(intended, error)
                 run.loop_control.record_rejection(
-                    context.get("focus_case_id"),
                     format_error=isinstance(response, dict)
                     and "invalid_raw_response" in response,
                 )
@@ -471,6 +438,14 @@ class APTDetectionAgent:
             context,
             env.observe()["visible_until_exclusive"],
             requested=response,
+            result_ref=(
+                store_payload(Path(self.output), "tool", result.model_dump())[
+                    "$artifact"
+                ]
+                if result
+                else None
+            ),
+            memory_changes=memory_changes,
         )
         self._complete_step(
             run,
@@ -487,77 +462,89 @@ class APTDetectionAgent:
         )
 
     def _summarize_context(self, run):
-        """仅在完整当前输入装不下时概括旧发现；不改原笔记或判断状态。"""
+        """压缩较早连续轨迹；原动作、反馈和正式记忆均不覆盖。"""
+        import jsonschema
+
         memory, env = run.memory, self.env
-        focus = self.builder.scheduler.select(
-            memory, env.visible_until, excluded=run.loop_control.yielded_case_ids
-        )
-        if focus is None:
+        prior = memory.summaries.get("history", {})
+        start = prior.get("count", 0)
+        remaining = len(memory.queries) - start - 1
+        if remaining < 1:
             return False
-        eligible = [
-            n
-            for n in memory.notes.values()
-            if n["case_id"] == focus and n["kind"] == "finding" and not n.get("task_id")
-        ]
-        old = eligible[:-2]
-        if not old:
-            return False
-        source_hash = digest(old)
-        if memory.summaries.get(focus, {}).get("source_hash") == source_hash:
-            return False
+        size = max(1, remaining // 2)
         schema = {
             "type": "object",
             "properties": {"summary": {"type": "string", "minLength": 1}},
             "required": ["summary"],
             "additionalProperties": False,
         }
-        messages = [
-            {
-                "role": "system",
-                "content": "Compress these older investigation findings into a concise factual summary. Preserve counterevidence, uncertainty, entity identity and unresolved distinctions. Do not infer new facts or verdicts. Return only a JSON object with summary.",
-            },
-            {"role": "user", "content": json.dumps(old, ensure_ascii=False)},
-        ]
-        count = (
-            self.builder.message_counter(messages)
-            if self.builder.message_counter
-            else self.builder.count(json.dumps(messages))
-        )
-        if count > self.builder.token_budget or not env.invocation():
+        while size:
+            old = copy.deepcopy(memory.queries[start : start + size])
+            for query in old:
+                if query.get("result_ref"):
+                    query["result"] = hydrate(
+                        Path(self.output), {"$artifact": query["result_ref"]}
+                    )
+            messages = [
+                {
+                    "role": "system",
+                    "content": load_prompt("history_compaction")
+                    + "\nResponse schema: "
+                    + canonical(schema),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {"previous_summary": prior.get("text"), "actions": old},
+                        ensure_ascii=False,
+                    ),
+                },
+            ]
+            count = (
+                self.builder.message_counter(messages)
+                if self.builder.message_counter
+                else self.builder.count(json.dumps(messages))
+            )
+            if count <= self.builder.token_budget:
+                break
+            size //= 2
+        if not size:
             return False
-        output = self.policy.act({"messages": messages, "decision_schema": schema})
-        import jsonschema
-
-        valid = True
-        try:
-            jsonschema.validate(output.decision, schema)
-        except jsonschema.ValidationError:
-            valid = False
-        env.record_input_tokens(output.usage.get("input_tokens", 0))
-        run.recorder.append(
-            "context_compaction",
-            {
-                "case_id": focus,
-                "source_hash": source_hash,
-                "note_ids": [n["note_id"] for n in old],
-                "messages": messages,
-                "raw_response": output.raw_response,
-                "response": output.decision,
-                "usage": output.usage,
-                "accepted": valid,
-            },
-        )
-        if not valid:
-            return False
-        memory.summaries[focus] = {
-            "source_hash": source_hash,
-            "note_ids": [n["note_id"] for n in old],
-            "text": output.decision["summary"],
-            "sources": list(
-                dict.fromkeys(s["record_id"] for n in old for s in n["sources"])
-            ),
-        }
-        return True
+        for _ in range(env.task.budgets.format_repair_attempts + 1):
+            if not env.invocation():
+                return False
+            output = self.policy.act({"messages": messages, "decision_schema": schema})
+            if not env.record_input_tokens(output.usage.get("input_tokens", 0)):
+                return False
+            valid = True
+            try:
+                jsonschema.validate(output.decision, schema)
+            except jsonschema.ValidationError:
+                valid = False
+            end = start + size
+            run.recorder.append(
+                "context_compaction",
+                {
+                    "source_hash": digest(memory.queries[:end]),
+                    "first_decision_id": memory.queries[0].get("decision_id"),
+                    "last_decision_id": old[-1].get("decision_id"),
+                    "messages": messages,
+                    "raw_response": output.raw_response,
+                    "response": output.decision,
+                    "usage": output.usage,
+                    "accepted": valid,
+                },
+            )
+            if valid:
+                memory.summaries["history"] = {
+                    "count": end,
+                    "source_hash": digest(memory.queries[:end]),
+                    "first_decision_id": memory.queries[0].get("decision_id"),
+                    "last_decision_id": old[-1].get("decision_id"),
+                    "text": output.decision["summary"],
+                }
+                return True
+        return False
 
     @staticmethod
     def _rpc_error_fields(error):
@@ -638,6 +625,11 @@ class APTDetectionAgent:
     def _commit_memory(self, run, decision, context, parent):
         memory, recorder, env = run.memory, run.recorder, self.env
         prior = memory.version
+        before = {
+            name: copy.deepcopy(getattr(memory, name))
+            for name in ("notes", "tasks", "alerts")
+            if decision.memory_ops
+        }
         memory.transaction(
             decision.memory_ops,
             env,
@@ -662,6 +654,18 @@ class APTDetectionAgent:
             },
             parent,
         )
+
+        return [
+            {
+                "kind": name,
+                "record_id": key,
+                "case_id": value["case_id"],
+                **({"state": value["state"]} if "state" in value else {}),
+            }
+            for name, prior_records in before.items()
+            for key, value in getattr(memory, name).items()
+            if prior_records.get(key) != value
+        ]
 
     def _ingest_result(self, run, result, parent):
         env, memory, recorder = self.env, run.memory, run.recorder
@@ -698,6 +702,7 @@ class APTDetectionAgent:
             "visible_until_exclusive": env.visible_until,
             "initial_decisions": initial_decisions,
             "policy_state": self.policy.snapshot(),
+            "loop_control": run.loop_control.snapshot(),
         }
 
         for name in ("observations", "responses", "records", "contexts"):

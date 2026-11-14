@@ -110,7 +110,7 @@ def apply_public(memory, op, env):
                         and note["status"] == "supported"
                     ),
                 )
-                tid = note.get("task_id", case.get("current_task_id"))
+                tid = note.get("task_id")
                 if tid:
                     if tid not in memory.tasks or memory.tasks[tid]["case_id"] != cid:
                         raise PublicValidationError("task_not_in_case")
@@ -186,7 +186,7 @@ def apply_public(memory, op, env):
                     }
                 )
     else:
-        aid = a.get("alert_id") or f"ALERT-{env.decisions:06}"
+        aid = a.get("alert_id") or f"ALERT-{env.decisions:06}-{len(memory.alerts):06}"
         prior = memory.alerts.get(aid)
         if operation != "publish" and (
             not prior or prior["case_id"] != cid or prior["status"] != "active"
@@ -243,7 +243,5 @@ def apply_public(memory, op, env):
                 for n in x["predicted_malicious_nodes"]
             }
         )
-    if op.op == "update_investigation" and operation == "note":
-        case.pop("last_result_pages", None)
     case["version"] += 1
     case["last_review"] = now

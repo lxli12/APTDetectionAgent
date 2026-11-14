@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
+from datetime import datetime, timezone
 import json
 import os
 import urllib.request
 
-import yaml
 
 from apt_agent.interfaces import Formatter, Retriever
 from apt_agent.memory.retrieval import CaseRetriever, Scheduler
 from env.schemas import model_schema
-from env.tools.registry import TOOL_GROUPS, model_tools
+from env.tools.registry import model_tools
+from env.event_store import hydrate
 from storage import agent_defaults, canonical, digest, resource_root
 
 
@@ -25,6 +26,7 @@ def model_view(value):
         return value
     hidden = {
         "raw_refs",
+        "source_row_key",
         "query_id",
         "artifact_hash",
         "query_hash",
@@ -36,9 +38,6 @@ def model_view(value):
     names = {
         "evidence_id": "record_id",
         "anomaly_id": "record_id",
-        "nodes": "entities",
-        "edges": "events",
-        "edge_id": "event_id",
         "payload": "data",
         "cards": "records",
         "anomalies": "records",
@@ -49,6 +48,58 @@ def model_view(value):
         for key, item in value.items()
         if key not in hidden and item is not None
     }
+    if "edges" in value and "node_uuids" in value:
+        result["events"] = result.pop("edges")
+    if "nodes" in value and "node_uuids" in value:
+        result["entities"] = result.pop("nodes")
+    if "edge_id" in value and "event_ns" in value:
+        result["event_id"] = result.pop("edge_id")
+    # 只转换有时间语义的字段；持久原文和Validator内部仍用整数纳秒。
+    time_fields = {
+        "event_ns",
+        "event_time_min",
+        "event_time_max",
+        "visible_until_exclusive",
+        "window_start",
+        "window_end",
+        "event_time_start",
+        "opened_at",
+        "last_review",
+        "updated_at",
+        "emitted_at",
+        "first_seen",
+        "last_seen",
+        "start_ns",
+        "end_ns",
+        "history_start_ns",
+    }
+    for key in time_fields & result.keys():
+        if type(result[key]) is int:
+            seconds, nanos = divmod(result[key], 10**9)
+            result[key] = (
+                datetime.fromtimestamp(seconds, timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S"
+                )
+                + (f".{nanos:09d}" if nanos else "")
+                + "Z"
+            )
+    for old, new in {
+        "event_ns": "event_time",
+        "history_start_ns": "history_start",
+        "start_ns": "start",
+        "end_ns": "end",
+    }.items():
+        if old in result:
+            result[new] = result.pop(old)
+    if "event_fields" in result:
+        result["event_fields"] = {
+            ({"edge_id": "event_id", "event_ns": "event_time"}).get(k, k): v
+            for k, v in result["event_fields"].items()
+        }
+    if "event_fields" in result and "event_time" in result["event_fields"]:
+        result["event_fields"][
+            "event_time"
+        ] = "UTC event time, up to nine fractional digits"
     if isinstance(result.get("records"), dict):
         result["records"] = list(result["records"].values())
     if result.get("entities"):
@@ -59,12 +110,21 @@ def model_view(value):
         result["kind"] = "evidence"
     elif "anomaly_id" in value:
         result["kind"] = "anomaly"
+        result.pop("template_id", None)
+        if not result.get("events"):
+            result.pop("edge_ids", None)
     if "page" in result:
         result["page"] = {
             k: v
             for k, v in result["page"].items()
-            if k not in {"offset", "limit", "next_offset"}
+            if k not in {"offset", "limit", "next_offset", "truncated"}
         }
+        result["page"]["has_more"] = bool(
+            value["page"].get("next_page_token")
+            or value["page"].get("next_offset") is not None
+        )
+        if value["page"].get("truncated") and not result["page"]["has_more"]:
+            result["page"]["incomplete"] = True
     return result
 
 
@@ -80,9 +140,9 @@ class JSONFormatter:
         ]
 
 
-def load_policy_prompt():
+def load_prompt(name):
     """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
-    return (resource_root() / "prompts/agent.txt").read_text().rstrip("\n")
+    return (resource_root() / "prompts" / f"{name}.txt").read_text().rstrip("\n")
 
 
 class ContextBudgetExceeded(ValueError):
@@ -117,22 +177,10 @@ class ContextBuilder:
         scheduler=None,
         formatter: Formatter | None = None,
         disable_memory=False,
-        tool_exposure=None,
     ):
         self.disable_memory = disable_memory
         if token_budget is None:
             token_budget = agent_defaults()["context"]["max_output_tokens"]
-        configured = yaml.safe_load(
-            (resource_root() / "configs/agent.yaml").read_text()
-        )
-        self.tool_exposure = (
-            tool_exposure or configured["defaults"]["context"]["tool_exposure"]
-        )
-        if set(self.tool_exposure) != {"monitor", "focused"} or any(
-            not names or set(names) - set(TOOL_GROUPS)
-            for names in self.tool_exposure.values()
-        ):
-            raise ValueError("tool_exposure must declare legal monitor/focused tools")
         self.retriever = retriever or CaseRetriever()
         self.scheduler = scheduler or Scheduler()
         self.formatter = formatter or JSONFormatter()
@@ -154,20 +202,10 @@ class ContextBuilder:
             memory = memory.context_view(start)
         registry = registry.filtered(observation.get("available_tools", registry.specs))
         now = observation["visible_until_exclusive"]
-        focus = self.scheduler.select(
-            memory,
-            now,
-            excluded=observation.get("loop_control", {}).get("yielded_case_ids", ()),
-        )
-        monitor_due = not any(
-            q["visible_until_exclusive"] == now
-            and q["tool"] in {"query_detector", "read_audit_events"}
-            and q["status"] == "ok"
-            for q in memory.queries
-        )
-        if monitor_due:
-            focus = None
-        tools = model_tools(registry, self.tool_exposure, focus)
+        focus = self.scheduler.select(memory, now)
+        all_tools = model_tools(registry)
+        control = observation.get("loop_control", {})
+        tools = model_tools(registry, bool(control.get("submission_required")))
         registry.model_tools = tools
         case = memory.cases.get(focus)
         selected = self.retriever.retrieve(observation, memory, case)
@@ -188,7 +226,13 @@ class ContextBuilder:
             ]
         observation_view = {
             k: copy.deepcopy(observation[k])
-            for k in ("window", "visible_until_exclusive", "done", "last_result")
+            for k in (
+                "window",
+                "visible_until_exclusive",
+                "done",
+                "last_result",
+                "loop_control",
+            )
             if k in observation
         }
         last = observation_view.get("last_result")
@@ -254,18 +298,6 @@ class ContextBuilder:
             groups.append(merged)
         if len(selected.cards) > 1:
             body["L1"]["lead_groups"] = [g["record_ids"] for g in groups]
-        if focus:
-            pending = [
-                t
-                for t in memory.tasks.values()
-                if t["case_id"] == focus
-                and t["state"] not in {"done", "cancelled"}
-                and (not task or t["task_id"] != task["task_id"])
-            ]
-            if pending:
-                body["L1"]["other_questions"] = [
-                    {k: t[k] for k in ("task_id", "question", "state")} for t in pending
-                ]
         alerts = [
             a
             for a in memory.alerts.values()
@@ -276,23 +308,117 @@ class ContextBuilder:
                 {k: a[k] for k in ("alert_id", "summary", "nodes") if k in a}
                 for a in alerts
             ]
-        summary = memory.summaries.get(focus)
+        # 旧结果不再伪装成新卡；按真实动作顺序恢复历史，并复用原工具产物。
+        summary = memory.summaries.get("history")
+        covered = summary["count"] if summary else 0
+        if summary and digest(memory.queries[:covered]) != summary["source_hash"]:
+            raise ValueError("history summary source mismatch")
+        history = []
+        for index, query in enumerate(memory.queries[covered:], covered):
+            item = {
+                k: copy.deepcopy(query.get(k))
+                for k in (
+                    "decision_id",
+                    "case_id",
+                    "tool",
+                    "arguments",
+                    "status",
+                    "error",
+                    "feedback",
+                    "card_refs",
+                    "page",
+                    "visible_until_exclusive",
+                    "memory_changes",
+                )
+                if query.get(k) is not None
+            }
+            item["decision_summary"] = (query.get("requested_decision") or {}).get(
+                "decision_summary"
+            )
+            if query.get("result_ref") and index < len(memory.queries) - 1:
+                result = hydrate(self.artifact_root, {"$artifact": query["result_ref"]})
+                item["result"] = result["payload"]
+            else:
+                item["result_location"] = (
+                    "latest observation"
+                    if index == len(memory.queries) - 1
+                    else "saved record IDs"
+                )
+            history.append(item)
+        body["L1"]["history"] = history
         if summary:
-            originals = [
-                memory.notes[k] for k in summary["note_ids"] if k in memory.notes
+            body["L1"]["history_summary"] = {
+                k: summary[k] for k in ("text", "first_decision_id", "last_decision_id")
+            }
+        body["L1"]["open_questions"] = [
+            {
+                k: copy.deepcopy(t[k])
+                for k in (
+                    "task_id",
+                    "case_id",
+                    "question",
+                    "state",
+                    "next_step",
+                    "wake",
+                )
+                if k in t
+            }
+            for t in memory.tasks.values()
+            if t["state"] not in {"done", "cancelled"}
+            and (not task or t["task_id"] != task["task_id"])
+        ]
+        body["L1"]["cases"] = [
+            {
+                k: copy.deepcopy(c[k])
+                for k in ("case_id", "question", "status", "priority")
+            }
+            for c in memory.cases.values()
+            if not c["status"].startswith("closed_") and c["case_id"] != focus
+        ]
+        members = {n for c in selected.cards.values() for n in c.get("node_uuids", [])}
+        related = [
+            {
+                "case_id": c["case_id"],
+                "question": c["question"],
+                "shared_entities": sorted(members & set(c["seed_entities"])),
+            }
+            for c in memory.cases.values()
+            if c["case_id"] != focus and members & set(c["seed_entities"])
+        ]
+        if related:
+            body["L1"]["related_cases"] = related
+        if control.get("submission_required"):
+            involved = {
+                q.get("case_id")
+                for q in memory.queries
+                if q["visible_until_exclusive"] == now
+            }
+            body["L1"]["notes"] = [
+                copy.deepcopy(n)
+                for n in memory.notes.values()
+                if n["case_id"] in involved or n["case_id"] == focus
             ]
-            if digest(originals) == summary["source_hash"]:
-                body["L1"]["notes"] = [
-                    n
-                    for n in body["L1"]["notes"]
-                    if n["note_id"] not in summary["note_ids"]
-                ]
-                body["L1"]["history_summary"] = {
-                    "text": summary["text"],
-                    "sources": summary["sources"],
-                }
+            body["L1"]["alerts"] = [
+                copy.deepcopy(a)
+                for a in memory.alerts.values()
+                if a["status"] == "active"
+                and (a["case_id"] in involved or a["case_id"] == focus)
+            ]
+        # 相同记录正文只展示一次；顺序、状态和引用保留。
+        shown = {digest(card) for card in selected.cards.values()}
+        for item in reversed(history):
+            result = item.get("result", {})
+            for field in ("cards", "evidence", "anomalies"):
+                if field in result:
+                    unique = []
+                    for card in result[field]:
+                        key = digest(card)
+                        if key not in shown:
+                            unique.append(card)
+                            shown.add(key)
+                    result[field] = unique
         system = (
-            load_policy_prompt()
+            load_prompt("agent")
             + "\nDecision schema: "
             + canonical(compact_schema(model_schema(tools, prompt_view=True)))
         )
@@ -307,13 +433,13 @@ class ContextBuilder:
                 else self.count(canonical(messages()))
             )
 
-        # 加入前按完整候选输入计数；仅压缩历史解释，绝不截断本次返回页。
-        if count() > self.token_budget:
-            # 历史笔记按问题与原始来源保留；移除重复引用正文而不改判断状态。
-            unique = {}
-            for note in body["L1"]["notes"]:
-                unique[note["note_id"]] = note
-            body["L1"]["notes"] = list(unique.values())
+        # 完整候选先计数。只移出旧正文，动作和反馈状态不可静默删除。
+        for item in history:
+            if count() <= self.token_budget:
+                break
+            if "result" in item:
+                item.pop("result")
+                item["result_location"] = "older body omitted; use saved record IDs"
         actual = count()
         if actual > self.token_budget:
             raise ContextBudgetExceeded(
@@ -339,6 +465,13 @@ class ContextBuilder:
         context = {
             "available_tool_names": sorted(registry.specs),
             "decision_schema": model_schema(tools),
+            "memory_decision_schema": model_schema(
+                [
+                    t
+                    for t in all_tools
+                    if t["name"] in {"update_investigation", "manage_alert"}
+                ]
+            ),
             "memory_version": memory.version,
             "visible_until_exclusive": now,
             "focus_case_id": focus,
@@ -392,16 +525,36 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     if config.keys() & {"context_budget", "context_limits"}:
         raise ValueError("use context.max_input_tokens, not top-level context aliases")
     options = dict(config.get("context", {}))
+    defaults = agent_defaults()["context"]
     allowed = {
         "max_input_tokens",
         "max_output_tokens",
         "model_info",
         "tokenizer",
         "safety_margin_tokens",
-        "tool_exposure",
+        "model_info_timeout_seconds",
+        "estimated_message_overhead_tokens",
+        "estimated_reply_overhead_tokens",
     }
     if set(options) - allowed:
         raise ValueError("unknown context configuration fields")
+    model_info_timeout = options.get(
+        "model_info_timeout_seconds", defaults["model_info_timeout_seconds"]
+    )
+    if type(model_info_timeout) not in (
+        int,
+        float,
+    ) or not 0 < model_info_timeout < float("inf"):
+        raise ValueError("model_info_timeout_seconds must be finite and positive")
+    message_overhead = options.get(
+        "estimated_message_overhead_tokens",
+        defaults["estimated_message_overhead_tokens"],
+    )
+    reply_overhead = options.get(
+        "estimated_reply_overhead_tokens", defaults["estimated_reply_overhead_tokens"]
+    )
+    if any(type(v) is not int or v < 0 for v in (message_overhead, reply_overhead)):
+        raise ValueError("estimated token overheads must be nonnegative integers")
     info = dict(options.get("model_info") or {})
     source = "config.model_info"
     if not info:
@@ -421,7 +574,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
                     + os.environ[policy_config["api_key_env"]]
                 },
             )
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(
+                request, timeout=model_info_timeout
+            ) as response:
                 records = json.load(response)["data"]
             name = (
                 policy_config.get("wire_model")
@@ -436,9 +591,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         output = policy_config.get("max_tokens", policy_config.get("max_new_tokens"))
     if output is None:
         output = info.get("max_output_tokens")
-    margin = options.get(
-        "safety_margin_tokens", agent_defaults()["context"]["safety_margin_tokens"]
-    )
+    margin = options.get("safety_margin_tokens", defaults["safety_margin_tokens"])
     if type(capacity) is not int or capacity <= 0:
         raise ValueError(
             "model context window unavailable; configure context.model_info.context_window"
@@ -487,9 +640,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             set(kwargs) != {"enable_thinking"}
             or type(kwargs["enable_thinking"]) is not bool
         ):
-            raise ValueError(
-                "local context template requires boolean enable_thinking"
-            )
+            raise ValueError("local context template requires boolean enable_thinking")
         if getattr(tokenizer, "chat_template", None):
 
             def counter(messages):
@@ -513,10 +664,10 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
                 return (
                     sum(
                         len(tokenizer.encode(m["content"], add_special_tokens=False))
-                        + 4
+                        + message_overhead
                         for m in messages
                     )
-                    + 3
+                    + reply_overhead
                 )
 
             method = "huggingface_content_estimate"
@@ -531,10 +682,11 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         def counter(messages):
             return (
                 sum(
-                    len(encoder.encode(m["content"], disallowed_special=())) + 4
+                    len(encoder.encode(m["content"], disallowed_special=()))
+                    + message_overhead
                     for m in messages
                 )
-                + 3
+                + reply_overhead
             )
 
         method = "tiktoken_content_estimate"
@@ -546,6 +698,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         "max_output_tokens": output,
         "safety_margin_tokens": margin,
         "metadata_source": source,
+        "model_info_timeout_seconds": model_info_timeout,
+        "estimated_message_overhead_tokens": message_overhead,
+        "estimated_reply_overhead_tokens": reply_overhead,
         "tokenizer": name,
         "tokenizer_revision": token_options.get("revision"),
         "count_method": method,
@@ -557,7 +712,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     return (
         ContextBuilder(
             input_limit,
-            tool_exposure=options.get("tool_exposure"),
             message_counter=counter,
             model_context=resolved,
             **components,

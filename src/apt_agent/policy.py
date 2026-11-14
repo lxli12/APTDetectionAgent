@@ -428,7 +428,8 @@ class LocalPolicy(StatelessPolicy):
             _, closed, answer = text.partition("</think>")
             decision = (
                 parse_decision(answer.strip())
-                if closed else {"invalid_raw_response": text}
+                if closed
+                else {"invalid_raw_response": text}
             )
         else:
             decision = parse_decision(text)

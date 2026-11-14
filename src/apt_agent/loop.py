@@ -1,6 +1,6 @@
-"""Episode 生命周期驱动与连续阶段执行限额；两者保持独立类。"""
+"""Episode 生命周期驱动与窗口成功动作限额；两者保持独立类。"""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import logging
 
 from apt_agent.interfaces import Agent
@@ -32,84 +32,67 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    workflow_phase: str | None = None
-    focus_case_id: str | None = None
-    phase_action_count: int = 0
+    window_end_ns: int | None = None
+    window_action_count: int = 0
     consecutive_rejection_count: int = 0
     format_rejection_count: int = 0
-    yielded_case_ids: list[str] = field(default_factory=list)
-    window_end_ns: int | None = None
+    submission_reason: str | None = None
 
     def route(self, window_end_ns, budgets):
-        """Yield a bounded local attempt without changing any investigation verdict."""
+        """每窗累计成功动作；结束提交只有一个有界纠错周期。"""
         if self.window_end_ns != window_end_ns:
             self.window_end_ns = window_end_ns
-            self.yielded_case_ids = []
-            self.phase_action_count = self.consecutive_rejection_count = (
-                self.format_rejection_count
-            ) = 0
-        reason = (
-            "format_repair_attempts"
-            if self.format_rejection_count > budgets.format_repair_attempts
-            else (
-                "consecutive_rejection_limit"
-                if self.consecutive_rejection_count
-                >= budgets.consecutive_rejection_limit
-                else (
-                    "phase_action_limit"
-                    if self.phase_action_count >= budgets.phase_action_limit
-                    else None
-                )
-            )
+            self.window_action_count = 0
+            self.submission_reason = None
+            self._reset_rejections()
+        exhausted = (
+            self.format_rejection_count > budgets.format_repair_attempts
+            or self.consecutive_rejection_count >= budgets.consecutive_rejection_limit
         )
-        if reason is None:
-            return None
-        if self.focus_case_id and self.focus_case_id not in self.yielded_case_ids:
-            self.yielded_case_ids.append(self.focus_case_id)
-        transition = {
-            "reason": reason,
-            "yielded_case_id": self.focus_case_id,
-            "memory_updates": "Proposals rejected before execution were not committed; existing evidence and unresolved cases are retained.",
-        }
-        self.workflow_phase = self.focus_case_id = None
-        self.phase_action_count = self.consecutive_rejection_count = (
-            self.format_rejection_count
-        ) = 0
-        return transition
+        if self.submission_reason:
+            return (
+                {"reason": "window_submission_failed", "action": "advance_window"}
+                if exhausted
+                else None
+            )
+        if exhausted or self.window_action_count >= budgets.window_action_limit:
+            self.submission_reason = (
+                "correction_limit" if exhausted else "window_action_limit"
+            )
+            self._reset_rejections()
+        return None
 
-    def record_rejection(self, focus_case_id, format_error=False):
-        # Count consecutive corrections, including malformed proposals with no resolved action.
+    def _reset_rejections(self):
+        self.consecutive_rejection_count = self.format_rejection_count = 0
+
+    def begin_submission(self):
+        if self.submission_reason is None:
+            self.submission_reason = "agent_requested"
+            self._reset_rejections()
+
+    def record_rejection(self, format_error=False):
+        self.consecutive_rejection_count += 1
         if format_error:
             self.format_rejection_count += 1
         else:
             self.format_rejection_count = 0
-            self.consecutive_rejection_count += 1
-        if self.focus_case_id != focus_case_id:
-            self.phase_action_count = 0
-            self.workflow_phase = None
-        self.focus_case_id = focus_case_id
-
-    def same_scope(self, decision):
-        return (self.workflow_phase, self.focus_case_id) == (
-            decision.next_action.workflow_phase,
-            decision.focus_case_id,
-        )
 
     def record_success(self, decision):
-        self.consecutive_rejection_count = self.format_rejection_count = 0
-        self.phase_action_count = (
-            self.phase_action_count + 1 if self.same_scope(decision) else 1
-        )
-        self.workflow_phase = decision.next_action.workflow_phase
-        self.focus_case_id = decision.focus_case_id
+        self._reset_rejections()
+        if decision.next_action.tool_name != "advance_time":
+            self.window_action_count += 1
 
     def snapshot(self):
         return asdict(self)
 
     def observation(self, budgets):
         return {
-            **self.snapshot(),
-            "phase_action_limit": budgets.phase_action_limit,
-            "format_repair_attempts": budgets.format_repair_attempts,
-            "consecutive_rejection_limit": budgets.consecutive_rejection_limit,
+            "window_actions_remaining": max(
+                0, budgets.window_action_limit - self.window_action_count
+            ),
+            **(
+                {"submission_required": self.submission_reason}
+                if self.submission_reason
+                else {}
+            ),
         }

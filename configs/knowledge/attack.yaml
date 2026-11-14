@@ -1,28 +1,51 @@
+# knowledge_version：冻结知识库版本。
 knowledge_version: attack-v19.2
 sources:
+  # domain：知识库所属领域。
   - domain: enterprise-attack
+    # path：来源文件路径。
     path: ../../resources/attack/v19.2/enterprise-attack-19.2.json
+    # sha256：来源文件内容校验哈希。
     sha256: sha256:dc1639caa5501d720e280cf1cbd8fbe009884a0c9b3e6e9ed9d0c25166c3d8f4
+  # domain：知识库所属领域。
   - domain: mobile-attack
+    # path：来源文件路径。
     path: ../../resources/attack/v19.2/mobile-attack-19.2.json
+    # sha256：来源文件内容校验哈希。
     sha256: sha256:acfa5ca2d93484476f79bf38590e2b55bb675fc0ce85e76bffa0af2c82dada64
+# observable_mapping：溯源行为与知识检索原语映射文件。
 observable_mapping: provenance_observable_map.yaml
 # Use --output-root /root/autodl-tmp/... on the server; never store model indices on system disk.
+# output_root：输出产物根目录。
 output_root: ../../artifacts/knowledge
 retrieval:
   encoder:
+    # model_id：检索编码器或重排器的模型标识。
     model_id: sentence-transformers/all-MiniLM-L6-v2
+    # revision：加载模型或分词器时使用的版本，可固定到提交哈希。
     revision: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
   reranker:
+    # model_id：检索编码器或重排器的模型标识。
     model_id: cross-encoder/ms-marco-MiniLM-L6-v2
+    # revision：加载模型或分词器时使用的版本，可固定到提交哈希。
     revision: 233902d25c440f23af6f7d6e94d2946bac0bee0a
+  # embedding_batch_size：知识库文本嵌入每批处理的文档数。
   embedding_batch_size: 32
+  # lexical_candidates：词法检索候选数量。
   lexical_candidates: 40
+  # semantic_candidates：语义检索候选数量。
   semantic_candidates: 40
+  # rerank_candidates：交给重排序模型的候选数量。
   rerank_candidates: 40
+  # top_k：检索返回的最高排名条目数量。
   top_k: 10
+  # max_top_k：知识检索允许返回的最大条目数。
   max_top_k: 20
+  # max_relation_limit：知识关系扩展允许返回的最大条目数。
   max_relation_limit: 30
+  # max_description_chars：单条知识描述的最大字符数。
   max_description_chars: 2500
+  # bm25_k1：BM25 词频饱和系数；大于 0，越大越强调重复命中词。
   bm25_k1: 1.5
+  # bm25_b：BM25 文档长度归一化强度；范围 0～1，0 表示不按长度惩罚。
   bm25_b: 0.75

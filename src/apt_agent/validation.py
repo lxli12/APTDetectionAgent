@@ -76,6 +76,61 @@ class ActionValidator:
         proposed = deepcopy(response)
         action = proposed["next_action"]
         name, args = action["tool_name"], action["arguments"]
+        if name == "advance_time":
+            operations = []
+            for index, update in enumerate(args.get("updates", [])):
+                try:
+                    child = self.resolve(
+                        {
+                            "decision_summary": proposed["decision_summary"],
+                            "next_action": update,
+                        },
+                        {
+                            **context,
+                            "decision_schema": context["memory_decision_schema"],
+                        },
+                        env,
+                        memory,
+                    )
+                    for op in child.memory_ops:
+                        data = op.arguments.data
+                        for field, store in (
+                            ("task_id", memory.tasks),
+                            ("alert_id", memory.alerts),
+                            ("completion_note_id", memory.notes),
+                        ):
+                            if field in data and data[field] not in store:
+                                raise PublicValidationError(
+                                    "reference_must_exist_before_submission: " + field
+                                )
+                        for note in data.get("notes", []):
+                            for field, store in (
+                                ("note_id", memory.notes),
+                                ("task_id", memory.tasks),
+                            ):
+                                if field in note and note[field] not in store:
+                                    raise PublicValidationError(
+                                        "reference_must_exist_before_submission: "
+                                        + field
+                                    )
+                        if any(
+                            k not in memory.notes
+                            for k in data.get("hypothesis_ids", [])
+                        ):
+                            raise PublicValidationError(
+                                "hypothesis_must_exist_before_submission"
+                            )
+                    operations.extend(child.memory_ops)
+                except (PublicValidationError, ValueError) as exc:
+                    raise PublicValidationError(f"updates[{index}]: {exc}") from exc
+            return InternalDecisionEnvelope.model_validate(
+                {
+                    **proposed,
+                    "decision_id": f"DECISION-{env.decisions:06}",
+                    "focus_case_id": context.get("focus_case_id"),
+                    "memory_ops": operations,
+                }
+            )
         continuation = set(args) == {"page_token"}
         if continuation:
             args = restore_page_arguments(args)
@@ -159,7 +214,7 @@ class ActionValidator:
                 raise PublicValidationError(
                     "entities_parameters: use only operation=entities and node_uuid"
                 )
-        elif name in {
+        elif (name == "read_memory" and "time" in args) or name in {
             "query_detector",
             "read_audit_events",
             "query_entity_events",
@@ -198,16 +253,10 @@ class ActionValidator:
                 else:
                     start, end = utc_ns(spec["start"]), utc_ns(spec["end"])
             args["time_range"] = {"start": start, "end": end}
-            args.update(env.task.tool_limits[name])
+            if name in env.task.tool_limits:
+                args.update(env.task.tool_limits[name])
             if name == "compare_normal_profile":
                 args.setdefault("feature_set", list(BASELINE_FEATURES))
-        action.update(
-            workflow_phase=(
-                "wait"
-                if name == "advance_time"
-                else "investigate" if focus else "monitor"
-            ),
-        )
         return InternalDecisionEnvelope.model_validate(
             {
                 **proposed,
@@ -224,10 +273,11 @@ class ActionValidator:
         if any(q.get("decision_id") == decision.decision_id for q in memory.queries):
             raise PublicValidationError("duplicate_decision_id")
         env.validate(decision.next_action)
-        memory.preview(
-            decision.memory_ops,
-            env,
-            set(context["included_record_ids"]),
-            decision.decision_id,
-        )
+        if decision.memory_ops:
+            memory.preview(
+                decision.memory_ops,
+                env,
+                set(context["included_record_ids"]),
+                decision.decision_id,
+            )
         return decision

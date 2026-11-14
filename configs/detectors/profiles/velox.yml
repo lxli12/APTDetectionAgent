@@ -4,10 +4,13 @@
 # License: Apache-2.0; see LICENSE in this component directory.
 # Project modifications: Exclude evaluation/triage and unreachable branches; preserve selected profile hyperparameters.
 
+# _include_yml：继承的检测器配置名称，当前文件覆盖同名参数。
 _include_yml: orthrus_non_snooped
 batching:
   intra_graph_batching:
+    # used_methods：当前处理环节依次使用的方法；none 表示禁用。
     used_methods: edges
 training:
   encoder:
+    # used_methods：当前处理环节依次使用的方法；none 表示禁用。
     used_methods: none

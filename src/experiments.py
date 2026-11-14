@@ -21,6 +21,15 @@ def resolve_settings(config, args):
     if args.model not in config["models"]:
         raise ValueError("unknown model profile: " + args.model)
     settings = merge(config["defaults"], config["models"][args.model])
+    # 通用生成默认值必须进入实际 policy 配置，而非只保留在准备阶段。
+    local = settings["policy"]["kind"] == "local"
+    generation_fields = {
+        "temperature": "temperature",
+        "max_output_tokens": "max_new_tokens" if local else "max_tokens",
+        **({"prefill_chunk_size": "prefill_chunk_size"} if local else {}),
+    }
+    for source, target in generation_fields.items():
+        settings["policy"].setdefault(target, settings["generation"][source])
     for assignment in args.overrides:
         key, separator, value = assignment.partition("=")
         if not separator:
@@ -34,6 +43,12 @@ def resolve_settings(config, args):
         if parts[-1] not in target:
             raise ValueError("unknown configuration key: " + key)
         target[parts[-1]] = yaml.safe_load(value)
+        if len(parts) == 2 and parts[0] == "generation":
+            if parts[1] not in generation_fields:
+                raise ValueError(
+                    "generation option does not apply to this policy: " + key
+                )
+            settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
     if args.seed < 0 or (args.detector_seed is not None and args.detector_seed < 0):
         raise ValueError("seeds must be nonnegative")
     root = Path(args.data_root or settings["data_root"]).resolve()

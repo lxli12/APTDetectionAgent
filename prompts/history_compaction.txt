@@ -1,0 +1,5 @@
+Summarize this chronological investigation history and previous summary.
+
+Preserve findings, competing normal/attack explanations, counterevidence, unresolved questions, entity IDs and record IDs. Do not create facts, task states or alerts.
+
+Return only one JSON object matching the supplied response schema.

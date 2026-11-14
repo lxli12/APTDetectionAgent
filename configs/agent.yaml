@@ -1,135 +1,205 @@
-# 通用 Agent 配置：只保存复用默认值、模型设置和正式测试矩阵。
-# 数据集/seed/检测器产物/运行名称由命令行选择；最终配置仅写入结果目录 config.yaml。
+# Agent 默认值与模型配置；--set 覆盖值会写入实验的最终配置。
 defaults:
-  progress: {timezone: Asia/Shanghai, mode: auto, refresh_seconds: 15, terminal_refresh_seconds: 0.5}
+  progress:
+    # timezone：进度日志显示时区；不改变数据的 UTC 时间边界。
+    timezone: Asia/Shanghai
+    # mode：进度输出模式；auto 按终端环境自动选择。
+    mode: auto
+    # refresh_seconds：普通进度日志刷新间隔，单位秒。
+    refresh_seconds: 15
+    # terminal_refresh_seconds：交互终端进度刷新间隔，单位秒。
+    terminal_refresh_seconds: 0.5
+  # data_root：数据盘根目录。
   data_root: /root/autodl-tmp
   detectors:
+    # velox：运行时选择的检测器模板标识。
     velox: velox_edge_semantic
+    # orthrus：运行时选择的检测器模板标识。
     orthrus: orthrus_ano_temporal_node
+    # ocr_apt：运行时选择的检测器模板标识。
     ocr_apt: ocrapt_local_subgraph
+    # nodlink：运行时选择的检测器模板标识。
     nodlink: nodlink_process_reconstruction
-  # 同一张 GPU 上先按确定顺序推理，四种方法均执行；不把并发时间相加。
+  # detector_workers：检测器执行工作进程数；1 表示按顺序运行。
   detector_workers: 1
+  # detector_prefetch：是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
   detector_prefetch: true
-  normal_profiles: null  # compare_normal_profile 的正常训练参考，由 prepare-reference 产生。
+  # normal_profiles：正常训练参考产物路径；null 表示未提供比较参考。
+  normal_profiles: null
+  # tool_timeout_seconds：工具工作进程调用超时秒数。
   tool_timeout_seconds: 3600
-  generation: {temperature: 0.7, max_output_tokens: 4096, prefill_chunk_size: 2048}
-  # 工具限额由任务冻结；单跳关系是接口语义，模型只填写查询内容，页面大小由配置统一决定。
+  tool_execution:
+    # neighbor_query_events_per_read：邻居聚合每次从数据库读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
+    neighbor_query_events_per_read: 1000
+    # neighbor_event_example_limit：每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
+    neighbor_event_example_limit: 3
+  generation:
+    # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
+    temperature: 0.7
+    # max_output_tokens：单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
+    max_output_tokens: 4096
+    # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
+    prefill_chunk_size: 2048
   tool_limits:
-    query_detector: {top_k: 100}
-    read_audit_events: {sample_size: 100}
-    query_entity_events: {limit: 100}
-    compare_normal_profile: {limit: 100}
-    search_observed_entities: {limit: 100}
-    read_records: {limit: 100}
-    read_memory: {limit: 100}
-  # context_window 默认读取 API /models；无容量信息的服务需显式填写 model_info。
-  # 输入/输出单位均为 token；不是 UTF-8 字节。null 表示根据模型容量自动计算。
+    query_detector:
+      # top_k：每页返回并展示的异常卡数量；不会另截成更少卡片。
+      top_k: 100
+    read_audit_events:
+      # sample_size：审计事件工具单页最多返回的事件数。
+      sample_size: 100
+    query_entity_events:
+      # limit：每页实体事件或邻居数量；neighbors 按邻居计，timeline 按事件计。
+      limit: 100
+    compare_normal_profile:
+      # limit：构造当前实体正常参考比较时，最多读取的出向事件数；不是参考分布条目数。
+      limit: 100
+    search_observed_entities:
+      # limit：每页返回的已观测实体数量。
+      limit: 100
+    read_records:
+      # limit：每张已保存卡片单页的事件或实体数量。
+      limit: 100
+    read_memory:
+      # limit：每页记忆记录或搜索结果数量。
+      limit: 100
   context:
-    # 阶段入口属于实验配置；保留取证和时间推进出口，案件解释按前置条件开放。
-    tool_exposure:
-      monitor: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, read_memory, advance_time]
-      focused: [query_detector, read_audit_events, query_entity_events, compare_normal_profile, search_observed_entities, read_records, read_memory, advance_time]
+    # model_info_timeout_seconds：请求模型容量元数据 /models 的超时秒数；必须有限且大于 0。
+    model_info_timeout_seconds: 30
+    # estimated_message_overhead_tokens：无法使用完整聊天模板时，每条消息额外估计的包装 token 数；非负整数。
+    estimated_message_overhead_tokens: 4
+    # estimated_reply_overhead_tokens：无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
+    estimated_reply_overhead_tokens: 3
+    # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: null
-    max_output_tokens: 16384  # 单次生成预算；不得超过模型公布的输出上限。
-    model_info: null  # 可覆盖为 {context_window: ..., max_output_tokens: ...}。
-    safety_margin_tokens: 1024  # 为服务端模板差异预留；API usage 才是实际计费 token。
-  # 普通调查只保留最新检查点；需要历史分支导出时通过 --set 开启。
-  artifacts: {retain_checkpoints: false}
+    # max_output_tokens：单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
+    max_output_tokens: 16384
+    # model_info：显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
+    model_info: null
+    # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
+    safety_margin_tokens: 1024
+  artifacts:
+    # retain_checkpoints：是否保留历史检查点；false 只保留最新检查点。
+    retain_checkpoints: false
   components:
-    agent: {kind: apt}
+    agent:
+      # kind：组件实现名称，由工厂注册表解析。
+      kind: apt
     memory:
+      # kind：组件实现名称，由工厂注册表解析。
       kind: case
       options:
-        trigger_limits: {per_case: 32, per_run: 4096}
-    retriever: {kind: case}
-    scheduler: {kind: priority}
-    formatter: {kind: json}
-  # 全时段调查的明确上限；触及预算则报告部分运行，不能声称全流完成。
+        trigger_limits:
+          # per_case：单个案件最多允许的活动任务触发订阅数。
+          per_case: 32
+          # per_run：整次运行最多允许的活动任务触发订阅数。
+          per_run: 4096
+        retrieval:
+          # bm25_k1：BM25 词频饱和系数；大于 0，越大越强调重复命中词。
+          bm25_k1: 1.2
+          # bm25_b：BM25 文档长度归一化强度；范围 0～1，0 表示不按长度惩罚。
+          bm25_b: 0.75
+          # snippet_before_chars：记忆搜索命中位置之前保留的字符数；非负整数。
+          snippet_before_chars: 60
+          # snippet_after_chars：记忆搜索从命中位置起保留的字符数；正整数；不是 token 数。
+          snippet_after_chars: 260
+    retriever:
+      # kind：组件实现名称，由工厂注册表解析。
+      kind: case
+    scheduler:
+      # kind：组件实现名称，由工厂注册表解析。
+      kind: priority
+    formatter:
+      # kind：组件实现名称，由工厂注册表解析。
+      kind: json
   budgets:
+    # policy_decision_limit：整次运行最多的策略决策次数，含失败决策。
     policy_decision_limit: 10000
+    # tool_call_limit：整次运行最多的工具调用次数。
     tool_call_limit: 10000
+    # total_input_token_limit：整次运行累计模型输入 token 上限。
     total_input_token_limit: 50000000
+    # tool_output_byte_limit：整次运行累计工具输出字节上限，同时参与 RPC 响应大小限制。
     tool_output_byte_limit: 500000000
+    # retrieved_node_limit：整次运行累计检索实体数量上限。
     retrieved_node_limit: 200000
+    # retrieved_edge_limit：整次运行累计检索事件边数量上限。
     retrieved_edge_limit: 1000000
+    # consecutive_rejection_limit：连续动作拒绝次数上限；触发窗口结束提交及其有界恢复。
     consecutive_rejection_limit: 3
+    # format_repair_attempts：格式错误允许的修复次数；独立于成功动作额度。
     format_repair_attempts: 2
-    phase_action_limit: 5
+    # window_action_limit：每个窗口的成功普通动作上限；失败不扣，结束提交不计入；切换案件不重置。
+    window_action_limit: 10
 models:
   deepseek-v4-pro:
     policy:
+      # kind：组件实现名称，由工厂注册表解析。
       kind: api
+      # base_url：服务 API 基础地址。
       base_url: https://api.deepseek.com
+      # model：推理模型名称。
       model: DeepSeek-V4-Pro
+      # wire_model：实际发送给供应商 API 的模型名。
       wire_model: deepseek-v4-pro
+      # reported_model：预期的响应模型名称，用于核对身份。
       reported_model: deepseek-v4-pro
+      # snapshot：不可变模型版本；null 表示未获得固定版本。
       snapshot: null
+      # version_kind：模型版本性质，例如 rolling_api 表示滚动 API。
       version_kind: rolling_api
+      # api_key_env：保存 API 密钥的环境变量名；配置不写密钥值。
       api_key_env: DEEPSEEK_API_KEY
+      # supports_seed：供应商是否接受 seed 参数；false 时不发送。
       supports_seed: false
+      # response_mode：模型响应格式模式，例如 json_object。
       response_mode: json_object
+      # request_timeout_seconds：单次请求允许的最长等待时间，单位秒。
       request_timeout_seconds: 600
       generation_options:
-        thinking: {type: enabled}
+        thinking:
+          # type：供应商思考模式的状态值。
+          type: enabled
+        # reasoning_effort：供应商支持的推理强度档位。
         reasoning_effort: high
       version_evidence:
+        # source_url：模型或来源配置的官方依据地址。
         source_url: https://api-docs.deepseek.com/api/create-chat-completion/
+        # verified_on：版本证据核对日期。
         verified_on: '2026-10-16'
+        # limitation：该版本证据或服务的已知限制。
         limitation: Provider alias is rolling; record actual response model and fingerprint.
     context:
       tokenizer:
-        backend: huggingface  # 也支持 tiktoken，并显式指定其 encoding name。
+        # backend：tokenizer 实现后端。
+        backend: huggingface
+        # name：分词器模型名或编码名称。
         name: deepseek-ai/DeepSeek-V4-Pro
-        revision: main  # 正式冻结实验可固定 commit；模型切换时一起更新。
-        chat_template_kwargs: {enable_thinking: true}
+        # revision：加载模型或分词器时使用的版本，可固定到提交哈希。
+        revision: main
+        chat_template_kwargs:
+          # enable_thinking：是否启用模型聊天模板或 API 的思考模式。
+          enable_thinking: true
   local:
     policy:
+      # kind：组件实现名称，由工厂注册表解析。
       kind: local
-      base_model_path: null  # --set policy.base_model_path=/系统盘/模型
-      adapter_path: null     # SFT/RL可选adapter；base模型不填写。
+      # base_model_path：本地基础模型路径；运行前必须指定真实路径。
+      base_model_path: null
+      # adapter_path：可选 SFT/RL 适配器路径；null 使用基础模型。
+      adapter_path: null
+      # device：执行设备，例如 cuda、cuda:0 或 cpu。
       device: cuda
+      # dtype：模型权重及计算使用的数据类型。
       dtype: bfloat16
-      attn_implementation: null  # 可选受支持的注意力内核，如 flash_attention_2。
-      device_map: null  # 多 GPU 推理可显式设为 balanced；null 使用上方 device。
-      max_memory: null  # device_map 的可选每设备内存上限，如 {0: 28GiB, 1: 28GiB}。
+      # attn_implementation：本地模型注意力实现；null 使用模型默认实现。
+      attn_implementation: null
+      # device_map：模型分片设备映射；null 使用指定 device。
+      device_map: null
+      # max_memory：设备映射时各设备的内存上限；null 不额外指定。
+      max_memory: null
+      # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
       temperature: 0.7
-      # 完整输入分块预填充，限制临时显存；null 为整段预填充。
+      # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
       prefill_chunk_size: 2048
     context:
-      tokenizer: {}  # 使用实际推理模型的tokenizer，不能用另一模型代替计数。
-# 既有Agent-Test矩阵；按项目设计保留输入隔离与冻结要求。
-# 不在这里添加一次性实验配置；填写可复用资源模板即可。
-test_grid:
-  # Reviewable configuration, deliberately not runnable until confirmed server resources exist.
-  experiment_id: qwen3_8b_v3
-  python: /CONFIRM_DATA_DISK/apt/envs/agent/bin/python3
-  launcher: /opt/apt/ops/autodl/launch.py
-  data_root: /root/autodl-tmp
-  output_root: /root/autodl-tmp/result/test_env
-  seeds: [12, 42, 3407, 2026, 2027]
-  partitions: [CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
-  tasks:
-    CADETS_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CADETS_E5.json
-    THEIA_E5: /CONFIRM_DATA_DISK/apt/public/tasks/THEIA_E5.json
-    CLEARSCOPE_E5: /CONFIRM_DATA_DISK/apt/public/tasks/CLEARSCOPE_E5.json
-    optc_h051: /CONFIRM_DATA_DISK/apt/public/tasks/optc_h051.json
-  variants:
-    - policy: base
-      ablation: full
-      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/base/frozen.json
-      freeze_hash: sha256:CONFIRM_BASE_FREEZE
-      agent_template: /CONFIRM_DATA_DISK/apt/public/base-agent.yaml
-      launch_template: /opt/apt/config/base-launch.json
-    - policy: sft
-      ablation: full
-      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/sft/frozen.json
-      freeze_hash: sha256:CONFIRM_SFT_FREEZE
-      agent_template: /CONFIRM_DATA_DISK/apt/public/sft-agent.yaml
-      launch_template: /opt/apt/config/sft-launch.json
-    - policy: dec_grpo
-      ablation: full
-      frozen_inventory: /CONFIRM_DATA_DISK/apt/private/dec_grpo/frozen.json
-      freeze_hash: sha256:CONFIRM_RL_FREEZE
-      agent_template: /CONFIRM_DATA_DISK/apt/public/rl-agent.yaml
-      launch_template: /opt/apt/config/rl-launch.json
+      tokenizer: {}

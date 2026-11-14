@@ -1,7 +1,7 @@
 """具体工具执行器；查询使用 Environment 注入的已释放数据与服务。"""
 
 from detectors.inference import compare_reference
-from env.schemas import EvidenceCard, card_view
+from env.schemas import EvidenceCard, evidence_view
 from env.tools.feedback import ContractError, PublicValidationError
 from storage import digest
 
@@ -63,7 +63,7 @@ def fetch_knowledge(env, call, call_id):
     )
 
 
-def fetch_records(env, call, call_id):
+def read_records(env, call, call_id):
     a = dict(call.arguments)
     offset = env._page_token(a)
     limit = env.task.tool_limits["read_records"]["limit"]
@@ -76,23 +76,20 @@ def fetch_records(env, call, call_id):
                 "unknown_retrieval_record: use existing record IDs and the returned page token"
             )
         raw = card.model_dump()
-        total = (
-            max(len(raw.get("node_uuids", [])), len(raw.get("edge_ids", [])))
+        if "evidence_id" in raw and offset:
+            observation = raw["observation"]
+            members = observation.get(
+                "neighbors", observation.get("edges") or observation.get("nodes", [])
+            )
+            if offset >= len(members):
+                continue
+        view = (
+            anomaly_view(env, raw, offset, limit)
             if "anomaly_id" in raw
-            else len(raw.get("observation", {}).get("edges", []))
+            else evidence_view(raw, offset, limit)
         )
-        if offset and offset >= total:
+        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
             continue
-        view = card_view(raw, offset, limit)
-        if "anomaly_id" in raw:
-            view["entities"] = [
-                env.adapter.node(n, env.replay.visible).model_dump()
-                for n in view.get("node_uuids", [])
-            ]
-            view["events"] = [
-                env.adapter.edge(e, env.replay.visible).model_dump()
-                for e in view.get("edge_ids", [])
-            ]
         more |= view.get("page", {}).get("next_offset") is not None
         cards.append(view)
     return (
@@ -111,12 +108,9 @@ def read_memory(env, call, call_id):
         raise PublicValidationError(
             "memory_reader_unavailable: use existing record IDs and the returned page token"
         )
-    return (
-        env.memory_reader(call.arguments),
-        {"next_page_token": None, "truncated": False},
-        [],
-        [],
-    )
+    payload = env.memory_reader(call.arguments)
+    token = payload.pop("next_page_token", None)
+    return payload, {"next_page_token": token, "truncated": bool(token)}, [], []
 
 
 def memory_receipt(env, call, call_id):
@@ -164,20 +158,9 @@ def query_detector(env, call, call_id):
     selected = [env.anomalies.get(c.anomaly_id, c) for c in selected]
     views = []
     for card in selected:
-        view = card_view(
-            card.model_dump(), limit=env.task.tool_limits["read_records"]["limit"]
+        view = anomaly_view(
+            env, card.model_dump(), 0, env.task.tool_limits["read_records"]["limit"]
         )
-        view["entities"] = [
-            env.adapter.node(n, visible).model_dump()
-            for n in view.get("node_uuids", [])
-        ]
-        if view.get("page", {}).get("next_offset") is not None:
-            view["page"]["next_page_token"] = env._page_token(
-                {"record_ids": [card.anomaly_id]}, view["page"]["next_offset"]
-            )
-        view["events"] = [
-            env.adapter.edge(e, visible).model_dump() for e in view.get("edge_ids", [])
-        ]
         views.append(view)
     processing = (
         env.detector_window_timings[-1].get("processing", {}).get(a["detector_id"], {})
@@ -191,6 +174,57 @@ def query_detector(env, call, call_id):
         [],
         selected,
     )
+
+
+def anomaly_view(env, raw, offset, limit):
+    if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
+        raise ContractError("invalid_card_page")
+    visible = env.replay.visible
+    if raw["edge_ids"]:
+        edges = [
+            env.adapter.edge(e, visible).model_dump()
+            for e in raw["edge_ids"][offset : offset + limit]
+        ]
+        nodes = sorted({n for e in edges for n in (e["src_uuid"], e["dst_uuid"])})
+        # 孤立成员接在事件后分页；不截掉本页事件端点。
+        endpoints = set()
+        for key in raw["edge_ids"]:
+            event = env.adapter.edge(key, visible)
+            endpoints.update((event.src_uuid, event.dst_uuid))
+        isolated = [n for n in raw["node_uuids"] if n not in endpoints]
+        start = max(0, offset - len(raw["edge_ids"]))
+        if len(edges) < limit:
+            nodes = sorted(
+                set(nodes) | set(isolated[start : start + limit - len(edges)])
+            )
+        total = len(raw["edge_ids"]) + len(isolated)
+    else:
+        edges = []
+        nodes = raw["node_uuids"][offset : offset + limit]
+        total = len(raw["node_uuids"])
+    next_offset = offset + limit if offset + limit < total else None
+    return {
+        **{
+            k: v
+            for k, v in raw.items()
+            if k not in {"raw_refs", "query_id", "artifact_hash", "query_hash"}
+        },
+        "node_uuids": nodes,
+        "edge_ids": [e["edge_id"] for e in edges],
+        "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
+        **({"events": edges} if edges else {}),
+        "page": {
+            "offset": offset,
+            "limit": limit,
+            "unit": "events_then_isolated_entities" if raw["edge_ids"] else "entities",
+            "next_offset": next_offset,
+            "next_page_token": (
+                env._page_token({"record_ids": [raw["anomaly_id"]]}, next_offset)
+                if next_offset is not None
+                else None
+            ),
+        },
+    }
 
 
 def compare_normal_profile(env, call, call_id):
@@ -238,7 +272,7 @@ def compare_normal_profile(env, call, call_id):
     return _evidence_result(env, call, call_id, payload, page, rows)
 
 
-def search_entities(env, call, call_id):
+def search_observed_entities(env, call, call_id):
     a = dict(call.arguments)
     visible = env.replay.visible
     page = {"next_page_token": None, "truncated": False}
@@ -311,6 +345,82 @@ def query_graph(env, call, call_id):
                 "edges": [e.model_dump() for e in rows],
                 "node_uuids": nodes,
                 "edge_ids": [e.edge_id for e in rows],
+            },
+            page,
+            rows,
+        )
+    if operation == "neighbors":
+        events_per_read = env.task.tool_execution.neighbor_query_events_per_read
+        example_limit = env.task.tool_execution.neighbor_event_example_limit
+        groups = {}
+        after = None
+        while True:
+            batch = env.adapter.query(
+                visible,
+                tr["start"],
+                tr["end"],
+                {a["node_uuid"]},
+                {"outgoing": "forward", "incoming": "backward"}.get(
+                    a.get("direction"), "both"
+                ),
+                a.get("relation_types", ()),
+                after,
+                events_per_read,
+            )
+            if not batch:
+                break
+            for edge in batch:
+                neighbor = (
+                    edge.dst_uuid if edge.src_uuid == a["node_uuid"] else edge.src_uuid
+                )
+                group = groups.setdefault(
+                    neighbor,
+                    {
+                        "entity": env.adapter.node(neighbor, visible).model_dump(),
+                        "relations": {},
+                        "first_seen": edge.event_ns,
+                        "last_seen": edge.event_ns,
+                        "events": [],
+                    },
+                )
+                group["relations"][edge.relation] = (
+                    group["relations"].get(edge.relation, 0) + 1
+                )
+                group["first_seen"] = min(group["first_seen"], edge.event_ns)
+                group["last_seen"] = max(group["last_seen"], edge.event_ns)
+                if len(group["events"]) < example_limit:
+                    group["events"].append(edge)
+            after = (batch[-1].event_ns, batch[-1].edge_id)
+            if len(batch) < events_per_read:
+                break
+        offset = env._page_token(a)
+        keys = sorted(groups)[offset : offset + a["limit"]]
+        more = offset + len(keys) < len(groups)
+        page = {
+            "unit": "neighbors",
+            "next_page_token": env._page_token(a, offset + len(keys)) if more else None,
+            "truncated": more,
+        }
+        rows = [e for key in keys for e in groups[key]["events"]]
+        neighbors = [
+            {
+                **{k: v for k, v in groups[key].items() if k != "events"},
+                "event_ids": [e.edge_id for e in groups[key]["events"]],
+            }
+            for key in keys
+        ]
+        nodes = sorted(set(keys) | {a["node_uuid"]})
+        return _evidence_result(
+            env,
+            call,
+            call_id,
+            {
+                "neighbors": neighbors,
+                "node_uuids": nodes,
+                "edge_ids": [e.edge_id for e in rows],
+                "nodes": [env.adapter.node(n, visible).model_dump() for n in nodes],
+                "edges": [e.model_dump() for e in rows],
+                "query_range": tr,
             },
             page,
             rows,
@@ -444,10 +554,10 @@ def _evidence_result(env, call, call_id, payload, page, rows):
 DEFAULT_EXECUTORS = {
     "advance_time": advance_time,
     "query_detector": query_detector,
-    "read_records": fetch_records,
+    "read_records": read_records,
     "read_memory": read_memory,
     "compare_normal_profile": compare_normal_profile,
-    "search_observed_entities": search_entities,
+    "search_observed_entities": search_observed_entities,
     "read_audit_events": query_graph,
     "query_entity_events": query_graph,
     "manage_case": memory_receipt,

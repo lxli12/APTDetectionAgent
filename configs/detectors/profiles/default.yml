@@ -5,41 +5,66 @@
 # Project modifications: Exclude evaluation/triage and unreachable branches; preserve selected profile hyperparameters.
 
 transformation:
+  # used_methods：当前处理环节依次使用的方法；none 表示禁用。
   used_methods: none
 featurization:
   word2vec:
+    # alpha：Word2Vec 初始学习率。
     alpha: 0.025
+    # window_size：Word2Vec 上下文词窗口宽度。
     window_size: 5
+    # min_count：Word2Vec 收录词的最小出现次数。
     min_count: 1
+    # use_skip_gram：Word2Vec 是否使用 Skip-gram；false 使用 CBOW。
     use_skip_gram: true
+    # num_workers：Word2Vec 训练工作线程数。
     num_workers: 1
+    # compute_loss：是否计算 Word2Vec 训练损失。
     compute_loss: true
+    # negative：Word2Vec 每个正样本的负采样数量。
     negative: 5
+    # decline_rate：节点文本层级词权重的递减百分比。
     decline_rate: 30
-feat_inference:
-  to_remove: true
+feat_inference: {}  # 只绑定特征推理产物路径，无可调参数。
 training:
   encoder:
+    # x_is_tuple：编码器是否将输入作为源节点与目标节点特征元组。
     x_is_tuple: false
     graph_attention:
+      # activation：网络激活函数。
       activation: relu
+      # num_heads：图注意力头数。
       num_heads: 8
+      # concat：是否拼接各注意力头的输出。
       concat: true
+      # flow：图消息传递方向。
       flow: source_to_target
+      # num_layers：网络层数。
       num_layers: 2
     tgn:
+      # tgn_memory_dim：TGN 节点记忆向量维度。
       tgn_memory_dim: 100
+      # tgn_time_dim：TGN 时间编码维度。
       tgn_time_dim: 100
+      # use_node_feats_in_gnn：图网络是否使用节点特征。
       use_node_feats_in_gnn: true
+      # use_memory：是否启用 TGN 内部节点状态记忆；不是 Agent 调查记忆。
       use_memory: false
+      # use_time_order_encoding：是否使用时间顺序编码。
       use_time_order_encoding: false
+      # project_src_dst：是否分别投影源节点和目标节点表示。
       project_src_dst: true
   decoder:
     predict_edge_type:
+      # decoder：边预测解码器实现名称。
       decoder: edge_mlp
+      # use_triplet_types：边预测是否使用源类型、关系类型和目标类型组合。
       use_triplet_types: false
       edge_mlp:
+        # architecture_str：边 MLP 的层结构表达式；linear 系数决定相对层宽。
         architecture_str: linear(0.5) | relu
+        # src_dst_projection_coef：源节点和目标节点投影宽度系数。
         src_dst_projection_coef: 2
     few_shot:
+      # freeze_encoder：少样本训练时是否冻结编码器。
       freeze_encoder: true

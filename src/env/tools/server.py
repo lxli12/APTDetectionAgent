@@ -118,6 +118,7 @@ class ToolWorker:
                 or permitted.resource_hashes != task.resource_hashes
                 or permitted.budgets != task.budgets
                 or permitted.tool_limits != task.tool_limits
+                or permitted.tool_execution != task.tool_execution
             ):
                 raise ValueError(
                     "worker task manifest crosses frozen partition/resource boundary"

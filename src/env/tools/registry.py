@@ -33,7 +33,7 @@ TIME = {
     ]
 }
 SOURCE = object_schema(
-    {"record_id": STRING, "stance": {"enum": ["support", "oppose", "uncertain"]}},
+    {"record_id": STRING},
     ("record_id",),
 )
 SOURCES = {"type": "array", "items": SOURCE, "minItems": 1}
@@ -171,20 +171,6 @@ def memory_schemas():
 
 
 MEMORY_TOOLS = frozenset(memory_schemas())
-TOOL_GROUPS = {
-    name: (name,)
-    for name in (
-        "query_detector",
-        "read_audit_events",
-        "query_entity_events",
-        "compare_normal_profile",
-        "search_observed_entities",
-        "read_records",
-        "read_memory",
-        "advance_time",
-        *sorted(MEMORY_TOOLS),
-    )
-}
 
 
 class ToolRegistry:
@@ -289,7 +275,7 @@ def default_registry(limits=None):
                 },
                 ("operation", "node_uuid"),
             ),
-            "Read entity properties, chronological events, or one-hop neighbors. Returned entity properties need not be queried again.",
+            "Read entity properties, chronological events, or one-hop neighbors. Neighbor relation counts cover the requested visible range; event_ids are bounded supporting examples per neighbor, not the full event history. Neighbor pages count entities; event pages count events. Returned entity properties need not be queried again.",
         ),
         "compare_normal_profile": (
             "provenance",
@@ -339,18 +325,38 @@ def default_registry(limits=None):
                         {
                             "operation": {"const": "search"},
                             "query": STRING,
+                            "case_id": STRING,
+                            "time": TIME,
                             "page_token": STRING,
                         },
                         ("operation", "query"),
                     ),
                 ]
             },
-            "Read a case or search saved record metadata, then use read_records for source content.",
+            "Read a case (also select its investigation focus), or search saved records by words, IDs or paths. Optional case_id/time narrow search. Search hits are locators, not new evidence; read_records retrieves evidence/anomaly bodies and case reads retrieve investigation records.",
         ),
         "advance_time": (
             "control",
-            object_schema({}),
-            "Commit this window and release the next one. Unresolved investigations remain available.",
+            object_schema(
+                {
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                object_schema(
+                                    {
+                                        "tool_name": {"const": name},
+                                        "arguments": memory_schemas()[name],
+                                    },
+                                    ("tool_name", "arguments"),
+                                )
+                                for name in ("update_investigation", "manage_alert")
+                            ]
+                        },
+                    }
+                }
+            ),
+            "Finish this window, atomically save optional memory updates, then checkpoint before releasing the next window. Updates use ordinary memory tool arguments. Only pre-existing case/note/task/alert IDs may be referenced; new IDs are returned. Empty updates are allowed. No retrieval inside updates.",
         ),
     }
     for name, schema in memory_schemas().items():
@@ -375,7 +381,6 @@ def default_registry(limits=None):
                 "case_id": STRING,
                 "question": STRING,
                 "state": STRING,
-                "next_page_token": STRING,
             },
             ("records",),
         ),
@@ -443,10 +448,7 @@ def default_registry(limits=None):
     return ToolRegistry(specs, {n: DEFAULT_EXECUTORS[n] for n in definitions})
 
 
-def model_tools(registry, exposure, focus, availability=None):
-    allowed = set(exposure["focused" if focus else "monitor"]) | {"manage_case"}
-    if focus:
-        allowed |= MEMORY_TOOLS
+def model_tools(registry, submission_required=False):
     return [
         {
             "name": s.name,
@@ -454,8 +456,7 @@ def model_tools(registry, exposure, focus, availability=None):
             "parameters": deepcopy(s.input_schema),
         }
         for s in registry.specs.values()
-        if s.name in allowed
-        and (availability is None or availability.get(s.name, True))
+        if not submission_required or s.name == "advance_time"
     ]
 
 

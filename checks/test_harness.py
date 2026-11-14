@@ -17,7 +17,7 @@ def context_and_environment():
     """固定合成可见窗口，用于检验格式边界及机械补全。"""
     defaults = agent_defaults()
     registry = default_registry(defaults["tool_limits"])
-    tools = model_tools(registry, defaults["context"]["tool_exposure"], None)
+    tools = model_tools(registry)
     context = {
         "decision_schema": model_schema(tools),
         "body": {
@@ -105,7 +105,7 @@ def test_published_context_configuration_reaches_model_factory():
     options = agent_defaults()["context"]
     model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=65536))
     builder, limit = resolve_context({"context": options}, {}, Tokenizer(), model)
-    assert builder.tool_exposure == options["tool_exposure"]
+    assert builder.token_budget > 0
     assert limit == options["max_output_tokens"]
 
 
@@ -126,24 +126,79 @@ def test_unknown_saved_id_is_a_request_error_before_any_execution():
         )
 
 
-def test_empty_state_exposes_no_entity_or_saved_record_tools():
-    # 空状态保留初始取证与推进出口，不展示尚无目标的取回/实体查询。
-    defaults = agent_defaults()
-    tools = model_tools(
-        default_registry(),
-        defaults["context"]["tool_exposure"],
-        None,
+def test_submission_exposes_only_finish_contract():
+    tools = model_tools(default_registry(), submission_required=True)
+    assert [tool["name"] for tool in tools] == ["advance_time"]
+    assert "updates" in tools[0]["parameters"]["properties"]
+
+
+def test_context_estimated_overhead_uses_configuration():
+    from apt_agent.context import resolve_context
+
+    class Tokenizer:
+        name_or_path = "fixture"
+        chat_template = None
+
+        def encode(self, text, **kwargs):
+            return list(text)
+
+    builder, _ = resolve_context(
         {
-            "query_entity_events": False,
-            "compare_normal_profile": False,
-            "search_observed_entities": False,
-            "read_records": False,
-            "read_memory": False,
+            "context": {
+                "model_info": {"context_window": 65536},
+                "max_output_tokens": 100,
+                "estimated_message_overhead_tokens": 9,
+                "estimated_reply_overhead_tokens": 7,
+            }
         },
+        {},
+        Tokenizer(),
     )
-    assert {tool["name"] for tool in tools} == {
-        "query_detector",
-        "read_audit_events",
-        "advance_time",
-        "manage_case",
-    }
+    assert builder.message_counter([{"role": "user", "content": "abc"}]) == 19
+    assert builder.model_context["estimated_message_overhead_tokens"] == 9
+
+
+@pytest.mark.parametrize(
+    "profile,output_key",
+    [("local", "max_new_tokens"), ("deepseek-v4-pro", "max_tokens")],
+)
+def test_prepare_overrides_reach_runtime_settings(tmp_path, profile, output_key):
+    import yaml
+    from experiments import resolve_settings
+    from storage import resource_root
+    from env.schemas import ToolExecution
+    from apt_agent.factory import ComponentChoice, default_components
+
+    config = yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())
+    args = SimpleNamespace(
+        model=profile,
+        overrides=[
+            "tool_execution.neighbor_query_events_per_read=7",
+            "components.memory.options.retrieval.snippet_after_chars=12",
+            "generation.temperature=0.35",
+            "generation.max_output_tokens=200",
+        ],
+        seed=1,
+        detector_seed=None,
+        data_root=str(tmp_path),
+        partition="THEIA_E3",
+        run_id="config-check",
+        detector_run="prepared",
+        detector_config=tmp_path / "detectors.yaml",
+    )
+    settings = resolve_settings(config, args)
+    assert (
+        ToolExecution.model_validate(
+            settings["tool_execution"]
+        ).neighbor_query_events_per_read
+        == 7
+    )
+    memory = default_components().create(
+        "memory",
+        ComponentChoice.model_validate(settings["components"]["memory"]),
+        run_id="config-check",
+        partition="THEIA_E3",
+    )
+    assert memory.retrieval["snippet_after_chars"] == 12
+    assert settings["policy"]["temperature"] == 0.35
+    assert settings["policy"][output_key] == 200

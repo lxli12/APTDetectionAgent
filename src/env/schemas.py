@@ -76,8 +76,8 @@ class Budgets(Contract):
         ],
         gt=0,
     )
-    phase_action_limit: int = Field(
-        default_factory=lambda: agent_defaults()["budgets"]["phase_action_limit"],
+    window_action_limit: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["window_action_limit"],
         gt=0,
     )
 
@@ -94,6 +94,23 @@ def task_inputs(task: dict) -> dict:
     return {key: value for key, value in task.items() if key != "budgets"}
 
 
+class ToolExecution(Contract):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, strict=True)
+
+    neighbor_query_events_per_read: int = Field(
+        default_factory=lambda: agent_defaults()["tool_execution"][
+            "neighbor_query_events_per_read"
+        ],
+        gt=0,
+    )
+    neighbor_event_example_limit: int = Field(
+        default_factory=lambda: agent_defaults()["tool_execution"][
+            "neighbor_event_example_limit"
+        ],
+        gt=0,
+    )
+
+
 class EpisodeTask(Contract):
     run_id: str
     partition: str
@@ -104,6 +121,7 @@ class EpisodeTask(Contract):
     end_ns: int
     interval_ns: Literal[900_000_000_000] = AGENT_WINDOW_NS
     tool_limits: dict[str, dict[str, int]] = Field(default_factory=default_tool_limits)
+    tool_execution: ToolExecution = Field(default_factory=ToolExecution)
     budgets: Budgets = Field(default_factory=Budgets)
     resource_hashes: dict[str, str]
     seed: int = 0
@@ -166,7 +184,6 @@ class EpisodeTask(Contract):
 class ToolCall(Contract):
     tool_name: str
     arguments: dict
-    workflow_phase: str | None = None
 
 
 class ToolSpec(Contract):
@@ -316,10 +333,6 @@ class Trigger(Contract):
     review_at: int | None = None
 
 
-class StructuredAction(ToolCall):
-    workflow_phase: Literal["monitor", "investigate", "wait"] | None = None
-
-
 class PublicMemoryArgs(Contract):
     case_id: str
     operation: str
@@ -339,69 +352,61 @@ class InternalDecisionEnvelope(Contract):
     focus_case_id: str | None = None
     decision_summary: str
     memory_ops: list[MemoryOp] = Field(default_factory=list)
-    next_action: StructuredAction
+    next_action: ToolCall
 
 
 # ── 展示层：不可变卡片的分页视图 ──
 
 
 # ── 卡片分页展示 ──
-def card_view(card, offset=0, limit=None):
-    """模型可见卡片；原始卡保持不变。证据按边分页，保留端点属性和时间。"""
-    if limit is None:
-        limit = agent_defaults()["tool_limits"]["read_records"]["limit"]
+def evidence_view(card, offset=0, limit=None):
+    """证据按邻居、事件或实体分页；原始记录保持不变。"""
+    limit = (
+        agent_defaults()["tool_limits"]["read_records"]["limit"]
+        if limit is None
+        else limit
+    )
+    if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
+        raise ContractError("invalid_card_page")
     view = copy.deepcopy(card)
     for key in ("raw_refs", "query_id", "artifact_hash", "query_hash"):
         view.pop(key, None)
-    if "anomaly_id" in view:
-        if offset < 0 or limit < 1:
-            raise ContractError("invalid_card_page")
-        nodes, edges = view["node_uuids"], view["edge_ids"]
-        total = max(len(nodes), len(edges))
-        if offset > total:
-            raise ContractError("card_offset_exceeds_member_count")
-        view["node_uuids"] = nodes[offset : offset + limit]
-        view["edge_ids"] = edges[offset : offset + limit]
-        view["page"] = {
-            "offset": offset,
-            "limit": limit,
-            "total_nodes": len(nodes),
-            "total_edges": len(edges),
-            "next_offset": offset + limit if offset + limit < total else None,
-        }
-    observation = view.get("observation")
-    if isinstance(observation, dict):
-        observation.pop("profile_hash", None)
-    if (
-        "evidence_id" in view
-        and isinstance(observation, dict)
-        and "edges" in observation
-    ):
-        edges = observation["edges"]
-        if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
-            raise ContractError("invalid_card_page")
-        if offset > len(edges):
-            raise ContractError("card_offset_exceeds_edge_count")
-        selected = edges[offset : offset + limit]
-        endpoints = {e[k] for e in selected for k in ("src_uuid", "dst_uuid")}
-        nodes = observation.get("nodes", [])
-        nodes = [n for n in nodes if not edges or n["node_uuid"] in endpoints]
-        view["observation"] = {**observation, "nodes": nodes, "edges": selected}
-        view["node_uuids"] = (
-            [n["node_uuid"] for n in nodes]
-            or sorted(set(card["node_uuids"]) & endpoints)
-            if edges
-            else list(card["node_uuids"])
-        )
-        view["edge_ids"] = [e["edge_id"] for e in selected]
-        view["page"] = {
-            "offset": offset,
-            "limit": limit,
-            "total_edges": len(edges),
-            "next_offset": (
-                offset + len(selected) if offset + len(selected) < len(edges) else None
-            ),
-        }
+    observation = view["observation"]
+    observation.pop("profile_hash", None)
+    if "neighbors" in observation:
+        unit, records = "neighbors", observation["neighbors"]
+        selected = records[offset : offset + limit]
+        ids = {e for item in selected for e in item["event_ids"]}
+        edges = [e for e in observation.get("edges", []) if e["edge_id"] in ids]
+        observation["neighbors"] = selected
+    elif observation.get("edges"):
+        unit, records = "events", observation["edges"]
+        edges = records[offset : offset + limit]
+    else:
+        unit, records = "entities", observation.get("nodes", [])
+        edges = []
+    if offset > len(records):
+        raise ContractError("card_offset_exceeds_member_count")
+    if unit == "entities":
+        nodes = records[offset : offset + limit]
+    else:
+        endpoints = {n for e in edges for n in (e["src_uuid"], e["dst_uuid"])}
+        nodes = [n for n in observation.get("nodes", []) if n["node_uuid"] in endpoints]
+    observation["nodes"] = nodes
+    if "edges" in observation:
+        observation["edges"] = edges
+    view["node_uuids"] = [n["node_uuid"] for n in nodes]
+    view["edge_ids"] = [e["edge_id"] for e in edges]
+    # 覆盖元数据也只描述展示成员，不能残留整张卡的UUID列表。
+    for key in ("node_uuids", "edge_ids"):
+        if key in observation:
+            observation[key] = view[key]
+    view["page"] = {
+        "offset": offset,
+        "limit": limit,
+        "unit": unit,
+        "next_offset": offset + limit if offset + limit < len(records) else None,
+    }
     return view
 
 

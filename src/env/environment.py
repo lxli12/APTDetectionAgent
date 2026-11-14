@@ -882,6 +882,10 @@ class APTStreamEnv:
             jsonschema.validate(payload, self.registry.specs[name].output_schema)
             nodes = set(payload.get("node_uuids", []))
             edges = set(payload.get("edge_ids", []))
+            for field in ("cards", "anomalies"):
+                for card in payload.get(field, []):
+                    nodes.update(n["node_uuid"] for n in card.get("entities", []))
+                    edges.update(e["edge_id"] for e in card.get("events", []))
             for c in new_evidence + new_anomalies:
                 nodes.update(c.node_uuids)
                 edges.update(c.edge_ids)
@@ -1102,6 +1106,7 @@ class APTStreamEnv:
             or old["resource_hashes"] != task.resource_hashes
             or old["budgets"] != task.budgets.model_dump()
             or old["tool_limits"] != task.tool_limits
+            or old["tool_execution"] != task.tool_execution.model_dump()
         ):
             raise ValueError("warm start changes frozen resources")
         if (
@@ -1267,6 +1272,7 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         end_ns=max(b for a, b in intervals),
         budgets=settings["budgets"],
         tool_limits=settings["tool_limits"],
+        tool_execution=settings["tool_execution"],
         resource_hashes={},
     )
     task.resource_hashes.update(

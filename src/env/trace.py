@@ -205,7 +205,7 @@ def validate_trace(records):
                 or row["parent_span_id"] is not None
             ):
                 raise ValueError("nested recovery")
-            if p["action"] not in {"switch_case", "advance_window"}:
+            if p["action"] != "advance_window":
                 raise ValueError("invalid recovery action")
             recovery = {"span_id": row["span_id"], **p}
             continue
@@ -216,12 +216,6 @@ def validate_trace(records):
             if not p.get("error_type"):
                 if recovery["action"] == "advance_window" and result is None:
                     raise ValueError("window recovery requires an actual tool result")
-                if recovery["action"] == "switch_case" and (
-                    result is not None
-                    or not p.get("next_case_id")
-                    or p["next_case_id"] != recovery["next_case_id"]
-                ):
-                    raise ValueError("case recovery must match the scheduled case")
             if result:
                 if result["tool_name"] != "advance_time" or any(
                     result.get(k)
@@ -371,29 +365,66 @@ def validate_trace(records):
                         raise ValueError("future evidence")
                     shown = payload_cards.get(card[key])
                     if shown != card:
-                        from env.schemas import card_view
+                        from env.schemas import evidence_view
 
                         if not shown:
                             raise ValueError("fabricated card span")
                         page = shown.get("page", {})
-                        expected = card_view(
-                            card, page.get("offset", 0), page.get("limit")
-                        )
-                        actual = {
-                            k: v
-                            for k, v in shown.items()
-                            if k not in {"entities", "events"}
-                        }
-                        if "page" in actual:
-                            actual["page"] = {
-                                k: v
-                                for k, v in actual["page"].items()
-                                if k != "next_page_token"
+                        if name == "anomalies":
+                            stable = set(card) - {
+                                "node_uuids",
+                                "edge_ids",
+                                "raw_refs",
+                                "query_id",
+                                "artifact_hash",
+                                "query_hash",
                             }
-                        if actual != expected:
-                            raise ValueError("card view differs from immutable source")
+                            if any(shown.get(k) != card[k] for k in stable):
+                                raise ValueError(
+                                    "card metadata differs from immutable source"
+                                )
+                            offset, limit = page["offset"], page["limit"]
+                            if (
+                                shown["edge_ids"]
+                                != card["edge_ids"][offset : offset + limit]
+                            ):
+                                raise ValueError(
+                                    "card event page differs from immutable source"
+                                )
+                            endpoints = {
+                                n
+                                for e in shown.get("events", [])
+                                for n in (e["src_uuid"], e["dst_uuid"])
+                            }
+                            if not endpoints <= set(shown["node_uuids"]):
+                                raise ValueError("event page lacks endpoint properties")
+                        else:
+                            expected = evidence_view(
+                                card, page.get("offset", 0), page.get("limit")
+                            )
+                            actual = {
+                                k: v
+                                for k, v in shown.items()
+                                if k not in {"entities", "events"}
+                            }
+                            if "page" in actual:
+                                actual["page"] = {
+                                    k: v
+                                    for k, v in actual["page"].items()
+                                    if k != "next_page_token"
+                                }
+                            if actual != expected:
+                                raise ValueError(
+                                    "card view differs from immutable source"
+                                )
                         if any(
-                            n["node_uuid"] not in card["node_uuids"]
+                            n["node_uuid"]
+                            not in set(card["node_uuids"])
+                            | {
+                                uid
+                                for event in shown.get("events", [])
+                                for uid in (event["src_uuid"], event["dst_uuid"])
+                            }
                             for n in shown.get("entities", [])
                         ) or any(
                             e["edge_id"] not in card["edge_ids"]

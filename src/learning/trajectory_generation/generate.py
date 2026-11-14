@@ -471,6 +471,7 @@ def plan_batch(protocol, episodes, output):
                     "resource_hashes",
                     "budgets",
                     "tool_limits",
+                    "tool_execution",
                 )
             )
             for task in tasks
