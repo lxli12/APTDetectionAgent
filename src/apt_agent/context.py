@@ -154,9 +154,53 @@ class JSONFormatter:
             {"role": "system", "content": system},
             {
                 "role": "user",
-                "content": canonical({"context": model_view(context), "tools": tools}),
+                "content": canonical(
+                    {"context": share_entity_attributes(model_view(context)), "tools": tools}
+                ),
             },
         ]
+
+
+def share_entity_attributes(view):
+    """模型页内共享完全相同的实体属性；身份、完整属性和原始页均保留。"""
+    if not isinstance(view, dict) or "shared_entity_attributes" in view:
+        return view
+    projected = copy.deepcopy(view)
+    groups = {}
+
+    def visit(value):
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            if (
+                isinstance(value.get("node_uuid"), str)
+                and isinstance(value.get("node_type"), str)
+                and isinstance(value.get("attributes"), dict)
+                and "attributes_ref" not in value
+            ):
+                groups.setdefault(canonical(value["attributes"]), []).append(value)
+            for item in value.values():
+                visit(item)
+
+    visit(projected)
+    shared = {}
+    for entities in groups.values():
+        if len(entities) < 2:
+            continue
+        key = f"EA-{len(shared) + 1}"
+        shared[key] = entities[0]["attributes"]
+        for entity in entities:
+            entity.pop("attributes")
+            entity["attributes_ref"] = key
+    if not shared:
+        return view
+    projected["shared_entity_attributes"] = shared
+    projected["entity_attribute_reference_rule"] = (
+        "An entity's attributes_ref names its complete attributes dictionary in "
+        "shared_entity_attributes. Entity UUIDs, types and record membership are unchanged."
+    )
+    return projected if len(canonical(projected)) < len(canonical(view)) else view
 
 
 def load_prompt(name):
