@@ -106,6 +106,25 @@ def model_view(value):
         result.pop("node_uuids", None)
     if result.get("events"):
         result.pop("edge_ids", None)
+    # read_records 的证据包装层与 observation 重复保存同一成员目录。
+    # 模型已收到完整实体/事件行时，不再重复列出完全相同的成员 ID；
+    # 原始卡、分页、引用资格和持久化记录保持不变。
+    observation = value.get("observation")
+    if isinstance(observation, dict):
+        for ids, rows, identifier in (
+            ("node_uuids", "nodes", "node_uuid"),
+            ("edge_ids", "edges", "edge_id"),
+        ):
+            members = value.get(ids)
+            details = observation.get(rows)
+            if (
+                isinstance(members, list)
+                and members == observation.get(ids)
+                and isinstance(details, list)
+                and set(members)
+                == {row.get(identifier) for row in details if isinstance(row, dict)}
+            ):
+                result.pop(ids, None)
     if "evidence_id" in value:
         result["kind"] = "evidence"
     elif "anomaly_id" in value:
