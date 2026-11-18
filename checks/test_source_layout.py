@@ -63,6 +63,7 @@ def test_release_staging_excludes_private_docs(tmp_path, monkeypatch):
 # 用途：验证发布工作流是合法 YAML，且 shell 命令未被冒号等字符误解析成映射。
 # 输入：仓库中受版本控制的工作流；返回：None，解析失败或 run 不是字符串时失败。
 def test_published_workflow_commands_are_yaml_strings():
+    from pathlib import Path
     import yaml
 
     root = Path(__file__).resolve().parents[1]
