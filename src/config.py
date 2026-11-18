@@ -112,6 +112,8 @@ class DetectorConfig(Strict):
     data_root: Path
     # 字段：experiment — 实验名称，用作受限的单级结果目录名。
     experiment: str = "default"
+    # offline_scoring：仅开发验证显式开启全量测试评分；默认只准备在线推理资源。
+    offline_scoring: bool = False
     # 字段：artifact_store — 所属组件的根目录或产物存储对象。
     artifact_store: Path
     # 字段：output_root — 当前实验或准备阶段的结果根目录。

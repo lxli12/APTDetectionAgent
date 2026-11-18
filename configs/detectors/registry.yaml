@@ -7,6 +7,8 @@
 data_root: /root/autodl-tmp
 # experiment：实验名称，用于隔离输出。
 experiment: fixed-window-native-thresholds
+# offline_scoring：是否额外生成全量测试评分；默认关闭，开发验证需独立实验目录。
+offline_scoring: false
 # artifact_store：预处理产物存储目录。
 artifact_store: /root/autodl-tmp/data/processed
 # output_root：输出产物根目录。

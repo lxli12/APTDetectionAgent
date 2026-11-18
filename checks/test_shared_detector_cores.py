@@ -483,6 +483,7 @@ def test_ocr_preparation_preserves_explicit_subgraph_configuration(
         source_config_hash="sha256:" + "b" * 64,
     )
     config = SimpleNamespace(
+        offline_scoring=False,
         artifact_store=tmp_path,
         data_root=tmp_path,
         output_root=tmp_path,
@@ -501,3 +502,44 @@ def test_ocr_preparation_preserves_explicit_subgraph_configuration(
     assert selected["subgraphs"]["max_edges"] == 17
     assert selected["subgraphs"]["min_nodes"] == 3
     assert spec.parameters["subgraphs"] == {"max_edges": 17}
+
+
+# 用途：验证原生 ORTHRUS 的准备路径只校准验证图，显式离线模式才推理测试图。
+# 输入：score_test 为两种实际执行模式；monkeypatch 省去外部模型与数据库依赖。
+# 返回：None；测试图在默认准备时进入 native.test 即失败。
+@pytest.mark.parametrize("score_test", [False, True])
+def test_native_calibration_does_not_score_test_windows_by_default(
+    tmp_path, score_test
+):
+    from baseline.backends.orthrus import score_detector
+
+    calls = []
+    graph = SimpleNamespace(to=lambda device: None)
+    cfg = SimpleNamespace(
+        detection=SimpleNamespace(
+            gnn_testing=SimpleNamespace(_edge_losses_dir=str(tmp_path)),
+            evaluation=SimpleNamespace(
+                node_evaluation=SimpleNamespace(threshold_method="max")
+            ),
+        )
+    )
+    native = SimpleNamespace(
+        load_all_datasets=lambda config: ([], [graph], [graph], None, 1),
+        get_device=lambda config: "cpu",
+        build_model=lambda *args: object(),
+        load_model=lambda model, path: model,
+        init_database_connection=lambda config: (
+            None,
+            SimpleNamespace(close=lambda: None),
+        ),
+        gen_nodeid2msg=lambda cur: {},
+        test=lambda graph, data, model, messages, split, *args: calls.append(split),
+    )
+    evaluation = SimpleNamespace(get_threshold=lambda *args: 2.5)
+    assert (
+        score_detector(
+            cfg, native, evaluation, tmp_path / "model", score_test=score_test
+        )
+        == 2.5
+    )
+    assert calls == (["val", "test"] if score_test else ["val"])

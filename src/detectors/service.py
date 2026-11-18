@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from detectors.artifacts import verify_prepared_artifact
+
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
 
 from concurrent.futures import ThreadPoolExecutor
@@ -597,7 +599,11 @@ class FrozenDetectorRegistry:
         for key, artifact in self.artifacts.items():
             if key not in self.templates or artifact["partition"] != partition:
                 raise ValueError("artifact scope mismatch")
-            if artifact["score_hash"] != digest(
+            if artifact.get("artifact_kind") == "runtime_resources":
+                if profile != "cold_integrated":
+                    raise ValueError("runtime-only resources require window inference")
+                verify_prepared_artifact(artifact)
+            elif artifact["score_hash"] != digest(
                 artifact.get("rows", artifact.get("shards"))
             ):
                 raise ValueError("score checksum mismatch")
@@ -849,7 +855,7 @@ class FrozenDetectorRegistry:
                 + digest(
                     {
                         "detector": detector_id,
-                        "artifact": artifact["score_hash"],
+                        "artifact": self.artifact_hashes[detector_id],
                         "row": row,
                     }
                 )[7:27]
@@ -894,7 +900,7 @@ class FrozenDetectorRegistry:
                             "observation",
                             "Observed deviation from the environment's normal reference.",
                         ),
-                        artifact_hash=artifact["score_hash"],
+                        artifact_hash=self.artifact_hashes[detector_id],
                     )
                 )
         return cards

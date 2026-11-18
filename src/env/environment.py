@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from detectors.artifacts import verify_prepared_artifact
+
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -279,6 +281,11 @@ def data_preflight(env, task, universe_output=None):
         raise ValueError("declared partition has no loadable edges")
     for name, artifact in env.detectors.artifacts.items():
 
+        if artifact.get("artifact_kind") == "runtime_resources":
+            if artifact["partition"] != task.partition:
+                raise ValueError("detector artifact scope mismatch")
+            verify_prepared_artifact(artifact)
+            continue
         identity = artifact["rows"] if "rows" in artifact else artifact["shards"]
         if artifact["partition"] != task.partition or artifact["score_hash"] != digest(
             identity

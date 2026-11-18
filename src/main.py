@@ -9,8 +9,9 @@ import sys
 COMMANDS = {
     "agent": ("apt_agent.cli", "app"),
     "export-trace": ("apt_agent.cli", "export_app"),
-    "evaluate-detectors": ("detectors.commands", "detector_evaluation_main"),
-    "measure": ("detectors.commands", "detector_measurement_main"),
+    "evaluate-detectors": ("evaluation.detection_metrics", "detector_evaluation_main"),
+    "qualify-detectors": ("evaluation.detection_metrics", "qualification_main"),
+    "measure": ("evaluation.system_metrics", "measure_main"),
     "agent-jobs": ("apt_agent.commands", "agent_jobs_main"),
     "detector": ("detectors.commands", "detectorctl_main"),
     "control": ("env.commands", "control_main"),

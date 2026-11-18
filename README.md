@@ -117,13 +117,15 @@ bash scripts/run_detectors.sh prepare --config /path/to/detector-config.yaml
 
 Select methods, datasets, seeds and `workers` in the detector YAML. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed, verified artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded database credentials.
 
-Evaluate existing detector scores without training:
+Default preparation publishes preprocessing resources, selected model weights, benign-validation calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
+
+For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `apt-detector prepare`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
 
 ```bash
 apt-agent evaluate-detectors --base /root/autodl-tmp --runs /path/to/detector/run --workers 8
 ```
 
-Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Test inference runs once after the model and threshold are fixed; only the independent evaluator reads attack labels.
+Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Default preparation stops after calibration. Only explicit offline scoring traverses the complete test input; only the independent evaluator reads attack labels. `apt-agent qualify-detectors --config /path/to/qualification.json --private-report /path/to/private-report.json` is a separate developer evaluation command.
 
 The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Native inference resources, devices, timeouts, concurrency, prefetching and tool page limits are configured in the detector and Agent YAML files. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
 
@@ -183,7 +185,7 @@ echo "$!" > /path/to/job/pid
 tail -f /path/to/job/run.log
 ```
 
-Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts and evaluation. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
+Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts; evaluation is a separate explicit action. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
 
 
 `defaults.budgets.window_action_limit` defaults to `20`: successful ordinary tools (including empty reads and memory writes) count across all cases in one window; rejected actions do not. At the limit, the final result is shown and only `advance_time` is accepted. Its optional `updates` reuse ordinary `update_investigation` / `manage_alert` arguments and commit atomically before the checkpoint releases the next window. New IDs are returned through `memory_changes`; unresolved tasks and recent action history enter subsequent contexts. The removed phase-based contract is not compatible with old checkpoints: inspect or resume historical runs with their exact archived source.
@@ -221,3 +223,5 @@ Keep one run directory per configuration/source identity. Do not copy an existin
 | `investigation.json`, `run.json`, `metrics.json` | Final investigation projection, run identity/status and measured usage | Human inspection and downstream evaluation |
 
 Context projection and summaries are model input views; they never replace raw tool evidence. Human progress logs do not establish a committed decision. Checkpoint retention defaults to latest-only; original immutable evidence remains referenced rather than copied into parallel report directories. Historical experiments stay with their exact source/configuration and are not rewritten by source cleanup.
+
+Model capacity discovery and tokenizer-specific counting are assembled in `apt_agent.factory`; `ContextBuilder` consumes the supplied budget and counter without loading model backends. Current model code imports concrete `detectors.models.temporal`, `ocr_apt` and `nodlink` modules. Full-object checkpoints referencing former package-level classes require the corresponding archived source; the current package does not redirect historical class paths.

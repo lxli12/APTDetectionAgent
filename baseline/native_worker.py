@@ -96,7 +96,12 @@ def main(argv=None):
     try:
         backend = importlib.import_module("baseline.backends." + context.system)
         backend.run(context)
-        if not (context.output / "scores/nodes.csv").is_file():
+        required = (
+            "scores/calibration.json"
+            if context.stage == "prepare"
+            else "scores/nodes.csv"
+        )
+        if not (context.output / required).is_file():
             raise ValueError("Native backend returned without published predictions")
         atomic_json(
             context.output / "native-status.json",

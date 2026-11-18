@@ -374,6 +374,11 @@ def measure_main(argv=None):
     artifacts = {
         key: load_deployment(path)[0] for key, path in cfg["deployments"].items()
     }
+    # 本命令同时验证冷推理与离线评分一致性；运行资源没有可供比较的缓存评分。
+    if any(a.get("artifact_kind") == "runtime_resources" for a in artifacts.values()):
+        raise ValueError(
+            "cold/cache validation requires a separate preparation with offline_scoring=true"
+        )
     selected = {
         key
         for key, meta in templates.items()

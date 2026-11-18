@@ -316,6 +316,17 @@ def run(context):
             cutoff = float(
                 np.quantile(validation_scores, context.config["validation_quantile"])
             )
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": cutoff,
+                    "source": "benign_validation",
+                    "validation_score_count": validation_count,
+                    "selected_epoch": selected_epoch,
+                },
+            )
+            return
         # Validation alarms are diagnostics, never test predictions.
         alarm_nodes.clear()
         alarm_records.clear()

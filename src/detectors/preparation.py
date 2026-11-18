@@ -36,7 +36,7 @@ from detectors.artifacts import (
     detector_result_root,
     iter_visible_rows,
     load_deployment,
-    verify_score_artifact,
+    verify_prepared_artifact,
     write_score_shards,
 )
 from detectors.inference import (
@@ -195,6 +195,7 @@ def jobs(config, split):
                         )
                         identity = {
                             "detector": body,
+                            "offline_scoring": config.offline_scoring,
                             "implementation": implementation,
                             "inputs": inputs,
                             "partition": partition,
@@ -329,8 +330,6 @@ def prepare_one(config, job):
             status="running",
             job_key=key,
             identity=identity,
-            evaluation={"effectiveness": "not_measured"},
-            performance={"status": "not_measured"},
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
         with tempfile.TemporaryDirectory(prefix=".prepare-", dir=root) as scratch:
@@ -359,7 +358,7 @@ def prepare_one(config, job):
                 ):
                     raise ValueError("plugin inputs changed during preparation")
                 artifact["deployment_manifest"] = str(run_path)
-                verification = verify_score_artifact(artifact)
+                verification = verify_prepared_artifact(artifact)
                 manifest = {
                     "status": "COMPLETE",
                     "job_key": key,
@@ -508,7 +507,7 @@ class CoreAdapter:
                 "source": identity,
                 "configuration": settings,
                 "pipeline": "detector",
-                "stage": "all",
+                "stage": "all" if config.offline_scoring else "prepare",
                 "device": settings["device"],
                 "cpu_threads": settings["cpu_threads"],
             },
@@ -522,7 +521,11 @@ class CoreAdapter:
             check=True,
         )
         calibration = json.loads((root / "scores/calibration.json").read_text())
-        stream = json.loads((root / "scores/score-stream.json").read_text())
+        stream = (
+            json.loads((root / "scores/score-stream.json").read_text())
+            if config.offline_scoring
+            else {"artifact_kind": "runtime_resources"}
+        )
         runtime = dict(params["runtime"])
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
@@ -545,7 +548,21 @@ class CoreAdapter:
             "calibration_split": "validation",
             "production_data": True,
             "upstream_commit": settings["source_revision"],
-            "stage": "native_score",
+            "stage": "native_score" if config.offline_scoring else "runtime_ready",
+            "resource_files": [
+                *json.loads((root / "training/model-selection.json").read_text())[
+                    "files"
+                ],
+                *[
+                    {"path": str(path), "hash": file_hash(path)}
+                    for path in (
+                        root / "training/model-selection.json",
+                        root / "scores/calibration.json",
+                        root / "native-config.yaml",
+                    )
+                    if path.is_file()
+                ],
+            ],
             "runtime_backend": runtime_descriptor(
                 method,
                 root,
@@ -635,6 +652,7 @@ class ReconstructionPreparation:
                     "output": str(work),
                     "frozen_inventory": config.frozen_inventory,
                     "scoring": spec.scoring.model_dump(),
+                    "offline_scoring": config.offline_scoring,
                     "feature_view": spec.feature_view,
                     "source_identity": source.model_dump(
                         mode="json", exclude={"parameters"}
@@ -1162,7 +1180,9 @@ def prepare_reconstruction_detector(config):
         }
     time_bounds = fit_time_bounds(views["train"]) if template == "ocr_apt" else None
     features = {}
-    for role in views:
+    for role in (
+        views if config.get("offline_scoring", False) else ("train", "validation")
+    ):
         dependencies = {"source": sources[role]}
         if text_key:
             dependencies["normal_text"] = text_key
@@ -1414,27 +1434,42 @@ def prepare_reconstruction_detector(config):
             },
         )
 
-    score_key, score_path = stage(
-        "candidate_score_stream",
-        {"scoring": config.get("scoring", {})},
-        {
-            "weights": weights_key,
-            "calibration": calibration_key,
-            "features": features["test"][0],
-        },
-        score,
-    )
-    artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
-    artifact["production_data"] = True
-    artifact["score_root"] = str(score_path / "scores")
-    if template == "ocr_apt":
-        artifact["stages"] = {
-            "node_candidates": str(score_path / "node-score-stream.json")
+    if config.get("offline_scoring", False):
+        score_key, score_path = stage(
+            "candidate_score_stream",
+            {"scoring": config.get("scoring", {})},
+            {
+                "weights": weights_key,
+                "calibration": calibration_key,
+                "features": features["test"][0],
+            },
+            score,
+        )
+        artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
+        artifact["production_data"] = True
+        artifact["score_root"] = str(score_path / "scores")
+        if template == "ocr_apt":
+            artifact["stages"] = {
+                "node_candidates": str(score_path / "node-score-stream.json")
+            }
+    else:
+        artifact = {
+            "artifact_kind": "runtime_resources",
+            "partition": partition,
+            "template_id": template,
+            "seed": config["seed"],
+            "threshold": adapter.threshold,
+            "fit_split": "train",
+            "calibration_split": calibration_split,
+            "production_data": True,
+            "weights_hash": file_hash(weights_path / "weights.pt"),
+            "calibration_hash": file_hash(calibration_path / "calibration.json"),
+            "upstream_commit": models_PINS[template][0],
         }
     artifact["dependency_hashes"] = {
         "weights": weights_key,
         "calibration": calibration_key,
-        "score_stream": score_key,
+        **({"score_stream": score_key} if config.get("offline_scoring", False) else {}),
         **{"features_" + role: value[0] for role, value in features.items()},
     }
     resources = {
@@ -1473,6 +1508,15 @@ def prepare_reconstruction_detector(config):
             "ocr_apt"
         ]["subgraphs"],
     }
-    output = Path(config["output"]).resolve()
-    atomic_json(output / "deployed_score_stream.json", artifact)
+    artifact["resource_files"] = [
+        {"path": value["path"], "hash": value["hash"]}
+        for value in resources.values()
+        if "hash" in value
+    ]
+    if text_key:
+        artifact["resource_files"].extend(
+            {"path": str(text_path / name), "hash": checksum}
+            for name, checksum in resources["text"]["files"].items()
+        )
+    # 正式发布由 prepare_one 写入 run.json，不在临时目录重复发布同一清单。
     return artifact

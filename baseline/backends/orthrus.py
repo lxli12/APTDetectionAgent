@@ -1,6 +1,7 @@
 """原始 ORTHRUS 的训练、校准、KMeans 与 DEPIMPACT。"""
 
 import json
+from storage import atomic_json
 from functools import partial
 from pathlib import Path
 import sys
@@ -60,7 +61,7 @@ def frozen_word_vectors(
     return output
 
 
-def score_detector(cfg, native, evaluation, checkpoint):
+def score_detector(cfg, native, evaluation, checkpoint, *, score_test=True):
     """冻结权重后先验证校准，再进行唯一一次测试评分。"""
     _, validation, testing, full_data, capacity = native.load_all_datasets(cfg)
     device = native.get_device(cfg)
@@ -88,7 +89,8 @@ def score_detector(cfg, native, evaluation, checkpoint):
         str(directory), cfg.detection.evaluation.node_evaluation.threshold_method
     )
     log(f"Frozen benign validation threshold: {cutoff}")
-    score(testing, "test")
+    if score_test:
+        score(testing, "test")
     return cutoff
 
 
@@ -211,7 +213,23 @@ def run(context):
         link.symlink_to(checkpoint.resolve(), target_is_directory=True)
     cfg.detection.gnn_training._trained_models_dir = str(selected)
     if context.pipeline == "detector":
-        score_detector(cfg, orthrus_gnn_testing, evaluation_utils, checkpoint)
+        cutoff = score_detector(
+            cfg,
+            orthrus_gnn_testing,
+            evaluation_utils,
+            checkpoint,
+            score_test=context.stage != "prepare",
+        )
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": float(cutoff),
+                    "source": "benign_validation",
+                    "selected_epoch": epoch,
+                },
+            )
+            return
     else:
         orthrus_gnn_testing.main(cfg)
     base = Path(cfg.detection.gnn_testing._edge_losses_dir)

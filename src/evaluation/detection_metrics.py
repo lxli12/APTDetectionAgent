@@ -204,6 +204,10 @@ def summarize_ranked_scores(
     universe = set(universe)
     truth, scope = evaluation_scope(universe, attacks)
     for artifact in artifacts:
+        if artifact.get("artifact_kind") == "runtime_resources":
+            raise ValueError(
+                "offline evaluation requires a separate preparation with offline_scoring=true"
+            )
         if artifact["score_hash"] != digest(
             artifact.get("rows", artifact.get("shards"))
         ):
@@ -549,6 +553,25 @@ def evaluate_prepared(base, runs, *, workers=1):
             ),
             flush=True,
         )
+
+
+# 用途：读取独立检测器运行并执行公开评价入口。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：evaluate_prepared(args.base, args.runs, workers=args.workers)。
+def detector_evaluation_main(argv=None):
+    # 评价进程独立加载私有标签，不与策略进程共享输入。
+    import os
+
+    parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--runs", type=Path, nargs="+", required=True)
+    parser.add_argument(
+        "--workers", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "1"))
+    )
+    args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    return evaluate_prepared(args.base, args.runs, workers=args.workers)
 
 
 if __name__ == "__main__":

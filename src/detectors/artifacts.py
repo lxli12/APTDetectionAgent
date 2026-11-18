@@ -184,6 +184,8 @@ def read_score_stream(path):
 #       visible_until_exclusive：当前允许公开数据的 UTC 纳秒上界，右端不含。
 # 返回：迭代产出：artifact['rows']；或 None；或 row。
 def iter_visible_rows(artifact, visible_until_exclusive):
+    if artifact.get("artifact_kind") == "runtime_resources":
+        raise ValueError("runtime resources require window inference, not score replay")
     if "rows" in artifact:
         yield from artifact["rows"]
         return
@@ -230,6 +232,10 @@ def iter_visible_rows(artifact, visible_until_exclusive):
 # 输入：artifact：已发布产物或其内容引用。
 # 返回：字典（row_count, score_hash, time_gate_verified）。
 def verify_score_artifact(artifact):
+    if artifact.get("artifact_kind") == "runtime_resources":
+        raise ValueError(
+            "offline scores unavailable; prepare a separate experiment with offline_scoring=true"
+        )
     if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
         raise ValueError("score index checksum mismatch")
     if (
@@ -278,6 +284,36 @@ def verify_score_artifact(artifact):
     }
 
 
+# 用途：按产物类型校验准备结果；运行资源不伪装成零行评分。
+# 输入：artifact：准备阶段发布的资源清单或显式离线评分清单。
+# 返回：用于部署冻结的验证摘要；资源缺失、文件篡改或边界错误时抛 ValueError。
+def verify_prepared_artifact(artifact):
+    if artifact.get("artifact_kind") != "runtime_resources":
+        return verify_score_artifact(artifact)
+    if (
+        artifact.get("fit_split") != "train"
+        or artifact.get("calibration_split") != "validation"
+    ):
+        raise ValueError("detector fit/calibration split mismatch")
+    if any(key in artifact for key in ("rows", "shards", "score_hash", "score_root")):
+        raise ValueError("runtime resources must not contain offline scores")
+    if not artifact.get("runtime_backend") or not artifact.get("resource_files"):
+        raise ValueError("runtime resources require a backend and frozen files")
+    threshold = artifact["threshold"]
+    if not all(
+        isfinite(v)
+        for v in (threshold.values() if isinstance(threshold, dict) else [threshold])
+    ):
+        raise ValueError("non-finite threshold")
+    for reference in artifact["resource_files"]:
+        if file_hash(reference["path"]) != reference["hash"]:
+            raise ValueError("prepared runtime resource changed: " + reference["path"])
+    return {
+        "artifact_kind": "runtime_resources",
+        "resource_hash": digest(artifact["resource_files"]),
+    }
+
+
 # 用途：读取冻结的推理部署描述及清单，按给定身份校验资源。
 # 输入：path：待读取、写入或核验的路径。
 #       expected_hash：调用方声明的预期内容身份；默认 None。
@@ -298,7 +334,7 @@ def load_deployment(path, expected_hash=None):
         if expected_hash and expected_hash != manifest["deployment_hash"]:
             raise ValueError("deployment differs from pinned resource")
         artifact = manifest["artifact"]
-        if verify_score_artifact(artifact) != manifest["verification"]:
+        if verify_prepared_artifact(artifact) != manifest["verification"]:
             raise ValueError("deployment score stream changed")
         # 权重与特征复用前也校验；不能只验证小型 run.json。
         store = ResultStore(

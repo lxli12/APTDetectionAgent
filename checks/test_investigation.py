@@ -1903,3 +1903,59 @@ def test_search_hit_reuses_same_version_context_note(runtime):
         and hits[0]["content_ref"].startswith("/context/L1/notes/")
     )
     assert "content_hash" not in json.dumps(shown)
+
+
+# 用途：验证无离线评分的资源可进入在线窗口并返回异常卡，且不能回放或评价不存在的评分。
+# 输入：tmp_path 保存合成权重；monkeypatch 替代昂贵推理，真实执行资源校验、窗口发布与查询。
+# 返回：None；资源变更、预计算模式误用或查询仍依赖 score_hash 时测试失败。
+def test_runtime_resources_support_window_queries_without_offline_scores(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from storage import file_hash
+    from detectors.artifacts import verify_prepared_artifact, verify_score_artifact
+    from detectors.service import FrozenDetectorRegistry
+    from preprocessing.datasets import Visibility
+    import detectors.service as service
+
+    env, task = fixture_environment()
+    rows = env.detectors.artifacts["velox"]["rows"]
+    weights = tmp_path / "weights.pt"
+    weights.write_bytes(b"synthetic-weights")
+    artifact = {
+        "artifact_kind": "runtime_resources",
+        "partition": "fixture",
+        "fit_split": "train",
+        "calibration_split": "validation",
+        "threshold": 0.5,
+        "runtime_backend": {"kind": "synthetic"},
+        "resource_files": [{"path": str(weights), "hash": file_hash(weights)}],
+    }
+    assert "row_count" not in verify_prepared_artifact(artifact)
+    with pytest.raises(ValueError, match="offline scores unavailable"):
+        verify_score_artifact(artifact)
+    with pytest.raises(ValueError, match="window inference"):
+        FrozenDetectorRegistry("fixture", {"velox": artifact})
+    backend = SimpleNamespace(reset=lambda: None)
+    calls = []
+
+    def infer(actual, detector, start, end, edges):
+        calls.append((actual, detector, start, end))
+        return rows, {"detector_id": detector, "edge_count": len(edges)}
+
+    monkeypatch.setattr(service, "measure_window", infer)
+    manager = FrozenDetectorRegistry(
+        "fixture",
+        {"velox": artifact},
+        profile="cold_integrated",
+        backends={"velox": backend},
+    )
+    manager.advance_window(0, 900_000_000_000, [])
+    cards = manager.query(
+        "velox", 0, 900_000_000_000, Visibility(900_000_000_000), "call"
+    )
+    assert len(calls) == 1 and len(cards) == len(rows)
+    assert all(card.artifact_hash == digest(artifact) for card in cards)
+    weights.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="resource changed"):
+        verify_prepared_artifact(artifact)

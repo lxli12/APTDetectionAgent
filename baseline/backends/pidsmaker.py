@@ -4,6 +4,7 @@ from detectors.training import fit_native_velox
 from runtime_metrics import embedding_progress, log_tqdm, log
 
 from pathlib import Path
+from storage import atomic_json
 import sys
 
 from baseline.native_io import install_database_bridge, materialize_graphs
@@ -133,6 +134,16 @@ def run(context):
             cfg.detection.evaluation.node_evaluation.threshold_method,
         )
         log(f"Frozen benign validation threshold: {cutoff}")
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": float(cutoff),
+                    "source": "benign_validation",
+                    "selected_epoch": final_epoch,
+                },
+            )
+            return
         original_inference(
             cfg, model, validation_graphs, test_graphs, final_epoch, "test"
         )
