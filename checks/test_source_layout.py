@@ -58,3 +58,16 @@ def test_release_staging_excludes_private_docs(tmp_path, monkeypatch):
     }
     assert not (release / "docs").exists()
     assert json.loads((release / "source-manifest.json").read_text()) == manifest
+
+
+# 用途：验证发布工作流是合法 YAML，且 shell 命令未被冒号等字符误解析成映射。
+# 输入：仓库中受版本控制的工作流；返回：None，解析失败或 run 不是字符串时失败。
+def test_published_workflow_commands_are_yaml_strings():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".github/workflows/source.yml").read_text())
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            if "run" in step:
+                assert isinstance(step["run"], str)
