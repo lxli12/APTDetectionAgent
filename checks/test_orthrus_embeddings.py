@@ -1,5 +1,7 @@
 """Frozen-vocabulary compatibility against the pinned author's embedding math."""
 
+# 模块关系：夹具与模拟输入 → 调用真实实现 → 核验状态、边界和返回合同；通过检查不代表真实攻击检测效果。
+
 import ast
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,9 @@ import pytest
 from baseline.backends.orthrus import frozen_word_vectors
 
 
+# 用途：验证已知词向量与原生方法一致，未知词不产生非有限值。
+# 输入：monkeypatch：pytest 替换依赖的夹具，测试结束自动还原。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_known_tokens_match_author_and_unknown_tokens_remain_finite(monkeypatch):
     path = (
         Path(__file__).resolve().parents[1]

@@ -1,5 +1,7 @@
 """运行用量、资源、耗时和实时性测量。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -31,6 +33,9 @@ from runtime_metrics import WINDOW_NS, verify_timing_evidence
 from storage import atomic_json, digest, file_hash
 
 
+# 用途：对有效数值样本汇总分布统计，不把缺失值伪造成零。
+# 输入：values：待转换、校验或计算的输入值。
+# 返回：字典（min, median, p90, max）。
 def distribution(values):
     values = sorted(values)
     if not values:
@@ -43,6 +48,9 @@ def distribution(values):
     }
 
 
+# 用途：从资源测量记录汇总实际用量与峰值。
+# 输入：usage：模型或工具实际返回的用量统计。
+# 返回：(cost, efficiency)。
 def summarize_usage(usage):
     """Consume runner counters and raw latency samples, without inventing data.
 
@@ -60,7 +68,6 @@ def summarize_usage(usage):
         "analytical_tool_calls",
         "detector_tool_calls",
         "provenance_tool_calls",
-        "knowledge_retrieval_calls",
         "memory_retrieval_calls",
         "memory_write_operations",
         "control_actions",
@@ -81,7 +88,6 @@ def summarize_usage(usage):
         for k in (
             "detector_tool_calls",
             "provenance_tool_calls",
-            "knowledge_retrieval_calls",
         )
     ]
     if all(value is not None for value in analytical):
@@ -90,12 +96,13 @@ def summarize_usage(usage):
             cost["analytical_tool_calls"] is not None
             and cost["analytical_tool_calls"] != expected
         ):
-            raise ValueError(
-                "analytical calls must equal detector + provenance + knowledge"
-            )
+            raise ValueError("analytical calls must equal detector + provenance")
         cost["analytical_tool_calls"] = expected
 
-    # 仅在测量值可用时计算效率比例。
+    # 用途：仅在测量值可用时计算效率比例。
+    # 输入：numerator：比率的分子与分母。
+    #       denominator：比率的分子与分母。
+    # 返回：ratio(a, b) if a is not None and b is not None else None。
     def measured_ratio(numerator, denominator):
         a, b = usage.get(numerator), usage.get(denominator)
         return ratio(a, b) if a is not None and b is not None else None
@@ -191,7 +198,10 @@ def summarize_usage(usage):
     efficiency["asynchronous_end_to_end_delay_seconds"] = None
     phases = {}
 
-    # 把实际测量样本加入聚合记录。
+    # 用途：把实际测量样本加入聚合记录。
+    # 输入：name：当前对象、资源或字段的名称。
+    #       samples：待处理训练样本或统计测量值集合。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def add_samples(name, samples):
         if any(
             not isinstance(v, (int, float)) or not isfinite(v) or v < 0 for v in samples
@@ -265,6 +275,9 @@ def summarize_usage(usage):
     return cost, efficiency
 
 
+# 用途：采集本机可用硬件标识，供耗时测量身份核对。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：result。
 def hardware_inventory():
     result = {
         "system": platform.system(),
@@ -297,6 +310,11 @@ def hardware_inventory():
     return result
 
 
+# 用途：生成待测量的检测器与执行配置集合。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+# 返回：按推导式整理的映射；或 load_public_registry(cfg['detector_registry'],
+# cfg['detector_registry_hash'])。
 def measurement_templates(cfg, partition):
     """Private Train preparation does not imply an admitted public Registry."""
     from detectors.service import load_public_registry
@@ -319,6 +337,9 @@ def measurement_templates(cfg, partition):
     return load_public_registry(cfg["detector_registry"], cfg["detector_registry_hash"])
 
 
+# 用途：解析测量命令并执行所选配置的资源／耗时采集。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None。
 def measure_main(argv=None):
     # 只有冷推理测量需要 core 模型依赖。
     from detectors.service import FrozenDetectorRegistry, load_backends
@@ -402,6 +423,14 @@ def measure_main(argv=None):
         adapter.close()
 
 
+# 用途：将相同测量口径的运行结果对齐比较。
+# 输入：actual：实际计算值与用于核验的参考值。
+#       expected：实际计算值与用于核验的参考值。
+#       atol：数值核验的绝对和相对误差容限；默认 1e-08。
+#       rtol：数值核验的绝对和相对误差容限；默认 1e-05。
+#       threshold：方法规定的异常阈值或分组阈值集合；默认 None。
+#       calibration：由验证划分产生的分数分布和阈值；默认 None。
+# 返回：result。
 def comparison_summary(
     actual, expected, atol=1e-8, rtol=1e-5, threshold=None, calibration=None
 ):
@@ -415,7 +444,10 @@ def comparison_summary(
     https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html
     """
 
-    # 生成评分行的确定性身份键。
+    # 用途：生成评分行的确定性身份键。
+    # 输入：row：当前处理的一条记录或序列元素。
+    # 返回：digest({k: v for (k, v) in row.items() if k not in {'score',
+    # 'percentile'}})。
     def key(row):
         return digest(
             {k: v for k, v in row.items() if k not in {"score", "percentile"}}
@@ -516,6 +548,16 @@ def comparison_summary(
     return result
 
 
+# 用途：收集当前测量阶段的结果并保留原始样本。
+# 输入：manager：检测器管理器或运行协调对象。
+#       adapter：受数据时间边界约束的源事件适配器。
+#       windows：按时间排列的窗口输入序列。
+#       output：本阶段的输出位置。
+#       atol：数值核验的绝对和相对误差容限；默认 1e-08。
+#       rtol：数值核验的绝对和相对误差容限；默认 1e-05。
+#       page_size：底层分页容量或页起点；不是模型自由填写的控制字段；默认 10000。
+#       stop_on_mismatch：出现数值不一致时是否立即停止；默认 False。
+# 返回：result。
 def collect(
     manager,
     adapter,

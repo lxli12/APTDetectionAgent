@@ -1,5 +1,7 @@
 """当前调查记录、分页读视图、原子记忆事务与任务唤醒。"""
 
+# 模块关系：维护案件、笔记、任务、告警及不可变观察引用；查询冻结分页 → 事务预演／提交 → 版本读视图 → 新窗口触发唤醒。摘要独立保存，不替代正式记忆。
+
 from __future__ import annotations
 
 import copy
@@ -19,20 +21,32 @@ from env.tools.feedback import PublicValidationError
 from storage import agent_defaults, digest
 
 
+# 类型职责：BM25 排序和命中片段长度配置，拒绝未知字段及非法数值。
 class RetrievalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    # 字段：bm25_k1 — BM25 词频饱和系数。
     bm25_k1: float = Field(gt=0)
+    # 字段：bm25_b — BM25 文档长度归一化系数，范围 0 到 1。
     bm25_b: float = Field(ge=0, le=1)
+    # 字段：snippet_before_chars — 命中词前保留的字符数。
     snippet_before_chars: int = Field(ge=0)
+    # 字段：snippet_after_chars — 命中词后保留的字符数。
     snippet_after_chars: int = Field(gt=0)
 
 
+# 类型职责：维护权威调查记录、查询历史和冻结检索页，事务及恢复以版本链为依据。
 class MemoryController:
+    # 用途：初始化 MemoryController 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：run_id：一次运行的唯一标识。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       trigger_limits：触发订阅和匹配的配置限制；默认 None。
+    #       retrieval：记忆检索的 BM25 及片段展示配置；默认 None。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, run_id, partition, trigger_limits=None, retrieval=None):
         self.run_id, self.partition = run_id, partition
         self.retrieval = RetrievalConfig.model_validate(
             {
-                **agent_defaults()["components"]["memory"]["options"]["retrieval"],
+                **agent_defaults()["memory"]["retrieval"],
                 **(retrieval or {}),
             }
         ).model_dump()
@@ -45,6 +59,7 @@ class MemoryController:
         self.focus = None
         self.cases = {}
         self.summaries = {}
+        self.query_pages = {}
         self.notes = {}
         self.tasks = {}
         self.presented_records = set()
@@ -58,6 +73,9 @@ class MemoryController:
         self.queries = []
         self.provisional_snapshots = []
 
+    # 用途：复制并裁出当前窗口涉及的调查状态，供 disable_memory 消融使用。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    # 返回：独立记忆视图；原控制器、版本链和历史产物不变。
     def context_view(self, start):
         """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
         memory = copy.deepcopy(self)
@@ -84,6 +102,10 @@ class MemoryController:
         ]
         return memory
 
+    # 用途：按 operation 读取案件记录或执行词项 BM25 检索；精确命中优先，分页冻结首次结果。
+    # 输入：arguments：当前函数或工具操作的入参集合。
+    #       size：每页最多返回的记忆记录条数；None 时读取 memory_entries_per_page 配置。
+    # 返回：records 结果页、可选案件信息和 next_page_token；无匹配返回空列表，非法续页报合同错误。
     def read_memory(self, arguments, size=None):
         import base64
         import json
@@ -91,7 +113,7 @@ class MemoryController:
         from env.tools.registry import restore_page_arguments
 
         size = (
-            agent_defaults()["tool_limits"]["read_memory"]["limit"]
+            agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"]
             if size is None
             else size
         )
@@ -117,16 +139,20 @@ class MemoryController:
         if arguments.get("page_token"):
             try:
                 token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
+                saved = self.query_pages[token["identity"]]
                 if (
-                    token["identity"] != identity
+                    saved["arguments"]
+                    != {k: v for k, v in arguments.items() if k != "page_token"}
                     or type(token["offset"]) is not int
-                    or token["offset"] < 0
+                    or token["offset"] not in saved.get("issued_offsets", [])
                 ):
                     raise ValueError()
                 offset = token["offset"]
+                identity = token["identity"]
+                return self._memory_page(identity, offset, size)
             except (ValueError, KeyError, TypeError):
                 raise PublicValidationError(
-                    "invalid_memory_page_token: use existing record IDs and the returned page token"
+                    "invalid_memory_page_token: use next_page_token from the previous result"
                 ) from None
         if arguments["operation"] == "case":
             cid = arguments["case_id"]
@@ -157,6 +183,9 @@ class MemoryController:
         else:
             query = arguments["query"].casefold()
 
+            # 用途：对检索文本进行小写化和词项切分，供 BM25 词频与查询命中计算。
+            # 输入：text：待解析、切分或生成摘要的文本。
+            # 返回：re.findall('[a-z0-9_./:@-]+|[\\u4e00-\\u9fff]', text.casefold())。
             def terms(text):
                 return re.findall(r"[a-z0-9_./:@-]+|[\u4e00-\u9fff]", text.casefold())
 
@@ -224,6 +253,7 @@ class MemoryController:
                             key,
                             {
                                 "record_id": key,
+                                "content_hash": digest(value),
                                 "kind": kind,
                                 "snippet": text[
                                     max(
@@ -247,21 +277,51 @@ class MemoryController:
                     )
             rows = [row[-1] for row in sorted(ranked, key=lambda row: row[:3])]
             result = {}
-        result["records"] = rows[offset : offset + size]
+        if len(rows) <= size:
+            return {**result, "records": rows}
+        self.query_pages.setdefault(
+            identity,
+            {
+                "arguments": {k: v for k, v in arguments.items() if k != "page_token"},
+                "rows": copy.deepcopy(rows),
+                "result": copy.deepcopy(result),
+            },
+        )
+        return self._memory_page(identity, offset, size)
+
+    # 用途：从已经冻结的记忆查询行中切出一页，记录合法续页偏移并返回下一页令牌。
+    # 输入：identity：本阶段身份与上游依赖身份。
+    #       offset：底层分页容量或页起点；不是模型自由填写的控制字段。
+    #       size：本次读取／处理的数量限制；其具体单位由当前函数定义。
+    # 返回：records 当前页、可选案件头信息和 next_page_token；同时登记允许续接的偏移。
+    def _memory_page(self, identity, offset, size):
+        import base64
+        import json
+
+        saved = self.query_pages[identity]
+        rows = saved["rows"]
+        result = {
+            **copy.deepcopy(saved["result"]),
+            "records": copy.deepcopy(rows[offset : offset + size]),
+        }
         if offset + size < len(rows):
+            if offset + size not in saved.setdefault("issued_offsets", []):
+                saved["issued_offsets"].append(offset + size)
             result["next_page_token"] = base64.urlsafe_b64encode(
                 json.dumps(
                     {
                         "identity": identity,
                         "offset": offset + size,
-                        "arguments": {
-                            k: v for k, v in arguments.items() if k != "page_token"
-                        },
+                        "arguments": saved["arguments"],
                     }
                 ).encode()
             ).decode()
         return result
 
+    # 输入：case_id：现有调查案件标识。
+    #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 focus, version。
     def set_focus(self, case_id, now):
         """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
         self._case(case_id)
@@ -270,9 +330,15 @@ class MemoryController:
             self.version += 1
             self._publish_views("focus", now)
 
+    # 用途：返回当前组件实际公开的能力元数据，供装配和上下文目录使用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：trigger_limits 配置，供运行身份和恢复核对。
     def capabilities(self):
         return {"trigger_limits": self.trigger_limits}
 
+    # 用途：捕获恢复所需的当前状态，交给调用方持久化，不推进数据窗口。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：可恢复记忆字典；展示记录集合转为排序列表，触发索引保存为原始记录。
     def snapshot(self):
         return {
             **copy.deepcopy(
@@ -286,6 +352,10 @@ class MemoryController:
             "trigger_records": copy.deepcopy(self._trigger_index.records),
         }
 
+    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 presented_records, _trigger_index。
     def restore(self, data):
         if data["run_id"] != self.run_id or data["partition"] != self.partition:
             raise ValueError("cross-run memory restore")
@@ -302,6 +372,16 @@ class MemoryController:
         self.presented_records = set(data.get("presented_records", []))
         self._trigger_index = TriggerIndex(data.get("trigger_records", {}))
 
+    # 用途：保存模型原提议、补全动作、反馈、卡片引用和记忆变化，构成下一轮连续历史。
+    # 输入：decision：已解析的动作信封或当前待校验的模型决策。
+    #       result：本次工具／模型／阶段的实际返回值。
+    #       context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
+    #       visible_until：当前允许公开数据的 UTC 纳秒上界，右端不含。
+    #       requested：模型原始提议或服务响应，不应在补全时原地改写；默认 None。
+    #       result_ref：已保存原始工具反馈的内容引用；默认 None。
+    #       memory_changes：本次事务实际修改的记忆记录摘要；默认 None。
+    # 返回：无返回值；追加 queries 并增加记忆版本，不自动推断调查结论。
+    # 状态：更新实例字段 version。
     def record_query(
         self,
         decision,
@@ -313,7 +393,7 @@ class MemoryController:
         memory_changes=None,
     ):
         self.version += 1
-        action = (requested or {}).get("next_action") or {}
+        action = (requested or {}).get("action") or {}
         if not isinstance(action, dict):
             action = {}
         self.queries.append(
@@ -327,25 +407,22 @@ class MemoryController:
                 or (result.tool_name if result else None),
                 "status": result.status if result else None,
                 "arguments": action.get(
-                    "arguments", decision.next_action.arguments if decision else {}
+                    "arguments", decision.action.arguments if decision else {}
                 ),
                 "requested_decision": requested,
                 "result_ref": result_ref,
                 "memory_changes": memory_changes or [],
-                "resolved_action": (
-                    decision.next_action.model_dump() if decision else None
-                ),
+                "resolved_action": (decision.action.model_dump() if decision else None),
                 "error": result.error if result else None,
                 "feedback": result.feedback if result else None,
                 "card_refs": (
                     (
                         result.evidence_card_ids
                         + result.anomaly_card_ids
-                        + result.knowledge_card_ids
                         + [
                             c[k]
                             for c in result.payload.get("cards", [])
-                            for k in ("evidence_id", "anomaly_id", "knowledge_id")
+                            for k in ("evidence_id", "anomaly_id")
                             if k in c
                         ]
                     )
@@ -357,8 +434,12 @@ class MemoryController:
             }
         )
 
-    # ── 查询接口：按案件与数据时间汇总已执行的查询 ──
+    # ── 观察接入：收录环境已产生的不可变证据与异常卡片 ──
 
+    # 用途：接收环境已产生的不可变证据与异常卡片，新增观察才更新记忆版本。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 version。
     def ingest(self, env):
         changed = False
         for kind in ("evidence", "anomalies"):
@@ -374,6 +455,9 @@ class MemoryController:
             self.version += 1
             self._publish_views("observation", env.visible_until)
 
+    # 用途：读取现有案件；不存在时抛出可反馈给模型的合同错误。
+    # 输入：case_id：现有调查案件标识。
+    # 返回：现有案件对象本身；调用者修改会作用于控制器状态。
     def _case(self, case_id):
         if case_id not in self.cases:
             raise ContractError("unknown_case")
@@ -381,6 +465,10 @@ class MemoryController:
 
     # ── 证据与结论：卡片是观察，假设状态是模型解释 ──
 
+    # 用途：校验记忆操作引用的卡片已被观察且具备展示或上下文引用资格。
+    # 输入：op：一个由校验层生成的内部记忆操作。
+    #       context_ids：本轮实际允许引用的记录与成员标识集合。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _refs(self, op, context_ids):
         if not set(op.evidence_refs) <= set(self.evidence) or not set(
             op.anomaly_refs
@@ -393,6 +481,12 @@ class MemoryController:
             addressable=set(self.evidence) | set(self.anomalies),
         )
 
+    # 用途：在独立记忆副本上执行同一事务校验，不修改当前正式记忆。
+    # 输入：operations：按顺序原子提交的内部记忆操作。
+    #       env：实现 Environment 合同的当前调查环境。
+    #       context_ids：本轮实际允许引用的记录与成员标识集合。
+    #       decision_id：由执行层生成的决策标识，用于事务幂等及轨迹关联。
+    # 返回：事务成功后的独立 MemoryController；失败抛出与正式执行相同的合同错误。
     def preview(self, operations, env, context_ids, decision_id):
         """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
         projected = type(self)(
@@ -405,6 +499,14 @@ class MemoryController:
         projected.transaction(operations, env, context_ids, decision_id)
         return projected
 
+    # 用途：按决策身份幂等提交整组记忆操作；任一操作失败则恢复事务前快照。
+    # 输入：operations：按顺序原子提交的内部记忆操作。
+    #       env：实现 Environment 合同的当前调查环境。
+    #       context_ids：本轮实际允许引用的记录与成员标识集合。
+    #       decision_id：由执行层生成的决策标识，用于事务幂等及轨迹关联。
+    #       decision_index：当前轨迹中的决策位置，供训练快照定位；默认 None。
+    # 返回：None。
+    # 状态：更新实例字段 version。
     def transaction(
         self,
         operations,
@@ -499,11 +601,24 @@ class MemoryController:
             self.restore(before)
             raise
 
+    # 用途：把一个内部记忆操作交给公共记忆工具实现，控制器保留事务边界。
+    # 输入：op：一个由校验层生成的内部记忆操作。
+    #       env：实现 Environment 合同的当前调查环境。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _apply(self, op, env):
         from apt_agent.memory.public import apply_public
 
         apply_public(self, op, env)
 
+    # 用途：验证已观察实体和来源卡片后建立案件，推导事件起点并设置焦点。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    #       a：当前函数或工具操作的入参集合。
+    #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
+    #       evidence：证据／异常记录或其引用集合；不表示真实攻击标签。
+    #       anomalies：证据／异常记录或其引用集合；不表示真实攻击标签。
+    #       cid：现有调查案件标识。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 focus。
     def _open_case(self, env, a, now, evidence, anomalies, cid):
         if (
             cid in self.cases
@@ -532,6 +647,10 @@ class MemoryController:
         }
         self.focus = cid
 
+    # 用途：匹配新公开事件与时间订阅，把命中等待任务置为 ready，并更新案件复查状态。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    # 返回：按 case_id 分组的实际触发命中；同时发布变更版本，不生成恶意结论。
+    # 状态：更新实例字段 _trigger_index, version。
     def wake(self, env):
         """仅匹配新释放窗口；命中为复查线索，不生成恶意判断。"""
         result = env.match_triggers(self._trigger_index.records)
@@ -554,16 +673,26 @@ class MemoryController:
         self._publish_views("trigger", env.visible_until)
         return matches
 
+    # 用途：返回当前仍有效的告警副本，撤回告警只保留在历史中。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：status=active 的告警深拷贝列表。
     def active_alerts(self):
         return [
             copy.deepcopy(a) for a in self.alerts.values() if a["status"] == "active"
         ]
 
+    # 用途：将当前案件、笔记、任务和告警的变化追加为可校验的版本记录。
+    # 输入：source：来源对象／源实体与目标实体，具体结构由调用点决定。
+    #       event_time：事件时间或版本记录关联的数据时间，UTC 整数纳秒。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _publish_views(self, source, event_time):
         append_versions(
             self.investigation_records, self, source=source, event_time=event_time
         )
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 _trigger_index。
     def rebuild_projections(self):
         """从权威调查版本恢复读视图，TriggerIndex 从订阅记录单独重建。"""
         for name, value in rebuild_views(self.investigation_records).items():

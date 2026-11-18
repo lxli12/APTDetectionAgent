@@ -1,5 +1,7 @@
 """训练奖励计算与独立奖励服务。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,6 +20,11 @@ MAX_REQUEST = 16384
 MAX_RESPONSE = 4 * 1024 * 1024
 
 
+# 用途：根据攻击集合匹配结果计算训练奖励，不把标签注入调查上下文。
+# 输入：predicted_incidents：模型提交的恶意节点集合或按攻击分组的集合。
+#       attack_node_sets：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+# 返回：0.0 if predictions else 1.0；或 0.0；或 2 * matched / (len(predictions) +
+# len(attacks))。
 def incident_reward(predicted_incidents, attack_node_sets):
     """v3 §11.2 soft Dice/Hungarian reward. Never report as a test metric."""
     predictions = [set(nodes) for nodes in predicted_incidents]
@@ -36,6 +43,12 @@ def incident_reward(predicted_incidents, attack_node_sets):
     return 2 * matched / (len(predictions) + len(attacks))
 
 
+# 用途：逐个评价轨迹中的暂定恶意节点快照，供动作信用分配。
+# 输入：attack_node_sets：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       snapshots：调查过程中的暂定恶意节点状态序列。
+#       decision_count：该轨迹的模型决策数量。
+#       initial_incidents：续跑开始前已存在的攻击节点判断；默认 ()。
+# 返回：字典（potentials, deltas）。
 def score_provisional_snapshots(
     attack_node_sets, snapshots, decision_count, initial_incidents=()
 ):
@@ -73,6 +86,11 @@ def score_provisional_snapshots(
     }
 
 
+# 用途：从评价记录构造策略训练使用的奖励与增量信号。
+# 输入：run：当前运行的状态集合或实验目录。
+#       partition_attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       universe：评价使用的节点全集或各分区全集。
+# 返回：result。
 def training_signals(run, partition_attacks, universe):
     universe = set(universe)
     if any(
@@ -106,6 +124,10 @@ def training_signals(run, partition_attacks, universe):
     return result
 
 
+# 用途：把请求路径限制在约定训练产物根目录，拒绝越界访问。
+# 输入：path：待读取、写入或核验的路径。
+#       root：所属组件的根目录或产物存储对象。
+# 返回：resolved。
 def _confined_path(path, root):
     path, root = Path(path), Path(root).resolve(strict=True)
     if not path.is_absolute() or ".." in path.parts:
@@ -123,7 +145,11 @@ def _confined_path(path, root):
     return resolved
 
 
+# 类型职责：隔离的奖励评价服务；按允许任务和调用身份读取标签，返回训练信号。
 class RewardService:
+    # 用途：初始化 RewardService 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, config):
         self.config = config
         self.root = Path(config["run_root"]).resolve(strict=True)
@@ -151,7 +177,9 @@ class RewardService:
         self.scored = {}
         self.attacks = {}
 
-    # 校验预注册任务与已完成运行后返回训练奖励。
+    # 用途：校验预注册任务与已完成运行后返回训练奖励。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：previous；或 result。
     def score(self, path):
         root = _confined_path(path, self.root)
         run = read_completed_run(root)
@@ -181,7 +209,10 @@ class RewardService:
         self.scored[key] = result
         return result
 
-    # 验证连接身份并循环处理奖励请求。
+    # 用途：验证连接身份并循环处理奖励请求。
+    # 输入：path：待读取、写入或核验的路径。
+    #       allowed_uids：允许调用隔离服务的本地 UID 集合。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def serve(self, path, allowed_uids):
         if not hasattr(socket, "SO_PEERCRED") or os.geteuid() == 0:
             raise ValueError(
@@ -222,6 +253,11 @@ class RewardService:
                 path.unlink(missing_ok=True)
 
 
+# 用途：向隔离评价进程请求奖励，不在模型上下文中暴露标签。
+# 输入：socket_path：本地 Unix 域套接字路径。
+#       run：当前运行的状态集合或实验目录。
+#       expected_uid：隔离执行身份或允许连接的本地用户 UID。
+# 返回：result。
 def request_reward(socket_path, run, expected_uid):
     if (
         not hasattr(socket, "SO_PEERCRED")
@@ -252,6 +288,9 @@ def request_reward(socket_path, run, expected_uid):
     return result
 
 
+# 用途：解析隔离奖励服务入口并启动评价工作循环。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def worker_main(argv=None):
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"

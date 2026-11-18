@@ -1,5 +1,7 @@
 """原生检测器评分、正常训练参考及取证比较。"""
 
+# 模块关系：原生检测器评分、正常训练参考及取证比较。
+
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -13,6 +15,9 @@ from env.tools.feedback import ContractError
 from storage import digest, load_tensor_artifact
 
 
+# 输入：row：当前处理的一条记录或序列元素。
+#       thresholds：方法规定的异常阈值或分组阈值集合。
+# 返回：row['is_anomalous']；或 row['score'] > cutoff。
 def score_is_anomalous(row, thresholds):
     """原生分组选择优先；只有原生标量规则才比较分数阈值。"""
     if "is_anomalous" in row:
@@ -24,7 +29,16 @@ def score_is_anomalous(row, thresholds):
 
 
 # ── 原生批次评分转换 ──
-# 离线评分与流式推理共用同一原生批次到评分行的转换。
+# 用途：离线评分与流式推理共用同一原生批次到评分行的转换。
+# 输入：edges：当前图窗口的事件边集合。
+#       scores：检测器输出的异常分数；不是恶意标签或置信概率。
+#       calibration：由验证划分产生的分数分布和阈值。
+#       template_id：当前检测器或算法实现标识。
+#       required：必须具备的字段或评分依赖集合。
+#       event_max：评分依赖中的最大事件时间，UTC 纳秒。
+#       boundary：当前允许公开数据的 UTC 纳秒上界，右端不含。
+#       batch_index：原生计算批次编号，不是 Agent 窗口序号。
+# 返回：rows。
 def core_score_rows(
     edges, scores, calibration, template_id, required, event_max, boundary, batch_index
 ):
@@ -44,11 +58,11 @@ def core_score_rows(
             "edge_ids": [edge.edge_id],
             "required_edge_ids": required,
         }
-        if template_id == "orthrus_ano_temporal_node":
+        if template_id == "orthrus":
             rows.extend({**row, "node_uuids": [node]} for node in row["node_uuids"])
         else:
             rows.append(row)
-    if template_id == "orthrus_ano_temporal_node":
+    if template_id == "orthrus":
         grouped = {}
         for row in rows:
             key = row["node_uuids"][0]
@@ -63,13 +77,23 @@ def core_score_rows(
 
 # ── 统计参考拟合与评分 ──
 # 管理正常训练活动分布与辅助异常评分。
+# 类型职责：正常训练活动参考，供 compare_normal_profile 取证比较使用。
 class NormalReference:
     """正常训练活动参考，供 compare_normal_profile 取证比较使用。"""
 
+    # 用途：初始化 NormalReference 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：partition：数据分区标识；不能与其他分区的资源混用。
+    #       interval_ns：数据窗口跨度，单位由命名约定为纳秒。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, partition, interval_ns):
         self.partition, self.interval_ns = partition, interval_ns
 
-    # 逐窗口拟合精确统计以限制内存占用。
+    # 用途：逐窗口拟合精确统计以限制内存占用。
+    # 输入：windows：按时间排列的窗口输入序列。
+    #       scratch：阶段临时计算目录。
+    #       progress：进度回调或显示控制；默认 None。
+    # 返回：self.profile。
+    # 状态：更新实例字段 profile, feature_distributions。
     def fit_windows(self, windows, scratch, progress=None):
         """Exact fit with only one native window's entity sets resident at a time.
 
@@ -158,7 +182,12 @@ class NormalReference:
 
 
 # ── 统计基线对比 ──
-# 构建可供查询工具使用的冻结统计参考。
+# 用途：构建可供查询工具使用的冻结统计参考。
+# 输入：profile：方法配置、执行配置或正常统计参照，按当前组件区分。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+#       seed：实验随机种子。
+#       feature_distributions：正常训练窗口中各统计特征的分布。
+# 返回：字典（profile_hash）。
 def reference_profile(profile, source, seed, feature_distributions):
     body = {
         "profile_kind": "auxiliary_outgoing_entity_window_statistics",
@@ -185,7 +214,10 @@ def reference_profile(profile, source, seed, feature_distributions):
     return {**body, "profile_hash": digest(body)}
 
 
-# 校验统计参考的身份与适用范围。
+# 用途：校验统计参考的身份与适用范围。
+# 输入：body：待编码、解析或提交的结构化正文。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+# 返回：body。
 def validate_reference(body, partition):
     if body["fit_split"] != "train":
         raise ValueError("normal reference requires training data")
@@ -218,7 +250,10 @@ def validate_reference(body, partition):
 BASELINE_FEATURES = ("event_count", "fanout", "rarity", "destination_novelty")
 
 
-# 提取当前可见事件中的节点出边活动特征。
+# 用途：提取当前可见事件中的节点出边活动特征。
+# 输入：edges：当前图窗口的事件边集合。
+#       profile：方法配置、执行配置或正常统计参照，按当前组件区分。
+# 返回：字典（event_count, fanout, rarity, destination_novelty）。
 def current_features(edges, profile):
     """Raw outgoing activity measures; reference probabilities are train-only."""
     total = max(1, profile["total"])
@@ -242,7 +277,12 @@ def current_features(edges, profile):
     }
 
 
-# 比较当前活动与冻结正常参考分布。
+# 用途：比较当前活动与冻结正常参考分布。
+# 输入：edges：当前图窗口的事件边集合。
+#       reference：只由正常训练数据拟合的参照统计或模型资源。
+#       requested：模型原始提议或服务响应，不应在补全时原地改写。
+#       coverage：查询或特征处理的覆盖范围及截断说明。
+# 返回：字典（current, reference, profile_hash, coverage）。
 def compare_reference(edges, reference, requested, coverage):
     if not requested or any(x not in BASELINE_FEATURES for x in requested):
         raise ContractError("baseline_feature_unsupported")
@@ -295,14 +335,18 @@ def compare_reference(edges, reference, requested, coverage):
 
 
 # ── 重构模型评分与权重加载 ──
+# 输入：template：当前检测器或算法实现标识。
+#       model：神经网络模型或服务端模型标识；具体类型由当前适配器决定。
+#       features：当前模型或预处理阶段使用的图／特征对象。
+# 返回：values.detach().cpu().tolist()。
 def reconstruction_scores(template, model, features):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
     import torch
 
     with torch.no_grad():
-        if template == "ocrapt_local_subgraph":
+        if template == "ocr_apt":
             values = model.decision_function(features)
-        elif template == "nodlink_process_reconstruction":
+        elif template == "nodlink":
             model.eval()
             device = next(model.parameters()).device
             graphs = (
@@ -321,6 +365,10 @@ def reconstruction_scores(template, model, features):
     return values.detach().cpu().tolist()
 
 
+# 输入：values：待转换、校验或计算的输入值。
+#       metadata：与输入成员顺序和来源对应的元数据。
+#       calibration：由验证划分产生的分数分布和阈值。
+# 返回：rows。
 def reconstruction_rows(values, metadata, calibration):
     """图窗口完成时发布节点分数，证据与全部依赖事件分别保存。"""
     if len(values) != len(metadata["node_uuids"]) or not all(
@@ -349,6 +397,8 @@ def reconstruction_rows(values, metadata, calibration):
     return rows
 
 
+# 输入：descriptor：冻结的推理资源和运行参数描述。
+# 返回：model。
 def load_reconstruction_model(descriptor):
     """只加载冻结资源；训练代码不属于工具进程的依赖。"""
     import torch
@@ -363,7 +413,7 @@ def load_reconstruction_model(descriptor):
         weights_only=False,
     )
     profile = descriptor["profile"]
-    if descriptor["template_id"] == "ocrapt_local_subgraph":
+    if descriptor["template_id"] == "ocr_apt":
         model = TypedOCRAPTModel(**profile)
         model.restore(weights)
     else:

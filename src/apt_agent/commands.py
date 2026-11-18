@@ -1,5 +1,7 @@
 """Agent 运行、实验准备和任务调度命令。"""
 
+# 模块关系：Agent 运行、实验准备和任务调度命令。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -28,6 +30,10 @@ from preprocessing.datasets import source_TRAIN
 from storage import canonical
 
 
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       output：本阶段的输出位置。
+#       resume：是否在同一输出目录从已提交检查点恢复；默认 False。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def run_agent(config, output, resume=False):
     """执行已验证的运行配置；入口负责保存最终配置。"""
     task = EpisodeTask.model_validate(config["task"])
@@ -58,6 +64,9 @@ def run_agent(config, output, resume=False):
         detach_file_handler(handler)
 
 
+# 用途：解析准备或评价子命令，完成任务配置装配或读取既有运行进行评价。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def agent_setup_main(argv=None):
 
     parser = argparse.ArgumentParser(
@@ -78,10 +87,9 @@ def agent_setup_main(argv=None):
         dest="overrides",
         action="append",
         default=[],
-        help="Override an existing parameter, e.g. context.max_input_tokens=32768",
+        help="Override an existing parameter, e.g. context.max_input_tokens=24576",
     )
     parser.add_argument("--job", type=Path)
-    # 知识服务入口暂不公开；实现保留在 env.knowledge。
     parser.add_argument("--tool-uid", type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -106,7 +114,6 @@ def agent_setup_main(argv=None):
         settings = resolve_settings(yaml.safe_load(args.config.read_text()), args)
         settings["runtime"] = {
             "job": str(args.job.resolve()),
-            "knowledge": None,  # 当前新运行不初始化知识服务。
             "tool_uid": args.tool_uid,
             "output": str(output),
         }
@@ -116,9 +123,7 @@ def agent_setup_main(argv=None):
             yaml.safe_load(saved.read_text())
         ) != task_inputs(settings):
             parser.error("output already contains a different experiment configuration")
-        task = prepare_agent_environment(
-            settings, args.job.resolve(), None, args.tool_uid
-        )
+        task = prepare_agent_environment(settings, args.job.resolve(), args.tool_uid)
         save_settings(settings, output)
         print(task.run_id)
     else:
@@ -147,6 +152,9 @@ def agent_setup_main(argv=None):
         print(json.dumps(evaluate_agent_output(settings, output)))
 
 
+# 用途：解析实验任务计划命令，展开配置并调度选定任务。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None；或 agent_setup_main(argv)。
 def agent_jobs_main(argv=None):
 
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -184,6 +192,9 @@ def agent_jobs_main(argv=None):
         print(json.dumps(result, indent=2))
 
 
+# 用途：按计划调用任务入口，保存调度结果并传播失败。
+# 输入：plan_body：已展开的实验或教师任务计划。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def dispatch_plan(plan_body):
     # 公开入口仅分派到计划指定的部署启动器，不在库内改变系统身份或权限。
     runs = plan_body["runs"]

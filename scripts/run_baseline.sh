@@ -5,7 +5,7 @@ set -euo pipefail
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-export PYTHONPATH="$ROOT/src:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT/src:$ROOT"
 export BASELINE_EXTRA="${BASELINE_EXTRA:-/root/autodl-tmp/envs/baseline-extra}"
 BASELINE_ARGS=("$@")
 for ((i=0; i<${#BASELINE_ARGS[@]}; i++)); do

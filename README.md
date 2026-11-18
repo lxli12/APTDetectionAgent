@@ -21,11 +21,21 @@ flowchart LR
 ```
 
 
-The model emits one `{decision_summary, next_action: {tool_name, arguments}}` object per step. Eight read/control tools use their execution names: `query_detector`, `read_audit_events`, `query_entity_events`, `compare_normal_profile`, `search_observed_entities`, `read_records`, `read_memory`, and `advance_time`. Three memory tools handle cases, investigation notes/tasks/links, and alerts: `manage_case`, `update_investigation`, and `manage_alert`. The runtime derives IDs, time boundaries and configured page sizes; model-side `memory_ops` and separate context card limits are removed.
+The model emits one `{decision_summary, action: {tool_name, arguments}}` object per step. Eight read/control tools use their execution names: `query_detector`, `read_audit_events`, `query_entity_events`, `compare_normal_profile`, `search_observed_entities`, `read_records`, `read_memory`, and `advance_time`. Three memory tools handle cases, investigation notes/tasks/links, and alerts: `manage_case`, `update_investigation`, and `manage_alert`. The runtime derives IDs, time boundaries and configured page sizes; model-side `memory_ops` and separate context card limits are removed.
 
-`time` selects current/case/history, an explicit UTC range, or a saved record's range. Complete result pages enter context, with entity properties and event details; `page_token` continues a query. Case continuation restores the actual last page, relevant notes, competing explanations and the selected unfinished task. Waiting tasks wake on a deadline or new entity activity; budget yield retains them. Context is counted before submission; older findings may be summarized when necessary, with originals retained and summaries invalidated after source changes. Malformed-output retries use `budgets.format_repair_attempts`, independently of successful investigation steps.
+`time` selects `current`, an explicit UTC `[start,end)` range, or `{record_id}` for a saved record's event range. Complete result pages enter context, with entity properties and event details; `page_token` continues a query. Case continuation restores the actual last page, relevant notes, competing explanations and the selected unfinished task. Waiting tasks wake on a deadline or new entity activity; budget yield retains them. Context is counted before submission; older findings may be summarized when necessary, with originals retained and summaries invalidated after source changes. All consecutive action failures share `budgets.consecutive_rejection_limit`, default 5. A successful action resets it; exhausted corrections enter a bounded submission cycle.
 
-Knowledge tool registration and runtime initialization are disabled; their implementation is retained. This is an interface-breaking change for **new runs**. Historical traces/checkpoints require their archived source and configuration; do not resume old experiments under the new contract. Public synthetic checks validate interfaces and continuation, not model detection quality.
+There is no knowledge-base service, tool, dependency or required resource manifest. This is an interface-breaking change for **new runs**. Historical traces/checkpoints require their archived source and configuration; do not resume old experiments under the new contract. Public synthetic checks validate interfaces and continuation, not model detection quality.
+
+Every new window starts with a successful current-window `query_detector` call before general investigation. This minimum gate does not limit detector queries: the model may compare detectors, investigate, and return to another detector. Empty successful results satisfy the entry condition but do not establish absence of attacks. Already queried scopes, unread pages and exact shared entities/events guide subsequent queries; overlap is navigation, not a fused score or attack label.
+
+Detector pages return and display up to 100 anomaly cards, ranked by detector score. Other tool result pages default to 10. Subgraph member pages preserve event endpoints and provide a continuation token. Cross-window continuation keeps the original query arguments and visibility; new queries use current visibility. Memory pagination freezes the result version. Invalid or cross-tool tokens are rejected.
+
+Memory contains cases, notes/hypotheses, tasks, links and alerts. Tasks point to supporting hypotheses/completion notes; notes do not maintain reverse task links. The task question identifies unfinished work; there is no duplicate next-step field. Context contains current state/result, relevant memory, chronological feedback and an optional summary of the older prefix. Repeated identical object bodies are referenced rather than copied; raw evidence remains retrievable.
+
+`ablations.disable_memory`, `disable_detector`, `disable_history`, and `disable_compaction` control cross-window memory, detector access, historical input and summarization. Disabling compaction stops explicitly at input overflow. Memory replacement uses `get_agent(..., memory_factory=...)`; training and evaluation share model/context interfaces.
+
+The default total context cap is 32,768 tokens, matching [Qwen3-8B's native context](https://huggingface.co/Qwen/Qwen3-8B), and further bounded by actual model metadata. With 4,096 output tokens and a 1,024-token margin, input allowance is 27,648. These are configurable allocations. Thinking shares the output allowance. Compaction has a separate 2,048-token output allowance and checks its own complete input against capacity; it starts when candidate decision input exceeds its reserved budget. Its English prompt receives previous summary, source actions and retained context. Empty summaries are accepted; relevant retained-memory changes refresh a summary from the original trace.
 
 ## Investigation prompt
 
@@ -35,7 +45,7 @@ The organization draws on the explicit task/observation separation in [SWE-agent
 
 ## Installation
 
-Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.3 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.
+Python >=3.10 is required. Detector dependencies target PyTorch 2.8.0 and PyG >=2.6,<3. SFT/RL use Transformers >=5.2,<5.21 and PEFT >=0.18,<0.19. Real experiments require Linux, prepared PostgreSQL snapshots and compatible NVIDIA/CUDA libraries. Exact dependency declarations are in `pyproject.toml`.
 
 Keep the source checkout and install the public command-line interfaces in editable mode:
 
@@ -70,6 +80,8 @@ bash scripts/run_agent.sh prepare --help
 bash scripts/run_detectors.sh --help
 bash scripts/run_baseline.sh --help
 ```
+
+The four non-baseline launch scripts keep editable defaults at the top. After binding real paths and resource identities, use `bash scripts/run_agent.sh`, `bash scripts/run_detectors.sh`, `bash scripts/train_sft.sh`, or `bash scripts/train_rl.sh` without repeating arguments. Agent defaults prepare a task; they do not start an investigation. Replace the `REPLACE_*` entries before use. Detector defaults prepare the `agent_train` split. Passing options only extends the defaults (for example, `bash scripts/train_sft.sh --config /path/to/sft.yaml`); explicit Agent/detector subcommands retain the full CLI usage below. Scalar options supplied last override defaults; repeatable options such as `--set` accumulate. All four scripts resolve relative paths from the repository root. `PYTHON=/path/to/python` selects the interpreter.
 
 Configure `configs/agent.yaml`, `configs/detectors/registry.yaml` and the relevant method profiles. `configs/paths.example.yaml` documents deployment paths; it is not an automatic global override. Replace path/snapshot placeholders with actual prepared inputs. Credentials belong in environment variables or protected server files, never committed YAML.
 
@@ -136,7 +148,7 @@ bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per database read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.limit` controls the returned page size. Memory ranking and snippet sizes are configured under `components.memory.options.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [AutoDL operations](ops/autodl/README.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per database read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with the isolated launcher described in [AutoDL operations](ops/autodl/README.md); the prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -174,7 +186,7 @@ tail -f /path/to/job/run.log
 Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts and evaluation. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
 
 
-`defaults.budgets.window_action_limit` defaults to `10`: successful ordinary tools (including empty reads and memory writes) count across all cases in one window; rejected actions do not. At the limit, the final result is shown and only `advance_time` is accepted. Its optional `updates` reuse ordinary `update_investigation` / `manage_alert` arguments and commit atomically before the checkpoint releases the next window. New IDs are returned through `memory_changes`; unresolved tasks and recent action history enter subsequent contexts. The removed phase-based contract is not compatible with old checkpoints: inspect or resume historical runs with their exact archived source.
+`defaults.budgets.window_action_limit` defaults to `20`: successful ordinary tools (including empty reads and memory writes) count across all cases in one window; rejected actions do not. At the limit, the final result is shown and only `advance_time` is accepted. Its optional `updates` reuse ordinary `update_investigation` / `manage_alert` arguments and commit atomically before the checkpoint releases the next window. New IDs are returned through `memory_changes`; unresolved tasks and recent action history enter subsequent contexts. The removed phase-based contract is not compatible with old checkpoints: inspect or resume historical runs with their exact archived source.
 
 Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. Set `context.model_info.context_window`, `context.max_input_tokens` and `context.max_output_tokens` explicitly when comparing models under the same context budget. These limits do not grow with the model's advertised capacity.
 
@@ -192,6 +204,20 @@ Teacher generation uses the shared Agent loop; filtering precedes SFT conversion
 
 ## Source conventions
 
-Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
+Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Maintained public interface checks run with `PYTHONPATH=src:. python -m pytest checks`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
 Design documents remain local and are excluded from source releases. Implementation comments may be Chinese; runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
+
+
+## Run artifacts
+
+Keep one run directory per configuration/source identity. Do not copy an existing run into a new output path to change its identity.
+
+| Path within a run | Purpose | Consumer |
+| --- | --- | --- |
+| `events.jsonl` and referenced content-addressed objects | Append-only actual inputs, model outputs, tool feedback, transactions and compression audit | Replay, trace audit, independent evaluation |
+| `state/checkpoint.json` | Latest completed-window state and committed trace boundary | Resume only |
+| `state/detector/` | Committed detector windows and their content-addressed state | Detector continuation and window reuse |
+| `investigation.json`, `run.json`, `metrics.json` | Final investigation projection, run identity/status and measured usage | Human inspection and downstream evaluation |
+
+Context projection and summaries are model input views; they never replace raw tool evidence. Human progress logs do not establish a committed decision. Checkpoint retention defaults to latest-only; original immutable evidence remains referenced rather than copied into parallel report directories. Historical experiments stay with their exact source/configuration and are not rewritten by source cleanup.

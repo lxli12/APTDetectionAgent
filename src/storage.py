@@ -1,5 +1,7 @@
 """通用序列化、身份校验、配置资源清单与历史 Tensor 读取。"""
 
+# 模块关系：统一 JSON／摘要／原子写入 → 张量资源加载 → 冻结输入验证 → 默认配置读取；调用方负责选择各产物的职责目录。
+
 from __future__ import annotations
 
 from functools import lru_cache
@@ -15,10 +17,16 @@ import uuid
 import yaml
 
 
+# 用途：读取 UTF-8 JSON 文件并返回解码对象。
+# 输入：path：待读取、写入或核验的路径。
+# 返回：JSON 解码后的 Python 对象，文件或格式错误向调用方传播。
 def read_json(path):
     return json.loads(Path(path).read_text())
 
 
+# 用途：生成键排序、紧凑且禁止 NaN 的规范 JSON 字符串，供哈希和稳定序列化使用。
+# 输入：value：待转换、校验或计算的输入值。
+# 返回：排序键、紧凑分隔符、UTF-8 语义的 JSON 字符串，NaN/Infinity 被拒绝。
 def canonical(value):
     if hasattr(value, "model_dump"):
         value = value.model_dump(mode="json")
@@ -31,10 +39,16 @@ def canonical(value):
     )
 
 
+# 用途：对规范 JSON 的 UTF-8 字节计算带 sha256: 前缀的身份。
+# 输入：value：待转换、校验或计算的输入值。
+# 返回：以 sha256: 开头的规范内容摘要字符串。
 def digest(value):
     return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+# 用途：按文件实际字节计算 SHA-256，供资源清单和产物校验使用。
+# 输入：path：待读取、写入或核验的路径。
+# 返回：以 sha256: 开头的文件字节摘要字符串。
 def file_hash(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -43,6 +57,11 @@ def file_hash(path):
     return "sha256:" + h.hexdigest()
 
 
+# 用途：先写临时 JSON 再原子替换目标，避免读到半份文件。
+# 输入：path：待读取、写入或核验的路径。
+#       value：待转换、校验或计算的输入值。
+#       indent：人读 JSON 的缩进空格数；默认 2。
+# 返回：None；目标文件经临时文件原子替换。
 def atomic_json(path, value, *, indent=2):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,14 +88,15 @@ def atomic_json(path, value, *, indent=2):
 
 
 METHOD_NAMES = {
-    "velox_edge_semantic": "velox",
-    "orthrus_node_reconstruction": "orthrus",
-    "orthrus_ano_temporal_node": "orthrus",
-    "ocrapt_local_subgraph": "ocr_apt",
-    "nodlink_process_reconstruction": "nodlink",
+    "velox": "velox",
+    "orthrus": "orthrus",
+    "ocr_apt": "ocr_apt",
+    "nodlink": "nodlink",
 }
 
 
+# 输入：value：待转换、校验或计算的输入值。
+# 返回：value。
 def path_component(value):
     """实验名称只能是单级目录，避免配置无意越出结果根目录。"""
     value = str(value)
@@ -85,6 +105,10 @@ def path_component(value):
     return value
 
 
+# 用途：加载受信任的张量产物；兼容原生序列化类名但不改变算法数据。
+# 输入：args：当前函数或工具操作的入参集合。
+#       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+# 返回：torch.load(*args, **kwargs)；或 torch.load(*args, pickle_module=reader, **kwargs)。
 def load_tensor_artifact(*args, **kwargs):
     import torch
 
@@ -92,8 +116,12 @@ def load_tensor_artifact(*args, **kwargs):
         return torch.load(*args, **kwargs)
 
     # 受控解析历史模型对象的类路径。
+    # 类型职责：将受信任旧张量中的序列化类名解析到当前等价数据类，不恢复旧 Agent 接口。
     class ArtifactUnpickler(pickle.Unpickler):
-        # 将允许的历史类名映射到当前实现。
+        # 用途：将允许的历史类名映射到当前实现。
+        # 输入：module：序列化类所属的模块名。
+        #       name：当前对象、资源或字段的名称。
+        # 返回：CollatableTemporalData；或 Config；或 super().find_class(module, name)。
         def find_class(self, module, name):
             if (
                 module
@@ -135,6 +163,9 @@ def load_tensor_artifact(*args, **kwargs):
     return torch.load(*args, pickle_module=reader, **kwargs)
 
 
+# 用途：枚举资源路径及文件哈希，供冻结输入使用。
+# 输入：path：待读取、写入或核验的路径。
+# 返回：字典（path, files）。
 def resource_inventory(path):
     path = Path(path)
     if not path.is_absolute() or path.is_symlink():
@@ -158,6 +189,9 @@ def resource_inventory(path):
     return {"path": str(path), "files": files}
 
 
+# 用途：逐文件校验资源清单，返回整个资源集合的摘要。
+# 输入：resources：调用方已加载的资源；允许复用模型和分词器。
+# 返回：digest(resources)。
 def verify_resources(resources):
     for name, expected in resources.items():
         actual = resource_inventory(expected["path"])
@@ -166,6 +200,8 @@ def verify_resources(resources):
     return digest(resources)
 
 
+# 输入：inventory：资源、图或输入的清单，保留来源和校验信息。
+# 返回：inventory['freeze_hash']。
 def verify_input_manifest(inventory):
     """核验本次测试声明的输入；不要求阶段账本或其他实验已完成。"""
     if inventory.get("split_role") != "agent_test":
@@ -181,6 +217,9 @@ def verify_input_manifest(inventory):
     return inventory["freeze_hash"]
 
 
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份；默认 None。
+# 返回：actual。
 def require_test_inputs(path, expected_hash=None):
     """准备/评价测试数据之前验证输入文件及可选的预期身份。"""
     actual = verify_input_manifest(json.loads(Path(path).read_text()))
@@ -192,11 +231,17 @@ def require_test_inputs(path, expected_hash=None):
 ROOT = Path(__file__).resolve().parent.parent
 
 
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：ROOT。
 def resource_root():
     """源码与可编辑安装均直接使用当前仓库的运行资源。"""
     return ROOT
 
 
+# 用途：读取仓库统一默认配置的 defaults 段，由外层返回独立副本。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：yaml.safe_load((resource_root() /
+# 'configs/agent.yaml').read_text())['defaults']。
 @lru_cache(maxsize=1)
 def _agent_defaults():
     return yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())[
@@ -204,6 +249,8 @@ def _agent_defaults():
     ]
 
 
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：统一 defaults 的深拷贝；调用方修改不会污染缓存默认值。
 def agent_defaults():
     """返回独立副本；运行配置仍须冻结并记录实际覆盖值。"""
     return copy.deepcopy(_agent_defaults())

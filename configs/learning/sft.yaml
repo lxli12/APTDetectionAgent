@@ -13,8 +13,6 @@ output: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0
 device: cuda
 # seed：随机种子；正式运行需记录并保持可复现。
 seed: 0
-# knowledge_manifest_hash：训练使用的知识产物身份哈希。
-knowledge_manifest_hash: sha256:REPLACE_WITH_COMPLETE_KNOWLEDGE_MANIFEST_HASH
 # epochs：训练轮数。
 epochs: 2
 # learning_rate：优化器学习率。

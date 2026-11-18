@@ -1,5 +1,7 @@
 """特征准备和推理编排。"""
 
+# 模块关系：特征链路：公开窗口图与正常训练资源 → 当前特征视角的转换／拟合 → 图张量和来源清单；成员顺序必须可还原到实体与事件。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,6 +18,9 @@ from runtime_metrics import log_tqdm
 from storage import load_tensor_artifact
 
 
+# 用途：把关系类型编号转换为 one-hot 编码表。
+# 输入：rel2id：关系名称到内部编号的映射。
+# 返回：rel2vec。
 def gen_relation_onehot(rel2id):
 
     relvec = torch.nn.functional.one_hot(
@@ -29,6 +34,9 @@ def gen_relation_onehot(rel2id):
     return rel2vec
 
 
+# 用途：按配置把构图结果转成特征训练和推理所需的图表示。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def transform_graphs(cfg):
     if cfg.transformation.used_methods != "none":
         raise ValueError("core transform profile mismatch")
@@ -41,6 +49,9 @@ def transform_graphs(cfg):
     shutil.copytree(source, destination)
 
 
+# 用途：仅在配置允许的训练划分拟合特征模型。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def fit_features(cfg):
     set_seed(cfg, seed=cfg.featurization.seed)
     if cfg.featurization.used_method != "word2vec":
@@ -48,6 +59,13 @@ def fit_features(cfg):
     fit(cfg)
 
 
+# 用途：复用已拟合的节点向量和类型编码，为各图写出特征张量。
+# 输入：indexid2vec：内部节点编号到文本向量的映射。
+#       etype2oh：关系类型和实体类型的 one-hot 编码映射。
+#       ntype2oh：关系类型和实体类型的 one-hot 编码映射。
+#       sorted_paths：按调用方指定顺序处理的路径集合。
+#       out_dir：本阶段的输出位置。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir):
 
     for path in log_tqdm(sorted_paths, desc="Computing edge embeddings"):
@@ -107,6 +125,9 @@ def feat_inference(indexid2vec, etype2oh, ntype2oh, sorted_paths, out_dir):
         torch.save(data, os.path.join(out_dir, f"{file}.TemporalData.simple"))
 
 
+# 用途：加载冻结的特征资源并对指定划分执行特征生成。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def infer_features(cfg):
     rel2id = get_rel2id(cfg)
     ntype2id = get_node_map()

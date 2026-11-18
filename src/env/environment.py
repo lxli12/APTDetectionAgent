@@ -1,5 +1,7 @@
 """装配调查环境，推进时间并约束数据可见性。"""
 
+# 模块关系：准备公开资源 → 时间门控回放 → 检测计算与窗口发布 → 工具查询／预算 → 快照恢复；续页只复用首次查询的公开边界。
+
 from __future__ import annotations
 
 from collections import Counter
@@ -28,7 +30,6 @@ from env.schemas import (
     AnomalyCard,
     EpisodeTask,
     EvidenceCard,
-    KnowledgeCard,
     ToolCall,
     ToolResult,
     task_inputs,
@@ -54,6 +55,7 @@ from runtime_metrics import verify_timing_evidence
 from storage import atomic_json, canonical, digest, read_json
 
 
+# 类型职责：环境内部的预算终止信号，与参数错误及工具工程故障区分。
 class BudgetExceeded(ValueError):
     """A declared execution limit prevented committing the tool result."""
 
@@ -62,7 +64,10 @@ class BudgetExceeded(ValueError):
 
 
 # ── 环境装配与资源预检 ──
-# 校验公开配置并装配数据适配器、检测器和知识服务。
+# 用途：校验公开配置并装配数据适配器、检测器和知识服务。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       task：一次调查任务，包含数据边界、身份、工具限制与总预算；默认 None。
+# 返回：(env, task)。
 def build_environment(config, task=None):
     """Build the real environment from explicit public, partition-local config.
 
@@ -117,13 +122,11 @@ def build_environment(config, task=None):
         )
         profile_path = config.get("normal_profiles")
         profiles = read_json(profile_path) if profile_path else {}
-        knowledge = None  # 已停用ATT&CK初始化，保留归档实现。
         env = APTStreamEnv(
             adapter,
             manager,
             profiles,
             registry=default_registry(task.tool_limits),
-            knowledge_service=knowledge,
             prefetch=execution.get("detector_prefetch", True),
         )
         if task.resource_hashes.get("tool_registry") != env.registry.hash:
@@ -137,7 +140,10 @@ def build_environment(config, task=None):
         raise
 
 
-# 在建立数据库连接前验证部署资源身份。
+# 用途：在建立数据库连接前验证部署资源身份。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+# 返回：(execution, templates, artifacts, descriptors)。
 def execution_resources(config, task):
     """Validate all pinned deployment inputs before opening a database connection."""
 
@@ -234,7 +240,12 @@ def execution_resources(config, task):
 # 预检公开源事件的时间前缀、节点端点与检测器来源关联。
 
 
-# 遍历源事件并生成不含真实标签的完整性检查报告。
+# 用途：遍历源事件并生成不含真实标签的完整性检查报告。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+#       universe_output：独立评价节点全集的输出位置；默认 None。
+# 返回：字典（ok, production_data, partition, source_edges, source_nodes,
+# postgres_snapshot_id, postgres_dump_hash, tool_registry_hash, detector_registry_hash…。
 def data_preflight(env, task, universe_output=None):
     """Exhaustive source-prefix/endpoint validation; run on the server data disk.
 
@@ -309,8 +320,14 @@ def data_preflight(env, task, universe_output=None):
 
 # ── 数据时间与可见前缀 ──
 # 管理事件游标、完整窗口释放和公共回放时钟。
+# 类型职责：按固定窗口读取源事件并推进检测器，完成后才更新可见上界。
 class TimeGatedReplayEngine:
-    def __init__(self, adapter, task, page_size=10000):
+    # 用途：初始化 TimeGatedReplayEngine 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：adapter：受数据时间边界约束的源事件适配器。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    # 返回：None；依赖引用与初始状态保存在实例上。
+    def __init__(self, adapter, task):
+        page_size = task.tool_execution.replay_events_per_read
         if type(page_size) is not int or page_size <= 0:
             raise ValueError("database page size must be positive")
         self.adapter, self.task = adapter, task
@@ -349,7 +366,11 @@ class TimeGatedReplayEngine:
         self.done = False
         self.sequence = 0
 
-    # 从首条事件所在窗口开始；流内空窗口仍保留真实时间间隔。
+    # 用途：读取下一固定窗口并完成该窗口检测计算，随后更新公开可见上界。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：新窗口清单；到达允许数据末尾时返回 None。
+    # 状态：更新实例字段 done, window_start, window_end, visible, batch, node_count,
+    # new_node_ids, edge_count, sequence。
     def advance(self):
         if self.done:
             return None
@@ -402,6 +423,9 @@ class TimeGatedReplayEngine:
             "node_type_counts": dict(types),
         }
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（calendar_hash, sequence, window_start, window_end, visible, done,
+    # node_count, edge_count）。
     def snapshot(self):
         """只保存游标和计数；当前事件可从不可变数据源重新读取。"""
         return {
@@ -415,6 +439,11 @@ class TimeGatedReplayEngine:
             "edge_count": self.edge_count,
         }
 
+    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 sequence, window_start, window_end, visible, done, edge_count,
+    # node_count, batch。
     def restore(self, state):
         sequence = state["sequence"]
         expected = (
@@ -451,18 +480,24 @@ class TimeGatedReplayEngine:
 
 # ── 交互状态、预算与工具执行事务 ──
 # 协调事件回放、检测器、证据检索和调查预算。
+# 类型职责：公开窗口内的工具与预算执行环境；推进、查询、快照和恢复统一入口。
 class APTStreamEnv:
+    # 用途：初始化 APTStreamEnv 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：adapter：受数据时间边界约束的源事件适配器。
+    #       detectors：启用的检测器标识集合。
+    #       profiles：方法／测量配置集合；默认 None。
+    #       registry：当前工具或检测器注册表；默认 None。
+    #       prefetch：是否预计算下一窗口；完成不等于已向 Agent 公开；默认 True。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         adapter,
         detectors,
         profiles=None,
         registry=None,
-        knowledge_service=None,
         *,
         prefetch=True,
     ):
-        self.knowledge_service = knowledge_service
         if type(prefetch) is not bool:
             raise ValueError("detector_prefetch must be boolean")
         self.prefetch = prefetch
@@ -483,11 +518,20 @@ class APTStreamEnv:
         self.memory_reader = None
         self.ablations = {}
 
+    # 用途：注入消融开关及记忆读取回调，决定实际可用工具和调查行为。
+    # 输入：ablations：控制记忆、历史、压缩和检测器的消融开关。
+    #       memory_reader：读取调查记忆的回调；禁用记忆时不可提供可调用入口；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 ablations, registry, memory_reader。
     def configure_investigation(self, ablations, memory_reader=None):
         self.ablations = dict(ablations)
         self.registry = self.registry.for_investigation(ablations)
         self.memory_reader = memory_reader
 
+    # 用途：累计真实模型输入 token；达到总预算时停止后续调用。
+    # 输入：count：本次实际输入 token 数或待累计数量。
+    # 返回：False；或 True。
+    # 状态：更新实例字段 input_tokens。
     def record_input_tokens(self, count):
         self.input_tokens += count
         if self.input_tokens >= self.task.budgets.total_input_token_limit:
@@ -495,7 +539,12 @@ class APTStreamEnv:
             return False
         return True
 
-    # 绑定新任务并初始化回放、证据与预算状态。
+    # 用途：绑定新任务并初始化回放、证据与预算状态。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       defer_window：初始化时是否延迟开放第一个窗口，供恢复使用；默认 False。
+    # 返回：self.observe()。
+    # 状态：更新实例字段 detectors, registry, task, replay, detector_window_timings,
+    # observed_nodes, observed_edges, evidence, anomalies, calls 等。
     def reset(self, task, *, defer_window=False):
         self._stop_prefetch()
         self.detectors = self._detector_runtime
@@ -534,13 +583,6 @@ class APTStreamEnv:
             and task.resource_hashes.get("tool_registry") != self.registry.hash
         ):
             raise ValueError("production task must pin tool registry hash")
-        expected = task.resource_hashes.get("knowledge_manifest_hash")
-        if (
-            self.knowledge_service is not None
-            and expected != self.knowledge_service.manifest_hash
-        ):
-            raise ValueError("task must pin knowledge manifest hash")
-        # 当前合同不要求知识资源；知识模块只保留给归档读取。
         if self.adapter.production:
 
             if task.platform != public_platform(task.partition):
@@ -550,16 +592,16 @@ class APTStreamEnv:
         self.detectors.reset()
         self.detector_window_timings = []
         self.observed_nodes, self.observed_edges = set(), set()
-        self.evidence, self.anomalies, self.knowledge = {}, {}, {}
+        self.evidence, self.anomalies = {}, {}
         self.calls = self.decisions = self.input_tokens = self.output_bytes = (
             self.invalid_streak
         ) = 0
         self.successful = self.failed = self.empty_queries = self.successful_queries = 0
         self.categories = {
-            k: 0
-            for k in ["detector", "provenance", "knowledge", "memory_read", "control"]
+            k: 0 for k in ["detector", "provenance", "memory_read", "control"]
         }
         self.page_keys = {}
+        self.page_queries = {}
         self.version = 0
         self.done = False
         self.reason = None
@@ -574,9 +616,18 @@ class APTStreamEnv:
             self._advance_window()
         return self.observe()
 
+    # 用途：设置检测状态与快照的持久化位置，不创建新的实验身份。
+    # 输入：root：所属组件的根目录或产物存储对象。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 _storage_root。
     def configure_storage(self, root):
         self._storage_root = Path(root)
 
+    # 用途：读取下一个数据窗口并完成检测计算后发布环境观察。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None。
+    # 状态：更新实例字段 previous_window_finished_monotonic, manifest, replay, detectors,
+    # window_started_monotonic。
     def _advance_window(self):
         started = time.perf_counter()
         prepared = self._window_pipeline.take(self.replay.sequence + 1)
@@ -596,6 +647,9 @@ class APTStreamEnv:
         if self.prefetch:
             self._window_pipeline.advance(self.replay.sequence + 1)
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.observe()。
+    # 状态：更新实例字段 pending_advance。
     def open_next_window(self):
         """Agent 提交当前调查后才打开下一窗，后台完成位置不直接对外发布。"""
         if not self.pending_advance:
@@ -606,6 +660,10 @@ class APTStreamEnv:
             self.stop("stream_exhausted")
         return self.observe()
 
+    # 用途：停止并回收后台预计算工作，避免结束后继续持有资源。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 _window_pipeline。
     def _stop_prefetch(self):
         pipeline = getattr(self, "_window_pipeline", None)
         if pipeline is not None:
@@ -618,14 +676,13 @@ class APTStreamEnv:
             else:
                 self._window_pipeline = None
 
-    # 构造当前允许向策略公开的环境观测。
+    # 用途：构造当前允许向策略公开的环境观测。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（available_tools, catalog, schema, tool_limits, history_start_ns, run_id,
+    # partition, visible_until_exclusive, window, detector_processing, remain…。
     def observe(self):
         return {
-            "available_tools": [
-                name
-                for name, spec in self.registry.specs.items()
-                if not (spec.category == "knowledge" and self.knowledge_service is None)
-            ],
+            "available_tools": [name for name, spec in self.registry.specs.items()],
             "catalog": self.detectors.catalog(),
             "schema": {
                 "node_types": ["subject", "file", "netflow"],
@@ -647,9 +704,6 @@ class APTStreamEnv:
                 "relations": list(getattr(self.adapter, "relations", ())),
                 "os": [self.task.platform] if self.task.platform else [],
             },
-            "knowledge_manifest_hash": self.task.resource_hashes.get(
-                "knowledge_manifest_hash"
-            ),
             "tool_limits": self.task.tool_limits,
             "history_start_ns": self.replay.windows[0][0],
             "run_id": self.task.run_id,
@@ -667,7 +721,10 @@ class APTStreamEnv:
             "last_result": self.last_result.model_dump() if self.last_result else None,
         }
 
-    # 计算当前各项调查预算的剩余额度。
+    # 用途：计算当前各项调查预算的剩余额度。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（policy_decisions, total_tool_calls, input_tokens, tool_output_bytes,
+    # unique_nodes, unique_edges）。
     def remaining(self):
         b = self.task.budgets
         return {
@@ -679,14 +736,21 @@ class APTStreamEnv:
             "unique_edges": b.retrieved_edge_limit - len(self.observed_edges),
         }
 
-    # 标记调查结束并保存终止原因。
+    # 用途：标记调查结束并保存终止原因。
+    # 输入：reason：状态转换、拒绝或停止的原因。
+    #       kind：当前记录／资源／阶段的类别标识；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 done, reason。
     def stop(self, reason, kind=None):
         self.done = True
         self.reason = reason
         if kind:
             self.exhaustion[kind] = True
 
-    # 记录一次策略调用并检查调用预算。
+    # 用途：记录一次策略调用并检查调用预算。
+    # 输入：input_tokens：模型实际消耗的输入 token 数；默认 0。
+    # 返回：False；或 True。
+    # 状态：更新实例字段 decisions, input_tokens。
     def invocation(self, input_tokens=0):
         if self.done:
             raise ValueError("run has ended")
@@ -700,7 +764,11 @@ class APTStreamEnv:
             return False
         return True
 
-    # 记录无效动作并返回统一的拒绝结果。
+    # 用途：记录无效动作并返回统一的拒绝结果。
+    # 输入：intended：模型试图执行但被拒绝的原始动作；默认 None。
+    #       error：待分类或向调用方传播的异常；默认 'invalid decision'。
+    # 返回：self.observe()。
+    # 状态：更新实例字段 calls, invalid_streak, last_result。
     def reject(self, intended=None, error="invalid decision"):
         if intended is not None:
             if isinstance(intended, list):
@@ -724,7 +792,9 @@ class APTStreamEnv:
         )
         return self.observe()
 
-    # 检查是否达到调查终止条件或资源上限。
+    # 用途：检查是否达到调查终止条件或资源上限。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _end_limits(self):
         if self.decisions >= self.task.budgets.policy_decision_limit:
             self.stop("policy_decision_limit", "decision")
@@ -737,47 +807,87 @@ class APTStreamEnv:
         if len(self.observed_edges) >= self.task.budgets.retrieved_edge_limit:
             self.stop("retrieved_edge_limit", "evidence")
 
-    # 校验并解析与查询条件绑定的分页游标。
-    def _page_token(self, args, offset=None):
-        identity = digest(
-            {
-                "run": self.task.run_id,
-                "args": {k: v for k, v in args.items() if k != "page_token"},
-                "visible": vars(self.replay.visible),
-                "sequence": self.replay.sequence,
-            }
-        )
-        if offset is not None:
-            return base64.urlsafe_b64encode(
-                canonical(
-                    {
-                        "identity": identity,
-                        "offset": offset,
-                        "arguments": {
-                            k: v for k, v in args.items() if k != "page_token"
-                        },
-                    }
-                ).encode()
-            ).decode()
-        if not args.get("page_token"):
+    # 用途：游标绑定原查询的工具、参数、可见边界和排序，不随窗口推进改变。
+    # 输入：args：当前函数或工具操作的入参集合。
+    #       offset：底层分页容量或页起点；不是模型自由填写的控制字段；默认 None。
+    #       tool_name：真实注册的工具入口名称；默认 None。
+    # 返回：data['offset']；或 0；或 base64.urlsafe_b64encode(canonical({'identity':
+    # identity, 'offset': offset, 'arguments': query}).encode()).decode()。
+    def _page_token(self, args, offset=None, tool_name=None):
+        query = {k: v for k, v in args.items() if k != "page_token"}
+        if args.get("page_token"):
+            try:
+                data = json.loads(base64.urlsafe_b64decode(args["page_token"]))
+                descriptor = self.page_queries[data["identity"]]
+                if (
+                    data["arguments"] != query
+                    or descriptor["arguments"] != query
+                    or descriptor["tool_name"]
+                    != (tool_name or getattr(self, "_query_tool", None))
+                    or type(data["offset"]) is not int
+                    or data["offset"] not in descriptor.get("issued_offsets", [])
+                ):
+                    raise ValueError()
+            except (ValueError, KeyError, TypeError):
+                raise ContractError("invalid_page_token") from None
+            identity = data["identity"]
+            if offset is None:
+                return data["offset"]
+        elif offset is None:
             return 0
-        try:
-            data = json.loads(base64.urlsafe_b64decode(args["page_token"]))
-        except Exception:
-            raise ContractError("invalid_page_token") from None
-        if (
-            not isinstance(data, dict)
-            or data.get("identity") != identity
-            or type(data.get("offset")) is not int
-            or data["offset"] < 0
-        ):
-            raise ContractError("invalid_page_token")
-        return data["offset"]
+        else:
+            descriptor = {
+                "run_id": self.task.run_id,
+                "tool_name": tool_name or self._query_tool,
+                "arguments": query,
+                "visible_until": self.query_visible.event_ns,
+                "sequence": self.query_sequence,
+            }
+            identity = digest(descriptor)
+            self.page_queries.setdefault(identity, descriptor)
+        descriptor = self.page_queries[identity]
+        if offset not in descriptor.setdefault("issued_offsets", []):
+            descriptor["issued_offsets"].append(offset)
+        return base64.urlsafe_b64encode(
+            canonical(
+                {
+                    "identity": identity,
+                    "offset": offset,
+                    "arguments": query,
+                }
+            ).encode()
+        ).decode()
 
-    # 在执行前校验工具参数、时间范围和可见性。
+    # 用途：对分页请求临时切换到首次查询的可见时间和序号，执行后恢复环境查询边界。
+    # 输入：call：工具名与参数组成的调用对象。
+    #       call_id：本次工具调用的审计标识。
+    #       executor：当前同名工具的执行回调。
+    # 返回：执行器的四元组结果；finally 保证执行失败也恢复当前查询边界。
+    # 状态：更新实例字段 _query_tool, query_visible, query_sequence。
+    def execute_query(self, call, call_id, executor):
+        self._query_tool = call.tool_name
+        self.query_visible = self.replay.visible
+        self.query_sequence = self.replay.sequence
+        if call.arguments.get("page_token") and call.tool_name != "read_memory":
+            self._page_token(call.arguments)
+            data = json.loads(base64.urlsafe_b64decode(call.arguments["page_token"]))
+            descriptor = self.page_queries[data["identity"]]
+            self.query_visible = Visibility(descriptor["visible_until"])
+            self.query_sequence = descriptor["sequence"]
+        try:
+            return executor(self, call, call_id)
+        finally:
+            self.query_visible = self.replay.visible
+            self.query_sequence = self.replay.sequence
+
+    # 用途：校验工具、记录引用、时间边界、冻结续页和参数约束，不执行请求。
+    # 输入：call：工具名与参数组成的调用对象。
+    # 返回：成功返回 None；失败抛出可定位的合同错误。
     def validate(self, call):
         self.registry.validate(call)
         a = call.arguments
+        if a.get("page_token") and call.tool_name != "read_memory":
+            self._page_token(a, tool_name=call.tool_name)
         now = self.replay.visible.event_ns
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
             raise ContractError("event_not_observed")
@@ -787,20 +897,6 @@ class APTStreamEnv:
             raise PublicValidationError(
                 "unknown_retrieval_record: use existing record IDs and the returned page token"
             )
-        if call.tool_name == "search_attack_knowledge" and self.knowledge_service:
-            relations = {
-                r.lower().removeprefix("event_")
-                for r in getattr(self.adapter, "relations", ())
-            }
-            primitives = self.knowledge_service.mapping["primitives"]
-            supported = {
-                name
-                for name, item in primitives.items()
-                if relations
-                & {r.lower().removeprefix("event_") for r in item["relations"]}
-            }
-            if not set(a.get("observable_types", [])) <= supported:
-                raise ContractError("observable_not_supported_by_environment_schema")
         tr = a.get("time_range")
         if tr and (
             tr["start"] >= tr["end"]
@@ -811,7 +907,13 @@ class APTStreamEnv:
         if "node_uuid" in a and a["node_uuid"] not in self.observed_nodes:
             raise ContractError("node_not_observed")
 
-    # 执行单次工具动作并更新预算、结果与终止状态。
+    # 用途：执行单次工具动作并更新预算、结果与终止状态。
+    # 输入：call：工具名与参数组成的调用对象。
+    #       forced_error：调用方已确定的拒绝原因；默认 None。
+    #       memory_committed：当前调用对应的记忆事务是否已经由 Agent 成功提交；默认 False。
+    # 返回：self.observe()。
+    # 状态：更新实例字段 calls, observed_nodes, observed_edges, successful, invalid_streak,
+    # version, successful_queries, empty_queries, pending_advance, manifest 等。
     def step(self, call, forced_error=None, *, memory_committed=False):
         if self.done:
             raise ValueError("run has ended")
@@ -858,27 +960,6 @@ class APTStreamEnv:
                 self, call, call_id
             )
             execution_phase = "result"
-            new_knowledge = [
-                KnowledgeCard.model_validate(c)
-                for c in payload.get("knowledge_cards", [])
-            ]
-            for card in new_knowledge:
-                prior = self.knowledge.get(card.knowledge_id)
-                if prior and {
-                    k: v
-                    for k, v in prior.model_dump().items()
-                    if k != "produced_by_call_id"
-                } != {
-                    k: v
-                    for k, v in card.model_dump().items()
-                    if k != "produced_by_call_id"
-                }:
-                    raise ValueError("immutable knowledge identity changed")
-            new_knowledge = [
-                self.knowledge.get(c.knowledge_id, c) for c in new_knowledge
-            ]
-            if "knowledge_cards" in payload:
-                payload["knowledge_cards"] = [c.model_dump() for c in new_knowledge]
             jsonschema.validate(payload, self.registry.specs[name].output_schema)
             nodes = set(payload.get("node_uuids", []))
             edges = set(payload.get("edge_ids", []))
@@ -909,13 +990,6 @@ class APTStreamEnv:
                 payload=payload,
                 page=page,
                 evidence_card_ids=[c.evidence_id for c in new_evidence],
-                knowledge_card_ids=[c.knowledge_id for c in new_knowledge],
-                artifact_refs=(
-                    [self.knowledge_service.manifest_hash]
-                    if self.registry.specs[name].category == "knowledge"
-                    and self.knowledge_service
-                    else []
-                ),
                 anomaly_card_ids=[c.anomaly_id for c in new_anomalies],
                 usage={"nodes": len(nodes), "edges": len(edges)},
             )
@@ -928,14 +1002,12 @@ class APTStreamEnv:
                 self.evidence.setdefault(c.evidence_id, c)
             for c in new_anomalies:
                 self.anomalies.setdefault(c.anomaly_id, c)
-            for c in new_knowledge:
-                self.knowledge.setdefault(c.knowledge_id, c)
             self.successful += 1
             self.invalid_streak = 0
             self.version += 1
-            if category in ("provenance", "detector", "knowledge"):
+            if category in ("provenance", "detector"):
                 self.successful_queries += 1
-                if not nodes and not edges and not new_knowledge:
+                if not nodes and not edges:
                     self.empty_queries += 1
         except Exception as exc:
             if execution_phase != "request" or not is_contract_error(exc):
@@ -990,18 +1062,20 @@ class APTStreamEnv:
         self._end_limits()
         return self.observe()
 
-    # 导出任务、回放、检测器和证据状态。
+    # 用途：导出任务、回放、检测器和证据状态。
+    # 输入：include_components：状态返回时是否带可恢复的内部组件；默认 True。
+    # 返回：state。
     def snapshot(self, *, include_components=True):
         state = {
             "released_unique_nodes": self.replay.node_count,
             "released_unique_edges": self.replay.edge_count,
             "last_result": self.last_result.model_dump() if self.last_result else None,
             "page_keys": [[list(k), list(v)] for k, v in self.page_keys.items()],
+            "page_queries": copy.deepcopy(self.page_queries),
             "task": self.task.model_dump(),
             "detector_window_timings": self.detector_window_timings,
             "observed_nodes": sorted(self.observed_nodes),
             "observed_edges": sorted(self.observed_edges),
-            "knowledge": {k: v.model_dump() for k, v in self.knowledge.items()},
             "evidence": {k: v.model_dump() for k, v in self.evidence.items()},
             "anomalies": {k: v.model_dump() for k, v in self.anomalies.items()},
             "counters": {
@@ -1031,7 +1105,12 @@ class APTStreamEnv:
             state["pending_advance"] = self.pending_advance
         return state
 
-    # 校验资源身份并恢复完整环境快照。
+    # 用途：校验资源身份并恢复完整环境快照。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       retry_execution_error：是否允许恢复已记录的执行故障状态；默认 False。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 detectors, replay, _window_pipeline, manifest, pending_advance,
+    # detector_window_timings, last_result, page_keys, page_queries, observed_nodes 等。
     def restore(self, state, retry_execution_error=False):
         self._stop_prefetch()
         if task_inputs(state["task"]) != task_inputs(self.task.model_dump()):
@@ -1055,11 +1134,9 @@ class APTStreamEnv:
             else None
         )
         self.page_keys = {tuple(k): tuple(v) for k, v in state["page_keys"]}
+        self.page_queries = copy.deepcopy(state["page_queries"])
         self.observed_nodes = set(state["observed_nodes"])
         self.observed_edges = set(state["observed_edges"])
-        self.knowledge = {
-            k: KnowledgeCard.model_validate(v) for k, v in state["knowledge"].items()
-        }
         self.evidence = {
             k: EvidenceCard.model_validate(v) for k, v in state["evidence"].items()
         }
@@ -1077,7 +1154,12 @@ class APTStreamEnv:
         ):
             self.done, self.reason = False, None
 
-    # 从已验证的公开快照启动后续调查任务。
+    # 用途：从已验证的公开快照启动后续调查任务。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       verified_state_ref：经过验证的环境状态引用；默认 None。
+    # 返回：self.observe()。
+    # 状态：更新实例字段 _continuation_directory, _storage_root, task。
     def start_from_snapshot(self, state, task, *, verified_state_ref=None):
         if not task.source_checkpoint_hash:
             raise ValueError("task does not authorize warm start")
@@ -1152,27 +1234,44 @@ class APTStreamEnv:
         self.restore(state)
         return self.observe()
 
-    # 释放数据适配器持有的资源。
+    # 用途：释放数据适配器持有的资源。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.replay.visible.event_ns。
     @property
     def visible_until(self):
         return self.replay.visible.event_ns
 
+    # 用途：报告当前数据适配器是否属于真实生产数据，测试夹具不能伪装成正式数据。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.adapter.production。
     @property
     def production_data(self):
         return self.adapter.production
 
+    # 用途：读取指定已可见实体的类型与属性；不可见对象不能穿透时间门控。
+    # 输入：node_id：目标实体记录或 node: 前缀的实体标识。
+    # 返回：self.adapter.node(node_id, self.replay.visible)。
     def node(self, node_id):
         return self.adapter.node(node_id, self.replay.visible)
 
+    # 用途：按事件标识读取已经公开的事件，不存在或不可见时按适配器合同处理。
+    # 输入：edge_id：目标事件记录或 edge: 前缀的事件标识。
+    # 返回：self.adapter.edge(edge_id, self.replay.visible)。
     def edge(self, edge_id):
         return self.adapter.edge(edge_id, self.replay.visible)
 
+    # 用途：将新窗口事件交给触发匹配，返回实际命中与触发状态。
+    # 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+    # 返回：字典（records, matches）。
     def match_triggers(self, records):
 
         index = TriggerIndex(records)
         matches = index.match(self.replay.batch, self.visible_until)
         return {"records": index.records, "matches": matches}
 
+    # 用途：释放当前对象持有的连接、文件或模型资源，供正常结束和异常清理复用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def close(self):
         try:
             self._stop_prefetch()
@@ -1184,7 +1283,12 @@ class APTStreamEnv:
 
 
 # ── 本地或远程环境入口 ──
-# 根据配置创建本地或隔离工具环境。
+# 用途：根据配置创建本地或隔离工具环境。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+# 返回：RemoteEnvironment(config['worker_socket'], task,
+# expected_uid=config['worker_uid'],
+# timeout_seconds=config.get('worker_timeout_seconds', 300))；或 env。
 def create_environment(config, task):
     if config.get("worker_socket"):
 
@@ -1200,8 +1304,12 @@ def create_environment(config, task):
 
 
 # ── 正式运行配置准备 ──
-# 为公开命令准备数据、检测器和环境配置。
-def prepare_agent_environment(settings, job, knowledge, tool_uid):
+# 用途：为公开命令准备数据、检测器和环境配置。
+# 输入：settings：本次已解析并冻结的运行设置。
+#       job：一个展开后的独立准备／运行任务。
+#       tool_uid：隔离执行身份或允许连接的本地用户 UID。
+# 返回：task。
+def prepare_agent_environment(settings, job, tool_uid):
     partition = settings["partition"]
     if partition not in source_TRAIN:
         raise ValueError("this entry is for Agent-Train only")
@@ -1213,12 +1321,20 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         for spec in map(DetectorSpec.model_validate, configuration["detectors"])
         if spec.enabled
     }
-    for method, template in settings["detectors"].items():
+    selected = settings["detectors"]
+    if (
+        not isinstance(selected, list)
+        or not selected
+        or len(set(selected)) != len(selected)
+        or set(selected) - specifications.keys()
+    ):
+        raise ValueError("detectors must list unique enabled registry IDs")
+    for detector_id in selected:
         path = (
             root
             / "result/detectors"
             / partition
-            / method
+            / detector_id
             / f"seed-{settings['detector_seed']}"
             / settings["detector_run"]
             / "run.json"
@@ -1228,14 +1344,16 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
         if (
             artifact["partition"] != partition
             or artifact["seed"] != settings["detector_seed"]
-            or artifact["template_id"] != template
+            or artifact["template_id"] != detector_id
         ):
             raise ValueError("detector identity differs from requested run")
-        artifacts[template] = str(path)
-        descriptors[template] = copy.deepcopy(artifact["runtime_backend"])
-        if descriptors[template]["kind"] == "native":
-            descriptors[template]["log_path"] = str(job / "tool/logs" / f"{method}.log")
-        templates[template] = specifications[template].public_metadata()
+        artifacts[detector_id] = str(path)
+        descriptors[detector_id] = copy.deepcopy(artifact["runtime_backend"])
+        if descriptors[detector_id]["kind"] == "native":
+            descriptors[detector_id]["log_path"] = str(
+                job / "tool/logs" / f"{detector_id}.log"
+            )
+        templates[detector_id] = specifications[detector_id].public_metadata()
     intervals = list(SourceCalendar.for_partition(partition).intervals)
     gpu = subprocess.check_output(
         [
@@ -1321,7 +1439,8 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
                 "policy",
                 "context",
                 "artifacts",
-                "components",
+                "memory",
+                "ablations",
             )
             if k in settings
         },
@@ -1332,9 +1451,14 @@ def prepare_agent_environment(settings, job, knowledge, tool_uid):
     return task
 
 
+# 类型职责：独占 detector 状态，最多计算调用方请求的下一个窗口。
 class WindowPipeline:
     """独占 detector 状态，最多计算调用方请求的下一个窗口。"""
 
+    # 用途：初始化 WindowPipeline 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    #       store_root：所属组件的根目录或产物存储对象；默认 None。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, env, store_root=None):
 
         self.env = env
@@ -1361,6 +1485,10 @@ class WindowPipeline:
         else:
             self.runtime.reset()
 
+    # 用途：返回当前工作对象的来源或状态身份，供缓存和恢复一致性比较。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       runtime：执行布局与进程通信配置。
+    # 返回：字典（task, registry, profile）。
     @staticmethod
     def identity(task, runtime):
         return {
@@ -1369,6 +1497,9 @@ class WindowPipeline:
             "profile": runtime.profile_hash,
         }
 
+    # 用途：执行后台窗口计算，保存结果与恢复所需状态供主流程领取。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None。
     def _compute(self):
         began = time.perf_counter()
         manifest = self.replay.advance()
@@ -1393,6 +1524,10 @@ class WindowPipeline:
             {"replay": self.replay.snapshot(), "detector": self.runtime.snapshot()},
         )
 
+    # 用途：推进一个允许的数据窗口，并返回该组件已完成的窗口结果。
+    # 输入：sequence：检查点承诺的事件序号或当前编码序号。
+    # 返回：None。
+    # 状态：更新实例字段 requested, future。
     def advance(self, sequence):
         if sequence > len(self.replay.windows) or (
             self.store.latest and sequence <= self.store.latest["sequence"]
@@ -1405,6 +1540,9 @@ class WindowPipeline:
         self.requested = sequence
         self.future = self.pool.submit(self._compute)
 
+    # 用途：领取预计算结果并传播后台异常，主流程决定何时公开。
+    # 输入：sequence：检查点承诺的事件序号或当前编码序号。
+    # 返回：None；或 (window['manifest'], replay, view, window['telemetry'])。
     def take(self, sequence):
         if sequence > len(self.replay.windows):
             return None
@@ -1423,6 +1561,10 @@ class WindowPipeline:
         view.backends = {}
         return window["manifest"], replay, view, window["telemetry"]
 
+    # 用途：释放当前对象持有的连接、文件或模型资源，供正常结束和异常清理复用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 stopped。
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.stopped = True

@@ -20,7 +20,6 @@ native = [
   "nostril @ git+https://github.com/casics/nostril.git@fbc0c91249283a9fbc9036206391ce1138826fd3",
   "pandas>=2.1,<3", "scikit-learn>=1.3,<2", "seaborn>=0.13,<0.14", "xxhash>=3,<5",
 ]
-knowledge = ["sentence-transformers>=5.1,<6", "huggingface-hub>=0.34,<2", "numpy>=1.26,<3"]
 test = ["pytest>=8,<10"]
 dev = ["pytest>=8,<10", "black==26.5.1", "pyflakes==3.4.0"]
 runtime = [

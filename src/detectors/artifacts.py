@@ -1,5 +1,7 @@
 """检测器评分数据合同、部署加载与结果路径。"""
 
+# 模块关系：标准评分行 → 分片及输入依赖存储 → 读取可见评分 → 完整性验证／部署描述加载；评分产生时间与被评分事件时间分别保留。
+
 from __future__ import annotations
 
 from math import isfinite
@@ -18,6 +20,14 @@ from storage import (
 )
 
 
+# 输入：data_root：数据、结果或工作文件根目录。
+#       dataset：数据分区标识；不能与其他分区的资源混用。
+#       method：当前检测器或算法实现标识。
+#       seed：实验随机种子。
+#       experiment：实验名称，用作受限的单级结果目录名；默认 'default'。
+#       result_root：数据、结果或工作文件根目录；默认 None。
+# 返回：(Path(result_root) if result_root is not None else Path(data_root) /
+# 'result/detectors') / path_component(dataset) / path_component(METHOD_NAMES.ge…。
 def detector_result_root(
     data_root, dataset, method, seed, experiment="default", *, result_root=None
 ):
@@ -35,6 +45,10 @@ def detector_result_root(
     )
 
 
+# 用途：结合被评分事件上界和实际可用时间，计算该结果首次允许释放的 Agent 窗口右端。
+# 输入：row：当前处理的一条记录或序列元素。
+# 返回：max((event_max // AGENT_WINDOW_NS + 1) * AGENT_WINDOW_NS, (row['available_ns'] +
+# AGENT_WINDOW_NS - 1) // AGENT_WINDOW_NS * AGENT_WINDOW_NS)。
 def score_release_end(row):
     """First closed Agent window in which all scorer inputs are available."""
 
@@ -47,6 +61,10 @@ def score_release_end(row):
     )
 
 
+# 用途：将重复输入依赖转为内容寻址引用，保持离线和在线评分行结构一致。
+# 输入：rows：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+#       inputs：当前阶段的输入清单或依赖记录；默认 None。
+# 返回：迭代产出：row。
 def compact_score_rows(rows, inputs=None):
     """Use the same content-addressed input references as on-disk score shards.
 
@@ -69,6 +87,12 @@ def compact_score_rows(rows, inputs=None):
         yield row
 
 
+# 用途：按分片策略写出评分行与输入依赖索引，返回可验证的评分产物清单。
+# 输入：root：所属组件的根目录或产物存储对象。
+#       rows：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+#       max_rows：评分分片的容量上限和分片规则；默认 10000。
+#       shard_by：评分分片的容量上限和分片规则；默认 'rows'。
+# 返回：字典（score_root, shards, score_hash）。
 def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
     if shard_by not in {"rows", "event_day"}:
         raise ValueError("invalid shard policy")
@@ -83,7 +107,9 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
     last_input = None
     shard_inputs = {}
 
-    # 写出当前累积评分分片并更新索引。
+    # 用途：写出当前累积评分分片并更新索引。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None。
     def flush():
         if not buffer:
             return
@@ -143,6 +169,8 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
     return {"score_root": str(root), "shards": shards, "score_hash": digest(shards)}
 
 
+# 输入：path：待读取、写入或核验的路径。
+# 返回：artifact。
 def read_score_stream(path):
     """评分目录相对索引文件定位，支持阶段产物的原子目录发布。"""
     path = Path(path)
@@ -151,6 +179,10 @@ def read_score_stream(path):
     return artifact
 
 
+# 用途：只迭代当前公开上界允许读取的评分行，不提前暴露未来依赖。
+# 输入：artifact：已发布产物或其内容引用。
+#       visible_until_exclusive：当前允许公开数据的 UTC 纳秒上界，右端不含。
+# 返回：迭代产出：artifact['rows']；或 None；或 row。
 def iter_visible_rows(artifact, visible_until_exclusive):
     if "rows" in artifact:
         yield from artifact["rows"]
@@ -194,6 +226,9 @@ def iter_visible_rows(artifact, visible_until_exclusive):
                 yield row
 
 
+# 用途：核验评分分片、行数、哈希与时间门控信息，返回校验摘要。
+# 输入：artifact：已发布产物或其内容引用。
+# 返回：字典（row_count, score_hash, time_gate_verified）。
 def verify_score_artifact(artifact):
     if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
         raise ValueError("score index checksum mismatch")
@@ -243,6 +278,10 @@ def verify_score_artifact(artifact):
     }
 
 
+# 用途：读取冻结的推理部署描述及清单，按给定身份校验资源。
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份；默认 None。
+# 返回：(artifact, manifest)。
 def load_deployment(path, expected_hash=None):
     path = Path(path)
     if path.name == "run.json":

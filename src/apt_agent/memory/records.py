@@ -1,5 +1,7 @@
 """版本化调查记录及其可重建读视图；原始观察由不可变卡片仓库保存。"""
 
+# 模块关系：当前四类调查读视图 → 仅追加变化版本与哈希链；恢复时反向校验版本记录并重建读视图。原始工具证据由事件／卡片存储负责。
+
 import copy
 
 from storage import digest
@@ -12,6 +14,12 @@ MAPPINGS = (
 )
 
 
+# 用途：对比当前读视图与最后版本，仅为改变或删除的对象追加哈希链接版本。
+# 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+#       state：已捕获的运行状态或待恢复快照。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+#       event_time：事件时间或版本记录关联的数据时间，UTC 整数纳秒。
+# 返回：None；仅把实际变化追加到传入 records 列表，不覆盖旧版本。
 def append_versions(records, state, *, source, event_time):
     latest = {}
     for row in records:
@@ -39,6 +47,9 @@ def append_versions(records, state, *, source, event_time):
             records.append(row)
 
 
+# 用途：验证版本序号、前序哈希和内容哈希后重建四类调查记录的当前视图。
+# 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+# 返回：cases、alerts、notes、tasks 四个映射；链损坏时抛 ValueError。
 def rebuild_views(records):
     views = {name: {} for name in MAPPINGS}
     previous = None

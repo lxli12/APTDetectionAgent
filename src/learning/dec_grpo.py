@@ -1,5 +1,7 @@
 """DEC-GRPO 的证据信用分配与决策优势；不包含训练调度。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from statistics import mean, pstdev
 
 from env.trace import validate_trace
@@ -7,7 +9,21 @@ from env.trace import validate_trace
 # 引入 env.trace 的共享接口，避免在业务分支中重复导入。
 
 
-# 沿证据引用与时间邻近关系分配信用。
+# 用途：沿证据引用与时间邻近关系分配信用。
+# 输入：deltas：逐动作或逐快照的评价增量。
+#       produced_evidence：动作产生和后续引用的证据／异常集合，供信用分配。
+#       referenced_evidence：动作产生和后续引用的证据／异常集合，供信用分配。
+#       produced_anomaly：动作产生和后续引用的证据／异常集合，供信用分配。
+#       referenced_anomaly：动作产生和后续引用的证据／异常集合，供信用分配。
+#       trainable：哪些动作 token 或样本参与梯度更新；默认 None。
+#       H：决策信用传播的时间范围；默认 4。
+#       kappa：信用分配／奖励算法的配置系数或裁剪界限；默认 0.8。
+#       alpha：信用分配／奖励算法的配置系数或裁剪界限；默认 0.4。
+#       gamma：信用分配／奖励算法的配置系数或裁剪界限；默认 0.3。
+#       credit_clip：信用分配／奖励算法的配置系数或裁剪界限；默认 3.0。
+#       epsilon：数值稳定项或当前算法的平滑参数；默认 1e-08。
+# 返回：字典（temporal, evidence, lead, combined, normalized, evidence_links,
+# anomaly_lead_links）。
 def evidence_credit(
     # 参数 deltas：逐决策势能增量。
     deltas,
@@ -100,7 +116,12 @@ def evidence_credit(
     }
 
 
-# 组合组内归一奖励与决策信用。
+# 用途：组合组内归一奖励与决策信用。
+# 输入：rewards：整段奖励、逐动作信用或当前奖励值。
+#       credits：整段奖励、逐动作信用或当前奖励值。
+#       lambda_dec：信用分配／奖励算法的配置系数或裁剪界限；默认 0.3。
+#       epsilon：数值稳定项或当前算法的平滑参数；默认 1e-08。
+# 返回：按推导式筛选／映射后的列表。
 def advantages(rewards, credits, lambda_dec=0.3, epsilon=1e-8):
     if len(rewards) != len(credits) or not rewards:
         raise ValueError("invalid rollout group")
@@ -112,7 +133,12 @@ def advantages(rewards, credits, lambda_dec=0.3, epsilon=1e-8):
     ]
 
 
-# 从实际轨迹提取生产和引用关系再计算信用。
+# 用途：从实际轨迹提取生产和引用关系再计算信用。
+# 输入：run：当前运行的状态集合或实验目录。
+#       reward：整段奖励、逐动作信用或当前奖励值。
+#       parameters：当前组件的参数映射。
+# 返回：evidence_credit(reward['deltas'], produced_evidence, referenced,
+# produced_anomaly, referenced_anomaly, **parameters)。
 def trace_credit(run, reward, **parameters):
 
     # 调用 validate_trace。

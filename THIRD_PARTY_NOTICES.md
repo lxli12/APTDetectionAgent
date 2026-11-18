@@ -4,7 +4,7 @@ Project contributions are distributed under Apache-2.0; see [LICENSE](LICENSE). 
 
 | Source | Use | Attribution |
 | --- | --- | --- |
-| [MITRE ATT&CK](https://github.com/mitre-attack/attack-stix-data) | Enterprise/Mobile STIX 2.1 v19.2 resources. | [License](resources/attack/v19.2/LICENSE.txt), [source hashes](resources/attack/v19.2/SOURCE_MANIFEST.json). Project normalization and retrieval mappings are separate. |
+| [MITRE ATT&CK](https://github.com/mitre-attack/attack-stix-data) | Historical Enterprise/Mobile STIX 2.1 v19.2 resource; removed from the current runtime. | The original license and source hashes remain in Git history; [upstream license](https://github.com/mitre-attack/attack-stix-data/blob/6cda5ad8462c79e14fbb872f4e09059b18e0cfc4/LICENSE.txt). Historical project mappings were not MITRE findings. |
 | [PIDSMaker](https://github.com/ubc-provenance/PIDSMaker) | Adapted preprocessing and selected Velox, ORTHRUS and NODLINK components. | [Apache-2.0](licenses/PIDSMaker-Apache-2.0.txt), [NOTICE](NOTICE); adapted modules: `src/preprocessing/`, `src/detectors/models/temporal.py`, `src/detectors/models/nodlink.py` and detector training. |
 | [OCR-APT](https://github.com/CoDS-GCS/OCR-APT) | Adapted model computations and the full-system comparison pipeline. | [Author license](baseline/ocr_apt/LICENSE), source attribution in code and [baseline scope](baseline/README.md). |
 | [NODLINK](https://github.com/httpsperanza/NODLINK) | Method reference; the current detector follows the selected PIDSMaker implementation. | The internal detector uses PIDSMaker neighbor aggregation, FastText and reconstruction MSE, with minimum training-loss weights and benign-validation Q90. The original Sysdig sanitizer is not a runtime dependency. |

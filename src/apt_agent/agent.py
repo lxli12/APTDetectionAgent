@@ -1,5 +1,7 @@
 """调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
 
+# 模块关系：配置装配后 reset 初始化 → step 构建上下文／校验／提交记忆／执行工具 → 窗口末保存检查点 → finish 汇总。模型动作和自动恢复分别记账。
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -11,7 +13,12 @@ import json
 import logging
 import time
 
-from apt_agent.context import ContextBudgetExceeded, load_prompt
+from apt_agent.context import (
+    ContextBudgetExceeded,
+    load_prompt,
+    model_view,
+    deduplicate_records,
+)
 from apt_agent.interfaces import Environment, Memory, MemoryFactory, Model, StepResult
 from apt_agent.loop import LoopControl
 from env.event_store import (
@@ -33,25 +40,48 @@ from storage import canonical, digest
 logger = logging.getLogger("apt_agent.agent")
 
 
+# 类型职责：一次 Agent 运行的依赖与最新观察；正式调查内容在 MemoryController，窗口额度在 loop_control。
 @dataclass
 class RunState:
     """一次运行的依赖引用与最新观察；领域状态仍由 MemoryController 管理。"""
 
+    # 字段：memory — 调查记忆控制器或其受限视图。
     memory: Memory
+    # 字段：recorder — 负责持久事件链和报告写入的记录器。
     recorder: EventRecorder
+    # 字段：meter — 运行耗时与资源统计器。
     meter: ResourceMeter
+    # 字段：settings — 本次已解析并冻结的运行设置。
     settings: dict
+    # 字段：initial_decisions — 续跑起点之前已存在的模型决策数。
     initial_decisions: int
+    # 字段：observation — 最新公开环境观察，供下一步构建上下文。
     observation: dict
+    # 字段：resumed — 本进程是否属于已有运行的恢复段。
     resumed: bool
+    # 字段：window_summary — 当前窗口最后一次模型决策摘要，供人读日志。
     window_summary: str = "No model assessment for this window yet."
+    # 字段：printed_window — 已经输出摘要的窗口右端，避免重复显示。
     printed_window: int | None = None
+    # 字段：loop_control — 当前窗口成功动作与连续拒绝控制器；必须显式恢复到本字段。
     loop_control: LoopControl = field(default_factory=LoopControl)
 
 
+# 类型职责：教师生成、策略测试和同策略强化学习共用的调查执行循环。
 class APTDetectionAgent:
     """教师生成、策略测试和同策略强化学习共用的调查执行循环。"""
 
+    # 用途：初始化 APTDetectionAgent 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    #       policy：实现 Model 合同的生成策略。
+    #       output：本阶段的输出位置。
+    #       context_builder：构建上下文或阶段产物的注入组件／回调。
+    #       memory_factory：按运行 ID 和分区创建记忆实现的回调。
+    #       validator：动作合同校验器，负责机械补全与事务预演。
+    #       ablations：控制记忆、历史、压缩和检测器的消融开关；默认 None。
+    #       retain_checkpoints：是否额外保留每次提交的检查点版本；默认 False。
+    #       memory_config：本次冻结的记忆机制配置；默认 None。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         env: Environment,
@@ -62,12 +92,12 @@ class APTDetectionAgent:
         validator,
         ablations=None,
         retain_checkpoints=False,
-        component_config=None,
+        memory_config=None,
     ):
         self.env, self.policy, self.output = env, policy, output
         self.memory_factory = memory_factory
         self.validator = validator
-        self.component_config = component_config or {}
+        self.memory_config = memory_config or {}
         self.state = None
         self._recorder = None
         self.task = None
@@ -76,7 +106,13 @@ class APTDetectionAgent:
             raise ValueError("retain_checkpoints must be boolean")
         self.retain_checkpoints = retain_checkpoints
         self.ablations = {
-            name: False for name in ("disable_memory", "disable_detector")
+            name: getattr(self.builder, name, False)
+            for name in (
+                "disable_memory",
+                "disable_detector",
+                "disable_history",
+                "disable_compaction",
+            )
         }
         supplied = ablations or {}
         if set(supplied) - self.ablations.keys() or any(
@@ -84,7 +120,14 @@ class APTDetectionAgent:
         ):
             raise ValueError("unknown ablation settings")
         self.ablations.update(supplied)
+        for name, enabled in self.ablations.items():
+            setattr(self.builder, name, enabled)
 
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       resume：是否在同一输出目录从已提交检查点恢复；默认 False。
+    #       source_checkpoint：独立续跑所引用的已验证来源检查点；默认 None。
+    # 返回：当前公开观察字典；只完成初始化／恢复，不调用模型。
+    # 状态：更新实例字段 task, state。
     def reset(self, task, *, resume=False, source_checkpoint=None):
         """初始化或恢复一次 Episode；不执行模型决策。"""
         if self.state is not None:
@@ -96,6 +139,8 @@ class APTDetectionAgent:
         logger.info("Episode %s initialized (resume=%s)", task.run_id, resume)
         return self.state.observation
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：StepResult：当前 observation、终止标志 done、停止原因 reason。
     def step(self) -> StepResult:
         """执行一次联合决策，返回公开观察及结构化终止状态。"""
         if self.state is None:
@@ -109,11 +154,17 @@ class APTDetectionAgent:
             reason=observation.get("termination_reason") or self.env.reason,
         )
 
+    # 用途：在运行已终止后汇总并写出结果；未终止时不能把部分运行标为完成。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：完整运行结果字典；要求环境已终止，否则抛 RuntimeError。
     def finish(self):
         if self.state is None or not self.env.done:
             raise RuntimeError("finish requires a terminated episode")
         return self._finish_run(self.task, self.state)
 
+    # 用途：释放当前对象持有的连接、文件或模型资源，供正常结束和异常清理复用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def close(self):
         try:
             if self._recorder is not None:
@@ -125,6 +176,12 @@ class APTDetectionAgent:
                 self.env.close()
 
     # ── 初始化与恢复：公开任务、工具状态、调查记忆和运行身份 ──
+    # 用途：核对新建／恢复路径，装配环境、记忆、事件记录器和策略，并恢复提交状态。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       resume：是否在同一输出目录从已提交检查点恢复。
+    #       source_checkpoint：独立续跑所引用的已验证来源检查点。
+    # 返回：RunState，包含已恢复的 memory、recorder、meter、observation 和 loop_control。
+    # 状态：更新实例字段 _recorder。
     def _initialize_run(self, task, resume, source_checkpoint):
         checkpoint = Path(self.output) / "state/checkpoint.json"
         if resume and not checkpoint.is_file():
@@ -140,7 +197,7 @@ class APTDetectionAgent:
         settings = {
             "context_budget": self.builder.token_budget,
             "model_context": self.builder.model_context,
-            "components": self.component_config,
+            "memory": self.memory_config,
             "memory_contract": memory.capabilities(),
             "memory_implementation": type(memory).__module__
             + "."
@@ -222,21 +279,24 @@ class APTDetectionAgent:
         env.configure_investigation(
             self.ablations,
             lambda arguments: memory.read_memory(
-                arguments, task.tool_limits["read_memory"]["limit"]
+                arguments, task.tool_limits["read_memory"]["memory_entries_per_page"]
             ),
         )
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
+        # 关键字装配防止新增展示字段把恢复的 LoopControl 错放进 window_summary。
         run = RunState(
-            memory,
-            recorder,
-            meter,
-            settings,
-            initial_decisions,
-            observation,
-            resume,
-            LoopControl(**state["loop_control"]) if resume else LoopControl(),
+            memory=memory,
+            recorder=recorder,
+            meter=meter,
+            settings=settings,
+            initial_decisions=initial_decisions,
+            observation=observation,
+            resumed=resume,
+            loop_control=(
+                LoopControl(**state["loop_control"]) if resume else LoopControl()
+            ),
         )
         if not resume:
             self._save_checkpoint(run)
@@ -246,6 +306,10 @@ class APTDetectionAgent:
             self._open_next_window(run)
         return run
 
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       settings：本次已解析并冻结的运行设置。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _validate_resume(self, state, task, settings):
         """恢复时核对任务、模型和状态合同，不限制源码修复。"""
         if state["policy_hash"] != self.policy.policy_hash:
@@ -263,6 +327,11 @@ class APTDetectionAgent:
         if state.get("ablations") != self.ablations:
             raise ValueError("resume changes ablations")
 
+    # 用途：把解析后的决策、原始模型响应、用量和上下文引用写入同一事件链。
+    # 输入：recorder：负责持久事件链和报告写入的记录器。
+    #       output：本阶段的输出位置。
+    #       parent：所属上下文或父事件的引用。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @staticmethod
     def _record_model_response(recorder, output, parent):
         recorder.append(
@@ -279,6 +348,10 @@ class APTDetectionAgent:
         )
 
     # ── 单步执行：观察 → 模型提议 → 校验 → 执行 → 记录 ──
+    # 用途：执行一轮观察、模型生成、校验、记忆提交、工具调用和审计；窗口失败恢复单独记录。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       run：当前运行的状态集合或实验目录。
+    # 返回：无返回值；更新 run.observation、Loop 计数、事件链与环境，必要时提交检查点。
     def _step(self, task, run):
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
@@ -312,7 +385,6 @@ class APTDetectionAgent:
             "loop_control": run.loop_control.observation(task.budgets),
         }
         started = time.perf_counter()
-        prior_window = observation.get("window")
         try:
             context = self.builder.build(observation, memory, env.registry)
         except ContextBudgetExceeded:
@@ -353,18 +425,15 @@ class APTDetectionAgent:
             if not env.record_input_tokens(policy_meta.get("input_tokens", 0)):
                 raise ValueError("input token budget exceeded")
             stage = "validation"
-            if (
-                isinstance(response, dict)
-                and isinstance(response.get("next_action"), dict)
-                and response["next_action"].get("tool_name") == "advance_time"
-            ):
-                run.loop_control.begin_submission()
             decision = self.validator.validate(response, context, memory, env)
+            if decision.action.tool_name == "advance_time":
+                run.loop_control.begin_submission()
+            # 校验和事务预演均成功后，先提交记忆，再执行同名工具或其他读取动作。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
             stage = "tool"
             observation = env.step(
-                decision.next_action, memory_committed=bool(decision.memory_ops)
+                decision.action, memory_committed=bool(decision.memory_ops)
             )
             result = env.last_result
             if result.status == "ok":
@@ -378,17 +447,14 @@ class APTDetectionAgent:
         except Exception as exc:
             if stage == "validation" and is_contract_error(exc):
                 intended = (
-                    response.get("next_action") if isinstance(response, dict) else None
+                    response.get("action") if isinstance(response, dict) else None
                 )
                 error = public_validation_error(exc) + (
                     " No proposed memory updates were committed and the tool was not executed. "
                     "Correct the indicated fields using the current context; after bounded correction, submit window progress with advance_time."
                 )
                 observation = env.reject(intended, error)
-                run.loop_control.record_rejection(
-                    format_error=isinstance(response, dict)
-                    and "invalid_raw_response" in response,
-                )
+                run.loop_control.record_rejection()
                 result = env.last_result
                 recorder.append(
                     "validation_error",
@@ -457,45 +523,92 @@ class APTDetectionAgent:
             started,
             context_seconds,
             policy_seconds,
-            prior_window,
-            observation,
         )
 
+    # 输入：run：当前运行的状态集合或实验目录。
+    # 返回：bool：True 表示成功提交新历史摘要，可重新尝试构建上下文；False 表示无法继续压缩。
     def _summarize_context(self, run):
         """压缩较早连续轨迹；原动作、反馈和正式记忆均不覆盖。"""
         import jsonschema
 
+        if self.builder.disable_compaction or self.builder.disable_history:
+            return False
         memory, env = run.memory, self.env
         prior = memory.summaries.get("history", {})
-        start = prior.get("count", 0)
+        start = (
+            0
+            if getattr(self.builder, "summary_stale", False)
+            else prior.get("count", 0)
+        )
         remaining = len(memory.queries) - start - 1
         if remaining < 1:
             return False
         size = max(1, remaining // 2)
         schema = {
             "type": "object",
-            "properties": {"summary": {"type": "string", "minLength": 1}},
+            "properties": {"summary": {"type": "string"}},
             "required": ["summary"],
             "additionalProperties": False,
         }
+        # 同一资源文件分别维护首次压缩指令和失败修复模板；修复文本不进入首次请求。
+        summary_prompt, separator, retry_prompt = load_prompt(
+            "history_compaction"
+        ).partition("\n--- RETRY ---\n")
+        if not separator:
+            raise ValueError("history_compaction prompt requires a retry section")
         while size:
-            old = copy.deepcopy(memory.queries[start : start + size])
-            for query in old:
-                if query.get("result_ref"):
-                    query["result"] = hydrate(
-                        Path(self.output), {"$artifact": query["result_ref"]}
+            original = memory.queries[start : start + size]
+            old = []
+            for query in original:
+                item = {
+                    key: copy.deepcopy(query[key])
+                    for key in (
+                        "decision_id",
+                        "case_id",
+                        "status",
+                        "error",
+                        "feedback",
+                        "card_refs",
+                        "page",
+                        "memory_changes",
+                        "visible_until_exclusive",
                     )
+                    if query.get(key) is not None
+                }
+                item["action"] = copy.deepcopy(
+                    query.get("resolved_action")
+                    or (query.get("requested_decision") or {}).get("action")
+                )
+                item["decision_summary"] = (query.get("requested_decision") or {}).get(
+                    "decision_summary"
+                )
+                if query.get("result_ref"):
+                    item["result"] = hydrate(
+                        Path(self.output), {"$artifact": query["result_ref"]}
+                    ).get("payload", {})
+                old.append(item)
             messages = [
                 {
                     "role": "system",
-                    "content": load_prompt("history_compaction")
+                    "content": summary_prompt
                     + "\nResponse schema: "
                     + canonical(schema),
                 },
                 {
                     "role": "user",
                     "content": json.dumps(
-                        {"previous_summary": prior.get("text"), "actions": old},
+                        deduplicate_records(
+                            model_view(
+                                {
+                                    "retained_context": getattr(
+                                        self.builder, "retained_context", {}
+                                    ),
+                                    "previous_summary": prior.get("text"),
+                                    "actions": old,
+                                }
+                            ),
+                            root="",
+                        ),
                         ensure_ascii=False,
                     ),
                 },
@@ -505,22 +618,53 @@ class APTDetectionAgent:
                 if self.builder.message_counter
                 else self.builder.count(json.dumps(messages))
             )
-            if count <= self.builder.token_budget:
+            if count <= self.builder.compaction_token_budget:
                 break
             size //= 2
         if not size:
             return False
-        for _ in range(env.task.budgets.format_repair_attempts + 1):
+        for _ in range(env.task.budgets.consecutive_rejection_limit):
             if not env.invocation():
                 return False
-            output = self.policy.act({"messages": messages, "decision_schema": schema})
+            output = self.policy.act(
+                {
+                    "messages": messages,
+                    "decision_schema": schema,
+                    "max_output_tokens": self.builder.compaction_max_output_tokens,
+                }
+            )
             if not env.record_input_tokens(output.usage.get("input_tokens", 0)):
                 return False
-            valid = True
+            error = None
             try:
                 jsonschema.validate(output.decision, schema)
-            except jsonschema.ValidationError:
-                valid = False
+            except jsonschema.ValidationError as exc:
+                error = public_validation_error(exc, prefix=())
+                # 适配层失败标记优先于 schema 错误；不能把截断或服务异常说成缺 summary。
+                response = output.decision
+                if isinstance(response, dict):
+                    if "invalid_truncated_response" in response:
+                        error = "Output was truncated at the generation limit."
+                    elif "invalid_provider_model" in response:
+                        error = "The service returned a model different from the configured model."
+                    elif "invalid_finish_reason" in response:
+                        error = "The service did not finish normally: " + canonical(
+                            response["invalid_finish_reason"]
+                        )
+                    elif "invalid_raw_response" in response:
+                        raw = response["invalid_raw_response"]
+                        if isinstance(raw, str):
+                            try:
+                                json.loads(raw)
+                                error = "The response must be a JSON object, not a scalar or array."
+                            except json.JSONDecodeError as parse_error:
+                                error = (
+                                    f"JSON parse error at line {parse_error.lineno}, "
+                                    f"column {parse_error.colno}: {parse_error.msg}."
+                                )
+                        else:
+                            error = "The service did not return JSON text."
+            valid = error is None
             end = start + size
             run.recorder.append(
                 "context_compaction",
@@ -533,6 +677,7 @@ class APTDetectionAgent:
                     "response": output.decision,
                     "usage": output.usage,
                     "accepted": valid,
+                    **({"error": error} if error else {}),
                 },
             )
             if valid:
@@ -542,6 +687,9 @@ class APTDetectionAgent:
                     "first_decision_id": memory.queries[0].get("decision_id"),
                     "last_decision_id": old[-1].get("decision_id"),
                     "text": output.decision["summary"],
+                    "retained_memory": dict(
+                        getattr(self.builder, "retained_memory", {})
+                    ),
                 }
                 return True
             # 重试必须带上失败反馈；不重放可能已耗尽输出预算的原始推理。
@@ -550,13 +698,7 @@ class APTDetectionAgent:
                 *messages[:2],
                 {
                     "role": "user",
-                    "content": (
-                        "The previous summary was rejected: it did not produce a "
-                        "complete JSON object matching the supplied schema. "
-                        "Keep reasoning brief; return a concise summary under "
-                        "300 words, finish the final JSON within the output "
-                        "budget, and do not investigate or enumerate every row."
-                    ),
+                    "content": retry_prompt.replace("{{error}}", error),
                 },
             ]
             count = (
@@ -564,10 +706,12 @@ class APTDetectionAgent:
                 if self.builder.message_counter
                 else self.builder.count(json.dumps(messages))
             )
-            if count > self.builder.token_budget:
+            if count > self.builder.compaction_token_budget:
                 return False
         return False
 
+    # 输入：error：待分类或向调用方传播的异常。
+    # 返回：含 rpc_method/rpc_code 的字典；异常没有这些稳定字段时返回空字典。
     @staticmethod
     def _rpc_error_fields(error):
         """只记录接口与固定错误码，首错误定位不依赖另存完整报文。"""
@@ -578,6 +722,9 @@ class APTDetectionAgent:
             else {}
         )
 
+    # 输入：reason：状态转换、拒绝或停止的原因。
+    #       original：待分类或向调用方传播的异常。
+    # 返回：正常停止后的观察字典；清理也失败时继续抛出首个执行异常。
     def _error_observation(self, reason, original):
         """尝试正常停止；远端不可用时保留首异常，不伪造完成或检查点。"""
         try:
@@ -588,6 +735,16 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
+    # 输入：run：当前运行的状态集合或实验目录。
+    #       decision：已解析的动作信封或当前待校验的模型决策。
+    #       response：模型原始提议或服务响应，不应在补全时原地改写。
+    #       result：本次工具／模型／阶段的实际返回值。
+    #       parent：所属上下文或父事件的引用。
+    #       policy_meta：模型或工具实际返回的用量统计。
+    #       started：单调时钟起点，用于计算耗时。
+    #       context_seconds：实际耗时，单位为秒。
+    #       policy_seconds：实际耗时，单位为秒。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _complete_step(
         self,
         run,
@@ -599,8 +756,6 @@ class APTDetectionAgent:
         started,
         context_seconds,
         policy_seconds,
-        prior_window,
-        observation,
     ):
         """记录本次决策统计、窗口耗时和持久检查点。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
@@ -644,6 +799,12 @@ class APTDetectionAgent:
         observation = env.observe()
         run.observation = observation
 
+    # 用途：提交已经预检的记忆操作，记录前后版本及实际变更，随后才允许工具执行。
+    # 输入：run：当前运行的状态集合或实验目录。
+    #       decision：已解析的动作信封或当前待校验的模型决策。
+    #       context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
+    #       parent：所属上下文或父事件的引用。
+    # 返回：本次 notes/tasks/alerts 变更的 kind、record_id、case_id 及可选 state 列表。
     def _commit_memory(self, run, decision, context, parent):
         memory, recorder, env = run.memory, run.recorder, self.env
         prior = memory.version
@@ -689,6 +850,11 @@ class APTDetectionAgent:
             if prior_records.get(key) != value
         ]
 
+    # 用途：保存工具原始反馈和卡片引用，并将环境已产生的观察接入调查记忆。
+    # 输入：run：当前运行的状态集合或实验目录。
+    #       result：本次工具／模型／阶段的实际返回值。
+    #       parent：所属上下文或父事件的引用。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _ingest_result(self, run, result, parent):
         env, memory, recorder = self.env, run.memory, run.recorder
         if result:
@@ -697,9 +863,6 @@ class APTDetectionAgent:
             recorder.append(
                 "cards",
                 {
-                    "knowledge": [
-                        env.knowledge[x].model_dump() for x in result.knowledge_card_ids
-                    ],
                     "evidence": [
                         env.evidence[x].model_dump() for x in result.evidence_card_ids
                     ],
@@ -710,6 +873,9 @@ class APTDetectionAgent:
                 parent,
             )
 
+    # 用途：捕获环境、调查记忆、策略和 Loop 状态，同步引用产物后持久保存已提交事件前缀。
+    # 输入：run：当前运行的状态集合或实验目录。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @timed("checkpoint.agent_total")
     def _save_checkpoint(self, run):
         env, memory, recorder = self.env, run.memory, run.recorder
@@ -731,6 +897,7 @@ class APTDetectionAgent:
             folder = Path(self.output) / name
             if folder.is_dir():
                 sync_directory(folder)
+        # 检查点是已提交事实边界；推进下一窗口必须晚于此处成功返回。
         durable_json(Path(self.output) / "state/checkpoint.json", state)
         if self.retain_checkpoints:
             durable_json(
@@ -738,6 +905,8 @@ class APTDetectionAgent:
                 state,
             )
 
+    # 输入：run：当前运行的状态集合或实验目录。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _open_next_window(self, run):
         """已提交调查之后开放新窗口；失败保留刚完成的 Agent 提交。"""
         env, memory = self.env, run.memory
@@ -753,6 +922,9 @@ class APTDetectionAgent:
                 "window_opened", {"window": run.observation.get("window"), "wake": wake}
             )
 
+    # 用途：每个公开窗口结束时仅输出一次模型摘要，输出行为不构成模型决策。
+    # 输入：run：当前运行的状态集合或实验目录。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _print_window_summary(self, run):
         boundary = self.env.visible_until
         if run.printed_window != boundary:
@@ -764,6 +936,11 @@ class APTDetectionAgent:
             run.printed_window = boundary
 
     # ── 收尾：结果摘要、时间资源与停止原因 ──
+    # 用途：由事件统计与当前环境／记忆生成调查报告、运行身份和系统指标。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       run：当前运行的状态集合或实验目录。
+    #       events：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+    # 返回：(reports, result)：三个可写报告及完整内存结果；真实磁盘写入由 _finish_run 完成。
     def _build_reports(self, task, run, events):
         env, memory, meter = self.env, run.memory, run.meter
         investigation = {
@@ -809,10 +986,7 @@ class APTDetectionAgent:
             tool_calls_attempted=env.calls,
             tool_calls_successful=counters["successful"],
             tool_calls_failed_or_invalid=counters["failed"],
-            analytical_tool_calls=categories["detector"]
-            + categories["provenance"]
-            + categories["knowledge"],
-            knowledge_retrieval_calls=categories["knowledge"],
+            analytical_tool_calls=categories["detector"] + categories["provenance"],
             memory_retrieval_calls=categories["memory_read"],
             memory_write_operations=totals["memory_write_operations"],
             control_actions=categories["control"],
@@ -874,6 +1048,10 @@ class APTDetectionAgent:
             "metrics.json": metrics,
         }, result
 
+    # 用途：根据真实事件和当前状态生成收尾报告，通过事件记录器写入对应结果文件。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       run：当前运行的状态集合或实验目录。
+    # 返回：result。
     def _finish_run(self, task, run):
         self._print_window_summary(run)
         events = run.recorder.read()
@@ -882,6 +1060,10 @@ class APTDetectionAgent:
             run.recorder.write(name, report)
         return result
 
+    # 用途：从事件类型分别累计模型用量、记忆写入数、上下文耗时及工具耗时，避免重复计数。
+    # 输入：events：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+    # 返回：usage、memory_write_operations、context_seconds、policy_seconds、tool_timings
+    # 的汇总映射。
     @staticmethod
     def _event_totals(events):
         totals = {

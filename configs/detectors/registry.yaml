@@ -35,7 +35,7 @@ detectors:
     # anomaly_view：检测器输出评分视图名称。
     anomaly_view: reconstruction
     # template_id：检测器模板唯一标识。
-    template_id: ocrapt_local_subgraph
+    template_id: ocr_apt
     # description：给使用者的检测器功能说明。
     description: "Finds local subgraphs selected from type-specific relational one-class node deviations. Each lead preserves actual graph members and event references. Per-type benign validation thresholds select seed nodes; a subgraph has no scalar probability or shared cutoff. Read saved members, then original audit events to investigate."
     # output_granularity：异常输出粒度：边、节点或局部子图。
@@ -165,7 +165,7 @@ detectors:
   # 原始训练核心与完整系统共用 configs/baselines.yaml，pipeline 只决定可见性和后处理。
   - <<: *detector_defaults
     # template_id：检测器模板唯一标识。
-    template_id: velox_edge_semantic
+    template_id: velox
     # description：给使用者的检测器功能说明。
     description: "Ranks observed interactions by native semantic prediction loss. Selected edges exceed the frozen benign validation maximum. Leads identify the actual source, destination, relation and event reference; high loss is not a maliciousness verdict."
     # adapter：检测器准备适配器的模块与入口。
@@ -196,7 +196,7 @@ detectors:
 
   - <<: *detector_defaults
     # template_id：检测器模板唯一标识。
-    template_id: orthrus_ano_temporal_node
+    template_id: orthrus
     # description：给使用者的检测器功能说明。
     description: "Finds entity deviations from native temporal-neighborhood edge losses, taking the highest incident edge score per entity in a window. Selected entities exceed the frozen benign validation maximum. Supporting event references are observed interactions, not complete attack paths."
     # adapter：检测器准备适配器的模块与入口。
@@ -212,7 +212,7 @@ detectors:
 
   - <<: *detector_defaults
     # template_id：检测器模板唯一标识。
-    template_id: nodlink_process_reconstruction
+    template_id: nodlink
     # description：给使用者的检测器功能说明。
     description: "Finds process behavior deviations using native Sysdig embeddings, VAE reconstruction and event-time graph updates. Selected process scores meet the frozen benign validation Q90. Native text identities can map to multiple observed UUIDs; retrieve entity timelines for raw events. Scores do not imply a complete attack subgraph."
     # adapter：检测器准备适配器的模块与入口。

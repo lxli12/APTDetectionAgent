@@ -1,5 +1,7 @@
 """OCR-APT 模型及上游关系卷积、拟合与评价辅助。"""
 
+# 模块关系：原生评价辅助与关系卷积 → OCR 单类型拟合／推理 → 多类型冻结模型封装；保留第三方来源和既有算法语义。
+
 # 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
@@ -40,6 +42,10 @@ MAX_INT = np.iinfo(np.int32).max
 MIN_INT = np.iinfo(np.int32).min
 
 
+# 用途：用真实二分类标签与异常分数计算 ROC-AUC。
+# 输入：label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       score：检测器输出的异常分数；不是恶意标签或置信概率。
+# 返回：roc_auc。
 def eval_roc_auc(label, score):
     """
     ROC-AUC score for binary classification.
@@ -62,6 +68,11 @@ def eval_roc_auc(label, score):
     return roc_auc
 
 
+# 用途：在分数最高的 k 个样本中计算标签恶意／异常样本召回率。
+# 输入：label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       score：检测器输出的异常分数；不是恶意标签或置信概率。
+#       k：原生排名／近邻计算的选取数量，不是 Agent 工具页大小；默认 None。
+# 返回：recall_at_k。
 def eval_recall_at_k(label, score, k=None):
     """
     Recall score for top k instances with the highest outlier scores.
@@ -89,6 +100,11 @@ def eval_recall_at_k(label, score, k=None):
     return recall_at_k
 
 
+# 用途：在分数最高的 k 个样本中计算精确率。
+# 输入：label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       score：检测器输出的异常分数；不是恶意标签或置信概率。
+#       k：原生排名／近邻计算的选取数量，不是 Agent 工具页大小；默认 None。
+# 返回：precision_at_k。
 def eval_precision_at_k(label, score, k=None):
     """
     Precision score for top k instances with the highest outlier scores.
@@ -116,6 +132,10 @@ def eval_precision_at_k(label, score, k=None):
     return precision_at_k
 
 
+# 用途：用标签与连续分数计算平均精确率。
+# 输入：label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       score：检测器输出的异常分数；不是恶意标签或置信概率。
+# 返回：ap。
 def eval_average_precision(label, score):
     """
     Average precision score for binary classification.
@@ -138,6 +158,10 @@ def eval_average_precision(label, score):
     return ap
 
 
+# 用途：用标签与离散预测计算 F1。
+# 输入：label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       pred：离散预测标签或模型预测张量。
+# 返回：f1。
 def eval_f1(label, pred):
     """
     F1 score for binary classification.
@@ -160,6 +184,9 @@ def eval_f1(label, pred):
     return f1
 
 
+# 用途：校验并选择原生 OCR 计算设备。
+# 输入：gpu_id：原生实现使用的 GPU 编号或设备选项。
+# 返回：'cpu'；或 device。
 def validate_device(gpu_id):
     """Validate the input GPU ID is valid on the given environment.
     If no GPU is presented, return 'cpu'.
@@ -202,6 +229,14 @@ def validate_device(gpu_id):
     return device
 
 
+# 用途：检查数值参数是否位于声明的开闭区间。
+# 输入：param：待校验的数值参数及其名称。
+#       low：参数允许范围的下界／上界；默认 MIN_INT。
+#       high：参数允许范围的下界／上界；默认 MAX_INT。
+#       param_name：待校验的数值参数及其名称；默认 ''。
+#       include_left：数值区间是否包含左／右端点；默认 False。
+#       include_right：数值区间是否包含左／右端点；默认 False。
+# 返回：True。
 def check_parameter(
     param,
     low=MIN_INT,
@@ -289,6 +324,16 @@ def check_parameter(
         return True
 
 
+# 用途：按原生 OCR 训练阶段输出损失、指标和耗时。
+# 输入：epoch：训练更新步或轮次；默认 0。
+#       loss：本次模型计算的损失值；默认 0。
+#       score：检测器输出的异常分数；不是恶意标签或置信概率；默认 None。
+#       target：来源对象／源实体与目标实体，具体结构由调用点决定；默认 None。
+#       time：原生训练日志中的耗时值；默认 None。
+#       verbose：原生训练日志的详细程度；默认 0。
+#       train：是否处于训练分支；默认 True。
+#       deep：是否递归显示嵌套模型参数；默认 True。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def logger(
     epoch=0,
     loss=0,
@@ -365,6 +410,11 @@ def logger(
         print()
 
 
+# 用途：按原生估计器格式整理参数文本供显示。
+# 输入：params：当前组件的参数映射。
+#       offset：底层分页容量或页起点；不是模型自由填写的控制字段；默认 0。
+#       printer：格式化输出使用的打印回调；默认 repr。
+# 返回：lines。
 def pprint(params, offset=0, printer=repr):
     """Pretty print the dictionary 'params'
 
@@ -409,6 +459,9 @@ def pprint(params, offset=0, printer=repr):
     return lines
 
 
+# 输入：detector：待训练、评价或显示的检测模型。
+#       attributes：实体属性映射或模型属性名集合；默认 None。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def is_fitted(detector, attributes=None) -> None:
     """验证拟合状态；所需属性缺失或为 None 时抛出 ValueError。"""
     if attributes is None:
@@ -417,24 +470,38 @@ def is_fitted(detector, attributes=None) -> None:
         raise ValueError("The detector is not fitted yet")
 
 
+# 用途：按边掩码筛选稠密或稀疏边索引，保持对应存储格式。
+# 输入：edge_index：形状为 2×E 的边端点索引；本实现不读取此参数，保留统一回调／协议签名。
+#       edge_mask：用于筛选边的布尔掩码；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 @torch.jit._overload
 def masked_edge_index(edge_index, edge_mask):
     # type: (Tensor, Tensor) -> Tensor
     pass
 
 
+# 用途：按边掩码筛选稠密或稀疏边索引，保持对应存储格式。
+# 输入：edge_index：形状为 2×E 的边端点索引；本实现不读取此参数，保留统一回调／协议签名。
+#       edge_mask：用于筛选边的布尔掩码；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 @torch.jit._overload
 def masked_edge_index(edge_index, edge_mask):
     # type: (SparseTensor, Tensor) -> SparseTensor
     pass
 
 
+# 用途：按边掩码筛选稠密或稀疏边索引，保持对应存储格式。
+# 输入：edge_index：形状为 2×E 的边端点索引。
+#       edge_mask：用于筛选边的布尔掩码。
+# 返回：edge_index[:, edge_mask]；或 torch_sparse.masked_select_nnz(edge_index, edge_mask,
+# layout='coo')。
 def masked_edge_index(edge_index, edge_mask):
     if isinstance(edge_index, Tensor):
         return edge_index[:, edge_mask]
     return torch_sparse.masked_select_nnz(edge_index, edge_mask, layout="coo")
 
 
+# 类型职责：关系图卷积层，按关系变换邻居消息并聚合；保留原生基／块分解选项。
 class RGCNConv(MessagePassing):
     r"""The relational graph convolutional operator from the `"Modeling
     Relational Data with Graph Convolutional Networks"
@@ -499,6 +566,19 @@ class RGCNConv(MessagePassing):
             :class:`torch_geometric.nn.conv.MessagePassing`.
     """
 
+    # 用途：初始化 RGCNConv 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_channels：图网络输入、输出或隐藏通道数。
+    #       out_channels：图网络输入、输出或隐藏通道数。
+    #       num_relations：关系卷积的关系类型数量。
+    #       num_bases：关系卷积的基分解数量或块分解数量；默认 None。
+    #       num_blocks：关系卷积的基分解数量或块分解数量；默认 None。
+    #       aggr：消息聚合规则；默认 'mean'。
+    #       root_weight：是否加入节点自身的线性变换；默认 True。
+    #       is_sorted：输入边是否已按关系类型排序；默认 False。
+    #       bias：线性层是否包含偏置项；默认 True。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         in_channels: Union[int, Tuple[int, int]],
@@ -569,7 +649,9 @@ class RGCNConv(MessagePassing):
 
         self.reset_parameters()
 
-    # 重新初始化可学习参数。
+    # 用途：重新初始化可学习参数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_parameters(self):
         super().reset_parameters()
         glorot(self.weight)
@@ -577,7 +659,11 @@ class RGCNConv(MessagePassing):
         glorot(self.root)
         zeros(self.bias)
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    #       edge_index：形状为 2×E 的边端点索引。
+    #       edge_type：边关系类型索引或 one-hot 编码；默认 None。
+    # 返回：out。
     def forward(
         self,
         x: Union[OptTensor, Tuple[OptTensor, Tensor]],
@@ -687,7 +773,10 @@ class RGCNConv(MessagePassing):
 
         return out
 
-    # 构造邻居聚合消息。
+    # 用途：构造邻居聚合消息。
+    # 输入：x_j：消息传递中邻居节点的特征张量。
+    #       edge_type_ptr：按关系分组的边位置指针。
+    # 返回类型：Tensor：pyg_lib.ops.segment_matmul(x_j, edge_type_ptr, self.weight)；或 x_j。
     def message(self, x_j: Tensor, edge_type_ptr: OptTensor) -> Tensor:
         if torch_geometric.typing.WITH_PYG_LIB and edge_type_ptr is not None:
             # TODO Re-weight according to edge type degree for `aggr=mean`.
@@ -695,12 +784,18 @@ class RGCNConv(MessagePassing):
 
         return x_j
 
-    # 联合执行稀疏消息传递与聚合。
+    # 用途：联合执行稀疏消息传递与聚合。
+    # 输入：adj_t：转置稀疏邻接矩阵。
+    #       x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    # 返回类型：Tensor：spmm(adj_t, x, reduce=self.aggr)。
     def message_and_aggregate(self, adj_t: SparseTensor, x: Tensor) -> Tensor:
         adj_t = adj_t.set_value(None)
         return spmm(adj_t, x, reduce=self.aggr)
 
-    # 返回可读对象说明。
+    # 用途：返回可读对象说明。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回类型：str：f'{self.__class__.__name__}({self.in_channels}, {self.out_channels},
+    # num_relations={self.num_relations})'。
     def __repr__(self) -> str:
         return (
             f"{self.__class__.__name__}({self.in_channels}, "
@@ -708,10 +803,16 @@ class RGCNConv(MessagePassing):
         )
 
 
+# 类型职责：按关系索引向量化计算的 RGCN 变体，以内存换取关系卷积效率。
 class FastRGCNConv(RGCNConv):
     r"""See :class:`RGCNConv`."""
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    #       edge_index：形状为 2×E 的边端点索引。
+    #       edge_type：边关系类型索引或 one-hot 编码；默认 None。
+    # 返回：out。
+    # 状态：更新实例字段 fuse。
     def forward(
         self,
         x: Union[OptTensor, Tuple[OptTensor, Tensor]],
@@ -752,7 +853,13 @@ class FastRGCNConv(RGCNConv):
 
         return out
 
-    # 构造邻居聚合消息。
+    # 用途：构造邻居聚合消息。
+    # 输入：x_j：消息传递中邻居节点的特征张量。
+    #       edge_type：边关系类型索引或 one-hot 编码。
+    #       edge_index_j：消息来源节点索引。
+    # 返回类型：Tensor：torch.bmm(x_j, weight).view(-1, self.out_channels)；或
+    # weight.view(-1, self.out_channels)[weight_index]；或 torch.bmm(x_j.unsqueeze(-2),
+    # weight[edge_type]).squeeze(-2)。
     def message(self, x_j: Tensor, edge_type: Tensor, edge_index_j: Tensor) -> Tensor:
         weight = self.weight
         if self.num_bases is not None:  # Basis-decomposition =================
@@ -778,7 +885,12 @@ class FastRGCNConv(RGCNConv):
 
             return torch.bmm(x_j.unsqueeze(-2), weight[edge_type]).squeeze(-2)
 
-    # 按目标节点聚合消息。
+    # 用途：按目标节点聚合消息。
+    # 输入：inputs：当前阶段的输入清单或依赖记录。
+    #       edge_type：边关系类型索引或 one-hot 编码。
+    #       index：当前对象中的位置或索引集合。
+    #       dim_size：聚合输出的节点维度大小；默认 None。
+    # 返回类型：Tensor：scatter(inputs, index, dim=self.node_dim, dim_size=dim_size)。
     def aggregate(
         self,
         inputs: Tensor,
@@ -798,6 +910,7 @@ class FastRGCNConv(RGCNConv):
         return scatter(inputs, index, dim=self.node_dim, dim_size=dim_size)
 
 
+# 类型职责：OCR 图网络与中心／半径损失实现，管理预热和验证停止状态。
 class OCRGCNBase(nn.Module):
     """
     cite: OCR-APT: Reconstructing APT Stories through Subgraph Anomaly Detection and LLMs
@@ -837,6 +950,22 @@ class OCRGCNBase(nn.Module):
         Other parameters for the backbone model.
     """
 
+    # 用途：初始化 OCRGCNBase 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       hid_dim：图网络输入、输出或隐藏通道数。
+    #       num_relations：关系卷积的关系类型数量。
+    #       num_layers：神经网络层数；默认 2。
+    #       dropout：训练时随机失活概率；默认 0.0。
+    #       act：激活函数实例或名称；默认 torch.nn.functional.relu。
+    #       backbone：原生模型使用的图网络骨干；默认 RGCNConv。
+    #       beta：原生损失中的加权系数；默认 0.5。
+    #       warmup：初始化中心／半径前的预热轮数；默认 2。
+    #       eps：数值稳定项或当前算法的平滑参数；默认 0.001。
+    #       min_delta：早停或数值判定允许的变化阈值；默认 0.01。
+    #       max_delta：早停或数值判定允许的变化阈值；默认 0.2。
+    #       patience：连续无改进的允许轮数；默认 5。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         in_dim,
@@ -903,14 +1032,21 @@ class OCRGCNBase(nn.Module):
 
         self.emb = None
 
-    # 重新初始化各计算层参数。
+    # 用途：重新初始化各计算层参数。
+    # 输入：gnn：已经构造的图神经网络。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_layer_parameters(self, gnn):
         for layer in gnn.children():
             if hasattr(layer, "reset_parameters"):
                 layer.reset_parameters()
         gnn.reset_parameters()
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    #       edge_index：形状为 2×E 的边端点索引。
+    #       edge_type：边关系类型索引或 one-hot 编码。
+    # 返回：self.emb。
+    # 状态：更新实例字段 emb。
     def forward(self, x, edge_index, edge_type):
         """
         Forward computation.
@@ -937,7 +1073,13 @@ class OCRGCNBase(nn.Module):
 
         return self.emb
 
-    # 按方法原有验证指标更新停止状态。
+    # 用途：按方法原有验证指标更新停止状态。
+    # 输入：validation_auc：验证集实际计算的评价指标。
+    #       validation_f1_score：验证集实际计算的评价指标。
+    #       validation_TNR：验证集实际计算的评价指标。
+    # 返回：1；或 0。
+    # 状态：更新实例字段 max_validation_f1_score, counter, max_validation_auc,
+    # max_validation_TNR。
     def early_stop_f1_auc_max(
         self, validation_auc, validation_f1_score, validation_TNR
     ):
@@ -985,7 +1127,10 @@ class OCRGCNBase(nn.Module):
                         return 1
         return 0
 
-    # 由预测与标签统计混淆矩阵。
+    # 用途：由预测与标签统计混淆矩阵。
+    # 输入：y_true：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+    #       y_pred：模型给出的预测值或预测节点集合。
+    # 返回：(TP, FP, TN, FN)。
     def man_confusion_matrix(self, y_true, y_pred):
         TP, FP, TN, FN = 0, 0, 0, 0
         TP = len([i for i in range(len(y_pred)) if (y_true[i] == y_pred[i] == 1)])
@@ -1006,7 +1151,14 @@ class OCRGCNBase(nn.Module):
         )
         return (TP, FP, TN, FN)
 
-    # 计算模型验证目标。
+    # 用途：计算模型验证目标。
+    # 输入：emb：节点嵌入或降维到二维的显示坐标。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+    #       threshold：方法规定的异常阈值或分组阈值集合。
+    #       fig_title：图像标题；默认 None。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    # 返回：self.early_stop。
+    # 状态：更新实例字段 malicious_percentage, f1_baseline, early_stop, first_epoch。
     def loss_func_val(self, emb, label, threshold, fig_title=None, visualize=False):
         label = label.detach().cpu()
         if self.first_epoch:
@@ -1056,7 +1208,12 @@ class OCRGCNBase(nn.Module):
         del validation_pred, validation_dist, validation_score
         return self.early_stop
 
-    # 按距离分布采样。
+    # 用途：按距离分布采样。
+    # 输入：dist：节点到模型中心的距离。
+    #       emb2D：节点嵌入或降维到二维的显示坐标。
+    #       n_bins：统计直方图的分箱数。
+    #       n_sample：原生分布采样的数量。
+    # 返回：sample_emb2D。
     def sample_per_dist(self, dist, emb2D, n_bins, n_sample):
         df_dist = pd.DataFrame(dist.detach().numpy(), columns=["dist"])
         df_dist["dist_cat"] = pd.cut(
@@ -1068,7 +1225,13 @@ class OCRGCNBase(nn.Module):
         sample_emb2D = emb2D[sampled_df_dist.index]
         return sample_emb2D
 
-    # 绘制当前方法的诊断表示。
+    # 用途：绘制当前方法的诊断表示。
+    # 输入：emb：节点嵌入或降维到二维的显示坐标。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       train：是否处于训练分支；默认 True。
+    #       fig_title：图像标题；默认 None。
+    # 返回：None。
+    # 状态：更新实例字段 c2D。
     def visualize(self, emb, label=None, train=True, fig_title=None):
         dist = torch.sum(torch.pow(emb - self.c, 2), 1)
         transformTo2D = PCA(n_components=2)
@@ -1120,7 +1283,14 @@ class OCRGCNBase(nn.Module):
 
         return
 
-    # 计算当前方法的训练损失。
+    # 用途：计算当前方法的训练损失。
+    # 输入：emb：节点嵌入或降维到二维的显示坐标。
+    #       train：是否处于训练分支；默认 True。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       fig_title：图像标题；默认 None。
+    # 返回：(loss, score)。
+    # 状态：更新实例字段 c, r。
     def loss_func(self, emb, train=True, visualize=False, label=None, fig_title=None):
         """
         Loss function for OCGNN
@@ -1159,6 +1329,7 @@ class OCRGCNBase(nn.Module):
         return loss, score
 
 
+# 类型职责：原生异常估计器抽象接口，统一拟合、分数、阈值及预测概率转换。
 class Detector(ABC):
     """Abstract class for all outlier detection algorithms.
 
@@ -1191,6 +1362,10 @@ class Detector(ABC):
         ``threshold_`` on ``decision_score_``.
     """
 
+    # 用途：初始化 Detector 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：contamination：原生异常比例参数，用于由分数确定标签阈值；默认 0.1。
+    #       verbose：原生训练日志的详细程度；默认 0。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, contamination=0.1, verbose=0):
 
         if not (0.0 < contamination <= 0.5):
@@ -1202,7 +1377,9 @@ class Detector(ABC):
         self.verbose = verbose
         self.decision_score_ = None
 
-    # 准备模型需要的图输入字段。
+    # 用途：准备模型需要的图输入字段。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def process_graph(self, data):
         """
@@ -1213,7 +1390,11 @@ class Detector(ABC):
             The input graph.
         """
 
-    # 拟合模型并保存评分状态。
+    # 用途：拟合模型并保存评分状态。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    #       fig_title：图像标题；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def fit(self, data, label=None, fig_title=None):
         """Fit detector with training data.
@@ -1233,7 +1414,11 @@ class Detector(ABC):
             Fitted detector.
         """
 
-    # 返回未阈值化的异常评分。
+    # 用途：返回未阈值化的异常评分。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def decision_function(self, data, label=None, batch_size=None):
         """Predict raw outlier scores of testing data using the fitted
@@ -1253,7 +1438,18 @@ class Detector(ABC):
             The outlier scores of shape :math:`N`.
         """
 
-    # 根据已拟合模型生成预测。
+    # 用途：根据已拟合模型生成预测。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；默认 None。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 None。
+    #       fig_title：图像标题；默认 None。
+    #       return_pred：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 True。
+    #       return_score：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    #       return_prob：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    #       prob_method：把原始异常分数映射成概率的原生方法；默认 'linear'。
+    #       return_conf：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    # 返回：output[0]；或 output。
+    # 状态：更新实例字段 fig_title。
     def predict(
         self,
         data=None,
@@ -1351,7 +1547,10 @@ class Detector(ABC):
         else:
             return output
 
-    # 将评分转换为概率表示。
+    # 用途：将评分转换为概率表示。
+    # 输入：score：检测器输出的异常分数；不是恶意标签或置信概率。
+    #       method：当前检测器或算法实现标识；默认 'linear'。
+    # 返回：prob。
     def _predict_prob(self, score, method="linear"):
         """Predict the probabilities of being outliers. Two approaches
         are possible:
@@ -1393,7 +1592,9 @@ class Detector(ABC):
             raise ValueError(method, "is not a valid probability conversion method")
         return prob
 
-    # 估计预测置信程度。
+    # 用途：估计预测置信程度。
+    # 输入：score：检测器输出的异常分数；不是恶意标签或置信概率。
+    # 返回：conf。
     def _predict_conf(self, score):
         """Predict the model's confidence in making the same prediction
         under slightly different training sets.
@@ -1425,7 +1626,10 @@ class Detector(ABC):
         conf = torch.where(pred == 0, 1 - conf, conf)
         return conf
 
-    # 根据拟合评分确定阈值与标签。
+    # 用途：根据拟合评分确定阈值与标签。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 threshold_, label_。
     def _process_decision_score(self):
         """Internal function to calculate key attributes:
         - threshold_: used to decide the binary label
@@ -1437,7 +1641,9 @@ class Detector(ABC):
         )
         self.label_ = (self.decision_score_ > self.threshold_).long()
 
-    # 返回可读对象说明。
+    # 用途：返回可读对象说明。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：'%s(%s)' % (class_name, pprint(params, offset=len(class_name)))。
     def __repr__(self):
 
         class_name = self.__class__.__name__
@@ -1453,6 +1659,7 @@ class Detector(ABC):
         return "%s(%s)" % (class_name, pprint(params, offset=len(class_name)))
 
 
+# 类型职责：OCR 深度检测器公共训练／推理骨架，具体图处理与前向由子类实现。
 class OCRAPT_DeepDetector(Detector, ABC):
     """
     Abstract class for deep outlier detection algorithms.
@@ -1524,6 +1731,26 @@ class OCRAPT_DeepDetector(Detector, ABC):
         ``emb`` is a tuple of torch.Tensor.
     """
 
+    # 用途：初始化 OCRAPT_DeepDetector 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：hid_dim：图网络输入、输出或隐藏通道数；默认 64。
+    #       num_layers：神经网络层数；默认 2。
+    #       num_relations：关系卷积的关系类型数量；默认 48。
+    #       dropout：训练时随机失活概率；默认 0.0。
+    #       weight_decay：优化器的权重衰减或学习率；默认 0.0。
+    #       act：激活函数实例或名称；默认 torch.nn.functional.relu。
+    #       backbone：原生模型使用的图网络骨干；默认 GIN。
+    #       contamination：原生异常比例参数，用于由分数确定标签阈值；默认 0.1。
+    #       lr：优化器的权重衰减或学习率；默认 0.004。
+    #       epoch：训练更新步或轮次；默认 100。
+    #       gpu：原生实现使用的 GPU 编号或设备选项；默认 -1。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 0。
+    #       num_neigh：图邻居采样数量；默认 -1。
+    #       verbose：原生训练日志的详细程度；默认 0。
+    #       gan：原生模型是否使用对抗训练分支；默认 False。
+    #       save_emb：是否保存节点嵌入结果；默认 False。
+    #       compile_model：是否编译图模型计算；默认 False。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         hid_dim=64,
@@ -1589,7 +1816,13 @@ class OCRAPT_DeepDetector(Detector, ABC):
         self.compile_model = compile_model
         self.con_delta = 0.005
 
-    # 拟合模型并保存评分状态。
+    # 用途：拟合模型并保存评分状态。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       fig_title：图像标题；默认 None。
+    # 返回：self。
+    # 状态：更新实例字段 num_nodes, in_dim, batch_size, model, opt_g, decision_score_,
+    # epoch_loss_g, contamination。
     def fit(self, data, label=None, fig_title=None):
         self.num_nodes, self.in_dim = data.x.shape
         self.process_graph(data)
@@ -1690,7 +1923,12 @@ class OCRAPT_DeepDetector(Detector, ABC):
         self._process_decision_score()
         return self
 
-    # 返回未阈值化的异常评分。
+    # 用途：返回未阈值化的异常评分。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 None。
+    # 返回：outlier_score。
+    # 状态：更新实例字段 batch_size, emb。
     def decision_function(self, data, label=None, batch_size=None):
 
         self.process_graph(data)
@@ -1747,7 +1985,19 @@ class OCRAPT_DeepDetector(Detector, ABC):
         outlier_score = outlier_score[data.active_mask]
         return outlier_score
 
-    # 根据已拟合模型生成预测。
+    # 用途：根据已拟合模型生成预测。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；默认 None。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 None。
+    #       fig_title：图像标题；默认 None。
+    #       return_pred：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 True。
+    #       return_score：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    #       return_prob：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    #       prob_method：把原始异常分数映射成概率的原生方法；默认 'linear'。
+    #       return_conf：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    #       return_emb：是否在原生预测返回值中包含对应标签、分数、概率、置信度或嵌入；默认 False。
+    # 返回：output。
+    # 状态：更新实例字段 save_emb。
     def predict(
         self,
         data=None,
@@ -1840,7 +2090,9 @@ class OCRAPT_DeepDetector(Detector, ABC):
 
         return output
 
-    # 初始化具体模型结构。
+    # 用途：初始化具体模型结构。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def init_model(self):
         """
@@ -1852,7 +2104,13 @@ class OCRAPT_DeepDetector(Detector, ABC):
             The initialized neural network detector.
         """
 
-    # 执行模型并返回损失及评分。
+    # 用途：执行模型并返回损失及评分。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       train：是否处于训练分支；默认 True；本实现不读取此参数，保留统一回调／协议签名。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False；本实现不读取此参数，保留统一回调／协议签名。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    #       fig_title：图像标题；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def forward_model(
         self, data, train=True, visualize=False, label=None, fig_title=None
@@ -1874,7 +2132,11 @@ class OCRAPT_DeepDetector(Detector, ABC):
         early_stop : bool
         """
 
-    # 在验证输入上计算模型目标。
+    # 用途：在验证输入上计算模型目标。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False；本实现不读取此参数，保留统一回调／协议签名。
+    #       fig_title：图像标题；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     @abstractmethod
     def validate_model(self, data, visualize=False, fig_title=None):
         """
@@ -1892,6 +2154,7 @@ class OCRAPT_DeepDetector(Detector, ABC):
         """
 
 
+# 类型职责：OCR 图输入处理及关系网络适配，使用原生损失与验证规则。
 class OCRAPTModel(OCRAPT_DeepDetector):
     """
     cite: OCR-APT: Reconstructing APT Stories through Subgraph Anomaly Detection and LLMs
@@ -1975,6 +2238,29 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         ``emb`` is a tuple of torch.Tensor.
     """
 
+    # 用途：初始化 OCRAPTModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：num_relations：关系卷积的关系类型数量；默认 48。
+    #       hid_dim：图网络输入、输出或隐藏通道数；默认 64。
+    #       num_layers：神经网络层数；默认 2。
+    #       dropout：训练时随机失活概率；默认 0.0。
+    #       weight_decay：优化器的权重衰减或学习率；默认 0.0。
+    #       act：激活函数实例或名称；默认 torch.nn.functional.relu。
+    #       backbone：原生模型使用的图网络骨干；默认 RGCNConv。
+    #       contamination：原生异常比例参数，用于由分数确定标签阈值；默认 0.1。
+    #       lr：优化器的权重衰减或学习率；默认 0.004。
+    #       epoch：训练更新步或轮次；默认 100。
+    #       gpu：原生实现使用的 GPU 编号或设备选项；默认 -1。
+    #       batch_size：原生训练／图计算小批大小，不是工具展示数量；默认 0。
+    #       num_neigh：图邻居采样数量；默认 -1。
+    #       beta：原生损失中的加权系数；默认 0.5。
+    #       warmup：初始化中心／半径前的预热轮数；默认 2。
+    #       eps：数值稳定项或当前算法的平滑参数；默认 0.001。
+    #       verbose：原生训练日志的详细程度；默认 0。
+    #       save_emb：是否保存节点嵌入结果；默认 False。
+    #       compile_model：是否编译图模型计算；默认 False。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         num_relations=48,
@@ -2026,11 +2312,18 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         self.num_relations = num_relations
         self.visualize = visualize
 
-    # 准备模型需要的图输入字段。
+    # 用途：准备模型需要的图输入字段。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def process_graph(self, data):
         pass
 
-    # 初始化具体模型结构。
+    # 用途：初始化具体模型结构。
+    # 输入：kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：OCRGCNBase(in_dim=self.in_dim, hid_dim=self.hid_dim,
+    # num_relations=self.num_relations, num_layers=self.num_layers,
+    # dropout=self.dropout, act=self.a…。
+    # 状态：更新实例字段 emb。
     def init_model(self, **kwargs):
         if self.save_emb:
             self.emb = torch.zeros(self.num_nodes, self.hid_dim)
@@ -2049,7 +2342,11 @@ class OCRAPTModel(OCRAPT_DeepDetector):
             **kwargs,
         ).to(self.device)
 
-    # 在验证输入上计算模型目标。
+    # 用途：在验证输入上计算模型目标。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    #       fig_title：图像标题；默认 None。
+    # 返回：early_stop。
     def validate_model(self, data, visualize=False, fig_title=None):
         # validate at the end of each epoch, not after each batch
         early_stop = 0
@@ -2075,7 +2372,13 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         del emb, edge_type, edge_index, x, loss, score
         return early_stop
 
-    # 执行模型并返回损失及评分。
+    # 用途：执行模型并返回损失及评分。
+    # 输入：data：当前模型或预处理阶段使用的图／特征对象。
+    #       train：是否处于训练分支；默认 True。
+    #       visualize：原生模型可视化参数；当前构造函数未消费该值；默认 False。
+    #       label：训练或评价的目标标签；调查运行时不能引入真实攻击标签；默认 None。
+    #       fig_title：图像标题；默认 None。
+    # 返回：(loss, score.detach().cpu())。
     def forward_model(
         self, data, train=True, visualize=False, label=None, fig_title=None
     ):
@@ -2096,11 +2399,15 @@ class OCRAPTModel(OCRAPT_DeepDetector):
         return loss, score.detach().cpu()
 
 
+# 类型职责：各类型独立 OCRGCN；全图消息传递后选择所属节点评分。
 class TypedOCRAPTModel(nn.Module):
     """各类型独立 OCRGCN；全图消息传递后选择所属节点评分。"""
 
     type_names = ("subject", "file", "netflow")
 
+    # 用途：初始化 TypedOCRAPTModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：profile：方法配置、执行配置或正常统计参照，按当前组件区分。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, **profile):
         super().__init__()
         self.profile = profile
@@ -2110,6 +2417,12 @@ class TypedOCRAPTModel(nn.Module):
         self.models = nn.ModuleDict()
         self.frozen_types = set()
 
+    # 用途：建立按实体类型区分的 OCR 模型、中心和半径状态。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       type_ids：实体类型索引或名称集合。
+    #       seed：实验随机种子；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 in_dim, models。
     def initialize(self, in_dim, type_ids, seed=None):
         self.in_dim = in_dim
         self.prototype.in_dim = in_dim
@@ -2123,10 +2436,16 @@ class TypedOCRAPTModel(nn.Module):
             )
         self.frozen_types.clear()
 
+    # 用途：冻结指定类型的训练结果，供后续只读推理使用。
+    # 输入：type_id：实体类型索引或名称集合。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def freeze_type(self, type_id):
         self.frozen_types.add(type_id)
         self.models[str(type_id)].requires_grad_(False)
 
+    # 用途：对输入图计算原生异常分数，训练状态是否复用由所属模型实现规定。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象。
+    # 返回：torch.cat(output)。
     def decision_function(self, features):
         graphs = (
             features.to_data_list() if hasattr(features, "to_data_list") else [features]
@@ -2146,6 +2465,9 @@ class TypedOCRAPTModel(nn.Module):
                 graph.to("cpu")
         return torch.cat(output)
 
+    # 用途：捕获恢复所需的当前状态，交给调用方持久化，不推进数据窗口。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（in_dim, types）。
     def snapshot(self):
         return {
             "in_dim": self.in_dim,
@@ -2159,6 +2481,9 @@ class TypedOCRAPTModel(nn.Module):
             },
         }
 
+    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
+    # 输入：weights：损失权重或模型参数。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def restore(self, weights):
         self.initialize(weights["in_dim"], weights["types"])
         for type_id, saved in weights["types"].items():

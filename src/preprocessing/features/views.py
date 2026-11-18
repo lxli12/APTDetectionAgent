@@ -1,5 +1,7 @@
 """公开特征视图的来源校验、构建与发布。"""
 
+# 模块关系：特征链路：公开窗口图与正常训练资源 → 当前特征视角的转换／拟合 → 图张量和来源清单；成员顺序必须可还原到实体与事件。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -28,6 +30,9 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
+# 用途：校验窗口图的实体与事件成员及引用关系。
+# 输入：view：已投影的数据视图，不能从中推断未展示成员。
+# 返回：(nodes, edges)。
 def validate_view(view):
 
     if (
@@ -59,6 +64,9 @@ def validate_view(view):
     return nodes, edges
 
 
+# 用途：按公开日期导出窗口图与索引，大产物保留在配置输出目录。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：index。
 def export_views(config):
     """Export exact public source dates; large artifacts stay under output."""
 
@@ -210,6 +218,12 @@ def export_views(config):
     return index
 
 
+# 用途：记录节点顺序、实体类型、事件依赖和特征身份，供评分还原来源。
+# 输入：view：已投影的数据视图，不能从中推断未展示成员。
+#       node_ids：按输入顺序排列的实体标识。
+#       extractor_hash：特征提取器身份摘要。
+# 返回：字典（partition, split, frozen_config_hash, contained_splits, node_uuids,
+# node_types, feature_extractor_hash, feature_view_hash, source_snapshot_hash,…。
 def view_manifest(view, node_ids, extractor_hash):
     edges = view["edges"]
     types = {node["node_uuid"]: node["node_type"] for node in view["nodes"]}
@@ -239,6 +253,12 @@ def view_manifest(view, node_ids, extractor_hash):
     }
 
 
+# 用途：校验窗口图索引与分区、来源及预期哈希一致。
+# 输入：path：待读取、写入或核验的路径。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       expected_hash：调用方声明的预期内容身份；默认 None。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定；默认 None。
+# 返回：(index, inputs)。
 def validate_index(path, partition, expected_hash=None, source=None):
 
     path = Path(path)
@@ -304,6 +324,11 @@ def validate_index(path, partition, expected_hash=None, source=None):
     return index, inputs
 
 
+# 用途：确定本次特征或检测准备依赖的数据与配置身份，防止误用旧产物。
+# 输入：params：当前组件的参数映射。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+# 返回：inputs；或 字典（public_manifest, export_config, source）。
 def input_identity(params, partition, source):
     if ("source_index" in params) == ("source_export" in params):
         raise ValueError("choose exactly one pinned source_index or source_export")
@@ -333,6 +358,13 @@ def input_identity(params, partition, source):
     }
 
 
+# 用途：准备指定图视图输入，优先复用身份一致的源产物。
+# 输入：params：当前组件的参数映射。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+#       config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       work：当前阶段的工作目录。
+# 返回：result。
 def prepare_source(params, partition, source, config, work):
     identity = input_identity(params, partition, source)
     if "source_index" in params:
@@ -354,7 +386,9 @@ def prepare_source(params, partition, source, config, work):
             "freeze_hash": config.frozen_config_hash,
         }
 
-        # 执行公开事件导出并生成视图索引。
+        # 用途：执行公开事件导出并生成视图索引。
+        # 输入：temporary：产物发布前的临时构建目录；成功后由外层原子发布。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def build_views(temporary):
             index = export_views(
                 {

@@ -1,5 +1,7 @@
 """将筛选后的轨迹转换为 SFT 样本并标记训练目标。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from __future__ import annotations
 
 from learning.trajectory_generation.filter import assess
@@ -8,7 +10,9 @@ from storage import canonical, digest
 # 将合格执行轨迹转换为仅监督决策输出的 SFT 样本。
 
 
-# 提取已执行决策及其真实上下文，生成可追溯训练样本。
+# 用途：提取已执行决策及其真实上下文，生成可追溯训练样本。
+# 输入：trajectory：一条带真实动作和反馈的轨迹。
+# 返回：targets。
 def trace_to_decisions(trajectory):
     quality = assess(trajectory["spans"])
     if not quality["accepted"]:
@@ -38,19 +42,13 @@ def trace_to_decisions(trajectory):
         prefix = context["messages"][:]
         valid = result["status"] == "ok"
         terminate = (
-            decision.get("next_action", {}).get("tool_name") == "advance_time"
+            decision.get("action", {}).get("tool_name") == "advance_time"
             and index == len(decisions) - 1
             and valid
         )
-        knowledge_action = valid and decision.get("next_action", {}).get(
-            "tool_name"
-        ) in ("search_attack_knowledge", "get_attack_object", "expand_attack_relations")
-        if quality["effective_mask"][index] or terminate or knowledge_action:
+        if quality["effective_mask"][index] or terminate:
             targets.append(
                 {
-                    "knowledge_manifest_hash": span["resource_refs"].get(
-                        "knowledge_manifest_hash"
-                    ),
                     "sample_id": "SFT-"
                     + digest([trajectory["trajectory_id"], index])[7:27],
                     "messages": prefix[:],
@@ -70,7 +68,11 @@ def trace_to_decisions(trajectory):
     return targets
 
 
-# 按策略对话模板分词，并屏蔽上下文令牌的训练损失。
+# 用途：按策略对话模板分词，并屏蔽上下文令牌的训练损失。
+# 输入：sample：一个待分词或训练的样本。
+#       tokenizer：实际聊天模型的分词器，供模板与 token 计数使用。
+#       max_length：训练样本允许的最大 token 长度。
+# 返回：字典（input_ids, attention_mask, labels, weight）。
 def tokenize_target(sample, tokenizer, max_length):
     # 与本地策略共用对话模板；上下文令牌全部屏蔽，只监督决策输出。
     prompt = tokenizer.apply_chat_template(

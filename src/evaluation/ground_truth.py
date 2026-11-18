@@ -1,5 +1,7 @@
 """评价专用标签、攻击范围与标注对齐。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -29,7 +31,11 @@ from storage import atomic_json, file_hash, require_test_inputs
 
 
 # ── 独立加载私有标签 ──
-# 按官方配置和指纹读取有效标签及攻击起始时间。
+# 用途：按官方配置和指纹读取有效标签及攻击起始时间。
+# 输入：implementation_root：原生实现源码目录。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       expected_manifest：调用方预期的来源清单；默认 None。
+# 返回：(attacks, starts)。
 def load_ground_truth(implementation_root, partition, expected_manifest=None):
     """Load exactly the effective labels pinned by official source configuration.
 
@@ -67,7 +73,14 @@ def load_ground_truth(implementation_root, partition, expected_manifest=None):
 
 
 # ── 标签覆盖范围 ──
-# 比较真实标签、原始节点映射与图事件总体。
+# 用途：比较真实标签、原始节点映射与图事件总体。
+# 输入：upstream：本阶段身份与上游依赖身份。
+#       expected_manifest：调用方预期的来源清单。
+#       universes：评价使用的节点全集或各分区全集。
+#       split_role：Agent 训练／测试任务角色，不改变原数据训练／验证／测试日期；默认 'agent_train'。
+#       excluded_partitions：不允许进入当前训练或选择的分区；默认 None。
+# 返回：字典（ok, split_role, partitions, excluded_partitions, declared_partition_count,
+# verified_partition_count, full_split_coverage, complete_agent_train, …。
 def coverage_report(
     upstream,
     expected_manifest,
@@ -164,7 +177,9 @@ def coverage_report(
     }
 
 
-# 解析私有来源参数并生成标签覆盖报告。
+# 用途：解析私有来源参数并生成标签覆盖报告。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：0 if result['ok'] else 1。
 def preflight_main(argv=None):
     parser = argparse.ArgumentParser(
         description="Prepare and inspect private evaluation labels"
@@ -213,7 +228,13 @@ def preflight_main(argv=None):
 
 
 # ── 来源和快照审计 ──
-# 逐项检查标签 UUID 在原始节点和白名单事件中的出现情况。
+# 用途：逐项检查标签 UUID 在原始节点和白名单事件中的出现情况。
+# 输入：source_path：待读取、写入或核验的路径。
+#       credentials：数据库等连接凭据，不写入公开配置。
+#       upstream：本阶段身份与上游依赖身份。
+#       statement_timeout_ms：数据库查询或导出超时，单位毫秒；默认 600000。
+# 返回：字典（partition, split_role, scope, source_receipt_hash, snapshot_id, dump_hash,
+# upstream_commit, source_config_hash, schema_verified, read_only_role_…。
 def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
     if type(statement_timeout_ms) is not int or statement_timeout_ms <= 0:
         raise ValueError("positive statement timeout required")
@@ -326,7 +347,9 @@ def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
         adapter.close()
 
 
-# 读取私有审计参数并保存快照覆盖结果。
+# 用途：读取私有审计参数并保存快照覆盖结果。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：0 if result['ok'] else 1。
 def snapshot_audit_main():
     parser = argparse.ArgumentParser(
         description="Prepare and inspect private evaluation labels"

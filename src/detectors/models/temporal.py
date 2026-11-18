@@ -1,5 +1,7 @@
 """Velox 与 ORTHRUS 共用的时序模型及预测目标。"""
 
+# 模块关系：共享网络层、时序记忆、编码／解码和目标工厂；保留原生数学计算，Agent 工具只读取适配后的分数。
+
 # 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
@@ -26,6 +28,10 @@ from preprocessing.graph_data import GraphReindexer
 from runtime_metrics import log
 
 
+# 用途：由 one-hot 标签计算类别均衡权重，缺失类别权重保持零。
+# 输入：labels：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       num_classes：目标类别数或事件关系类型数。
+# 返回：class_weights。
 def compute_class_weights(labels, num_classes):
     """
     Compute balanced class weights for a given set of labels using PyTorch,
@@ -58,36 +64,65 @@ def compute_class_weights(labels, num_classes):
     return class_weights
 
 
+# 类型职责：按结构配置生成 MLP，并公开一致的输入／输出维度。
 class CustomMLPBase(nn.Module):
+    # 用途：初始化 CustomMLPBase 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       out_dim：网络输入、输出或潜变量维度。
+    #       architecture：网络层结构描述。
+    #       dropout：训练时随机失活概率。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, in_dim, out_dim, architecture, dropout):
         super().__init__()
         self.mlp = build_mlp_from_string(architecture, in_dim, out_dim, dropout)
 
-    # 返回网络输入维度。
+    # 用途：返回网络输入维度。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.mlp.in_dim。
     @property
     def in_dim(self):
         return self.mlp.in_dim
 
-    # 返回网络输出维度。
+    # 用途：返回网络输出维度。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.mlp.out_dim。
     @property
     def out_dim(self):
         return self.mlp.out_dim
 
 
+# 类型职责：包装已经构造的 MLP，统一转发前向参数和结果。
 class CustomModel(nn.Module):
+    # 用途：初始化 CustomModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       out_dim：网络输入、输出或潜变量维度。
+    #       mlp：已构造的多层感知机。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, in_dim, out_dim, mlp):
         super().__init__()
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.mlp = mlp
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：args：当前函数或工具操作的入参集合。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：self.mlp(*args, **kwargs)。
     def forward(self, *args, **kwargs):
         return self.mlp(*args, **kwargs)
 
 
+# 用途：解析层结构字符串，构造输入／输出维度一致的多层感知机。
+# 输入：arch_str：网络层结构描述。
+#       in_dim：网络输入、输出或潜变量维度。
+#       out_dim：网络输入、输出或潜变量维度。
+#       dropout：训练时随机失活概率。
+# 返回：model。
 def build_mlp_from_string(arch_str, in_dim, out_dim, dropout):
-    # 解析单组线性层、激活和随机失活定义。
+    # 用途：解析单组线性层、激活和随机失活定义。
+    # 输入：layer_str：网络层结构描述。
+    #       in_dim：网络输入、输出或潜变量维度。
+    # 返回：(layers, in_dim)。
     def parse_layer(layer_str, in_dim):
         layers = []
         parts = layer_str.lower().split(",")
@@ -136,13 +171,23 @@ def build_mlp_from_string(arch_str, in_dim, out_dim, dropout):
     return model
 
 
+# 类型职责：将图节点或边输入通过线性／MLP 结构映射为编码向量。
 class LinearEncoder(nn.Module):
+    # 用途：初始化 LinearEncoder 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       out_dim：网络输入、输出或潜变量维度。
+    #       dropout：训练时随机失活概率；默认 0.0。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, in_dim, out_dim, dropout=0.0):
         super().__init__()
         self.lin1 = nn.Linear(in_dim, out_dim)
         self.dropout = nn.Dropout(dropout)
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    #       args：当前函数或工具操作的入参集合。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：字典（h）。
     def forward(self, x, *args, **kwargs):
         # Handle both tuples and lists (PyG batching may convert tuples to lists)
         if isinstance(x, (tuple, list)):
@@ -152,7 +197,15 @@ class LinearEncoder(nn.Module):
         return {"h": h}
 
 
+# 类型职责：拼接源端与目标端表示并执行边级 MLP，供边关系预测。
 class CustomEdgeMLP(CustomMLPBase):
+    # 用途：初始化 CustomEdgeMLP 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       out_dim：网络输入、输出或潜变量维度。
+    #       architecture：网络层结构描述。
+    #       dropout：训练时随机失活概率。
+    #       src_dst_projection_coef：源端与目标端投影维度比例。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, in_dim, out_dim, architecture, dropout, src_dst_projection_coef):
         super().__init__(
             in_dim * 2 * src_dst_projection_coef, out_dim, architecture, dropout
@@ -161,19 +214,36 @@ class CustomEdgeMLP(CustomMLPBase):
         self.lin_src = nn.Linear(in_dim, in_dim * src_dst_projection_coef)
         self.lin_dst = nn.Linear(in_dim, in_dim * src_dst_projection_coef)
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：h_src：源端与目标端节点隐藏向量。
+    #       h_dst：源端与目标端节点隐藏向量。
+    # 返回：h。
     def forward(self, h_src, h_dst):
         h = torch.cat([self.lin_src(h_src), self.lin_dst(h_dst)], dim=-1)
         h = self.mlp(h)
         return h
 
 
+# 用途：计算当前预测目标的交叉熵损失。
+# 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+#       y：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
+#       inference：是否以推理模式执行当前前向过程；默认 False。
+#       weight：损失权重或模型参数；默认 None。
+#       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+# 返回：F.cross_entropy(x, y, reduction=reduction, weight=weight)。
 def cross_entropy(x, y, inference=False, weight=None, **kwargs):
     reduction = "none" if inference else "mean"
     return F.cross_entropy(x, y, reduction=reduction, weight=weight)
 
 
+# 类型职责：把解码器输出与边关系标签比较，计算指定分类损失。
 class EdgeTypePrediction(nn.Module):
+    # 用途：初始化 EdgeTypePrediction 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：decoder：解码器和预测目标标识。
+    #       loss_fn：已选择的损失计算函数。
+    #       balanced_loss：是否按类别平衡权重计算损失。
+    #       edge_type_dim：关系类型编码或边特征维度。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, decoder, loss_fn, balanced_loss, edge_type_dim):
         super(EdgeTypePrediction, self).__init__()
         self.decoder = decoder
@@ -181,7 +251,13 @@ class EdgeTypePrediction(nn.Module):
         self.balanced_loss = balanced_loss
         self.edge_type_dim = edge_type_dim
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：h_src：源端与目标端节点隐藏向量。
+    #       h_dst：源端与目标端节点隐藏向量。
+    #       edge_type：边关系类型索引或 one-hot 编码。
+    #       inference：是否以推理模式执行当前前向过程。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：字典（loss）。
     def forward(self, h_src, h_dst, edge_type, inference, **kwargs):
         h = self.decoder(h_src=h_src, h_dst=h_dst)
 
@@ -198,11 +274,18 @@ class EdgeTypePrediction(nn.Module):
         return {"loss": loss}
 
 
+# 类型职责：管理验证阶段的计算和损失输出，复用训练目标定义。
 class ValidationWrapper(nn.Module):
     """
     Binded to a an objective object to store the scores seen in the validation set.
     """
 
+    # 用途：初始化 ValidationWrapper 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：objective：解码器和预测目标标识。
+    #       graph_reindexer：局部节点重编号器。
+    #       is_edge_type_prediction：当前目标是否预测边关系类型。
+    #       use_few_shot：是否启用原生少样本解码分支。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self, objective, graph_reindexer, is_edge_type_prediction, use_few_shot
     ):
@@ -215,7 +298,10 @@ class ValidationWrapper(nn.Module):
         self.losses = []
         self.ys = []
 
-    # 计算验证阶段的评分。
+    # 用途：计算验证阶段的评分。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回类型：float：score。
+    # 状态：更新实例字段 losses, ys。
     def get_val_score(self) -> float:
         if self.use_few_shot:
             self.losses = torch.tensor(self.losses)
@@ -233,7 +319,14 @@ class ValidationWrapper(nn.Module):
         self.ys = []
         return score
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：edge_type：边关系类型索引或 one-hot 编码。
+    #       y_edge：边关系的监督目标。
+    #       validation：验证数据或验证配置，不可用测试数据替代。
+    #       inference：是否以推理模式执行当前前向过程。
+    #       args：当前函数或工具操作的入参集合。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：results。
     def forward(self, edge_type, y_edge, validation, inference, *args, **kwargs):
         results = self.objective(
             *args, edge_type=edge_type, y_edge=y_edge, inference=inference, **kwargs
@@ -254,6 +347,7 @@ class ValidationWrapper(nn.Module):
 TGNMessageStoreType = Dict[int, Tuple[Tensor, Tensor, Tensor, Tensor]]
 
 
+# 类型职责：按节点缓存时序消息与隐藏状态，按原生训练／推理更新顺序维护记忆。
 class TGNMemory(torch.nn.Module):
     r"""The Temporal Graph Network (TGN) memory model from the
     `"Temporal Graph Networks for Deep Learning on Dynamic Graphs"
@@ -278,6 +372,15 @@ class TGNMemory(torch.nn.Module):
             representation.
     """
 
+    # 用途：初始化 TGNMemory 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：num_nodes：max 节点索引容量或图中节点数，由当前函数合同决定。
+    #       raw_msg_dim：原始消息或聚合消息向量维度。
+    #       memory_dim：时序记忆或时间编码维度。
+    #       time_dim：时序记忆或时间编码维度。
+    #       message_module：生成时序消息的模块。
+    #       aggregator_module：聚合时序消息的模块。
+    #       device：计算设备或是否强制使用 CPU。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         num_nodes: int,
@@ -312,7 +415,9 @@ class TGNMemory(torch.nn.Module):
 
         self.reset_parameters()
 
-    # 重新初始化可学习参数。
+    # 用途：重新初始化可学习参数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_parameters(self):
         r"""Resets all learnable parameters of the module."""
         if hasattr(self.msg_s_module, "reset_parameters"):
@@ -325,19 +430,25 @@ class TGNMemory(torch.nn.Module):
         self.gru.reset_parameters()
         self.reset_state()
 
-    # 清除当前模型运行状态。
+    # 用途：清除当前模型运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_state(self):
         """Resets the memory to its initial state."""
         zeros(self.memory)
         zeros(self.last_update)
         self._reset_message_store()
 
-    # 分离历史状态的自动求导图。
+    # 用途：分离历史状态的自动求导图。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def detach(self):
         """Detaches the memory from gradient computation."""
         self.memory.detach_()
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    # 返回类型：Tuple[Tensor, Tensor]：(memory, last_update)。
     def forward(self, n_id: Tensor) -> Tuple[Tensor, Tensor]:
         """Returns, for all nodes :obj:`n_id`, their current memory and their
         last updated timestamp.
@@ -349,7 +460,12 @@ class TGNMemory(torch.nn.Module):
 
         return memory, last_update
 
-    # 将当前事件写入后续推理状态。
+    # 用途：将当前事件写入后续推理状态。
+    # 输入：src：源端与目标端节点内部索引。
+    #       dst：源端与目标端节点内部索引。
+    #       t：时序模型的事件时间张量。
+    #       raw_msg：边特征或时序消息张量。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def update_state(self, src: Tensor, dst: Tensor, t: Tensor, raw_msg: Tensor):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
@@ -365,7 +481,10 @@ class TGNMemory(torch.nn.Module):
             self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
             self._update_memory(n_id)
 
-    # 清空待处理消息缓冲。
+    # 用途：清空待处理消息缓冲。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 msg_s_store, msg_d_store。
     def _reset_message_store(self):
         i = self.memory.new_empty((0,), device=self.device, dtype=torch.long)
         msg = self.memory.new_empty((0, self.raw_msg_dim), device=self.device)
@@ -373,13 +492,17 @@ class TGNMemory(torch.nn.Module):
         self.msg_s_store = {j: (i, i, i, msg) for j in range(self.num_nodes)}
         self.msg_d_store = {j: (i, i, i, msg) for j in range(self.num_nodes)}
 
-    # 聚合待处理消息并更新节点记忆。
+    # 用途：聚合待处理消息并更新节点记忆。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _update_memory(self, n_id: Tensor):
         memory, last_update = self._get_updated_memory(n_id)
         self.memory[n_id] = memory
         self.last_update[n_id] = last_update
 
-    # 计算待提交的新记忆与更新时间。
+    # 用途：计算待提交的新记忆与更新时间。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    # 返回类型：Tuple[Tensor, Tensor]：(memory, last_update)。
     def _get_updated_memory(self, n_id: Tensor) -> Tuple[Tensor, Tensor]:
         self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
 
@@ -408,7 +531,13 @@ class TGNMemory(torch.nn.Module):
 
         return memory, last_update
 
-    # 保存当前事件消息供后续聚合。
+    # 用途：保存当前事件消息供后续聚合。
+    # 输入：src：源端与目标端节点内部索引。
+    #       dst：源端与目标端节点内部索引。
+    #       t：时序模型的事件时间张量。
+    #       raw_msg：边特征或时序消息张量。
+    #       msg_store：按节点保存的待处理时序消息缓存。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _update_msg_store(
         self,
         src: Tensor,
@@ -422,7 +551,11 @@ class TGNMemory(torch.nn.Module):
         for i, idx in zip(n_id.tolist(), perm.split(count.tolist())):
             msg_store[i] = (src[idx], dst[idx], t[idx], raw_msg[idx])
 
-    # 根据端点状态和时间构造消息。
+    # 用途：根据端点状态和时间构造消息。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    #       msg_store：按节点保存的待处理时序消息缓存。
+    #       msg_module：生成时序消息的模块。
+    # 返回：(msg, t, src, dst)。
     def _compute_msg(
         self, n_id: Tensor, msg_store: TGNMessageStoreType, msg_module: Callable
     ):
@@ -442,7 +575,9 @@ class TGNMemory(torch.nn.Module):
 
         return msg, t, src, dst
 
-    # 切换模型训练状态并处理关联缓冲。
+    # 用途：切换模型训练状态并处理关联缓冲。
+    # 输入：mode：当前模块的训练／推理或处理模式；默认 True。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def train(self, mode: bool = True):
         """Sets the module in training mode."""
         if self.training and not mode:
@@ -457,9 +592,15 @@ class TGNMemory(torch.nn.Module):
         super().train(mode)
 
 
+# 类型职责：仅维护节点最后更新时间及时间消息，不储存完整 TGN 隐状态。
 class TimeEncodingMemory(torch.nn.Module):
     """Custom lightweight class to only memorize past timestamps."""
 
+    # 用途：初始化 TimeEncodingMemory 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：num_nodes：max 节点索引容量或图中节点数，由当前函数合同决定。
+    #       time_dim：时序记忆或时间编码维度。
+    #       device：计算设备或是否强制使用 CPU。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, num_nodes: int, time_dim: int, device):
         super().__init__()
 
@@ -477,19 +618,28 @@ class TimeEncodingMemory(torch.nn.Module):
 
         self.reset_parameters()
 
-    # 重新初始化可学习参数。
+    # 用途：重新初始化可学习参数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_parameters(self):
         r"""Resets all learnable parameters of the module."""
         self.time_enc.reset_parameters()
         self.reset_state()
 
-    # 清除当前模型运行状态。
+    # 用途：清除当前模型运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_state(self):
         """Resets the memory to its initial state."""
         zeros(self.last_update)
         self._reset_message_store()
 
-    # 将当前事件写入后续推理状态。
+    # 用途：将当前事件写入后续推理状态。
+    # 输入：src：源端与目标端节点内部索引。
+    #       dst：源端与目标端节点内部索引。
+    #       t：时序模型的事件时间张量。
+    #       raw_msg：边特征或时序消息张量。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def update_state(self, src: Tensor, dst: Tensor, t: Tensor, raw_msg: Tensor):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
@@ -505,19 +655,27 @@ class TimeEncodingMemory(torch.nn.Module):
             self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
             self._update_memory(n_id)
 
-    # 清空待处理消息缓冲。
+    # 用途：清空待处理消息缓冲。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 msg_s_store, msg_d_store。
     def _reset_message_store(self):
         i = torch.empty((0,), device=self.device, dtype=torch.long)
         # Message store format: (src, dst, t)
         self.msg_s_store = {j: (i, i, i) for j in range(self.num_nodes)}
         self.msg_d_store = {j: (i, i, i) for j in range(self.num_nodes)}
 
-    # 聚合待处理消息并更新节点记忆。
+    # 用途：聚合待处理消息并更新节点记忆。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _update_memory(self, n_id: Tensor):
         last_update = self.get_last_update(n_id)
         self.last_update[n_id] = last_update
 
-    # 计算节点最近事件时间。
+    # 用途：计算节点最近事件时间。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    #       msg_store：按节点保存的待处理时序消息缓存。
+    # 返回：(t, src, dst)。
     def _compute_last_update(self, n_id: Tensor, msg_store: TGNMessageStoreType):
         data = [msg_store[i] for i in n_id.tolist()]
         src, dst, t = list(zip(*data))
@@ -527,7 +685,9 @@ class TimeEncodingMemory(torch.nn.Module):
 
         return t, src, dst
 
-    # 读取节点最近更新时间。
+    # 用途：读取节点最近更新时间。
+    # 输入：n_id：当前计算涉及的节点内部索引。
+    # 返回类型：Tensor：last_update。
     def get_last_update(self, n_id: Tensor) -> Tensor:
         self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
 
@@ -541,7 +701,13 @@ class TimeEncodingMemory(torch.nn.Module):
         last_update = scatter(t, idx, 0, dim_size, reduce="max")[n_id]
         return last_update
 
-    # 保存当前事件消息供后续聚合。
+    # 用途：保存当前事件消息供后续聚合。
+    # 输入：src：源端与目标端节点内部索引。
+    #       dst：源端与目标端节点内部索引。
+    #       t：时序模型的事件时间张量。
+    #       raw_msg：边特征或时序消息张量；本实现不读取此参数，保留统一回调／协议签名。
+    #       msg_store：按节点保存的待处理时序消息缓存。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _update_msg_store(
         self,
         src: Tensor,
@@ -555,7 +721,9 @@ class TimeEncodingMemory(torch.nn.Module):
         for i, idx in zip(n_id.tolist(), perm.split(count.tolist())):
             msg_store[i] = (src[idx], dst[idx], t[idx])
 
-    # 切换模型训练状态并处理关联缓冲。
+    # 用途：切换模型训练状态并处理关联缓冲。
+    # 输入：mode：当前模块的训练／推理或处理模式；默认 True。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def train(self, mode: bool = True):
         """Sets the module in training mode."""
         if self.training and not mode:
@@ -570,18 +738,35 @@ class TimeEncodingMemory(torch.nn.Module):
         super().train(mode)
 
 
+# 类型职责：拼接源端、目标端、原始消息和时间编码，形成时序消息向量。
 class IdentityMessage(torch.nn.Module):
+    # 用途：初始化 IdentityMessage 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：raw_msg_dim：原始消息或聚合消息向量维度。
+    #       memory_dim：时序记忆或时间编码维度。
+    #       time_dim：时序记忆或时间编码维度。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, raw_msg_dim: int, memory_dim: int, time_dim: int):
         super().__init__()
         self.out_channels = raw_msg_dim + 2 * memory_dim + time_dim
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：z_src：源端和目标端节点编码向量。
+    #       z_dst：源端和目标端节点编码向量。
+    #       raw_msg：边特征或时序消息张量。
+    #       t_enc：已经编码的时间特征。
+    # 返回：torch.cat([z_src, z_dst, raw_msg, t_enc], dim=-1)。
     def forward(self, z_src: Tensor, z_dst: Tensor, raw_msg: Tensor, t_enc: Tensor):
         return torch.cat([z_src, z_dst, raw_msg, t_enc], dim=-1)
 
 
+# 类型职责：按事件时间为每个节点选择最近一条消息。
 class LastAggregator(torch.nn.Module):
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：msg：边特征或时序消息张量。
+    #       index：当前对象中的位置或索引集合。
+    #       t：时序模型的事件时间张量。
+    #       dim_size：聚合输出的节点维度大小。
+    # 返回：out。
     def forward(self, msg: Tensor, index: Tensor, t: Tensor, dim_size: int):
         argmax = scatter_argmax(t, index, dim=0, dim_size=dim_size)
         out = msg.new_zeros((dim_size, msg.size(-1)))
@@ -590,28 +775,55 @@ class LastAggregator(torch.nn.Module):
         return out
 
 
+# 类型职责：按节点对输入消息求均值。
 class MeanAggregator(torch.nn.Module):
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：msg：边特征或时序消息张量。
+    #       index：当前对象中的位置或索引集合。
+    #       t：时序模型的事件时间张量；本实现不读取此参数，保留统一回调／协议签名。
+    #       dim_size：聚合输出的节点维度大小。
+    # 返回：scatter(msg, index, dim=0, dim_size=dim_size, reduce='mean')。
     def forward(self, msg: Tensor, index: Tensor, t: Tensor, dim_size: int):
         return scatter(msg, index, dim=0, dim_size=dim_size, reduce="mean")
 
 
+# 类型职责：用线性映射和余弦变换编码时间差。
 class TimeEncoder(torch.nn.Module):
+    # 用途：初始化 TimeEncoder 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：out_channels：图网络输入、输出或隐藏通道数。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, out_channels: int):
         super().__init__()
         self.out_channels = out_channels
         self.lin = Linear(1, out_channels)
 
-    # 重新初始化可学习参数。
+    # 用途：重新初始化可学习参数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_parameters(self):
         self.lin.reset_parameters()
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：t：时序模型的事件时间张量。
+    # 返回类型：Tensor：self.lin(t.view(-1, 1)).cos()。
     def forward(self, t: Tensor) -> Tensor:
         return self.lin(t.view(-1, 1)).cos()
 
 
+# 类型职责：用图注意力及边／时间特征计算当前邻居图上的节点表示。
 class GraphAttentionEmbedding(nn.Module):
+    # 用途：初始化 GraphAttentionEmbedding 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：in_dim：网络输入、输出或潜变量维度。
+    #       hid_dim：图网络输入、输出或隐藏通道数。
+    #       out_dim：网络输入、输出或潜变量维度。
+    #       edge_dim：关系类型编码或边特征维度。
+    #       dropout：训练时随机失活概率。
+    #       activation：激活层标识或实例。
+    #       num_heads：注意力头数量。
+    #       concat：多头输出是否拼接。
+    #       num_layers：神经网络层数。
+    #       flow：图消息传播方向；默认 'source_to_target'。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         in_dim,
@@ -658,7 +870,12 @@ class GraphAttentionEmbedding(nn.Module):
             )
         )
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：x：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定。
+    #       edge_index：形状为 2×E 的边端点索引。
+    #       edge_feats：当前批次边特征张量；默认 None。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：字典（h）。
     def forward(self, x, edge_index, edge_feats=None, **kwargs):
         for conv in self.convs[:-1]:
             x = conv(x, edge_index, edge_feats)
@@ -669,7 +886,14 @@ class GraphAttentionEmbedding(nn.Module):
         return {"h": x}
 
 
+# 类型职责：用 GRUCell 更新节点隐藏状态，并按节点保存跨批次状态。
 class GRU(nn.Module):
+    # 用途：初始化 GRU 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：x_dim：输入特征和隐藏状态维度。
+    #       h_dim：输入特征和隐藏状态维度。
+    #       device：计算设备或是否强制使用 CPU。
+    #       hidden_units：网络隐藏层宽度；默认 1。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, x_dim, h_dim, device, hidden_units=1):
         super(GRU, self).__init__()
         self.rnn = nn.GRU(x_dim, h_dim, num_layers=hidden_units)
@@ -679,21 +903,35 @@ class GRU(nn.Module):
         self.device = device
         self.reset_state()
 
-    # 清除当前模型运行状态。
+    # 用途：清除当前模型运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 hidden。
     def reset_state(self):
         self.hidden = self._init_hidden()
 
-    # 分离历史隐藏状态的自动求导图。
+    # 用途：分离历史隐藏状态的自动求导图。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 hidden。
     def detach_state(self):
         self.hidden = self.hidden.detach()
 
-    # 初始化循环层隐藏状态。
+    # 用途：初始化循环层隐藏状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：torch.zeros(self.hidden_units, self.h_dim,
+    # requires_grad=True).to(self.device)。
     def _init_hidden(self):
         return torch.zeros(self.hidden_units, self.h_dim, requires_grad=True).to(
             self.device
         )
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：xs：输入特征序列或分组特征。
+    #       h0：当前层的特征、潜变量或隐藏状态张量；维度由该层合同决定；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+    #       include_h：输出中是否包含隐藏表示；默认 False。
+    # 返回：xs；或 (xs, self.hidden)。
+    # 状态：更新实例字段 hidden。
     def forward(self, xs, h0=None, include_h=False):
         xs, self.hidden = self.rnn(xs, self.hidden)
 
@@ -702,8 +940,26 @@ class GRU(nn.Module):
         return xs, self.hidden
 
 
+# 类型职责：组合节点记忆、时间编码和邻居图表示，生成时序边端点嵌入。
 class TGNEncoder(nn.Module):
     # Code adapted from https://github.com/pyg-team/pytorch_geometric/blob/master/examples/tgn.py
+    # 用途：初始化 TGNEncoder 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：encoder：节点／图编码器或时间编码器。
+    #       memory：调查记忆控制器或其受限视图。
+    #       time_encoder：节点／图编码器或时间编码器。
+    #       in_dim：网络输入、输出或潜变量维度。
+    #       memory_dim：时序记忆或时间编码维度。
+    #       use_node_feats_in_gnn：图编码时是否加入节点属性特征。
+    #       edge_features：边特征或时序消息张量。
+    #       device：计算设备或是否强制使用 CPU。
+    #       use_memory：时序检测模型是否使用节点记忆；不同于 Agent 调查记忆消融。
+    #       use_time_enc：是否加入时间编码或时间顺序编码。
+    #       edge_dim：关系类型编码或边特征维度。
+    #       use_time_order_encoding：是否加入时间编码或时间顺序编码。
+    #       project_src_dst：是否分别投影源端与目标端表示。
+    #       node_map：公开节点类型或事件关系的编号映射。
+    #       edge_map：公开节点类型或事件关系的编号映射。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         encoder,
@@ -750,7 +1006,11 @@ class TGNEncoder(nn.Module):
         self.node_map = node_map
         self.edge_map = edge_map
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    #       inference：是否以推理模式执行当前前向过程；默认 False。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：字典（h, h_src, h_dst）。
     def forward(self, batch, inference=False, **kwargs):
         n_id = (
             batch.n_id_tgn
@@ -835,12 +1095,17 @@ class TGNEncoder(nn.Module):
 
         return {"h": h, "h_src": h_src, "h_dst": h_dst}
 
-    # 清除当前模型运行状态。
+    # 用途：清除当前模型运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_state(self):
         if self.use_memory or self.use_time_enc:  # if memory is used
             self.memory.reset_state()  # Flushes memory.
 
-    # 迁移参数及运行状态到指定设备。
+    # 用途：迁移参数及运行状态到指定设备。
+    # 输入：device：计算设备或是否强制使用 CPU。
+    # 返回：self。
+    # 状态：更新实例字段 device。
     def to_device(self, device):
         self.device = device
         if hasattr(self, "gru"):
@@ -848,6 +1113,7 @@ class TGNEncoder(nn.Module):
         return self
 
 
+# 类型职责：连接编码器、解码器与训练目标，提供状态重置和推理接口。
 class EdgePredictionModel(nn.Module):
     """Main PIDS model combining graph encoder with training objectives.
 
@@ -859,6 +1125,15 @@ class EdgePredictionModel(nn.Module):
         few_shot_mode: Whether currently in few-shot fine-tuning mode
     """
 
+    # 用途：初始化 EdgePredictionModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：encoder：节点／图编码器或时间编码器。
+    #       objectives：模型优化目标集合或少样本目标。
+    #       objective_few_shot：模型优化目标集合或少样本目标。
+    #       device：计算设备或是否强制使用 CPU。
+    #       is_running_mc_dropout：是否执行 Monte Carlo dropout 推理。
+    #       use_few_shot：是否启用原生少样本解码分支。
+    #       freeze_encoder：是否冻结编码器权重。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         encoder: nn.Module,
@@ -881,7 +1156,11 @@ class EdgePredictionModel(nn.Module):
         self.few_shot_mode = False
         self.freeze_encoder = freeze_encoder
 
-    # 生成当前输入的编码表示。
+    # 用途：生成当前输入的编码表示。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    #       inference：是否以推理模式执行当前前向过程；默认 False。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：(h, h_src, h_dst)。
     def embed(self, batch, inference=False, **kwargs):
         """Generate node embeddings for batch using encoder.
 
@@ -920,7 +1199,10 @@ class EdgePredictionModel(nn.Module):
         h, h_src, h_dst = self.gather_h(batch, res)
         return h, h_src, h_dst
 
-    # 构造节点编码输入与输出。
+    # 用途：构造节点编码输入与输出。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    #       inference：是否以推理模式执行当前前向过程。
+    # 返回：(h, h_src, h_dst, mask_nodes)。
     def _embed_nodes(self, batch, inference):
         """Runs the encoder, optionally applying input masking for reconstruction objectives."""
         train_mode = not inference
@@ -960,7 +1242,11 @@ class EdgePredictionModel(nn.Module):
 
         return h, h_src, h_dst, mask_nodes
 
-    # 执行该计算层的前向变换。
+    # 用途：执行该计算层的前向变换。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    #       inference：是否以推理模式执行当前前向过程；默认 False。
+    #       validation：验证数据或验证配置，不可用测试数据替代；默认 False。
+    # 返回：results。
     def forward(self, batch, inference=False, validation=False):
         """Forward pass: embed nodes and compute loss/scores across all objectives.
 
@@ -1016,7 +1302,9 @@ class EdgePredictionModel(nn.Module):
             results["loss"] = loss_or_scores
             return results
 
-    # 取得验证集平均精确率。
+    # 用途：取得验证集平均精确率。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：np.mean([d.get_val_score() for d in self.objectives])。
     def get_val_ap(self):
         """Get average validation score across all objectives.
 
@@ -1025,7 +1313,10 @@ class EdgePredictionModel(nn.Module):
         """
         return np.mean([d.get_val_score() for d in self.objectives])
 
-    # 迁移参数及运行状态到指定设备。
+    # 用途：迁移参数及运行状态到指定设备。
+    # 输入：device：计算设备或是否强制使用 CPU。
+    # 返回：self；或 self.to(device)。
+    # 状态：更新实例字段 device。
     def to_device(self, device):
         """Move model and associated components to specified device.
 
@@ -1049,7 +1340,9 @@ class EdgePredictionModel(nn.Module):
         self.device = device
         return self.to(device)
 
-    # 切换至模型评价模式。
+    # 用途：切换至模型评价模式。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def eval(self):
         """Set model to evaluation mode.
 
@@ -1060,7 +1353,10 @@ class EdgePredictionModel(nn.Module):
         if self.is_running_mc_dropout:
             raise ValueError("MC dropout is outside the frozen core profile")
 
-    # 收集目标节点隐藏表示。
+    # 用途：收集目标节点隐藏表示。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    #       res：原生前向计算的中间结果。
+    # 返回：(h, h_src, h_dst)。
     def gather_h(self, batch, res):
         """Extract source and destination node embeddings from encoder output.
 
@@ -1092,7 +1388,10 @@ class EdgePredictionModel(nn.Module):
 
         return h, h_src, h_dst
 
-    # 为微调阶段调整模型状态。
+    # 用途：为微调阶段调整模型状态。
+    # 输入：do：原生流程的操作／输出选择。
+    # 返回：None。
+    # 状态：更新实例字段 objectives, ssl_objective, few_shot_mode。
     def to_fine_tuning(self, do: bool):
         """Switch between self-supervised pretraining and few-shot fine-tuning.
 
@@ -1132,31 +1431,49 @@ class EdgePredictionModel(nn.Module):
             self.objectives = self.ssl_objective
             self.few_shot_mode = False
 
-    # 清除当前模型运行状态。
+    # 用途：清除当前模型运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset_state(self):
         """Reset encoder state (e.g., TGN memory) between evaluation windows."""
         if hasattr(self.encoder, "reset_state"):
             self.encoder.reset_state()
 
 
+# 类型职责：Velox：仅接受线性编码器，边类型预测及损失沿用共同实现。
 class VeloxModel(EdgePredictionModel):
     """Velox：仅接受线性编码器，边类型预测及损失沿用共同实现。"""
 
+    # 用途：初始化 VeloxModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：encoder：节点／图编码器或时间编码器。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, encoder, **kwargs):
         if not isinstance(encoder, LinearEncoder):
             raise ValueError("Velox requires LinearEncoder")
         super().__init__(encoder=encoder, **kwargs)
 
 
+# 类型职责：ORTHRUS：TGN包装的图注意力编码；是否启用记忆由冻结配置决定。
 class ORTHRUSModel(EdgePredictionModel):
     """ORTHRUS：TGN包装的图注意力编码；是否启用记忆由冻结配置决定。"""
 
+    # 用途：初始化 ORTHRUSModel 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：encoder：节点／图编码器或时间编码器。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, encoder, **kwargs):
         if not isinstance(encoder, TGNEncoder):
             raise ValueError("ORTHRUS requires TGNEncoder")
         super().__init__(encoder=encoder, **kwargs)
 
 
+# 用途：按配置组装编码器、解码器和目标函数，并设置计算设备。
+# 输入：data_sample：用于推导输入维度的实际图样本。
+#       device：计算设备或是否强制使用 CPU。
+#       cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       max_node_num：max 节点索引容量或图中节点数，由当前函数合同决定。
+# 返回：model。
 def build_model(data_sample, device, cfg, max_node_num):
     """
     Builds and loads the initial model into memory.
@@ -1186,6 +1503,14 @@ def build_model(data_sample, device, cfg, max_node_num):
     return model
 
 
+# 输入：encoder：节点／图编码器或时间编码器。
+#       objectives：模型优化目标集合或少样本目标。
+#       objective_few_shot：模型优化目标集合或少样本目标。
+#       cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       device：计算设备或是否强制使用 CPU。
+# 返回：model_type(encoder=encoder, objectives=objectives,
+# objective_few_shot=objective_few_shot, device=device,
+# is_running_mc_dropout=cfg._is_running_mc_d…。
 def model_factory(encoder, objectives, objective_few_shot, cfg, device):
     """按明确的方法配置选择模型；拒绝未知配置，避免误接为 ORTHRUS。"""
     methods = cfg.training.encoder.used_methods
@@ -1206,6 +1531,13 @@ def model_factory(encoder, objectives, objective_few_shot, cfg, device):
     ).to(device)
 
 
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       msg_dim：原始消息或聚合消息向量维度。
+#       in_dim：网络输入、输出或潜变量维度。
+#       device：计算设备或是否强制使用 CPU。
+#       max_node_num：max 节点索引容量或图中节点数，由当前函数合同决定。
+#       graph_reindexer：局部节点重编号器；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：encoder。
 def encoder_factory(cfg, msg_dim, in_dim, device, max_node_num, graph_reindexer):
     """根据已支持的线性或 TGN/图注意力配置构建编码器。"""
     node_hid_dim = cfg.training.node_hid_dim
@@ -1290,6 +1622,17 @@ def encoder_factory(cfg, msg_dim, in_dim, device, max_node_num, graph_reindexer)
     return encoder
 
 
+# 用途：按配置选择解码器并核对与目标函数的兼容性。
+# 输入：method：当前检测器或算法实现标识。
+#       objective：解码器和预测目标标识。
+#       cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       in_dim：网络输入、输出或潜变量维度。
+#       out_dim：网络输入、输出或潜变量维度。
+#       device：计算设备或是否强制使用 CPU；本实现不读取此参数，保留统一回调／协议签名。
+#       objective_cfg：训练目标配置；默认 None。
+# 返回：CustomEdgeMLP(in_dim=in_dim, out_dim=out_dim,
+# architecture=decoder_cfg.architecture_str, dropout=cfg.training.encoder.dropout,
+# src_dst_projection_c…；或 lambda x: x。
 def decoder_factory(
     method, objective, cfg, in_dim, out_dim, device, objective_cfg=None
 ):
@@ -1325,6 +1668,13 @@ def decoder_factory(
             raise ValueError(f"Invalid decoder {method}")
 
 
+# 用途：按配置选择损失目标及其所需的类别和维度。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       in_dim：网络输入、输出或潜变量维度；本实现不读取此参数，保留统一回调／协议签名。
+#       graph_reindexer：局部节点重编号器。
+#       device：计算设备或是否强制使用 CPU。
+#       objective_cfg：训练目标配置；默认 None。
+# 返回：objectives。
 def objective_factory(cfg, in_dim, graph_reindexer, device, objective_cfg=None):
     """Build training objectives from configuration.
 
@@ -1394,12 +1744,21 @@ def objective_factory(cfg, in_dim, graph_reindexer, device, objective_cfg=None):
     return objectives
 
 
+# 用途：按配置构造少样本解码模块，保留原生模型接口。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       graph_reindexer：局部节点重编号器；本实现不读取此参数，保留统一回调／协议签名。
+#       device：计算设备或是否强制使用 CPU；本实现不读取此参数，保留统一回调／协议签名。
+#       objective_cfg：训练目标配置；默认 None；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：None。
 def few_shot_decoder_factory(cfg, graph_reindexer, device, objective_cfg=None):
     if cfg.training.decoder.use_few_shot:
         raise ValueError("few-shot is excluded")
     return None
 
 
+# 用途：根据配置建立分类损失函数及权重。
+# 输入：loss：本次模型计算的损失值。
+# 返回：cross_entropy。
 def categorical_loss_fn_factory(loss: str):
     """Create categorical loss function (cross_entropy or BCE).
 
@@ -1417,6 +1776,9 @@ def categorical_loss_fn_factory(loss: str):
     raise ValueError(f"Invalid loss function {loss}")
 
 
+# 用途：把激活函数标识映射为对应 Torch 层。
+# 输入：activation：激活层标识或实例。
+# 返回：nn.Sigmoid()；或 nn.ReLU()；或 nn.Tanh()；或 其他分支见函数内 return。
 def activation_fn_factory(activation: str):
     """Create activation function (sigmoid, relu, tanh, prelu, etc.).
 
@@ -1442,6 +1804,10 @@ def activation_fn_factory(activation: str):
     raise ValueError(f"Invalid activation function {activation}")
 
 
+# 用途：按配置选择优化器并绑定待训练参数。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       parameters：当前组件的参数映射。
+# 返回：torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)。
 def optimizer_factory(cfg, parameters):
     """Create Adam optimizer with configured learning rate and weight decay.
 
@@ -1457,6 +1823,9 @@ def optimizer_factory(cfg, parameters):
     return torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
 
 
+# 用途：从一个实际输入图推导模型所需特征维度。
+# 输入：data：当前模型或预处理阶段使用的图／特征对象。
+# 返回：(msg_dim, edge_dim, in_dim)。
 def get_dimensions_from_data_sample(data):
     """Extract dimensions from data sample for model initialization.
 
@@ -1472,6 +1841,10 @@ def get_dimensions_from_data_sample(data):
     return (msg_dim, edge_dim, in_dim)
 
 
+# 用途：从输入配置和图特征确定边编码维度。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       msg_dim：原始消息或聚合消息向量维度。
+# 返回：edge_dim。
 def get_edge_dim(cfg, msg_dim):
     """Calculate edge feature dimension based on configured edge features.
 

@@ -1,5 +1,7 @@
 """公开模型类；按需解析历史序列化所需的类和损失回调。"""
 
+# 模块关系：包入口：声明本包职责与必要的公开导出；具体业务逻辑由同目录实现模块承担。
+
 from importlib import import_module
 
 __all__ = ["VeloxModel", "ORTHRUSModel", "OCRAPTModel", "NODLINKModel"]
@@ -37,6 +39,9 @@ _SERIALIZED_SYMBOLS = {
 }
 
 
+# 用途：按名称解析延迟加载对象或配置成员；未定义名称按属性访问合同报错。
+# 输入：name：当前对象、资源或字段的名称。
+# 返回：value。
 def __getattr__(name):
     family = _SERIALIZED_SYMBOLS.get(name)
     if family is None:

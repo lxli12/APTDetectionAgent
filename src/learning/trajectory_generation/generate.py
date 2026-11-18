@@ -1,5 +1,7 @@
 """教师轨迹生成、批次计划与失败恢复。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -45,7 +47,13 @@ generator_TEACHERS = {
 
 
 # ── 教师生成与共享 Agent 循环 ──
-# 在训练分区中调用指定教师执行完整调查。
+# 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+#       teacher：生成示范轨迹的教师策略配置。
+#       provider：模型供应商配置，包含接口与版本身份。
+#       agent：待运行的 Agent 实例或其配置。
+#       source_checkpoint：独立续跑所引用的已验证来源检查点；默认 None。
+#       resume：是否在同一输出目录从已提交检查点恢复；默认 False。
+# 返回：result。
 def generate(task, teacher, provider, agent, *, source_checkpoint=None, resume=False):
     """驱动工厂装配的教师 Agent，调查循环与正式运行相同。"""
     if task.partition not in TRAIN or task.split_role != "agent_train":
@@ -71,22 +79,39 @@ def generate(task, teacher, provider, agent, *, source_checkpoint=None, resume=F
     return result
 
 
+# 类型职责：只替换首次决策的教师修订包装器，后续调用委托原策略并保留身份。
 class FirstDecisionPolicy:
     """教师修订只替换首次动作；其余模型行为和身份委托原策略。"""
 
+    # 用途：初始化 FirstDecisionPolicy 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：policy：实现 Model 合同的生成策略。
+    #       decision：已解析的动作信封或当前待校验的模型决策。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, policy, decision):
         self.policy = policy
         self.decision = deepcopy(decision)
         self.pending = True
 
+    # 用途：转发底层策略身份，使修订重放与原策略身份核验一致。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.policy.policy_hash。
     @property
     def policy_hash(self):
         return self.policy.policy_hash
 
+    # 用途：读取底层策略保留的原始响应，供失败审计使用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.policy.last_raw_response。
     @property
     def last_raw_response(self):
         return self.policy.last_raw_response
 
+    # 用途：根据传入上下文产生一次模型响应；不直接执行其中的工具提议。
+    # 输入：context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
+    # 返回：ModelResponse(decision=deepcopy(self.decision),
+    # raw_response={'reviewed_decision': deepcopy(self.decision)},
+    # provider_metadata={'source': 'teacher_…；或 self.policy.act(context)。
+    # 状态：更新实例字段 pending。
     def act(self, context):
         if self.pending:
             self.pending = False
@@ -97,9 +122,15 @@ class FirstDecisionPolicy:
             )
         return self.policy.act(context)
 
+    # 用途：清空本对象的运行状态，按新任务或初始资源重新建立起点。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def reset(self, task):
         self.policy.reset(task)
 
+    # 用途：捕获恢复所需的当前状态，交给调用方持久化，不推进数据窗口。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（teacher_revision, delegate）。
     def snapshot(self):
         return {
             "teacher_revision": {
@@ -109,6 +140,11 @@ class FirstDecisionPolicy:
             "delegate": self.policy.snapshot(),
         }
 
+    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       events：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 pending。
     def restore(self, state, events):
         # 首次重执行读取原策略状态；后续恢复读取包装器已提交的消费标记。
         if state is not None and "teacher_revision" in state:
@@ -119,12 +155,21 @@ class FirstDecisionPolicy:
             state = state["delegate"]
         self.policy.restore(state, events)
 
+    # 用途：释放当前对象持有的连接、文件或模型资源，供正常结束和异常清理复用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def close(self):
         self.policy.close()
 
 
 # ── 审阅修订后的真实重执行 ──
-# 从已验证的决策前快照替换动作并重新执行后续轨迹。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+#       checkpoint：待读取或发布的检查点。
+#       corrected_action：经过审阅修改、需要重新执行验证的单个动作。
+#       output：本阶段的输出位置。
+# 返回：AgentRunner(agent=agent).run(task, resume=True)。
+# 调用关系：供显式审阅重执行的 Python 入口；普通生成流程不会自行改写教师动作。
 def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
     """从已提交窗口边界分支，重新执行未完成窗口及后续动作。"""
 
@@ -173,7 +218,15 @@ CONSTRUCTORS = {
 
 
 # ── 任务划分与时间边界 ──
-# 由分区、时间边界及初始状态生成稳定任务族身份。
+# 用途：由分区、时间边界及初始状态生成稳定任务族身份。
+# 输入：partition：数据分区标识；不能与其他分区的资源混用。
+#       start_ns：窗口或任务左端，UTC 整数纳秒。
+#       end_ns：窗口或任务右端，UTC 整数纳秒且不包含该时刻。
+#       visible_until_exclusive：当前允许公开数据的 UTC 纳秒上界，右端不含。
+#       environment_hash：来源环境／记忆状态的预期身份。
+#       memory_hash：来源环境／记忆状态的预期身份。
+# 返回：'TF-' + digest({'partition': partition, 'stream_start': start_ns, 'stream_end':
+# end_ns, 'initial_visible_until_exclusive': visible_until_exclusive,…。
 def task_family(
     partition,
     start_ns,
@@ -199,7 +252,16 @@ def task_family(
     )
 
 
-# 按对齐的公开日历窗口生成训练任务。
+# 用途：按对齐的公开日历窗口生成训练任务。
+# 输入：partition：数据分区标识；不能与其他分区的资源混用。
+#       start_ns：窗口或任务左端，UTC 整数纳秒。
+#       end_ns：窗口或任务右端，UTC 整数纳秒且不包含该时刻。
+#       length_ns：任务时间跨度，单位纳秒。
+#       initial_snapshot：续跑起点的完整状态。
+#       warm_starts：可用的已验证续跑起点集合；默认 None。
+# 返回：迭代产出：continuation(warm_starts[start], 'calendar_monitor', end_ns=stop)；或
+# 字典（partition, start_ns, end_ns, constructor, task_family_id）。
+# 调用关系：供显式构造训练日历的 Python 辅助入口；当前批处理 CLI 读取已给定 episode 清单，不自动调用。
 def calendar_tasks(
     partition,
     start_ns,
@@ -244,7 +306,12 @@ def calendar_tasks(
             }
 
 
-# 从已验证检查点构造保持来源身份的续跑任务。
+# 用途：从已验证检查点构造保持来源身份的续跑任务。
+# 输入：checkpoint_path：来源检查点路径或路径集合。
+#       constructor：构造环境／策略对象的注入回调。
+#       run_id：一次运行的唯一标识；默认 None。
+#       end_ns：窗口或任务右端，UTC 整数纳秒且不包含该时刻；默认 None。
+# 返回：字典（task, constructor, source_checkpoint, task_family_id）。
 def continuation(checkpoint_path, constructor, run_id=None, end_ns=None):
 
     if constructor not in CONSTRUCTORS:
@@ -288,7 +355,10 @@ def continuation(checkpoint_path, constructor, run_id=None, end_ns=None):
     }
 
 
-# 筛选满足指定构造条件的检查点并生成续跑任务。
+# 用途：筛选满足指定构造条件的检查点并生成续跑任务。
+# 输入：checkpoint_paths：来源检查点路径或路径集合。
+#       constructor：构造环境／策略对象的注入回调。
+# 返回：迭代产出：continuation(path, constructor)。
 def checkpoint_tasks(checkpoint_paths, constructor):
 
     for path in checkpoint_paths:
@@ -324,7 +394,9 @@ def checkpoint_tasks(checkpoint_paths, constructor):
 # 按冻结的双教师协议规划配对尝试、续跑回执和版本记录。
 
 
-# 校验训练任务并确定其公开任务族身份。
+# 用途：校验训练任务并确定其公开任务族身份。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：family。
 def family_for(config):
     task = EpisodeTask.model_validate(config["task"])
     if task.partition not in TRAIN or task.split_role != "agent_train":
@@ -378,7 +450,11 @@ def family_for(config):
 
 
 # ── 轨迹批次计划 ──
-# 为每个任务族生成确定性的双教师配对执行计划。
+# 用途：为每个任务族生成确定性的双教师配对执行计划。
+# 输入：protocol：教师生成与选择协议。
+#       episodes：训练或生成使用的任务配置序列。
+#       output：本阶段的输出位置。
+# 返回：字典（plan_hash）。
 def plan_batch(protocol, episodes, output):
     if (
         protocol.get("mixture_unit") != "complete_attempt"
@@ -404,7 +480,7 @@ def plan_batch(protocol, episodes, output):
             "source_checkpoint",
             "task_family_id",
             "constructor",
-            "components",
+            "memory",
             "ablations",
         }:
             raise ValueError("episode contains unsupported fields")
@@ -491,7 +567,11 @@ def plan_batch(protocol, episodes, output):
 
 
 # ── 单次生成和质量判断 ──
-# 执行或恢复单次教师调查并保存质量与版本结果。
+# 用途：执行或恢复单次教师调查并保存质量与版本结果。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       output：本阶段的输出位置。
+#       resume：是否在同一输出目录从已提交检查点恢复；默认 False。
+# 返回：candidate。
 def run_attempt(config, output, resume=False):
 
     config = deepcopy(config)
@@ -598,7 +678,12 @@ def run_attempt(config, output, resume=False):
 
 
 # ── 批次执行与复用 ──
-# 校验批计划并在进程锁下执行未完成的教师尝试。
+# 用途：校验批计划并在进程锁下执行未完成的教师尝试。
+# 输入：plan：已展开的实验或教师任务计划。
+#       output：本阶段的输出位置。
+#       resume：是否在同一输出目录从已提交检查点恢复；默认 False。
+#       max_attempts：当前批次最多执行的尝试次数；默认 None。
+# 返回：report。
 def execute_batch(plan, output, resume=False, max_attempts=None):
     body = {k: v for k, v in plan.items() if k != "plan_hash"}
     if digest(body) != plan.get("plan_hash"):
@@ -681,7 +766,9 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
 
 
 # ── 命令入口：解析参数后调用上述公开流程 ──
-# 解析轨迹子命令并调度生成、选择、审阅或转换步骤。
+# 用途：解析轨迹子命令并调度生成、选择、审阅或转换步骤。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None。
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)

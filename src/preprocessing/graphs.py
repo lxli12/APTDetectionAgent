@@ -1,5 +1,7 @@
 """从审计事件构建图与节点元数据。"""
 
+# 模块关系：从审计事件构建图与节点元数据。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -26,18 +28,28 @@ from runtime_metrics import log, log_start, log_tqdm
 from storage import load_tensor_artifact
 
 
+# 类型职责：仅用于原生训练图；端点是原始 index_id，不是公开节点 UUID。
 @dataclass(frozen=True)
 class IndexedEvent:
     """仅用于原生训练图；端点是原始 index_id，不是公开节点 UUID。"""
 
+    # 字段：edge_id — 目标事件记录或 edge: 前缀的事件标识。
     edge_id: str
+    # 字段：src_index_id — 源实体在原数据库中的整数索引，不替代 node_uuid。
     src_index_id: str
+    # 字段：dst_index_id — 目标实体在原数据库中的整数索引，不替代 node_uuid。
     dst_index_id: str
+    # 字段：relation — 当前事件的操作／关系类型。
     relation: str
+    # 字段：event_ns — 事件时间或版本记录关联的数据时间，UTC 整数纳秒。
     event_ns: int
+    # 字段：source_row_key — 源数据库事件行的稳定主键。
     source_row_key: str
 
 
+# 用途：从源数据库建立内部节点索引到类型与属性标签的映射。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：indexid2msg。
 def compute_indexid2msg(cfg):
     """Compute mapping from node index IDs to node types and feature labels.
 
@@ -60,7 +72,10 @@ def compute_indexid2msg(cfg):
         node_label_features = get_darpa_tc_node_feats_from_cfg(cfg)
         indexid2msg = {}
 
-        # 由已配置属性生成节点文本。
+        # 用途：由已配置属性生成节点文本。
+        # 输入：attrs：已观察实体的具体属性映射。
+        #       node_type：实体类型标识。
+        # 返回：label_str。
         def get_label_str_from_features(attrs, node_type):
             """Extract feature label from node attributes based on configured features.
 
@@ -140,6 +155,11 @@ def compute_indexid2msg(cfg):
         connect.close()
 
 
+# 用途：保存过滤后的节点属性映射和划分节点集合。
+# 输入：indexid2msg：内部节点编号到属性／标签的映射。
+#       split2nodes：数据划分到节点集合的映射。
+#       cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def save_indexid2msg(indexid2msg, split2nodes, cfg):
     """Save filtered node index-to-feature mapping to disk.
 
@@ -162,6 +182,9 @@ def save_indexid2msg(indexid2msg, split2nodes, cfg):
     torch.save(indexid2msg, os.path.join(out_dir, "indexid2msg.pkl"))
 
 
+# 用途：计算并保存各数据划分中实际出现的节点索引。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：split2nodes。
 def compute_and_save_split2nodes(cfg):
     """Compute and save mapping of dataset splits to their node sets.
 
@@ -193,6 +216,10 @@ def compute_and_save_split2nodes(cfg):
     return split2nodes
 
 
+# 用途：从数据库事件构造窗口溯源图，按配置融合重复关系边。
+# 输入：indexid2msg：内部节点编号到属性／标签的映射。
+#       cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def gen_edge_fused_tw(indexid2msg, cfg):
     """Generate time-windowed provenance graphs from database events.
 
@@ -338,6 +365,9 @@ def gen_edge_fused_tw(indexid2msg, cfg):
         connect.close()
 
 
+# 用途：解析本模块命令行入口，按参数执行对应数据处理／训练／评价流程。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def main(cfg):
     """Main construction pipeline: build graphs from database and save metadata.
 

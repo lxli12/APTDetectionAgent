@@ -1,5 +1,7 @@
 """实际数据库列形状的原生构图回归；数字索引不能冒充公开 UUID。"""
 
+# 模块关系：夹具与模拟输入 → 调用真实实现 → 核验状态、边界和返回合同；通过检查不代表真实攻击检测效果。
+
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,11 @@ from preprocessing import graphs
 from preprocessing.datasets import date_bounds, fuse_window
 
 
+# 用途：验证原生整数编号构图不放宽公共事件 ID 合同。
+# 输入：tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
+#       monkeypatch：pytest 替换依赖的夹具，测试结束自动还原。
+#       fuse：是否融合窗口内连续同类关系边。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 @pytest.mark.parametrize("fuse", [True, False])
 def test_database_indices_build_native_graph_without_relaxing_public_edge_contract(
     tmp_path, monkeypatch, fuse
@@ -51,9 +58,15 @@ def test_database_indices_build_native_graph_without_relaxing_public_edge_contra
     ]
 
     class Cursor:
+        # 用途：记录合成数据库查询及参数，模拟游标执行接口。
+        # 输入：sql：本测试参数化提供的 sql 场景值，具体取值见对应装饰器或调用点。
+        # 返回：None；结果通过本函数中的状态更新、文件写入或调用副作用交付。
         def execute(self, sql):
             assert "timestamp_rec>" in sql and "timestamp_rec<" in sql
 
+        # 用途：返回预设源数据行，供数据库到图编号映射核验。
+        # 输入：无外部参数，使用函数内明确构造的测试数据。
+        # 返回：rows。
         def fetchall(self):
             return rows
 

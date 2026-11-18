@@ -1,5 +1,7 @@
 """工具请求的进程隔离、传输协议和远程环境代理。"""
 
+# 模块关系：本地受限 RPC：凭据与报文 → 工具环境服务端 → 客户端 Environment 代理；属于运行时隔离接口，不是服务器部署脚本。
+
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -23,7 +25,6 @@ from env.schemas import (
     Edge,
     EpisodeTask,
     EvidenceCard,
-    KnowledgeCard,
     Node,
     ToolCall,
     ToolResult,
@@ -45,6 +46,8 @@ MAX_REQUEST = 4 * 1024 * 1024
 RPC_PROGRESS_INTERVAL = 10.0
 
 
+# 输入：connection：数据库、RPC 连接或连接配置；不得写入公开产物。
+# 返回类型：int：uid。
 def peer_uid(connection) -> int:
     """读取 Linux SO_PEERCRED；平台与 UID 授权条件由调用服务检查。"""
     _, uid, _ = struct.unpack(
@@ -53,15 +56,25 @@ def peer_uid(connection) -> int:
     return uid
 
 
+# 类型职责：本地 RPC 报文或方法合同错误，区别于连接层失败。
 class RPCProtocolError(ValueError):
     """A framed-message error; messages never include request/response payloads."""
 
+    # 用途：初始化 RPCProtocolError 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：code：稳定错误码。
+    #       message：RPC 消息或待显示文本。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, code, message):
         self.code = code
         super().__init__(message)
 
 
+# 类型职责：本地 RPC 连接与收发失败，保留方法和稳定错误码供定位。
 class RPCTransportError(RuntimeError):
+    # 用途：初始化 RPCTransportError 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：method：当前检测器或算法实现标识。
+    #       code：稳定错误码。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, method, code):
         self.method, self.code = method, code
         super().__init__(
@@ -69,9 +82,14 @@ class RPCTransportError(RuntimeError):
         )
 
 
+# 类型职责：固定服务端错误码；不把私有请求或响应正文带到策略侧。
 class RPCExecutionError(RuntimeError):
     """固定服务端错误码；不把私有请求或响应正文带到策略侧。"""
 
+    # 用途：初始化 RPCExecutionError 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：method：当前检测器或算法实现标识。
+    #       code：稳定错误码。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, method, code):
         self.method, self.code = method, code
         super().__init__(
@@ -79,6 +97,11 @@ class RPCExecutionError(RuntimeError):
         )
 
 
+# 用途：读取一条受长度约束的 JSON RPC 消息，拒绝截断或非法报文。
+# 输入：stream：已建立的输入输出流或本地连接。
+#       max_bytes：单个日志文件或 RPC 报文的字节上限。
+#       size_error：报文超限时使用的错误类型／错误码。
+# 返回：json.loads(line)。
 def read_json_line(stream, max_bytes: int, *, size_error: str):
     line = stream.readline(max_bytes + 1)
     if not line:
@@ -96,6 +119,10 @@ def read_json_line(stream, max_bytes: int, *, size_error: str):
     return json.loads(line)
 
 
+# 用途：将 JSON RPC 消息编码为单行并发送给连接对端。
+# 输入：stream：已建立的输入输出流或本地连接。
+#       value：待转换、校验或计算的输入值。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def write_json_line(stream, value) -> None:
     stream.write((canonical(value) + "\n").encode())
     stream.flush()
@@ -103,7 +130,14 @@ def write_json_line(stream, value) -> None:
 
 # ── 工具进程与共享状态快照 ──
 # 持有真实环境并处理白名单工具请求。
+# 类型职责：工具侧环境服务，验证调用身份与任务集合，仅分派允许的 RPC 方法。
 class ToolWorker:
+    # 用途：初始化 ToolWorker 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：env：实现 Environment 合同的当前调查环境。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       state_root：工具环境快照存储根目录。
+    #       allowed_tasks：服务端允许执行的冻结任务身份集合；默认 None。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, env, task, state_root, allowed_tasks=None):
         self.env, self.task = env, task
         self.root = Path(state_root)
@@ -127,6 +161,9 @@ class ToolWorker:
         env.configure_storage(self.root / "detector" / digest(task.model_dump())[7:])
         env.reset(task)
 
+    # 用途：在工具进程内捕获环境状态，返回已保存状态的受限引用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：(state, key)。
     def _snapshot(self):
 
         state = self.env.snapshot()
@@ -134,6 +171,9 @@ class ToolWorker:
         durable_json(self.root / (key[7:] + ".json"), state)
         return state, key
 
+    # 用途：从已验证的本地引用恢复工具状态，不接受任意路径输入。
+    # 输入：key：映射键或内容寻址身份。
+    # 返回：state。
     def _load_state(self, key):
 
         if not valid_ref(key):
@@ -143,11 +183,18 @@ class ToolWorker:
             raise ValueError("worker state integrity differs")
         return state
 
-    # 提取允许向策略发送的已释放环境状态。
+    # 用途：提取允许向策略发送的已释放环境状态。
+    # 输入：full：是否包含内部完整状态，公共观察始终保持受限；默认 True。
+    # 返回：字典（observation, calls, decisions, input_tokens, version, done, reason,
+    # window_started_monotonic, previous_window_finished_monotonic, detector_windo…。
     def public_state(self, *, full=True):
         e = self.env
         result = e.last_result
 
+        # 用途：提供远端已公开卡片的只读映射代理，按需读取正文。
+        # 输入：name：当前对象、资源或字段的名称。
+        #       ids：待读取的内部整数索引集合。
+        # 返回：按推导式整理的映射。
         def cards(name, ids):
             values = getattr(e, name)
             selected = values if full else {key: values[key] for key in ids}
@@ -169,9 +216,6 @@ class ToolWorker:
             "replace_cards": full,
             "evidence": cards("evidence", result.evidence_card_ids if result else []),
             "anomalies": cards("anomalies", result.anomaly_card_ids if result else []),
-            "knowledge": cards(
-                "knowledge", result.knowledge_card_ids if result else []
-            ),
             "visible": vars(e.replay.visible),
             "registry_hash": e.registry.hash,
             "detector_registry_hash": e.detectors.hash,
@@ -179,7 +223,11 @@ class ToolWorker:
             "pending_advance": e.pending_advance,
         }
 
-    # 校验请求方法与参数并调用受限环境接口。
+    # 用途：校验请求方法与参数并调用受限环境接口。
+    # 输入：method：当前检测器或算法实现标识。
+    #       args：当前函数或工具操作的入参集合。
+    # 返回：字典（error）；或 字典（result, state）。
+    # 状态：更新实例字段 task, trigger_index。
     def dispatch(self, method, args):
         e = self.env
         # 故障后只保留观察与停止入口，不能继续执行或提交不完整状态。
@@ -303,7 +351,10 @@ class ToolWorker:
             ),
         }
 
-    # 验证对端身份后循环处理工具进程请求。
+    # 用途：验证对端身份后循环处理工具进程请求。
+    # 输入：path：待读取、写入或核验的路径。
+    #       allowed_uid：隔离执行身份或允许连接的本地用户 UID。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def serve(self, path, allowed_uid):
         if self.env.adapter.production and (
             sys.platform != "linux"
@@ -346,6 +397,11 @@ class ToolWorker:
                     slots.release()
                     raise
 
+    # 用途：将一次 RPC 调用的结果或错误编码成统一响应。
+    # 输入：method：当前检测器或算法实现标识。
+    #       arguments：当前函数或工具操作的入参集合。
+    # 返回：字典（error）；或 response。
+    # 状态：更新实例字段 _rpc_failure。
     def _rpc_response(self, method, arguments):
         try:
             response = self.dispatch(method, arguments)
@@ -375,6 +431,10 @@ class ToolWorker:
             }
         return response
 
+    # 用途：逐条处理已认证连接上的请求，按 RPC 白名单调度。
+    # 输入：conn：已建立的输入输出流或本地连接。
+    #       mutations：允许改变服务端状态的方法集合。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def _serve_connection(self, conn, mutations):
         with conn, conn.makefile("rwb") as stream:
             try:
@@ -424,7 +484,14 @@ class ToolWorker:
 
 # ── 策略侧远程环境接口 ──
 # 以远程调用实现调查循环所需的环境接口。
+# 类型职责：本地 RPC 客户端代理，实现相同 Environment 合同。
 class RemoteEnvironment:
+    # 用途：初始化 RemoteEnvironment 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：socket_path：本地 Unix 域套接字路径。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       expected_uid：隔离执行身份或允许连接的本地用户 UID；默认 None。
+    #       timeout_seconds：请求或进程等待上限，单位秒；默认 300。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, socket_path, task, expected_uid=None, timeout_seconds=300):
 
         if not 0 < timeout_seconds <= 7200:
@@ -443,15 +510,28 @@ class RemoteEnvironment:
         if self._state["registry_hash"] != self.registry.hash:
             raise ValueError("remote tool registry differs")
 
+    # 用途：注入消融开关及记忆读取回调，决定实际可用工具和调查行为。
+    # 输入：ablations：控制记忆、历史、压缩和检测器的消融开关。
+    #       memory_reader：读取调查记忆的回调；禁用记忆时不可提供可调用入口；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 ablations, registry, memory_reader。
     def configure_investigation(self, ablations, memory_reader=None):
         self.ablations = dict(ablations)
         self.registry = self.registry.for_investigation(ablations)
         self.memory_reader = memory_reader
 
+    # 用途：累计真实模型输入 token；达到总预算时停止后续调用。
+    # 输入：count：本次实际输入 token 数或待累计数量。
+    # 返回：self.rpc('add_input_tokens', count=count)。
     def record_input_tokens(self, count):
         return self.rpc("add_input_tokens", count=count)
 
-    # 发送白名单请求并同步工具进程返回的公开状态。
+    # 用途：发送白名单请求并同步工具进程返回的公开状态。
+    # 输入：method：当前检测器或算法实现标识。
+    #       _update_state：收到 RPC 响应后是否同步客户端公开状态；默认 True。
+    #       arguments：当前函数或工具操作的入参集合。
+    # 返回：response['result']。
+    # 状态：更新实例字段 _state。
     def rpc(self, method, *, _update_state=True, **arguments):
         # 核验服务端身份后发送请求并读取公开返回值。
         try:
@@ -528,6 +608,11 @@ class RemoteEnvironment:
             self._sync()
         return response["result"]
 
+    # 用途：把远端返回的公共状态同步到客户端代理，供 Agent 读取。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 pending_advance, _input_tokens, observed_nodes, observed_edges,
+    # detectors, last_result。
     def _sync(self):
         s = self._state
         self.pending_advance = s.get("pending_advance", False)
@@ -537,7 +622,6 @@ class RemoteEnvironment:
         self.observed_nodes = set(s["observed_nodes"])
         self.observed_edges = set(s["observed_edges"])
         for name, model in (
-            ("knowledge", KnowledgeCard),
             ("evidence", EvidenceCard),
             ("anomalies", AnomalyCard),
         ):
@@ -559,28 +643,45 @@ class RemoteEnvironment:
             else None
         )
 
-    # 读取或同步当前累计输入令牌数。
+    # 用途：读取或同步当前累计输入令牌数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self._input_tokens。
     @property
     def input_tokens(self):
         return self._input_tokens
 
-    # 请求工具进程校验并重置任务状态。
+    # 用途：请求工具进程校验并重置任务状态。
+    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    #       defer_window：初始化时是否延迟开放第一个窗口，供恢复使用；默认 False。
+    # 返回：self.rpc('reset', task=task.model_dump(), defer_window=defer_window)。
     def reset(self, task, *, defer_window=False):
         return self.rpc("reset", task=task.model_dump(), defer_window=defer_window)
 
-    # 获取工具进程当前公开观测。
+    # 用途：获取工具进程当前公开观测。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.rpc('observe')。
     def observe(self):
         return self.rpc("observe")
 
-    # 向工具进程登记一次策略调用。
+    # 用途：向工具进程登记一次策略调用。
+    # 输入：input_tokens：模型实际消耗的输入 token 数；默认 0。
+    # 返回：self.rpc('invocation', input_tokens=input_tokens)。
     def invocation(self, input_tokens=0):
         return self.rpc("invocation", input_tokens=input_tokens)
 
-    # 请求工具进程校验待执行动作。
+    # 用途：请求工具进程校验待执行动作。
+    # 输入：call：工具名与参数组成的调用对象。
+    # 返回：self.rpc('validate', call=call.model_dump())。
     def validate(self, call):
         return self.rpc("validate", call=call.model_dump())
 
-    # 远程执行工具动作并更新公开状态。
+    # 用途：远程执行工具动作并更新公开状态。
+    # 输入：call：工具名与参数组成的调用对象。
+    #       forced_error：调用方已确定的拒绝原因；默认 None。
+    #       memory_committed：当前调用对应的记忆事务是否已经由 Agent 成功提交；默认 False。
+    # 返回：self.rpc('read_memory', call=call, case=case,
+    # memory_committed=memory_committed)；或 self.rpc('step', call=call,
+    # forced_error=forced_error, memory_committed=memory_committed)。
     def step(self, call, forced_error=None, *, memory_committed=False):
         call = call.model_dump() if hasattr(call, "model_dump") else call
         # Memory read is resolved against the current local structured state, never
@@ -601,62 +702,104 @@ class RemoteEnvironment:
             memory_committed=memory_committed,
         )
 
-    # 向远程环境记录无效动作。
+    # 用途：向远程环境记录无效动作。
+    # 输入：intended：模型试图执行但被拒绝的原始动作；默认 None。
+    #       error：待分类或向调用方传播的异常；默认 'invalid decision'。
+    # 返回：self.rpc('reject', intended=intended, error=error)。
     def reject(self, intended=None, error="invalid decision"):
         if hasattr(intended, "model_dump"):
             intended = intended.model_dump()
         return self.rpc("reject", intended=intended, error=error)
 
-    # 请求远程环境终止调查。
+    # 用途：请求远程环境终止调查。
+    # 输入：reason：状态转换、拒绝或停止的原因。
+    #       kind：当前记录／资源／阶段的类别标识；默认 None。
+    # 返回：self.rpc('stop', reason=reason, kind=kind)。
     def stop(self, reason, kind=None):
         return self.rpc("stop", reason=reason, kind=kind)
 
-    # 请求生成可用于恢复的环境快照。
+    # 用途：请求生成可用于恢复的环境快照。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.rpc('snapshot')。
     def snapshot(self):
         return self.rpc("snapshot")
 
-    # 请求远程环境恢复指定快照。
+    # 用途：请求远程环境恢复指定快照。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       retry_execution_error：是否允许恢复已记录的执行故障状态；默认 False。
+    # 返回：self.rpc('restore', state=state,
+    # retry_execution_error=retry_execution_error)。
     def restore(self, state, retry_execution_error=False):
         return self.rpc(
             "restore", state=state, retry_execution_error=retry_execution_error
         )
 
+    # 用途：设置检测状态与快照的持久化位置，不创建新的实验身份。
+    # 输入：root：所属组件的根目录或产物存储对象；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def configure_storage(self, root):
         # 工具进程拥有独立存储目录，不能采用策略侧提供的任意路径。
         pass
 
+    # 用途：在本窗已提交后公开下一数据窗口；末尾返回终止观察。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self.rpc('open_next_window')。
     def open_next_window(self):
         return self.rpc("open_next_window")
 
+    # 用途：将新窗口事件交给触发匹配，返回实际命中与触发状态。
+    # 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+    # 返回：self.rpc('match_triggers', records=records)。
     def match_triggers(self, records):
         return self.rpc("match_triggers", records=records)
 
-    # 请求从已验证快照启动后续任务。
+    # 用途：请求从已验证快照启动后续任务。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+    # 返回：self.rpc('warm_start', state=state, task=task.model_dump())。
     def start_from_snapshot(self, state, task):
         return self.rpc("warm_start", state=state, task=task.model_dump())
 
+    # 用途：读取当前已公开数据的 UTC 纳秒右端，右端事件不包含在内。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self._state['visible']['event_ns']。
     @property
     def visible_until(self):
         return self._state["visible"]["event_ns"]
 
+    # 用途：报告当前数据适配器是否属于真实生产数据，测试夹具不能伪装成正式数据。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self._state['production']。
     @property
     def production_data(self):
         return self._state["production"]
 
+    # 用途：读取指定已可见实体的类型与属性；不可见对象不能穿透时间门控。
+    # 输入：node_id：目标实体记录或 node: 前缀的实体标识。
+    # 返回：Node.model_validate(self.rpc('node', uuid=node_id))。
     def node(self, node_id):
         return Node.model_validate(self.rpc("node", uuid=node_id))
 
+    # 用途：按事件标识读取已经公开的事件，不存在或不可见时按适配器合同处理。
+    # 输入：edge_id：目标事件记录或 edge: 前缀的事件标识。
+    # 返回：Edge.model_validate(result) if result else None。
     def edge(self, edge_id):
         result = self.rpc("edge", edge_id=edge_id)
         return Edge.model_validate(result) if result else None
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def close(self):
         """RPC 连接按调用关闭；worker 生命周期由启动器持有。"""
         pass
 
 
 # ── 隔离角色的公开资源凭证 ──
-# 产生仅含公开资源身份的环境回执。
+# 用途：产生仅含公开资源身份的环境回执。
+# 输入：inventory_path：清单文件路径。
+#       output：本阶段的输出位置。
+#       runtime_uid：隔离执行身份或允许连接的本地用户 UID。
+# 返回：receipt。
 def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
     """Privileged coordinator verifies private resources before dropping UID.
 
@@ -687,7 +830,6 @@ def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
         "evaluator",
         "source_manifest",
         "data_snapshots",
-        "knowledge_manifest_hash",
     }
     receipt = {
         "freeze_hash": freeze_hash,
@@ -714,7 +856,11 @@ def issue_public_freeze_receipt(inventory_path, output, runtime_uid):
     return receipt
 
 
-# 核验公开环境回执的来源和内容。
+# 用途：核验公开环境回执的来源和内容。
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份。
+#       expected_owner_uid：隔离执行身份或允许连接的本地用户 UID；默认 0。
+# 返回：receipt。
 def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
     """Unprivileged worker verifies a coordinator-owned receipt, without GT access."""
     path = Path(path)
@@ -755,7 +901,9 @@ def verify_public_receipt(path, expected_hash, expected_owner_uid=0):
 
 
 # ── 命令入口：解析参数后调用上述公开流程 ──
-# 读取任务与环境配置并启动隔离工具服务。
+# 用途：读取任务与环境配置并启动隔离工具服务。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)

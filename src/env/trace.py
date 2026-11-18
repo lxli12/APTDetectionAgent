@@ -1,5 +1,7 @@
 """当前轨迹读取、检查点关联和执行证据核验。"""
 
+# 模块关系：定位并读取权威事件／运行身份 → 校验完整轨迹 → 导出或加载已提交检查点；不对旧运行补造缺失事实。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,12 +11,16 @@ import json
 
 from apt_agent.validation import ActionValidator
 from env.event_store import read_events
-from env.schemas import InternalDecisionEnvelope, KnowledgeCard
+from env.schemas import InternalDecisionEnvelope
 from env.tools.registry import default_registry
 from storage import atomic_json, digest
 
 
 # ── 当前产物读取 ──
+# 用途：按运行终止原因与完成状态判断是否为完整调查。
+# 输入：metadata：与输入成员顺序和来源对应的元数据。
+# 返回：metadata.get('done') is True and metadata.get('termination_reason') ==
+# 'stream_exhausted' and (metadata.get('status') != 'failed')。
 def investigation_completed(metadata):
     return (
         metadata.get("done") is True
@@ -23,14 +29,22 @@ def investigation_completed(metadata):
     )
 
 
+# 用途：定位运行的标准轨迹文件。
+# 输入：root：所属组件的根目录或产物存储对象。
+# 返回：Path(root) / 'events.jsonl'。
 def trace_path(root):
     return Path(root) / "events.jsonl"
 
 
+# 用途：定位运行身份与状态元数据文件。
+# 输入：root：所属组件的根目录或产物存储对象。
+# 返回：Path(root) / 'run.json'。
 def run_metadata_path(root):
     return Path(root) / "run.json"
 
 
+# 输入：path：待读取、写入或核验的路径。
+# 返回：字典（events）。
 def read_trace_document(path):
     """读取原始事件或当前格式的可读导出；不转换历史合同。"""
     path = Path(path)
@@ -40,6 +54,10 @@ def read_trace_document(path):
     return {"events": [event for step in document["steps"] for event in step["events"]]}
 
 
+# 用途：按引用逐项读取运行产物记录，不另造与原始事件竞争的事实来源。
+# 输入：path：待读取、写入或核验的路径。
+#       record：当前处理的一条记录或序列元素；默认 None。
+# 返回：迭代产出：value；或 None；或 rows[record - 1]；或 其他分支见函数内 return。
 def iter_artifact_records(path, record=None):
     path = Path(path)
     if record is not None and record < 1:
@@ -74,11 +92,18 @@ def iter_artifact_records(path, record=None):
         raise ValueError("record exceeds artifact length")
 
 
+# 用途：读取运行中的案件、告警及其历史视图。
+# 输入：root：所属组件的根目录或产物存储对象。
+# 返回：json.loads((Path(root) / 'investigation.json').read_text())。
 def read_investigation(root):
     return json.loads((Path(root) / "investigation.json").read_text())
 
 
 # ── 检查点导出与恢复校验 ──
+# 用途：从运行元数据提取允许公开的配置与资源身份。
+# 输入：environment：环境配置或环境状态。
+#       memory：调查记忆控制器或其受限视图。
+# 返回：(digest(env), digest(mem))。
 def public_identity(environment, memory):
     env = copy.deepcopy(environment)
     mem = copy.deepcopy(memory)
@@ -90,6 +115,11 @@ def public_identity(environment, memory):
     return digest(env), digest(mem)
 
 
+# 用途：导出可继续运行的检查点引用与身份，保留事件前缀和来源信息。
+# 输入：run_root：运行产物根目录。
+#       state_hash：状态快照的预期内容摘要。
+#       output：本阶段的输出位置。
+# 返回：digest(bundle)。
 def export_checkpoint(run_root, state_hash, output):
 
     root = Path(run_root)
@@ -123,6 +153,10 @@ def export_checkpoint(run_root, state_hash, output):
     return digest(bundle)
 
 
+# 用途：校验导出的检查点身份后加载恢复包。
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份；默认 None。
+# 返回：bundle。
 def load_checkpoint(path, expected_hash=None):
 
     bundle = json.loads(Path(path).read_text())
@@ -151,11 +185,13 @@ def load_checkpoint(path, expected_hash=None):
 
 
 # ── 当前执行轨迹的证据核验 ──
+# 用途：核对轨迹中的事件引用、模型动作、记忆提交和工具反馈是否一致。
+# 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+# 返回：calls。
 def validate_trace(records):
     previous = None
     known_e = {}
     known_a = {}
-    known_k = {}
     resources = records[0]["resource_refs"] if records else {}
     pending = None
     recovery = None
@@ -181,7 +217,6 @@ def validate_trace(records):
                 raise ValueError("initial state must precede all decisions")
             known_e = dict(p["memory"]["evidence"])
             known_a = dict(p["memory"]["anomalies"])
-            known_k = dict(p["memory"].get("knowledge", {}))
             if any(
                 c["visible_until_exclusive"] > p["visible_until_exclusive"]
                 or (
@@ -222,7 +257,6 @@ def validate_trace(records):
                     for k in (
                         "evidence_card_ids",
                         "anomaly_card_ids",
-                        "knowledge_card_ids",
                     )
                 ):
                     raise ValueError("recovery must not fabricate investigation facts")
@@ -249,7 +283,7 @@ def validate_trace(records):
             current = {
                 "start": p,
                 "operations": [],
-                "cards": {"evidence": [], "anomalies": [], "knowledge": []},
+                "cards": {"evidence": [], "anomalies": []},
                 "wake": {},
                 "valid": False,
             }
@@ -291,18 +325,13 @@ def validate_trace(records):
             )
             for op in p["operations"]:
                 if (
-                    not (
-                        set(op["evidence_refs"])
-                        | set(op["anomaly_refs"])
-                        | set(op.get("knowledge_refs", []))
-                    )
+                    not (set(op["evidence_refs"]) | set(op["anomaly_refs"]))
                     <= context_ids
                 ):
                     raise ValueError("memory reference outside serialized context")
                 if (
                     not set(op["evidence_refs"]) <= known_e.keys()
                     or not set(op["anomaly_refs"]) <= known_a.keys()
-                    or not set(op.get("knowledge_refs", [])) <= known_k.keys()
                 ):
                     raise ValueError("unobserved memory reference")
             current["transaction"] = p
@@ -325,26 +354,22 @@ def validate_trace(records):
                 current["valid"]
                 and p["tool_name"]
                 != current.get("resolved_decision", current["llm"]["response"])[
-                    "next_action"
+                    "action"
                 ]["tool_name"]
             ):
                 raise ValueError("executed tool differs from policy")
         elif kind == "cards":
             result = current.get("result", {})
-            if result.get("status") != "ok" and (
-                p["evidence"] or p["anomalies"] or p.get("knowledge")
-            ):
+            if result.get("status") != "ok" and (p["evidence"] or p["anomalies"]):
                 raise ValueError("failed tool produced facts")
             for name, key, store, payload_key in [
                 ("evidence", "evidence_id", known_e, "evidence"),
                 ("anomalies", "anomaly_id", known_a, "anomalies"),
-                ("knowledge", "knowledge_id", known_k, "knowledge_cards"),
             ]:
                 if [c[key] for c in p.get(name, [])] != result.get(
                     {
                         "evidence": "evidence_card_ids",
                         "anomalies": "anomaly_card_ids",
-                        "knowledge": "knowledge_card_ids",
                     }[name],
                     [],
                 ):
@@ -353,15 +378,12 @@ def validate_trace(records):
                     c[key]: c for c in result.get("payload", {}).get(payload_key, [])
                 }
                 for card in p.get(name, []):
-                    if name != "knowledge" and (
-                        (
-                            card["event_time_max"] is not None
-                            and card["event_time_max"]
-                            >= card["visible_until_exclusive"]
-                        )
-                        or card["visible_until_exclusive"]
-                        > result["visible_until_exclusive"]
-                    ):
+                    if (
+                        card["event_time_max"] is not None
+                        and card["event_time_max"] >= card["visible_until_exclusive"]
+                    ) or card["visible_until_exclusive"] > result[
+                        "visible_until_exclusive"
+                    ]:
                         raise ValueError("future evidence")
                     shown = payload_cards.get(card[key])
                     if shown != card:
@@ -437,19 +459,6 @@ def validate_trace(records):
                             raise ValueError("immutable card changed")
                     elif card["produced_by_call_id"] != result["call_id"]:
                         raise ValueError("new card has wrong producer")
-                    if name == "knowledge":
-
-                        KnowledgeCard.model_validate(card)
-                        if not resources.get("knowledge_manifest_hash"):
-                            raise ValueError("knowledge trace lacks frozen manifest")
-                        if card[key] not in store and result["tool_name"] not in (
-                            "search_attack_knowledge",
-                            "get_attack_object",
-                            "expand_attack_relations",
-                        ):
-                            raise ValueError(
-                                "knowledge cannot originate from an environment evidence tool"
-                            )
                     store.setdefault(card[key], card)
             current["cards"] = p
         elif kind == "wake":

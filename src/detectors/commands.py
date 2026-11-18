@@ -1,5 +1,7 @@
 """检测器准备、评价和测量命令。"""
 
+# 模块关系：检测器准备、评价和测量命令。
+
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -16,6 +18,9 @@ from evaluation.system_metrics import measure_main
 from storage import atomic_json
 
 
+# 用途：解析检测器准备、状态或核验命令并调用准备流水线。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：0。
 def detectorctl_main(argv=None):
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"
@@ -91,6 +96,9 @@ def detectorctl_main(argv=None):
     return 0
 
 
+# 用途：读取独立检测器运行并执行公开评价入口。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：evaluate_prepared(args.base, args.runs, workers=args.workers)。
 def detector_evaluation_main(argv=None):
     # 评价进程独立加载私有标签，不与策略进程共享输入。
 
@@ -106,6 +114,9 @@ def detector_evaluation_main(argv=None):
     return evaluate_prepared(args.base, args.runs, workers=args.workers)
 
 
+# 用途：转交检测器资源与耗时测量命令。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：measure_main(argv)。
 def detector_measurement_main(argv=None):
     # 计时与效果评价分开，测量不会由训练恢复命令隐式启动。
 

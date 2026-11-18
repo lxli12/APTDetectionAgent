@@ -1,4 +1,6 @@
-"""环境准备与知识构建命令。"""
+"""环境准备命令。"""
+
+# 模块关系：环境准备命令。
 
 from __future__ import annotations
 
@@ -10,18 +12,10 @@ from env.environment import (
     build_environment as control_build_environment,
     data_preflight,
 )
-from env.knowledge import (
-    build_index,
-    identity,
-    load_config as build_knowledge_load_config,
-    normalize_to_disk,
-    verify_artifact,
-)
 from env.tools.registry import default_registry
 from preprocessing.datasets import build_split_manifest, public_partition
 from storage import (
     atomic_json,
-    canonical,
     digest,
     read_json,
     require_test_inputs,
@@ -30,50 +24,9 @@ from storage import (
 )
 
 
-def build_knowledge_main():
-    parser = argparse.ArgumentParser(
-        description="APT investigation and detector commands"
-    )
-    parser.add_argument("command", choices=["normalize", "index", "verify"])
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--output-root", type=Path)
-    parser.add_argument("--model-cache", type=Path)
-    parser.add_argument(
-        "--download-models",
-        action="store_true",
-        help="Explicitly download pinned encoder/reranker into --model-cache during index",
-    )
-    args = parser.parse_args()
-    config = build_knowledge_load_config(args.config)
-    if args.output_root:
-        config.output_root = args.output_root.resolve()
-    if args.download_models and (args.command != "index" or not args.model_cache):
-        parser.error("--download-models requires index and an explicit --model-cache")
-    # 根据子命令执行规范化、索引构建或已有产物校验。
-    if args.command == "normalize":
-        result = {
-            "normalized_path": str(normalize_to_disk(config)),
-            "status": "NORMALIZED",
-        }
-    elif args.command == "index":
-        path = build_index(
-            config, cache_dir=args.model_cache, download_models=args.download_models
-        )
-        result = {
-            "artifact_path": str(path),
-            "knowledge_manifest_hash": digest(verify_artifact(path)),
-            "status": "COMPLETE",
-        }
-    else:
-        path = config.output_root / digest(identity(config))[7:]
-        result = {
-            "artifact_path": str(path),
-            "knowledge_manifest_hash": digest(verify_artifact(path)),
-            "status": "COMPLETE",
-        }
-    print(canonical(result))
-
-
+# 用途：解析本地工具服务的控制命令，并建立或核验受限调查运行配置。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：0 if result['ok'] else 1；或 0。
 def control_main(argv=None):
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"

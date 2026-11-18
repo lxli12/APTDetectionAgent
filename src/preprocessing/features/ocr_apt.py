@@ -4,6 +4,8 @@
 调用方显式提供特征列顺序；保留上游去零列、L2 与 MinMax 计算顺序。
 """
 
+# 模块关系：特征链路：公开窗口图与正常训练资源 → 当前特征视角的转换／拟合 → 图张量和来源清单；成员顺序必须可还原到实体与事件。
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -23,11 +25,17 @@ TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
 NODE_TYPES = ("file", "netflow", "subject")
 
 
+# 输入：relations：允许的事件关系类型集合。
+# 返回：list(product(NODE_TYPES, sorted(relations), NODE_TYPES))。
 def typed_relation_vocabulary(relations):
     """固定公开类型/操作空间，避免用未来边决定 RGCN 维度。"""
     return list(product(NODE_TYPES, sorted(relations), NODE_TYPES))
 
 
+# 用途：将类型关系入／出度及时间特征转换成 OCR 图张量和对应实体清单。
+# 输入：view：已投影的数据视图，不能从中推断未展示成员。
+#       time_bounds：仅由正常训练窗口拟合的时间列边界；默认 None。
+# 返回：(data, manifest)。
 def ocr_features(view, time_bounds=None):
     """Original incoming/outgoing relation-degree features with fixed columns.
 
@@ -114,6 +122,8 @@ def ocr_features(view, time_bounds=None):
     return data, manifest
 
 
+# 输入：views：按窗口组织的节点和事件视图。
+# 返回：bounds。
 def fit_time_bounds(views):
     """只在正常训练窗口拟合时间列，之后验证和测试复用。"""
     bounds = {column: [float("inf"), float("-inf")] for column in TIME_COLUMNS}
@@ -150,6 +160,11 @@ def fit_time_bounds(views):
     return bounds
 
 
+# 用途：按实体类型聚合关系和时间统计，生成 OCR 需要的节点特征列。
+# 输入：args：当前函数或工具操作的入参集合。
+#       graph_df：原生构图结果的数据表。
+#       sorted_edge_types：固定顺序的关系类型词表。
+# 返回：x_list_df。
 def ocr_feature_engineering(args, graph_df, sorted_edge_types):
 
     all_nodes_uuid = set(
@@ -294,6 +309,10 @@ def ocr_feature_engineering(args, graph_df, sorted_edge_types):
     return x_list_df
 
 
+# 用途：稳定排列 OCR 特征列，保证训练、验证、推理使用同一列顺序。
+# 输入：host：被调查的数据源主机标识。
+#       edge_types：固定顺序的关系类型词表。
+# 返回：sorted_edge_types。
 def order_x_features(host, edge_types):
     if host == "cadets":
         edge_types = [

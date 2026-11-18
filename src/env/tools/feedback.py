@@ -1,5 +1,7 @@
 """合同错误的公开反馈；只传播固定原因、字段约束和已净化的 RPC 提示。"""
 
+# 模块关系：合同错误的公开反馈；只传播固定原因、字段约束和已净化的 RPC 提示。
+
 import json
 import re
 
@@ -29,7 +31,6 @@ _CONTRACT_ERRORS = {
     "stale_context": "stale context. Correct the referenced state or fields before retrying.",
     "task_must_freeze_complete_positive_tool_limits": "task must freeze complete positive tool limits. Correct the referenced state or fields before retrying.",
     "test_requires_frozen_experiment": "test requires frozen experiment. Correct the referenced state or fields before retrying.",
-    "unknown_knowledge_evidence_basis": "unknown knowledge evidence basis. Correct the referenced state or fields before retrying.",
     "decision_id_reused_with_different_memory_operations": "Use a new decision_id for a different memory transaction.",
     "trigger_entity_must_already_be_observed": "Select node_uuid from entities already observed in this episode.",
     "new_trigger_deadline_must_be_in_the_future": "Set review_at after the current released data time.",
@@ -44,10 +45,16 @@ _CONTRACT_ERRORS = {
 }
 
 
+# 类型职责：已由合同校验生成的公开提示；跨 RPC 保留而不再次压缩。
 class PublicValidationError(ValueError):
     """已由合同校验生成的公开提示；跨 RPC 保留而不再次压缩。"""
 
 
+# 输入：error：待分类或向调用方传播的异常。
+#       requested：模型原始提议或服务响应，不应在补全时原地改写。
+#       visible_until：当前允许公开数据的 UTC 纳秒上界，右端不含。
+# 返回：字典（code, field, message, requested_action, visible_until_exclusive,
+# tool_executed, memory_committed）。
 def rejection_feedback(error, requested, visible_until):
     """保留拒绝的原请求和稳定规则，明确事务与工具均未执行。"""
     head, _, detail = error.partition(":")
@@ -67,14 +74,22 @@ def rejection_feedback(error, requested, visible_until):
     }
 
 
+# 类型职责：稳定错误码决定反馈；提示文字不参与错误分类。
 class ContractError(PublicValidationError):
     """稳定错误码决定反馈；提示文字不参与错误分类。"""
 
+    # 用途：初始化 ContractError 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：code：稳定错误码。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, code):
         self.code = code
         super().__init__(f"{code}: {_CONTRACT_ERRORS[code]}")
 
 
+# 用途：从校验器路径提取可读字段位置，便于模型定位参数错误。
+# 输入：parts：路径或字段层级的片段序列。
+# 返回：'.'.join((re.sub('[^a-zA-Z0-9_\\[\\]-]', '?', str(p))[:80] for p in parts)) or
+# 'arguments'。
 def _field_path(parts):
     # 路径只包含有限长度的字段字符，不附带输入值或异常上下文。
     return (
@@ -84,6 +99,12 @@ def _field_path(parts):
 
 
 # ── 策略可见的固定纠错反馈 ──
+# 用途：区分未观察、未加载和可引用的记录，拒绝模型引用不存在的依据。
+# 输入：refs：需要校验的引用集合。
+#       available：当前实际可引用的对象集合。
+#       field：错误所属字段或待处理字段名。
+#       addressable：已保存且可通过读取工具取回的记录集合；默认 ()。
+# 返回：None。
 def validate_references(refs, available, *, field, addressable=()):
     """Reject absent evidence without echoing arbitrary model-supplied strings."""
     missing = set(refs) - set(available)
@@ -108,8 +129,14 @@ def validate_references(refs, available, *, field, addressable=()):
     )
 
 
-# 把内部校验失败映射为可向策略公开的固定说明。
-def public_validation_error(exc, prefix=("next_action", "arguments")):
+# 用途：把内部校验失败映射为可向策略公开的固定说明。
+# 输入：exc：待分类或向调用方传播的异常。
+#       prefix：校验错误路径的前缀；默认 ('action', 'arguments')。
+# 返回：str(exc)；或 f'Invalid decision field {path}: satisfy one alternative: ' + ' OR
+# '.join(('[' + ' '.join(dict.fromkeys(errors)) + ']' for errors in alternatives.v…；或
+# (f'Invalid decision field {path}: {exc.validator}.' if path.startswith('memory_ops')
+# else f'Invalid tool parameter at {path}: {exc.validator}.') + …；或 其他分支见函数内 return。
+def public_validation_error(exc, prefix=("action", "arguments")):
     if isinstance(exc, PublicValidationError):
         return str(exc)
     if isinstance(exc, jsonschema.ValidationError):
@@ -232,7 +259,7 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
                     "string_type": "Supply a string.",
                     "list_type": "Supply a JSON array.",
                     "dict_type": "Supply a JSON object.",
-                    "union_tag_invalid": "Use a declared memory op with its arguments object; tool calls belong in next_action, not memory_ops.",
+                    "union_tag_invalid": "Use a declared memory op with its arguments object; tool calls belong in action, not memory_ops.",
                     "union_tag_not_found": "Supply op and arguments for each memory operation; put operation parameters inside arguments.",
                 }.get(
                     error["type"],
@@ -253,6 +280,10 @@ def public_validation_error(exc, prefix=("next_action", "arguments")):
     return "invalid tool request"
 
 
+# 输入：exc：待分类或向调用方传播的异常。
+# 返回：all((error['type'] not in {'value_error', 'assertion_error'} or
+# isinstance(error.get('ctx', {}).get('error'), PublicValidationError) for error in e…；或
+# isinstance(exc, (PublicValidationError, jsonschema.ValidationError))。
 def is_contract_error(exc):
     """只有显式请求错误或字段约束错误可归为 invalid。"""
     if isinstance(exc, ValidationError):

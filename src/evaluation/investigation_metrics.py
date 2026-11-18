@@ -1,5 +1,7 @@
 """调查告警匹配、证据和发现时间评价。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -10,6 +12,10 @@ from evaluation.detection_metrics import evaluation_scope, node_metrics, ratio
 from evaluation.system_metrics import distribution, summarize_usage
 
 
+# 用途：求预测攻击与真实攻击之间的最大权重一对一匹配。
+# 输入：weights：损失权重或模型参数。
+# 返回：[]；或 sorted(((column, row) if transpose else (row, column) for (row, column) in
+# pairs))。
 def maximum_weight_matching(weights):
     """Return (row, column) assignments maximizing total weight.
 
@@ -65,6 +71,10 @@ def maximum_weight_matching(weights):
     )
 
 
+# 用途：计算攻击节点集合的匹配权重并执行一对一配对。
+# 输入：predictions：模型给出的预测值或预测节点集合。
+#       attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+# 返回：按推导式筛选／映射后的列表。
 def graph_matching(predictions, attacks):
     """Maximum cardinality first, intersection size only as a secondary score."""
     intersections = [[len(p & g) for g in attacks] for p in predictions]
@@ -77,12 +87,19 @@ def graph_matching(predictions, attacks):
     return [(i, j) for i, j in maximum_weight_matching(weights) if intersections[i][j]]
 
 
+# 用途：从原始记录中提取本计算需要的状态或审计字段。
+# 输入：value：待转换、校验或计算的输入值。
+# 返回：value.model_dump(mode='json') if hasattr(value, 'model_dump') else dict(value)。
 def _record(value):
     return (
         value.model_dump(mode="json") if hasattr(value, "model_dump") else dict(value)
     )
 
 
+# 用途：提取评价需要的有效告警记录，保持告警身份与版本。
+# 输入：values：待转换、校验或计算的输入值。
+# 返回：sorted((a for a in alerts if a['status'] == 'active'), key=lambda a:
+# a['alert_id'])。
 def _alerts(values):
     alerts = [_record(value) for value in values]
     ids = [a["alert_id"] for a in alerts]
@@ -93,6 +110,9 @@ def _alerts(values):
     )
 
 
+# 用途：按告警来源链整理历史版本，供首次发现与后续扩展评价。
+# 输入：history：按时间排序的动作或告警历史。
+# 返回：grouped。
 def _history_by_lineage(history):
     grouped = defaultdict(list)
     for value in history:
@@ -132,6 +152,12 @@ def _history_by_lineage(history):
     return grouped
 
 
+# 用途：根据真实攻击起点与有效告警时间计算发现延迟。
+# 输入：attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       active_alerts：当前有效或最终提交的告警集合。
+#       history：按时间排序的动作或告警历史。
+#       attack_starts：各攻击的真实开始时间，仅评价时使用。
+# 返回：(summary, rows)。
 def time_to_detection(attacks, active_alerts, history, attack_starts):
     """Earliest start of a continuously valid final hit, not stale past hits."""
     grouped = _history_by_lineage(history)
@@ -207,6 +233,9 @@ def time_to_detection(attacks, active_alerts, history, attack_starts):
     return summary, rows
 
 
+# 用途：统计告警引用的实际证据规模。
+# 输入：alert：一条告警及其证据支持节点。
+# 返回：(nodes, edges)。
 def _evidence_size(alert):
     nodes = set(alert.get("predicted_malicious_nodes", ())) | set(
         alert.get("anchor_nodes", ())
@@ -219,6 +248,14 @@ def _evidence_size(alert):
     return nodes, edges
 
 
+# 用途：根据运行轨迹与独立真实标签计算调查质量指标。
+# 输入：universe：评价使用的节点全集或各分区全集。
+#       attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       final_alerts：当前有效或最终提交的告警集合。
+#       alert_history：所有告警版本的历史。
+#       attack_starts：各攻击的真实开始时间，仅评价时使用。
+#       usage：模型或工具实际返回的用量统计；默认 None。
+# 返回：result。
 def evaluate_run(
     universe, attacks, final_alerts, alert_history, attack_starts, usage=None
 ):
@@ -325,6 +362,11 @@ def evaluate_run(
     return result
 
 
+# 用途：计算最终提交恶意节点集合的精确率、召回率及匹配结果。
+# 输入：universe：评价使用的节点全集或各分区全集。
+#       attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       predicted_nodes：模型提交的恶意节点集合或按攻击分组的集合。
+# 返回：字典（evaluation_scope, node, attack, per_attack）。
 def evaluate_node_submission(universe, attacks, predicted_nodes):
     """Baseline adapter without invented alert groups, continuous scores or TTD."""
     attacks = {key: set(value) for key, value in attacks.items()}

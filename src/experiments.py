@@ -1,5 +1,7 @@
 """实验配置解析、策略绑定和组合计划。"""
 
+# 模块关系：模型配置和默认参数 → 数据分区／种子／消融组合 → 独立实验计划与冻结设置；实验调度不改写 Agent 内部工具合同。
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -16,6 +18,9 @@ from preprocessing.datasets import source_TEST as TEST
 from storage import digest, file_hash, path_component
 
 
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       args：当前函数或工具操作的入参集合。
+# 返回：settings。
 def resolve_settings(config, args):
     """CLI选择本次实验，允许覆盖已有参数；不为每次运行另建源码配置。"""
     if args.model not in config["models"]:
@@ -25,7 +30,6 @@ def resolve_settings(config, args):
     local = settings["policy"]["kind"] == "local"
     generation_fields = {
         "temperature": "temperature",
-        "max_output_tokens": "max_new_tokens" if local else "max_tokens",
         **({"prefill_chunk_size": "prefill_chunk_size"} if local else {}),
     }
     for source, target in generation_fields.items():
@@ -49,6 +53,10 @@ def resolve_settings(config, args):
                     "generation option does not apply to this policy: " + key
                 )
             settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
+    # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
+    settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings[
+        "context"
+    ]["max_output_tokens"]
     if args.seed < 0 or (args.detector_seed is not None and args.detector_seed < 0):
         raise ValueError("seeds must be nonnegative")
     root = Path(args.data_root or settings["data_root"]).resolve()
@@ -73,30 +81,51 @@ def resolve_settings(config, args):
     return settings
 
 
+# 类型职责：以声明字段保存 Variant 配置／状态；字段含义见下方逐项说明。
 class Variant(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # 字段：policy — 策略训练版本：base、sft 或 dec_grpo；不是模型实例。
     policy: Literal["base", "sft", "dec_grpo"]
-    ablation: Literal["full", "no_knowledge", "no_memory", "no_detector"] = "full"
+    # 字段：ablation — 实验消融变体；映射到实际上下文与工具开关。
+    ablation: Literal[
+        "full", "no_memory", "no_detector", "no_history", "no_compaction"
+    ] = "full"
     # Each configuration/ablation is preregistered in its own immutable freeze.
+    # 字段：frozen_inventory — 冻结实验配置摘要或输入清单。
     frozen_inventory: Path
+    # 字段：freeze_hash — 该变体独立冻结的输入身份。
     freeze_hash: str
+    # 字段：agent_template — 该实验变体使用的 Agent 配置模板路径。
     agent_template: Path
+    # 字段：launch_template — 该实验变体的启动配置模板路径。
     launch_template: Path
 
 
+# 类型职责：以声明字段保存 ExperimentConfig 配置／状态；字段含义见下方逐项说明。
 class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # 字段：experiment_id — 实验组合的稳定名称。
     experiment_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    # 字段：data_root — 数据、结果或工作文件根目录。
     data_root: Path
+    # 字段：output_root — 当前实验或准备阶段的结果根目录。
     output_root: Path
+    # 字段：python — 运行计划使用的 Python 可执行文件路径。
     python: Path
+    # 字段：launcher — 执行任务计划的启动入口路径。
     launcher: Path
+    # 字段：seeds — 独立实验随机种子列表。
     seeds: list[int] = Field(min_length=1)
+    # 字段：partitions — 本配置实际运行的数据分区集合。
     partitions: list[str]
+    # 字段：variants — 策略与消融组合清单。
     variants: list[Variant] = Field(min_length=1)
+    # 字段：tasks — 数据分区到任务模板路径的映射。
     tasks: dict[str, Path]
 
-    # 检查测试分区、种子和变体组合的完整性。
+    # 用途：检查测试分区、种子和变体组合的完整性。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：self。
     @model_validator(mode="after")
     def validate_grid(self):
         if set(self.partitions) != set(TEST) or len(self.partitions) != len(TEST):
@@ -129,6 +158,11 @@ class ExperimentConfig(BaseModel):
         return self
 
 
+# 用途：把选定模型配置和运行上下文预算绑定到一次实验。
+# 输入：variant：实验消融变体标识。
+#       agent：待运行的 Agent 实例或其配置。
+#       frozen：已冻结的实验输入描述。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def bind_policy(variant, agent, frozen):
     policy = agent["policy"]
     if policy.get("kind") != "local":
@@ -152,7 +186,9 @@ def bind_policy(variant, agent, frozen):
     elif not adapter or Path(adapter).resolve() != Path(selected["path"]).resolve():
         raise ValueError("variant checkpoint differs from selected input resource")
 
-    # 计算冻结推理文件集合的身份并确认模型权重存在。
+    # 用途：计算冻结推理文件集合的身份并确认模型权重存在。
+    # 输入：resource：一个资源条目。
+    # 返回：digest(files)。
     def fingerprint(resource):
         files = {
             name: "sha256:" + sha.removeprefix("sha256:")
@@ -178,6 +214,10 @@ def bind_policy(variant, agent, frozen):
     policy["base_model_hash"], policy["policy_hash"] = base_hash, expected
 
 
+# 用途：展开实验配置中的模型、分区、种子与消融组合，返回独立任务计划。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       selected：已经选择的候选成员或行；默认 None。
+# 返回：字典（plan_hash）。
 def plan(config, selected=None):
     variants = [
         v for v in config.variants if selected is None or v.ablation in selected
@@ -226,7 +266,13 @@ def plan(config, selected=None):
                 agent["task"] = task
                 agent["policy"]["seed"] = seed
                 agent["ablations"] = {
-                    k: False for k in ("disable_memory", "disable_detector")
+                    k: False
+                    for k in (
+                        "disable_memory",
+                        "disable_detector",
+                        "disable_history",
+                        "disable_compaction",
+                    )
                 }
                 agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
                 launch = deepcopy(launch_template)
@@ -288,9 +334,14 @@ AGENT_ABLATIONS = {
     "full": {},
     "no_memory": {"disable_memory": True},
     "no_detector": {"disable_detector": True},
+    "no_history": {"disable_history": True},
+    "no_compaction": {"disable_compaction": True},
 }
 
 
+# 输入：settings：本次已解析并冻结的运行设置。
+#       output：本阶段的输出位置。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def save_settings(settings, output):
     """保存解析后的参数；同一任务续跑仅允许调整执行额度。"""
     path = output / "config.yaml"

@@ -1,5 +1,7 @@
 """按时间推进已部署检测器，发布当前可见评分。"""
 
+# 模块关系：加载冻结后端 → 分窗口更新特征和推理 → 标准评分行与状态快照 → 按事件时间及可用时间查询异常卡；不在工具进程训练模型。
+
 from __future__ import annotations
 
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
@@ -73,17 +75,32 @@ from runtime_metrics import (
 from storage import digest, file_hash, load_tensor_artifact
 
 
+# 类型职责：用稳定事件编号查找仍被邻居槽位引用的特征。
 class _NeighborColumn:
     """用稳定事件编号查找仍被邻居槽位引用的特征。"""
 
+    # 用途：初始化 _NeighborColumn 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：ids：待读取的内部整数索引集合。
+    #       values：待转换、校验或计算的输入值。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, ids, values):
         self.ids, self.values = ids, values
 
+    # 用途：按输入键／索引读取 _NeighborColumn 的对应成员，保留输入索引顺序。
+    # 输入：ids：待读取的内部整数索引集合。
+    # 返回：self.values[torch.searchsorted(self.ids, ids.cpu())]。
     def __getitem__(self, ids):
 
         return self.values[torch.searchsorted(self.ids, ids.cpu())]
 
 
+# 输入：raw：尚未规范化的记录或原始图表示。
+#       reindexer：局部节点重编号器。
+#       device：计算设备或是否强制使用 CPU。
+#       capacity：缓存或内部节点索引的容量。
+#       loader_cfg：时序采样与图批处理配置。
+#       state：已捕获的运行状态或待恢复快照。
+# 返回：[[], [], [[current]]]。
 def _tgn_graph(raw, reindexer, device, capacity, loader_cfg, state):
     """沿用原生邻居更新顺序，仅保留有效槽位引用的边特征。"""
 
@@ -127,6 +144,10 @@ def _tgn_graph(raw, reindexer, device, capacity, loader_cfg, state):
     return [[], [], [[current]]]
 
 
+# 用途：只捕获有效邻居槽位、边特征及节点缓存，供时序状态恢复。
+# 输入：state：已捕获的运行状态或待恢复快照。
+# 返回：None；或 字典（neighbors, e_id, cur_e_id, node_feat_cache, node_type_cache,
+# features）。
 def _neighbor_snapshot(state):
     if not state:
         return None
@@ -141,6 +162,12 @@ def _neighbor_snapshot(state):
     }
 
 
+# 用途：把保存的有效邻居和特征缓存重建到指定设备。
+# 输入：saved：已捕获的运行状态或待恢复快照。
+#       capacity：缓存或内部节点索引的容量。
+#       config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       device：计算设备或是否强制使用 CPU。
+# 返回：字典；或 字典（neighbor_loader, assoc, node_feat_cache, node_type_cache, features）。
 def _restore_neighbors(saved, capacity, config, device):
 
     if saved is None:
@@ -165,11 +192,18 @@ def _restore_neighbors(saved, capacity, config, device):
 
 # ── 原生节点映射 ──
 # 将可见节点 UUID 解析为核心模型所需的原始索引与属性。
+# 类型职责：按公开边界解析节点原整数索引、类型及属性，供时序后端构造张量。
 class CoreNodeResolver:
+    # 用途：初始化 CoreNodeResolver 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：dataset：数据分区标识；不能与其他分区的资源混用。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, dataset):
         self.dataset = dataset
 
-    # 查询当前可见节点的原始索引、类型并补齐模型属性字段。
+    # 用途：查询当前可见节点的原始索引、类型并补齐模型属性字段。
+    # 输入：uuid：目标实体记录或 node: 前缀的实体标识。
+    #       boundary：当前允许公开数据的 UTC 纳秒上界，右端不含。
+    # 返回：(int(index), kind, attrs)。
     def __call__(self, uuid, boundary):
 
         index, kind, attributes = self.dataset.node_record(uuid, Visibility(boundary))
@@ -182,10 +216,15 @@ class CoreNodeResolver:
 
 # ── Velox 与 ORTHRUS 流式后端 ──
 # 管理冻结核心模型、原生图状态及流式推理阶段。
+# 类型职责：内置时序核心的冻结推理适配器；保存有效邻居状态，不在线更新训练权重。
 class FrozenCoreBackend:
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
+    # 用途：初始化 FrozenCoreBackend 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：descriptor：冻结的推理资源和运行参数描述。
+    #       node_resolver：按实体标识和公开边界解析节点属性的回调。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, descriptor, node_resolver):
 
         for name in (
@@ -234,7 +273,10 @@ class FrozenCoreBackend:
         )
         self.reset()
 
-    # 重置模型时序状态和事件缓冲。
+    # 用途：重置模型时序状态和事件缓冲。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 neighbor_state, batch_index, window_edges。
     def reset(self):
         saved = load_tensor_artifact(
             self.descriptor["initial_neighbors"]["path"],
@@ -253,16 +295,23 @@ class FrozenCoreBackend:
         if self.model is not None:
             self.model.reset_state()
 
-    # 等待设备计算结束以准确计时。
+    # 用途：等待设备计算结束以准确计时。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def synchronize(self):
         if str(self.device).startswith("cuda"):
 
             torch.cuda.synchronize(self.device)
 
-    # 读取后端当前的设备内存使用量。
+    # 用途：读取后端当前的设备内存使用量。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：gpu_memory_usage(self.device)。
     def memory_usage(self):
         return gpu_memory_usage(self.device)
 
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 batch_index, neighbor_state。
     def restore(self, state):
         """恢复窗口末的有效邻居，不重放累计原始图。"""
         if state["identity"] != self.identity:
@@ -287,6 +336,8 @@ class FrozenCoreBackend:
             self.model.reset_state()
         self.graph_buffer.completed = state["completed_windows"]
 
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（identity, neighbors, batch_index, completed_windows）。
     def snapshot(self):
         """冻结权重独立引用；仅序列化后续计算会读取的邻居状态。"""
 
@@ -302,7 +353,12 @@ class FrozenCoreBackend:
             "completed_windows": self.graph_buffer.completed,
         }
 
-    # 把新释放事件交给原生图缓冲并返回完成批次。
+    # 用途：把新释放事件交给原生图缓冲并返回完成批次。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       edges：当前图窗口的事件边集合。
+    # 返回：迭代产出：selected[pos:pos + size]。
+    # 状态：更新实例字段 boundary, window_edges, graph_event_max, required, batch_index。
     def native_batches(self, start, end, edges):
         self.boundary = end
         size = self.cfg.batching.intra_graph_batching.edges.intra_graph_batch_size
@@ -314,7 +370,11 @@ class FrozenCoreBackend:
                 yield selected[pos : pos + size]
                 self.batch_index += 1
 
-    # 构造节点标签对应的冻结词向量特征。
+    # 用途：构造节点标签对应的冻结词向量特征。
+    # 输入：kind：当前记录／资源／阶段的类别标识。
+    #       attrs：已观察实体的具体属性映射。
+    # 返回：zero；或 vector / (np.linalg.norm(vector) + 1e-12)。
+    # 状态：更新实例字段 word2vec。
     def _embedding(self, kind, attrs):
 
         if self.word2vec is None:
@@ -344,7 +404,9 @@ class FrozenCoreBackend:
         )
         return vector / (np.linalg.norm(vector) + 1e-12)
 
-    # 更新当前原生批次的节点与事件特征。
+    # 用途：更新当前原生批次的节点与事件特征。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    # 返回：None；或 字典（graph, raw, edges）。
     def feature_update(self, batch):
         if not batch:
             return None
@@ -400,7 +462,10 @@ class FrozenCoreBackend:
         )
         return {"graph": datasets[2][0][-1].to(self.device), "raw": raw, "edges": batch}
 
-    # 对当前批次执行冻结模型前向评分。
+    # 用途：对当前批次执行冻结模型前向评分。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象。
+    # 返回：[]；或 result.detach().cpu().tolist()。
+    # 状态：更新实例字段 model。
     def infer(self, features):
         if features is None:
             return []
@@ -427,12 +492,20 @@ class FrozenCoreBackend:
             raise ValueError("native score alignment invalid")
         return result.detach().cpu().tolist()
 
-    # 推进推理后的原生时序模型状态。
+    # 用途：推进推理后的原生时序模型状态。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       scores：检测器输出的异常分数；不是恶意标签或置信概率；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def update_state(self, features, scores):
         # 邻居已在构图阶段按原生顺序更新；失败时由窗口恢复边界重新计算。
         pass
 
-    # 将当前推理结果转换为带源事件关联的评分行。
+    # 用途：将当前推理结果转换为带源事件关联的评分行。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象。
+    #       scores：检测器输出的异常分数；不是恶意标签或置信概率。
+    # 返回：[]；或 core_score_rows(features['edges'], scores,
+    # self.calibration['sorted_benign_scores'], self.descriptor['template_id'],
+    # self.required, self.graph_even…。
     def materialize_rows(self, features, scores):
         if features is None:
             return []
@@ -455,9 +528,23 @@ class FrozenCoreBackend:
 
 # ── 检测器注册与窗口调用 ──
 # 管理检测器产物、执行配置与已释放评分。
+# 类型职责：加载冻结检测资源并按公开范围查询评分，统一管理后端状态与身份。
 class FrozenDetectorRegistry:
     """Background frozen detector clock; Agent queries never execute a model."""
 
+    # 用途：初始化 FrozenDetectorRegistry 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：partition：数据分区标识；不能与其他分区的资源混用。
+    #       artifacts：已经发布的评分或模型资源集合。
+    #       templates：检测器公开目录及其模板定义；默认 None。
+    #       runtime_descriptors：检测器到冻结推理描述的映射；默认 None。
+    #       profile：方法配置、执行配置或正常统计参照，按当前组件区分；默认 'warm_cached'。
+    #       hardware_profile：实际测量的硬件与并发执行配置；默认 None。
+    #       concurrency_profile：实际测量的硬件与并发执行配置；默认 None。
+    #       timing_evidence：已核验的耗时测量证据；默认 None。
+    #       backends：检测器标识到推理后端的映射；默认 None。
+    #       qualification_mode：是否处于训练诊断或独立准入核验模式；默认 False。
+    #       training_diagnostic：是否处于训练诊断或独立准入核验模式；默认 False。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         partition,
@@ -566,7 +653,10 @@ class FrozenDetectorRegistry:
                 raise ValueError("backend differs from frozen deployment descriptor")
         self.reset()
 
-    # 清空释放窗口、评分与后端运行状态。
+    # 用途：清空释放窗口、评分与后端运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 end, windows, rows。
     def reset(self):
         self.end = None
         self.windows = []
@@ -574,6 +664,9 @@ class FrozenDetectorRegistry:
         for backend in self.backends.values():
             backend.reset()
 
+    # 用途：捕获恢复所需的当前状态，交给调用方持久化，不推进数据窗口。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（registry_hash, profile_hash, end, backends）。
     def snapshot(self):
         return {
             "registry_hash": self.hash,
@@ -582,6 +675,10 @@ class FrozenDetectorRegistry:
             "backends": {key: value.snapshot() for key, value in self.backends.items()},
         }
 
+    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 end。
     def restore(self, state):
         if (
             state["registry_hash"] != self.hash
@@ -593,6 +690,9 @@ class FrozenDetectorRegistry:
         for key, backend in self.backends.items():
             backend.restore(state["backends"][key])
 
+    # 用途：返回当前组件实际公开的能力元数据，供装配和上下文目录使用。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：按推导式筛选／映射后的列表。
     def capabilities(self):
         allowed = {
             "description",
@@ -616,7 +716,12 @@ class FrozenDetectorRegistry:
 
     catalog = capabilities
 
-    # 推进所有检测器并释放当前窗口可见的评分。
+    # 用途：推进所有检测器并释放当前窗口可见的评分。
+    # 输入：start_ns：窗口或任务左端，UTC 整数纳秒。
+    #       end_ns：窗口或任务右端，UTC 整数纳秒且不包含该时刻。
+    #       edges：当前图窗口的事件边集合。
+    # 返回：telemetry。
+    # 状态：更新实例字段 rows, end, windows。
     def advance_window(self, start_ns, end_ns, edges):
 
         if (
@@ -700,6 +805,14 @@ class FrozenDetectorRegistry:
         release_gpu_cache(torch)
         return telemetry
 
+    # 用途：按查询范围、公开上界和续页位置返回当前可读结果。
+    # 输入：detector_id：当前检测器或算法实现标识。
+    #       start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       visible：携带公开时间上界的 Visibility 对象。
+    #       call_id：本次工具调用的审计标识。
+    #       limit：本次读取／处理的数量限制；其具体单位由当前函数定义；默认 None。
+    # 返回：cards。
     def query(
         self,
         detector_id,
@@ -793,15 +906,25 @@ class FrozenDetectorRegistry:
 # ── 公开能力注册表 ──
 # 只读取不含标签的冻结准入注册表。
 # 约束公开注册表中允许出现的检测器元数据。
+# 类型职责：以声明字段保存 PublicMetadata 配置／状态；字段含义见下方逐项说明。
 class PublicMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # 字段：granularity — 评分对象粒度：边、节点、局部子图或实体窗口。
     granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
+    # 字段：anomaly_view — 检测方法的异常视角描述。
     anomaly_view: str
+    # 字段：feature_view — 当前检测器采用的特征视角。
     feature_view: str
+    # 字段：description — 显示标签或阶段说明。
     description: str = ""
+    # 字段：supported_partitions — 该方法声明支持的数据分区。
     supported_partitions: list[str]
 
 
+# 用途：加载冻结且不含攻击标签的检测器准入目录，并核对预期哈希。
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份。
+# 返回：templates。
 def load_public_registry(path, expected_hash):
     """Read only a frozen, GT-free admission projection, never its private report."""
 
@@ -831,7 +954,14 @@ def load_public_registry(path, expected_hash):
 
 
 # ── 单窗口执行与原始计时 ──
-# 测量窗口内特征更新、推理、状态更新和评分生成耗时。
+# 用途：测量窗口内特征更新、推理、状态更新和评分生成耗时。
+# 输入：backend：实际执行特征更新、推理和快照的检测后端。
+#       detector_id：当前检测器或算法实现标识。
+#       start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+#       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+#       edges：当前图窗口的事件边集合。
+# 返回：(rows, {'detector_id': detector_id, 'edge_count': len(edges), 'total_ms':
+# (time.perf_counter_ns() - began) / 1000000.0, **backend.metrics})；或 (rows, telemetry)。
 def measure_window(backend, detector_id, start, end, edges):
     if isinstance(backend, FrozenNativeBackend):
         began = time.perf_counter_ns()
@@ -911,12 +1041,17 @@ _RECONSTRUCTION_RNG_LOCK = Lock()
 
 
 # ── OCR-APT 与 NODLINK 流式后端 ──
+# 类型职责：从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。
 class FrozenReconstructionBackend:
     """从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。"""
 
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
+    # 用途：初始化 FrozenReconstructionBackend 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：descriptor：冻结的推理资源和运行参数描述。
+    #       dataset：数据分区标识；不能与其他分区的资源混用。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, descriptor, dataset):
 
         self.descriptor = deepcopy(descriptor)
@@ -941,11 +1076,11 @@ class FrozenReconstructionBackend:
             self.model = load_reconstruction_model(descriptor)
         self.device = (
             self.model.device
-            if descriptor["template_id"] == "ocrapt_local_subgraph"
+            if descriptor["template_id"] == "ocr_apt"
             else next(self.model.parameters()).device
         )
         self.reference = None
-        if descriptor["template_id"] == "nodlink_process_reconstruction":
+        if descriptor["template_id"] == "nodlink":
 
             root = Path(descriptor["resources"]["text"]["path"])
             self.reference = {
@@ -963,7 +1098,10 @@ class FrozenReconstructionBackend:
             )
         self.reset()
 
-    # 为新任务重置模型和可见数据状态。
+    # 用途：为新任务重置模型和可见数据状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 end, cpu_rng, cuda_rng。
     def reset(self):
 
         self.end = None
@@ -980,7 +1118,9 @@ class FrozenReconstructionBackend:
             else None
         )
 
-    # 保存可恢复的运行状态。
+    # 用途：保存可恢复的运行状态。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（identity, end, completed_windows, cpu_rng, cuda_rng）。
     def snapshot(self):
         return {
             "identity": self.identity,
@@ -992,7 +1132,10 @@ class FrozenReconstructionBackend:
             "cuda_rng": self.cuda_rng.tolist() if self.cuda_rng is not None else None,
         }
 
-    # 从已保存状态恢复模型或环境。
+    # 用途：从已保存状态恢复模型或环境。
+    # 输入：state：已捕获的运行状态或待恢复快照。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 end, cpu_rng, cuda_rng。
     def restore(self, state):
 
         if state["identity"] != self.identity:
@@ -1007,17 +1150,28 @@ class FrozenReconstructionBackend:
             else None
         )
 
-    # 等待设备计算完成以形成可靠时间边界。
+    # 用途：等待设备计算完成以形成可靠时间边界。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def synchronize(self):
         if str(self.device).startswith("cuda"):
 
             torch.cuda.synchronize(self.device)
 
-    # 报告模型状态的内存用量。
+    # 用途：报告模型状态的内存用量。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：gpu_memory_usage(self.device)。
     def memory_usage(self):
         return gpu_memory_usage(self.device)
 
-    # 按照原生模型边界读取事件批次。
+    # 用途：按照原生模型边界读取事件批次。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       edges：当前图窗口的事件边集合。
+    # 返回：迭代产出：(start, end, tuple(selected), end, [e.edge_id for e in raw])；或 (bucket *
+    # self.interval, (bucket + 1) * self.interval, rows, (bucket + 1) * self.interval,
+    # [e.edge_id for e in rows])。
+    # 状态：更新实例字段 end。
     def native_batches(self, start, end, edges):
         if (
             start % self.interval
@@ -1057,7 +1211,9 @@ class FrozenReconstructionBackend:
                 )
         self.end = end
 
-    # 更新下一批所需的特征状态。
+    # 用途：更新下一批所需的特征状态。
+    # 输入：batch：原生模型计算批次；与工具返回页大小分开。
+    # 返回：(data, metadata, view['edges'])；或 nodlink_features(view, self.reference)。
     def feature_update(self, batch):
 
         start, end, edges, release_end, required = batch
@@ -1083,7 +1239,10 @@ class FrozenReconstructionBackend:
             return data, metadata, view["edges"]
         return nodlink_features(view, self.reference)
 
-    # 执行当前批次的真实模型评分。
+    # 用途：执行当前批次的真实模型评分。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象。
+    # 返回：scores。
+    # 状态：更新实例字段 cpu_rng, cuda_rng。
     def infer(self, features):
 
         devices = [torch.device(self.device)] if self.cuda_rng is not None else []
@@ -1099,15 +1258,24 @@ class FrozenReconstructionBackend:
                 self.cuda_rng = torch.cuda.get_rng_state(self.device)
         return scores
 
-    # 将当前事件写入后续推理状态。
+    # 用途：将当前事件写入后续推理状态。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象；本实现不读取此参数，保留统一回调／协议签名。
+    #       scores：检测器输出的异常分数；不是恶意标签或置信概率；本实现不读取此参数，保留统一回调／协议签名。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def update_state(self, features, scores):
         # 本方法每个完整窗口独立构图；不在测试流上拟合或改变冻结模型。
         pass
 
+    # 用途：把本批模型分数转成带实体、事件依赖及可用时间的标准评分行。
+    # 输入：features：当前模型或预处理阶段使用的图／特征对象。
+    #       scores：检测器输出的异常分数；不是恶意标签或置信概率。
+    # 返回：score_window_subgraphs(rows, features[1], features[2],
+    # self.descriptor['subgraphs'], self.descriptor['seed'], self.threshold,
+    # self.calibration)；或 rows。
     def materialize_rows(self, features, scores):
 
         rows = reconstruction_rows(scores, features[1], self.calibration)
-        if self.descriptor["template_id"] == "ocrapt_local_subgraph":
+        if self.descriptor["template_id"] == "ocr_apt":
             return score_window_subgraphs(
                 rows,
                 features[1],
@@ -1121,7 +1289,10 @@ class FrozenReconstructionBackend:
 
 
 # ── 后端装配 ──
-# 仅从部署资源加载冻结后端，不执行拟合流程。
+# 用途：仅从部署资源加载冻结后端，不执行拟合流程。
+# 输入：descriptors：冻结的推理资源和运行参数描述。
+#       dataset：数据分区标识；不能与其他分区的资源混用。
+# 返回：result。
 def load_backends(descriptors, dataset):
     """Tool-process loader: frozen resources only, never imports offline fit paths."""
 

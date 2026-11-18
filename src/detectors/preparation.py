@@ -1,5 +1,7 @@
 """检测器任务、依赖身份和产物准备编排。"""
 
+# 模块关系：任务身份与状态 → 公开源数据 → 特征拟合 → 检测器训练 → 校准 → 评分和冻结资源发布；阶段产物按依赖身份复用。
+
 from __future__ import annotations
 
 from functools import partial
@@ -86,6 +88,12 @@ from storage import (
 )
 
 
+# 输入：store：所属组件的根目录或产物存储对象。
+#       kind：当前记录／资源／阶段的类别标识。
+#       parameters：当前组件的参数映射。
+#       dependencies：阶段产物的上游依赖身份。
+#       builder：构建上下文或阶段产物的注入组件／回调。
+# 返回：result。
 def materialize_stage(store, kind, parameters, dependencies, builder):
     """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
     with Progress(total=1, desc=f"Preparing: {kind}", unit="stage") as progress:
@@ -98,6 +106,9 @@ def materialize_stage(store, kind, parameters, dependencies, builder):
     return result
 
 
+# 用途：收集实际运行依赖的版本，写入产物身份与复现信息。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：result。
 def runtime_versions():
     result = {"python": platform.python_version()}
     for name in ("torch", "torch-geometric", "numpy", "scipy", "pydantic"):
@@ -108,6 +119,9 @@ def runtime_versions():
     return result
 
 
+# 用途：对准备与推理依赖的源码文件计算身份，记录实际使用的实现。
+# 输入：spec：已校验的组件能力／配置定义。
+# 返回：字典（hash, files）。
 def implementation_identity(spec):
     """Hash controller/runtime helpers and the installed plugin's source tree."""
     module_name = spec.adapter.split(":")[0]
@@ -149,6 +163,10 @@ def implementation_identity(spec):
     return {"hash": digest(hashes), "files": hashes}
 
 
+# 用途：按启用检测器、分区和随机种子展开准备任务及依赖身份。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       split：数据划分或当前处理角色；与模型聊天消息 role 无关。
+# 返回：迭代产出：(spec, partition, seed, digest(identity), identity)。
 def jobs(config, split):
     allowed = set(TRAIN if split == "agent_train" else TEST)
     # 展开已启用检测器的分区和随机种子任务。
@@ -188,6 +206,10 @@ def jobs(config, split):
                         yield spec, partition, seed, digest(identity), identity
 
 
+# 用途：检查请求的数据划分与准备配置是否允许进入本阶段。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       split：数据划分或当前处理角色；与模型聊天消息 role 无关。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def gate(config, split):
     if split not in ("agent_train", "agent_test"):
         raise ValueError("invalid Agent split")
@@ -209,6 +231,11 @@ def gate(config, split):
             raise ValueError("detector configuration changed after freeze")
 
 
+# 用途：读取准备任务或产物的实际状态，可按要求进一步核验完整性。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       job：一个展开后的独立准备／运行任务。
+#       verify：读取状态时是否同步执行完整性验证；默认 False。
+# 返回：字典（template_id, partition, seed, split_role, key, status, error, manifest）。
 def state(config, job, verify=False):
     spec, partition, seed, key, identity = job
     root = detector_result_root(
@@ -257,6 +284,9 @@ def state(config, job, verify=False):
     }
 
 
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       job：一个展开后的独立准备／运行任务。
+# 返回：state(config, job, verify=True)。
 def prepare_one(config, job):
     """准备一次实验；大文件由 ResultStore 直接写入最终职责目录。"""
     spec, partition, seed, key, identity = job
@@ -359,6 +389,11 @@ def prepare_one(config, job):
                 raise
 
 
+# 用途：执行选定准备命令，或者返回任务状态／校验结果。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       command：当前命令的子操作标识。
+#       split：数据划分或当前处理角色；与模型聊天消息 role 无关。
+# 返回：按推导式筛选／映射后的列表。
 def execute(config, command, split):
     gate(config, split)
     selected = list(jobs(config, split))
@@ -371,6 +406,10 @@ def execute(config, command, split):
     raise ValueError("unsupported operation")
 
 
+# 输入：spec：已校验的组件能力／配置定义。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+# 返回：字典。
 def _parameters(spec, partition, source):
     """按模板、数据来源、分区覆盖的顺序合并；保留原来的浅合并语义。
 
@@ -384,9 +423,15 @@ def _parameters(spec, partition, source):
     }
 
 
+# 类型职责：原始评分核心的独立进程入口；完整系统通过同一方法驱动选择后续阶段。
 class CoreAdapter:
     """原始评分核心的独立进程入口；完整系统通过同一方法驱动选择后续阶段。"""
 
+    # 用途：确定本次特征或检测准备依赖的数据与配置身份，防止误用旧产物。
+    # 输入：spec：已校验的组件能力／配置定义。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+    # 返回：字典（method_config）。
     @staticmethod
     def input_identity(spec, partition, source):
         params = _parameters(spec, partition, source)
@@ -395,15 +440,24 @@ class CoreAdapter:
             "method_config": file_hash(resource_root() / params["method_config"]),
         }
 
+    # 用途：按配置执行所属组件的准备阶段，返回已发布产物或来源清单。
+    # 输入：spec：已校验的组件能力／配置定义。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       seed：实验随机种子。
+    #       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+    #       config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+    #       work：当前阶段的工作目录。
+    # 返回：字典（partition, template_id, seed, threshold, fit_split, calibration_split,
+    # production_data, upstream_commit, stage, runtime_backend, source_identity…。
     def prepare(self, spec, partition, seed, source, config, work):
         params = _parameters(spec, partition, source)
         index_path = prepare_source(params, partition, source, config, work)
         index = json.loads(index_path.read_text())
         root = work.parent
         method = {
-            "velox_edge_semantic": "velox",
-            "orthrus_ano_temporal_node": "orthrus",
-            "nodlink_process_reconstruction": "nodlink",
+            "velox": "velox",
+            "orthrus": "orthrus",
+            "nodlink": "nodlink",
         }[spec.template_id]
         settings = yaml.safe_load(
             (resource_root() / params["method_config"]).read_text()
@@ -511,18 +565,31 @@ class CoreAdapter:
         }
 
 
+# 类型职责：准备重构检测器的特征、训练、校准和评分资源，供配置动态加载。
 class ReconstructionPreparation:
-    # 计算候选来源对缓存身份的贡献。
+    # 用途：计算候选来源对缓存身份的贡献。
+    # 输入：spec：已校验的组件能力／配置定义。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+    # 返回：input_identity(params, partition, source)。
     @staticmethod
     def input_identity(spec, partition, source):
 
         params = _parameters(spec, partition, source)
         return input_identity(params, partition, source)
 
-    # 准备候选来源并调用模型缓存流水线。
+    # 用途：准备候选来源并调用模型缓存流水线。
+    # 输入：spec：已校验的组件能力／配置定义。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       seed：实验随机种子。
+    #       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+    #       config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+    #       work：当前阶段的工作目录。
+    # 返回：prepare_reconstruction_detector({**params, 'profile': spec.fit, 'template':
+    # spec.template_id, 'seed': seed, 'artifact_store': str(config.artifact_s…。
     def prepare(self, spec, partition, seed, source, config, work):
         params = _parameters(spec, partition, source)
-        if spec.template_id == "ocrapt_local_subgraph":
+        if spec.template_id == "ocr_apt":
             defaults = yaml.safe_load(
                 (resource_root() / "configs/baselines.yaml").read_text()
             )["ocr_apt"]["subgraphs"]
@@ -576,6 +643,10 @@ class ReconstructionPreparation:
             )
 
 
+# 用途：从配置生成去除攻击标签的公开数据源描述。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：字典（partition, snapshot_id, dump_hash, upstream_commit, public_metadata_hash,
+# source_config_hash, dates, relations, frozen_config_hash）。
 def public_source(config):
     partition = config["partition"]
     metadata = public_dataset(partition)
@@ -612,6 +683,12 @@ def public_source(config):
     }
 
 
+# 用途：按数据日期和时间区间稳定读取事件，逐窗口产出起止边界与事件行。
+# 输入：adapter：受数据时间边界约束的源事件适配器。
+#       dates：允许处理的数据划分、日期或时间区间集合。
+#       interval_ns：数据窗口跨度，单位由命名约定为纳秒。
+#       page_size：每次从事件适配器读取的最大事件条数；不足此数即结束本窗口分页，默认 10000。
+# 返回：迭代产出：(cursor, end, rows)。
 def iter_windows(adapter, dates, interval_ns, page_size=10000):
     """Stable prefix order; official date endpoints are excluded by the adapter."""
     for date in dates:
@@ -634,6 +711,12 @@ def iter_windows(adapter, dates, interval_ns, page_size=10000):
             cursor = end
 
 
+# 用途：用数据连接和公开来源描述创建受时间边界约束的读取适配器。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       source：来源对象／源实体与目标实体，具体结构由调用点决定。
+#       splits：允许处理的数据划分、日期或时间区间集合。
+# 返回：DatasetAdapter(os.environ[config['dsn_env']], source['partition'], bounds,
+# source['relations'], source['snapshot_id'], source['dump_hash'])。
 def source_adapter(config, source, splits):
     bounds = [date_bounds(date) for split in splits for date in source["dates"][split]]
     return DatasetAdapter(
@@ -646,6 +729,11 @@ def source_adapter(config, source, splits):
     )
 
 
+# 用途：只用正常训练数据拟合参照统计，不执行攻击标签评价或检测评分。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       output：本阶段的输出位置。
+#       adapter：受数据时间边界约束的源事件适配器；默认 None。
+# 返回：normal['profile_hash']。
 def prepare_normal_reference(config, output, adapter=None):
     """Fit only normal training references; do not calibrate or score a detector."""
     source = public_source(config)
@@ -681,6 +769,12 @@ def prepare_normal_reference(config, output, adapter=None):
             adapter.close()
 
 
+# 用途：准备时序检测器依赖和冻结推理资源，发布供运行时加载的描述。
+# 输入：adapter：受数据时间边界约束的源事件适配器。
+#       store_root：所属组件的根目录或产物存储对象。
+#       source_manifest：公开来源清单。
+# 返回：artifact。
+# 调用关系：当前 registry.yaml 不选择此旧内置准备旁路；正式时序准备由 CoreAdapter 调用原生 worker。
 def prepare_temporal_detector(adapter, store_root, source_manifest):
 
     store = (
@@ -726,7 +820,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         "public_dataset_hash": digest(dict(adapter.cfg.dataset)),
     }
 
-    # 构建并发布核心模型所需的图特征。
+    # 用途：构建并发布核心模型所需的图特征。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def features(path):
 
         # New source/config keys get an empty preparation tree: stale graph files
@@ -763,7 +859,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         "fit_config": adapter.fit_config,
     }
 
-    # 拟合模型并保存权重、训练记录与诊断产物。
+    # 用途：拟合模型并保存权重、训练记录与诊断产物。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def model(path):
         adapter.fit()
         torch.save(adapter.model.state_dict(), path / "weights.pt")
@@ -800,7 +898,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         (calibration_path / "calibration.json").read_text()
     )
 
-    # 整理在线推理所需的冻结资源。
+    # 用途：整理在线推理所需的冻结资源。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def runtime_resources(path):
 
         state = {}
@@ -840,7 +940,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
         runtime_resources,
     )
 
-    # 生成评分分片与源事件关联清单。
+    # 用途：生成评分分片与源事件关联清单。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def scores(path):
         # score_stream's weights hash is the original model; publish it in its
         # expected work location when resuming from a COMPLETE weight artifact.
@@ -910,6 +1012,9 @@ def prepare_temporal_detector(adapter, store_root, source_manifest):
     return artifact
 
 
+# 用途：依次准备特征、重构模型、校准和评分产物，复用内容寻址阶段。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：artifact。
 def prepare_reconstruction_detector(config):
 
     index = json.loads(Path(config["source_index"]).read_text())
@@ -961,7 +1066,7 @@ def prepare_reconstruction_detector(config):
     profile = dict(config["profile"])
     early_stopping = early_stopping_config(profile.pop("early_stopping", None))
     # 按候选算法选择关系度数或进程文本特征。
-    if template == "ocrapt_local_subgraph":
+    if template == "ocr_apt":
 
         vocabulary = next(iter(vocabularies))
         profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
@@ -969,7 +1074,7 @@ def prepare_reconstruction_detector(config):
             config["implementation_root"], partition, profile, config["seed"], **freeze
         )
         combine = Batch.from_data_list
-    elif template == "nodlink_process_reconstruction":
+    elif template == "nodlink":
 
         adapter = NODLINKTrainer(
             config["implementation_root"], partition, profile, config["seed"], **freeze
@@ -1010,7 +1115,13 @@ def prepare_reconstruction_detector(config):
         "source_identity": config.get("source_identity"),
     }
 
-    # 封装单个阶段的缓存键和产物构建。
+    # 用途：封装单个阶段的缓存键和产物构建。
+    # 输入：kind：当前记录／资源／阶段的类别标识。
+    #       parameters：当前组件的参数映射。
+    #       dependencies：阶段产物的上游依赖身份。
+    #       builder：构建上下文或阶段产物的注入组件／回调。
+    # 返回：materialize_stage(store, kind, {**identity, **parameters}, dependencies,
+    # builder)。
     def stage(kind, parameters, dependencies, builder):
         external = {
             key: value
@@ -1028,7 +1139,7 @@ def prepare_reconstruction_detector(config):
     # 来源身份直接进入依赖，不为 hash 列表另造中转产物。
     sources = {role: digest(values) for role, values in views.items()}
     text_key, reference = None, None
-    if template == "nodlink_process_reconstruction":
+    if template == "nodlink":
 
         text_key, text_path = stage(
             "candidate_text_reference",
@@ -1049,16 +1160,17 @@ def prepare_reconstruction_detector(config):
             "model": FastText.load(str(text_path / "fasttext.pkl")),
             "manifest_hash": file_hash(text_path / "text.json"),
         }
-    time_bounds = (
-        fit_time_bounds(views["train"]) if template == "ocrapt_local_subgraph" else None
-    )
+    time_bounds = fit_time_bounds(views["train"]) if template == "ocr_apt" else None
     features = {}
     for role in views:
         dependencies = {"source": sources[role]}
         if text_key:
             dependencies["normal_text"] = text_key
 
-        # 构建并保存训练、验证和评分所需的候选特征。
+        # 用途：构建并保存训练、验证和评分所需的候选特征。
+        # 输入：path：待读取、写入或核验的路径。
+        #       role：数据划分或当前处理角色；与模型聊天消息 role 无关；默认 role。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def build_features(path, role=role):
             rows = [
                 (
@@ -1074,7 +1186,10 @@ def prepare_reconstruction_detector(config):
             "feature_views", {"split": role}, dependencies, build_features
         )
 
-    # 读取已经发布的候选特征数据。
+    # 用途：读取已经发布的候选特征数据。
+    # 输入：role：数据划分或当前处理角色；与模型聊天消息 role 无关。
+    # 返回：load_tensor_artifact(features[role][1] / 'features.pt', map_location='cpu',
+    # weights_only=False)。
     def read_features(role):
         # ArtifactStore checksums were verified; these are trusted local tensors,
         # not externally supplied pickle files. PyG Data needs weights_only=False.
@@ -1082,7 +1197,9 @@ def prepare_reconstruction_detector(config):
             features[role][1] / "features.pt", map_location="cpu", weights_only=False
         )
 
-    # 组合特征视图以供候选适配器使用。
+    # 用途：组合特征视图以供候选适配器使用。
+    # 输入：role：数据划分或当前处理角色；与模型聊天消息 role 无关。
+    # 返回：(combine([data for (data, _) in pairs]), metadata)。
     def combined(role):
         pairs = read_features(role)
         manifests = [manifest for _, manifest in pairs]
@@ -1094,7 +1211,9 @@ def prepare_reconstruction_detector(config):
         }
         return combine([data for data, _ in pairs]), metadata
 
-    # 在正常训练特征上拟合候选检测器。
+    # 用途：在正常训练特征上拟合候选检测器。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def fit(path):
         data, metadata = combined("train")
 
@@ -1113,13 +1232,13 @@ def prepare_reconstruction_detector(config):
             output=path,
             **(
                 {"validation": combined("validation"), "early_stopping": early_stopping}
-                if template == "ocrapt_local_subgraph"
+                if template == "ocr_apt"
                 else {}
             ),
         )
         weights = (
             adapter.model.snapshot()
-            if template == "ocrapt_local_subgraph"
+            if template == "ocr_apt"
             else {"state_dict": adapter.model.state_dict()}
         )
         torch.save(weights, path / "weights.pt")
@@ -1140,21 +1259,15 @@ def prepare_reconstruction_detector(config):
         {
             "profile": profile,
             "selection": (
-                "benign_tnr"
-                if template == "ocrapt_local_subgraph"
-                else "minimum_training_loss"
+                "benign_tnr" if template == "ocr_apt" else "minimum_training_loss"
             ),
-            **(
-                {"early_stopping": early_stopping}
-                if template == "ocrapt_local_subgraph"
-                else {}
-            ),
+            **({"early_stopping": early_stopping} if template == "ocr_apt" else {}),
         },
         {
             "features": features["train"][0],
             **(
                 {"validation_features": features["validation"][0]}
-                if template == "ocrapt_local_subgraph"
+                if template == "ocr_apt"
                 else {}
             ),
         },
@@ -1163,13 +1276,16 @@ def prepare_reconstruction_detector(config):
     weights = load_tensor_artifact(
         weights_path / "weights.pt", map_location="cpu", weights_only=False
     )
-    if template == "ocrapt_local_subgraph":
+    if template == "ocr_apt":
         adapter.model.restore(weights)
     else:
         adapter.model.load_state_dict(weights["state_dict"])
 
     calibration_split = "validation"
 
+    # 用途：在指定验证数据上计算方法规定的分数分布和阈值。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def calibrate(path):
         torch.manual_seed(adapter.seed)
         data, metadata = combined(calibration_split)
@@ -1189,16 +1305,25 @@ def prepare_reconstruction_detector(config):
     adapter.threshold = calibration["threshold"]
     adapter.benign_scores = calibration["sorted_benign_scores"]
 
-    # 发布候选检测器评分及其运行资源。
+    # 用途：发布候选检测器评分及其运行资源。
+    # 输入：path：待读取、写入或核验的路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def score(path):
         torch.manual_seed(adapter.seed)
 
+        # 用途：逐项生成未经后处理聚合的原始评分记录，供外层发布阶段消费。
+        # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+        # 返回：迭代产出：adapter.score_stream(data, metadata)['rows']。
         def raw_rows():
             for data, metadata in log_tqdm(
                 read_features("test"), "Scoring test windows"
             ):
                 yield from adapter.score_stream(data, metadata)["rows"]
 
+        # 用途：按当前检测方法的分组规则产生评分记录，保留依赖和时间元数据。
+        # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+        # 返回：迭代产出：score_window_subgraphs(scored, metadata, view['edges'], settings,
+        # config['seed'], adapter.threshold, adapter.benign_scores)。
         def group_rows():
             settings = (
                 config.get("subgraphs")
@@ -1232,7 +1357,7 @@ def prepare_reconstruction_detector(config):
                     adapter.benign_scores,
                 )
 
-        if template == "ocrapt_local_subgraph":
+        if template == "ocr_apt":
             raw = write_score_shards(
                 path / "node-scores", raw_rows(), max_rows=10000, shard_by="event_day"
             )
@@ -1256,7 +1381,7 @@ def prepare_reconstruction_detector(config):
             )
         shards = write_score_shards(
             path / "scores",
-            group_rows() if template == "ocrapt_local_subgraph" else raw_rows(),
+            group_rows() if template == "ocr_apt" else raw_rows(),
             max_rows=config.get("scoring", {}).get("max_rows", 10000),
             shard_by=config.get("scoring", {}).get("shard_by", "rows"),
         )
@@ -1276,7 +1401,7 @@ def prepare_reconstruction_detector(config):
                 "threshold": adapter.threshold,
                 "selection": (
                     "native_subgraph_selection"
-                    if template == "ocrapt_local_subgraph"
+                    if template == "ocr_apt"
                     else "node_threshold"
                 ),
                 "seed": config["seed"],
@@ -1302,7 +1427,7 @@ def prepare_reconstruction_detector(config):
     artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
     artifact["production_data"] = True
     artifact["score_root"] = str(score_path / "scores")
-    if template == "ocrapt_local_subgraph":
+    if template == "ocr_apt":
         artifact["stages"] = {
             "node_candidates": str(score_path / "node-score-stream.json")
         }

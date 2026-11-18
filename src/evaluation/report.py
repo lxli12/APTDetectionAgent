@@ -1,5 +1,7 @@
 """实验评价编排、跨运行汇总和报告。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -8,7 +10,7 @@ from statistics import mean, pstdev
 import argparse
 import json
 
-from env.schemas import KnowledgeCard, TERMINAL_CASE_STATUSES
+from env.schemas import TERMINAL_CASE_STATUSES
 from env.trace import read_investigation, read_trace_document, run_metadata_path
 from evaluation.detection_metrics import confusion_metrics, ratio
 from evaluation.ground_truth import load_ground_truth
@@ -22,6 +24,10 @@ from preprocessing.datasets import source_TEST as TEST
 from storage import atomic_json, digest, file_hash, require_test_inputs
 
 
+# 用途：组合检测、调查和系统指标，生成独立评价报告。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：字典（freeze_hash, partitions, seeds, std_ddof, cold_integrated, warm_cached,
+# inputs）。
 def build_report(config):
     partitions, seeds = config["partitions"], config["seeds"]
     if (
@@ -149,6 +155,9 @@ def build_report(config):
     }
 
 
+# 用途：解析评价报告命令行参数并写出报告。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def report_main(argv=None):
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"
@@ -159,6 +168,10 @@ def report_main(argv=None):
     atomic_json(args.output, build_report(json.loads(args.config.read_text())))
 
 
+# 用途：验证运行确实完成及当前接口身份一致后读取结果，拒绝未完成轨迹。
+# 输入：path：待读取、写入或核验的路径。
+# 返回：字典（manifest, snapshots, alerts, initial_incidents, decisions, spans,
+# artifact_hashes, source_run_hash）。
 def read_completed_run(path):
     root = Path(path)
     names = (
@@ -174,7 +187,6 @@ def read_completed_run(path):
             "final_alerts.json",
             "alert_history.jsonl",
             "provisional_snapshots.jsonl",
-            "knowledge_cards.jsonl",
         )
     )
     for name in names:
@@ -193,7 +205,13 @@ def read_completed_run(path):
     ablations = manifest.get("ablations")
     if (
         not isinstance(ablations, dict)
-        or set(ablations) != {"disable_memory", "disable_detector"}
+        or set(ablations)
+        != {
+            "disable_memory",
+            "disable_detector",
+            "disable_history",
+            "disable_compaction",
+        }
         or any(type(v) is not bool for v in ablations.values())
     ):
         raise ValueError("completed run requires explicit ablation identity")
@@ -202,7 +220,7 @@ def read_completed_run(path):
         "policy": manifest["policy_hash"],
         "ablations": digest(ablations),
     }
-    known_knowledge, tool_result = {}, None
+    tool_result = None
     spans, previous, decisions, snapshots = [], None, [], []
     initial_incidents, initial_state = [], None
     pending = None
@@ -250,13 +268,6 @@ def read_completed_run(path):
             ]
             if state["initial_incidents"] != initial_incidents:
                 raise ValueError("initial incidents differ from public warm memory")
-            known_knowledge = dict(memory.get("knowledge", {}))
-
-            for key, card in known_knowledge.items():
-                if KnowledgeCard.model_validate(
-                    card
-                ).knowledge_id != key or not resources.get("knowledge_manifest_hash"):
-                    raise ValueError("invalid warm-start knowledge identity")
             initial_state = state
         elif row["kind"] == "decision_start":
             if pending is not None:
@@ -280,42 +291,8 @@ def read_completed_run(path):
                 or row["parent_span_id"] != pending
                 or tool_result is not None
             ):
-                raise ValueError("invalid knowledge producer boundary")
+                raise ValueError("invalid tool producer boundary")
             tool_result = row["payload"]
-        elif row["kind"] == "cards":
-            cards = row["payload"].get("knowledge", [])
-            result = tool_result or {}
-            if pending is None or row["parent_span_id"] != pending:
-                raise ValueError("cards outside decision")
-            if [c["knowledge_id"] for c in cards] != result.get(
-                "knowledge_card_ids", []
-            ):
-                raise ValueError("knowledge IDs differ from tool result")
-            payload = {
-                c["knowledge_id"]: c
-                for c in result.get("payload", {}).get("knowledge_cards", [])
-            }
-
-            for card in cards:
-                key = KnowledgeCard.model_validate(card).knowledge_id
-                if (
-                    result.get("status") != "ok"
-                    or not resources.get("knowledge_manifest_hash")
-                    or payload.get(key) != card
-                ):
-                    raise ValueError("fabricated knowledge card span")
-                if key in known_knowledge:
-                    if known_knowledge[key] != card:
-                        raise ValueError("immutable knowledge changed")
-                elif card["produced_by_call_id"] != result["call_id"] or result[
-                    "tool_name"
-                ] not in {
-                    "search_attack_knowledge",
-                    "get_attack_object",
-                    "expand_attack_relations",
-                }:
-                    raise ValueError("invalid knowledge producer")
-                known_knowledge[key] = card
         elif row["kind"] == "memory_transaction":
             snapshot = row["payload"].get("provisional")
             if snapshot is not None:
@@ -335,13 +312,6 @@ def read_completed_run(path):
         and investigation["provisional_snapshots"] != snapshots
     ):
         raise ValueError("provisional snapshots differ from executed trace")
-    if "knowledge" in investigation:
-        written_knowledge = investigation["knowledge"]
-        if (
-            len(written_knowledge) != len(known_knowledge)
-            or {c["knowledge_id"]: c for c in written_knowledge} != known_knowledge
-        ):
-            raise ValueError("knowledge artifact differs from executed trace")
     history = investigation["alert_history"]
     grouped = _history_by_lineage(history)
     alerts = investigation["alerts"]
@@ -370,6 +340,9 @@ def read_completed_run(path):
     }
 
 
+# 用途：解析 Agent 评价命令并读取已完成运行。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def evaluate_main():
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"
@@ -432,18 +405,11 @@ def evaluate_main():
         parser.error("run partition differs from --partition")
 
     freeze_hash = None
-    knowledge_manifest_hash = None
     if partition in TEST:
         if not args.frozen_inventory:
             parser.error("Agent-Test scoring requires the test input manifest")
 
         freeze_hash = require_test_inputs(args.frozen_inventory)
-        frozen = json.loads(args.frozen_inventory.read_text())
-        knowledge_manifest_hash = digest(
-            json.loads(
-                Path(frozen["resources"]["knowledge_manifest_hash"]["path"]).read_text()
-            )
-        )
     if not run and args.seed is None:
         parser.error("metric output requires the prespecified --seed")
     attacks, starts = load_ground_truth(args.upstream, partition, manifest)
@@ -483,7 +449,6 @@ def evaluate_main():
             "seed": args.seed,
             "node_only": args.node_only,
             "freeze_hash": freeze_hash,
-            "knowledge_manifest_hash": knowledge_manifest_hash,
             "ground_truth_manifest_hash": digest(manifest),
             "universe_hash": file_hash(args.universe),
             "submission_hash": file_hash(args.submission),
@@ -491,6 +456,9 @@ def evaluate_main():
     atomic_json(args.output, result)
 
 
+# 用途：汇总多次独立运行的均值、标准差和有效样本数。
+# 输入：values：待转换、校验或计算的输入值。
+# 返回：字典（mean, std, n_valid, n_unavailable）。
 def mean_std(values):
     valid = [value for value in values if value is not None]
     return {
@@ -501,6 +469,9 @@ def mean_std(values):
     }
 
 
+# 用途：按数据分区汇总评价结果，保留各分区来源。
+# 输入：results：已计算结果或按随机种子分组的结果。
+# 返回：output。
 def aggregate_partitions(results):
     """Combine one seed only; caller must never concatenate different seeds."""
     if not results:
@@ -546,6 +517,9 @@ def aggregate_partitions(results):
     return output
 
 
+# 用途：汇总同一设置的不同随机种子结果。
+# 输入：results_by_seed：已计算结果或按随机种子分组的结果。
+# 返回：字典（seeds, std_ddof, metrics）。
 def aggregate_seeds(results_by_seed):
     """Summarize already computed metrics for a fixed experiment/partition set.
 
@@ -555,7 +529,10 @@ def aggregate_seeds(results_by_seed):
     if not results_by_seed:
         raise ValueError("at least one seed is required")
 
-    # 将嵌套指标展平为可按路径聚合的数值项。
+    # 用途：将嵌套指标展平为可按路径聚合的数值项。
+    # 输入：value：待转换、校验或计算的输入值。
+    #       prefix：校验错误路径的前缀；默认 ''。
+    # 返回：fields。
     def flatten(value, prefix=""):
         fields = {}
         for key, item in value.items():
@@ -581,6 +558,10 @@ def aggregate_seeds(results_by_seed):
     }
 
 
+# 用途：对已保存 Agent 输出执行独立评价并发布评价状态。
+# 输入：settings：本次已解析并冻结的运行设置。
+#       output：本阶段的输出位置。
+# 返回：result['node']。
 def evaluate_agent_output(settings, output):
     # GT 仅在独立的完成后评价命令中加载，不进入准备配置、工具或策略。
 

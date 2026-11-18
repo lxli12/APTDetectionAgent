@@ -1,11 +1,18 @@
 """公开记忆动作的原子领域处理；字段必须被上下文或调度实际消费。"""
 
+# 模块关系：控制器先校验引用和事务边界；本模块再执行案件管理、调查记录或告警操作；成功由控制器统一发布版本，失败由外层回滚。
+
 from copy import deepcopy
 
 from env.schemas import IncidentAlert
 from env.tools.feedback import PublicValidationError
 
 
+# 用途：校验来源 ID 无重复、已存在且已展示；evidence=True 时至少包含一条原始证据。
+# 输入：memory：调查记忆控制器或其受限视图。
+#       sources：模型提交的来源条目列表，每项用 record_id 引用证据。
+#       evidence：是否要求来源至少含一条原始证据卡，不能只引用异常评分；默认 False。
+# 返回：按输入顺序返回 record_id 列表；不修改记忆。
 def source_refs(memory, sources, *, evidence=False):
     refs = [s["record_id"] for s in sources]
     if len(refs) != len(set(refs)):
@@ -23,10 +30,16 @@ def source_refs(memory, sources, *, evidence=False):
     return refs
 
 
+# 用途：执行 manage_case、update_investigation 或 manage_alert 的具体状态变更；由控制器提供原子性。
+# 输入：memory：调查记忆控制器或其受限视图。
+#       op：一个由校验层生成的内部记忆操作。
+#       env：实现 Environment 合同的当前调查环境。
+# 返回：None。
 def apply_public(memory, op, env):
     a = deepcopy(op.arguments.data)
     cid, operation = op.arguments.case_id, op.arguments.operation
     now = env.visible_until
+    # 开案从已展示来源推导种子实体；模型无需重复提交可唯一推导的节点列表。
     if op.op == "manage_case" and operation == "open":
         refs = source_refs(memory, a["sources"])
         nodes = sorted(
@@ -77,6 +90,7 @@ def apply_public(memory, op, env):
             case.update(
                 status="closed_" + a["outcome"], conclusion_note_id=note["note_id"]
             )
+    # 调查内容分为笔记、任务与案件关联；任务只引用笔记 ID，不维护反向重复字段。
     elif op.op == "update_investigation":
         if operation == "note":
             seen = set()
@@ -110,11 +124,6 @@ def apply_public(memory, op, env):
                         and note["status"] == "supported"
                     ),
                 )
-                tid = note.get("task_id")
-                if tid:
-                    if tid not in memory.tasks or memory.tasks[tid]["case_id"] != cid:
-                        raise PublicValidationError("task_not_in_case")
-                    note["task_id"] = tid
                 memory.notes[nid] = note
         elif operation == "task":
             tid = a.get("task_id")
@@ -137,8 +146,8 @@ def apply_public(memory, op, env):
                 "task_id": tid,
                 "case_id": cid,
             }
-            if not task.get("question") or not task.get("next_step"):
-                raise PublicValidationError("task_requires_question_and_next_step")
+            if not task.get("question"):
+                raise PublicValidationError("task_requires_question")
             if any(
                 h not in memory.notes
                 or memory.notes[h]["case_id"] != cid

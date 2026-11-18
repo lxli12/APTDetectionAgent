@@ -21,7 +21,7 @@ ROOTS = [
     "configs",
     "scripts",
     "prompts",
-    "resources/attack",
+    "checks",
     "licenses",
 ]
 EXTENSIONS = {".py", ".sh", ".toml", ".yaml", ".yml", ".json", ".txt"}
@@ -77,11 +77,6 @@ def stage_source(source, stage):
         if (
             rel.parts[:2] == ("configs", "local")
             or file.is_symlink()
-            or (
-                rel.parts[:2] == ("resources", "attack")
-                and file.suffix == ".json"
-                and file.name != "SOURCE_MANIFEST.json"
-            )
             or not file.is_file()
             or (file.suffix not in EXTENSIONS and file.name not in SOURCE_NOTICES)
             or any(x in EXCLUDED for x in rel.parts)

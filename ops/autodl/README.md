@@ -10,7 +10,7 @@ These tools manage deployment and isolation; model and evaluation algorithms liv
 | `download_dumps.py`, `import_training_dump.py` | Resumable official-input download and database restoration. |
 | `prepare_training_databases.py` | Verify snapshots and indexes. |
 | `prepare_roles.py`, `launch.py`, `verify_isolation.py` | Separate runtime identities, launch processes and check access boundaries. |
-| `sync.py`, `asset_plan.py` | Optional source staging and static-resource transfer planning. |
+| `sync.py` | Optional source staging into a new release directory. |
 | `deduplicate_cache.py` | Verify identical immutable files before sharing their storage. |
 | `shutdown_after_agent.py` | Check full completion and optionally perform authorized shutdown. |
 | `*.example.json` | Deployment, role-launch and reward-service templates. |

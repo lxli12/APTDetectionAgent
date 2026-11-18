@@ -1,5 +1,7 @@
 """监督微调的数据加载、训练和模型保存。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -33,6 +35,10 @@ from storage import atomic_json, file_hash, load_tensor_artifact
 # 以原子代际检查点保存模型、优化器状态和固定训练身份。
 
 
+# 用途：按数据来源均衡排列训练样本索引，避免单一来源连续占满训练。
+# 输入：samples：待处理训练样本或统计测量值集合。
+#       seed：实验随机种子。
+# 返回：output。
 def balanced_order(samples, seed):
     rng = random.Random(seed)
     hierarchy = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -51,7 +57,9 @@ def balanced_order(samples, seed):
 
 
 # 校验语料和冻结配置，执行 SFT 并发布最后检查点。
-# 读取已发布 SFT 样本并核对语料、划分与知识身份。
+# 用途：读取已发布 SFT 样本并核对语料、划分与知识身份。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：samples。
 def _load_training_samples(config):
     corpus = json.loads(Path(config["corpus_manifest"]).read_text())
 
@@ -71,20 +79,15 @@ def _load_training_samples(config):
     samples = [
         json.loads(line) for line in Path(config["dataset"]).read_text().splitlines()
     ]
-    knowledge_hash = corpus.get("knowledge_manifest_hash")
-    if not knowledge_hash or any(
-        s.get("knowledge_manifest_hash") != knowledge_hash for s in samples
-    ):
-        raise ValueError("SFT requires one frozen knowledge manifest for every sample")
-    if config.get("knowledge_manifest_hash") != knowledge_hash:
-        raise ValueError("SFT configuration knowledge identity differs from corpus")
     if not samples or not all(s.get("verified") for s in samples):
         raise ValueError("SFT requires accepted verified decision samples")
-    return samples, knowledge_hash
+    return samples
 
 
 # ── SFT 模型装配与优化 ──
-# 数据完成校验后装配模型、恢复检查点并执行训练。
+# 用途：数据完成校验后装配模型、恢复检查点并执行训练。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def train(config):
     max_grad_norm = config.get("max_grad_norm", 1.0)
     if (
@@ -118,7 +121,7 @@ def train(config):
     # 设置张量采样种子；目标为 torch。
     torch.manual_seed(config["seed"])
     # 在创建模型之前验证全部输入身份与训练数据。
-    samples, knowledge_hash = _load_training_samples(config)
+    samples = _load_training_samples(config)
 
     identity = training_identity(
         config,
@@ -180,7 +183,6 @@ def train(config):
     atomic_json(
         out / "training_manifest.json",
         {
-            "knowledge_manifest_hash": knowledge_hash,
             "samples": len(samples),
             "eligible_samples": len(eligible),
             "excluded_over_p99": len(samples) - len(eligible),
@@ -237,8 +239,13 @@ def train(config):
     if resume_path is not None:
         resume_metrics(out / "training", resume_step)
 
-    # 为当前 SFT 优化步发布完整恢复检查点。
+    # 用途：为当前 SFT 优化步发布完整恢复检查点。
+    # 输入：step：训练更新步或轮次。
+    # 返回：publish_checkpoint(out, step, identity, save)。
     def save_generation(step):
+        # 用途：保存当前状态或训练检查点，供后续恢复／发布消费。
+        # 输入：path：待读取、写入或核验的路径。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def save(path):
             model.save_pretrained(path)
             atomic_json(
@@ -346,7 +353,9 @@ def train(config):
     )
 
 
-# 读取 YAML 训练配置并启动 SFT。
+# 用途：读取 YAML 训练配置并启动 SFT。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)

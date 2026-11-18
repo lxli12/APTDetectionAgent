@@ -11,15 +11,8 @@ defaults:
     terminal_refresh_seconds: 0.5
   # data_root：数据盘根目录。
   data_root: /root/autodl-tmp
-  detectors:
-    # velox：运行时选择的检测器模板标识。
-    velox: velox_edge_semantic
-    # orthrus：运行时选择的检测器模板标识。
-    orthrus: orthrus_ano_temporal_node
-    # ocr_apt：运行时选择的检测器模板标识。
-    ocr_apt: ocrapt_local_subgraph
-    # nodlink：运行时选择的检测器模板标识。
-    nodlink: nodlink_process_reconstruction
+  # detectors：运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
+  detectors: [velox, orthrus, ocr_apt, nodlink]
   # detector_workers：检测器执行工作进程数；1 表示按顺序运行。
   detector_workers: 1
   # detector_prefetch：是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
@@ -29,39 +22,41 @@ defaults:
   # tool_timeout_seconds：工具工作进程调用超时秒数。
   tool_timeout_seconds: 3600
   tool_execution:
+    # replay_events_per_read：EnvStream 回放每次从数据库读取的事件数；不改变 15 分钟数据窗口。
+    replay_events_per_read: 10000
     # neighbor_query_events_per_read：邻居聚合每次从数据库读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
     neighbor_query_events_per_read: 1000
     # neighbor_event_example_limit：每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
-    neighbor_event_example_limit: 3
+    neighbor_event_example_limit: 10
   generation:
     # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.7
-    # max_output_tokens：单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
-    max_output_tokens: 4096
     # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
     prefill_chunk_size: 2048
   tool_limits:
     query_detector:
-      # top_k：每页返回并展示的异常卡数量；不会另截成更少卡片。
-      top_k: 100
+      # anomaly_cards_per_page：每页返回并展示的异常卡数量，不再二次选卡。
+      anomaly_cards_per_page: 100
     read_audit_events:
-      # sample_size：审计事件工具单页最多返回的事件数。
-      sample_size: 100
+      # audit_events_per_page：每页按查询顺序读取的审计事件数，不是随机采样。
+      audit_events_per_page: 10
     query_entity_events:
-      # limit：每页实体事件或邻居数量；neighbors 按邻居计，timeline 按事件计。
-      limit: 100
+      # entity_events_per_page：events 操作每页返回的关联事件数。
+      entity_events_per_page: 10
+      # neighbors_per_page：neighbors 操作每页返回的邻居实体数，不是底层扫描事件数。
+      neighbors_per_page: 10
     compare_normal_profile:
-      # limit：构造当前实体正常参考比较时，最多读取的出向事件数；不是参考分布条目数。
-      limit: 100
+      # profile_event_read_limit：正常参考比较最多读取的出向事件数；影响统计覆盖，非分页大小。
+      profile_event_read_limit: 10
     search_observed_entities:
-      # limit：每页返回的已观测实体数量。
-      limit: 100
+      # matched_entities_per_page：属性搜索每页返回的匹配实体数。
+      matched_entities_per_page: 10
     read_records:
-      # limit：每张已保存卡片单页的事件或实体数量。
-      limit: 100
+      # record_members_per_page：每张记录每页成员数：有边子图按事件计并补齐端点，纯节点卡按实体计。
+      record_members_per_page: 10
     read_memory:
-      # limit：每页记忆记录或搜索结果数量。
-      limit: 100
+      # memory_entries_per_page：每页返回的调查记忆条目或搜索命中数。
+      memory_entries_per_page: 10
   context:
     # model_info_timeout_seconds：请求模型容量元数据 /models 的超时秒数；必须有限且大于 0。
     model_info_timeout_seconds: 30
@@ -69,10 +64,14 @@ defaults:
     estimated_message_overhead_tokens: 4
     # estimated_reply_overhead_tokens：无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
+    # context_window_tokens：运行总容量上限；默认按 Qwen3-8B 官方原生 32768，不自动启用 YaRN；仍校验实际模型容量。
+    context_window_tokens: 32768
+    # compaction_max_output_tokens：历史压缩单次生成上限（含 thinking），用于请求和容量预留；非固定词数。
+    compaction_max_output_tokens: 2048
     # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: null
-    # max_output_tokens：单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
-    max_output_tokens: 16384
+    # max_output_tokens：单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。
+    max_output_tokens: 4096
     # model_info：显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
     # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
@@ -80,37 +79,30 @@ defaults:
   artifacts:
     # retain_checkpoints：是否保留历史检查点；false 只保留最新检查点。
     retain_checkpoints: false
-  components:
-    agent:
-      # kind：组件实现名称，由工厂注册表解析。
-      kind: apt
-    memory:
-      # kind：组件实现名称，由工厂注册表解析。
-      kind: case
-      options:
-        trigger_limits:
-          # per_case：单个案件最多允许的活动任务触发订阅数。
-          per_case: 32
-          # per_run：整次运行最多允许的活动任务触发订阅数。
-          per_run: 4096
-        retrieval:
-          # bm25_k1：BM25 词频饱和系数；大于 0，越大越强调重复命中词。
-          bm25_k1: 1.2
-          # bm25_b：BM25 文档长度归一化强度；范围 0～1，0 表示不按长度惩罚。
-          bm25_b: 0.75
-          # snippet_before_chars：记忆搜索命中位置之前保留的字符数；非负整数。
-          snippet_before_chars: 60
-          # snippet_after_chars：记忆搜索从命中位置起保留的字符数；正整数；不是 token 数。
-          snippet_after_chars: 260
-    retriever:
-      # kind：组件实现名称，由工厂注册表解析。
-      kind: case
-    scheduler:
-      # kind：组件实现名称，由工厂注册表解析。
-      kind: priority
-    formatter:
-      # kind：组件实现名称，由工厂注册表解析。
-      kind: json
+  memory:
+    trigger_limits:
+      # per_case：单个案件最多允许的活动任务触发订阅数。
+      per_case: 32
+      # per_run：整次运行最多允许的活动任务触发订阅数。
+      per_run: 4096
+    retrieval:
+      # bm25_k1：词频饱和系数；正数。
+      bm25_k1: 1.2
+      # bm25_b：文档长度归一化强度；0～1。
+      bm25_b: 0.75
+      # snippet_before_chars：命中位置前保留的字符数；非负整数。
+      snippet_before_chars: 60
+      # snippet_after_chars：命中位置起保留的字符数；正整数。
+      snippet_after_chars: 260
+  ablations:
+    # disable_memory：关闭跨窗口调查记忆输入和唤醒，保留原始审计及本窗记忆操作。
+    disable_memory: false
+    # disable_detector：移除检测器查询入口及相关输入，并跳过检测器获取前置条件。
+    disable_detector: false
+    # disable_history：不向模型提供历史动作/摘要；保留最新反馈与正式记忆。
+    disable_history: false
+    # disable_compaction：不调用摘要模型；输入超限时明确停止，不静默丢弃必要上下文。
+    disable_compaction: false
   budgets:
     # policy_decision_limit：整次运行最多的策略决策次数，含失败决策。
     policy_decision_limit: 10000
@@ -124,16 +116,14 @@ defaults:
     retrieved_node_limit: 200000
     # retrieved_edge_limit：整次运行累计检索事件边数量上限。
     retrieved_edge_limit: 1000000
-    # consecutive_rejection_limit：连续动作拒绝次数上限；触发窗口结束提交及其有界恢复。
-    consecutive_rejection_limit: 3
-    # format_repair_attempts：格式错误允许的修复次数；独立于成功动作额度。
-    format_repair_attempts: 2
+    # consecutive_rejection_limit：同一纠错周期内连续失败上限，包含格式/参数/工具拒绝；成功才清零，提交有独立同额周期。
+    consecutive_rejection_limit: 5
     # window_action_limit：每个窗口的成功普通动作上限；失败不扣，结束提交不计入；切换案件不重置。
-    window_action_limit: 10
+    window_action_limit: 20
 models:
   deepseek-v4-pro:
     policy:
-      # kind：组件实现名称，由工厂注册表解析。
+      # kind：模型推理后端，只可选择 api 或 local。
       kind: api
       # base_url：服务 API 基础地址。
       base_url: https://api.deepseek.com
@@ -181,7 +171,7 @@ models:
           enable_thinking: true
   local:
     policy:
-      # kind：组件实现名称，由工厂注册表解析。
+      # kind：模型推理后端，只可选择 api 或 local。
       kind: local
       # base_model_path：本地基础模型路径；运行前必须指定真实路径。
       base_model_path: null
@@ -197,9 +187,5 @@ models:
       device_map: null
       # max_memory：设备映射时各设备的内存上限；null 不额外指定。
       max_memory: null
-      # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
-      temperature: 0.7
-      # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
-      prefill_chunk_size: 2048
     context:
       tokenizer: {}

@@ -1,5 +1,7 @@
 """轨迹质量检查、去重、配额筛选及调用版本核验。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
@@ -26,11 +28,18 @@ MINIMUM = _selection["minimum"]
 STAGES = _selection["stages"]
 
 
+# 用途：为轨迹的任务与动作语义生成去重签名，排除无关运行标识。
+# 输入：calls：实际模型或工具调用记录。
+# 返回：digest([normalize({'action': c.get('llm', {}).get('response', {}).get('action'),
+# 'ops': c['operations'], 'facts': [[x['raw_refs'] for x in c['cards…。
 def semantic_signature(calls):
     aliases = {}
     counters = Counter()
 
-    # 递归统一记录标识并排除不影响动作语义的文本字段。
+    # 用途：递归统一记录标识并排除不影响动作语义的文本字段。
+    # 输入：value：待转换、校验或计算的输入值。
+    #       key：映射键或内容寻址身份；默认 ''。
+    # 返回：按推导式整理的映射；或 按推导式筛选／映射后的列表；或 value；或 其他分支见函数内 return。
     def normalize(value, key=""):
         if isinstance(value, dict):
             return {
@@ -48,7 +57,7 @@ def semantic_signature(calls):
             }
         if isinstance(value, list):
             return [normalize(v, key) for v in value]
-        if key in ("attack_id", "knowledge_version"):
+        if key == "attack_id":
             return value
         if isinstance(value, str) and (
             key.endswith("_id")
@@ -69,19 +78,8 @@ def semantic_signature(calls):
         [
             normalize(
                 {
-                    "action": c.get("llm", {}).get("response", {}).get("next_action"),
+                    "action": c.get("llm", {}).get("response", {}).get("action"),
                     "ops": c["operations"],
-                    "knowledge": [
-                        {
-                            k: card[k]
-                            for k in (
-                                "attack_id",
-                                "knowledge_version",
-                                "source_object_ids",
-                            )
-                        }
-                        for card in c["cards"].get("knowledge", [])
-                    ],
                     "facts": [
                         [x["raw_refs"] for x in c["cards"][kind]]
                         for kind in ("evidence", "anomalies")
@@ -94,7 +92,10 @@ def semantic_signature(calls):
 
 
 # ── 质量检查与有效决策掩码 ──
-# 检查轨迹合法性、证据使用和调查类型等质量指标。
+# 用途：检查轨迹合法性、证据使用和调查类型等质量指标。
+# 输入：records：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+# 返回：字典（primary_type, effective_mask, effective_decisions, total_decisions,
+# effective_step_ratio, accepted, signature, skill_tags, error_recovered）。
 def assess(records):
     calls = validate_trace(records)
     T = len(calls)
@@ -150,7 +151,7 @@ def assess(records):
                 [
                     {
                         "operations": [op],
-                        "cards": {"evidence": [], "anomalies": [], "knowledge": []},
+                        "cards": {"evidence": [], "anomalies": []},
                     }
                 ]
             )
@@ -202,7 +203,7 @@ def assess(records):
     elif any(
         c["valid"]
         and c.get("result", {}).get("tool_name") == "query_entity_events"
-        and c["end"]["decision"]["next_action"]["arguments"]["operation"] == "neighbors"
+        and c["end"]["decision"]["action"]["arguments"]["operation"] == "neighbors"
         for c in calls
     ):
         primary = "causal_investigation"
@@ -231,7 +232,11 @@ def assess(records):
 
 
 # ── 候选来源核验 ──
-# 核对候选轨迹与真实完成运行、教师身份和评估结果。
+# 用途：核对候选轨迹与真实完成运行、教师身份和评估结果。
+# 输入：candidate：候选产物、轨迹或方案。
+#       evaluator_socket：隔离奖励／评价服务的 Unix 套接字；默认 None。
+#       evaluator_uid：预期评价进程的本地 UID；默认 None。
+# 返回：run。
 def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
 
     run = read_completed_run(candidate["run_path"])
@@ -279,7 +284,13 @@ def verify_candidate(candidate, evaluator_socket=None, evaluator_uid=None):
 
 
 # ── 语料选择和去重 ──
-# 按阶段配额、任务族上限及教师比例选择合格轨迹。
+# 用途：按阶段配额、任务族上限及教师比例选择合格轨迹。
+# 输入：candidates：候选产物、轨迹或方案。
+#       stage：当前流水线阶段标识。
+#       quality_policy_hash：轨迹质量筛选规则的身份摘要。
+#       evaluator_socket：隔离奖励／评价服务的 Unix 套接字；默认 None。
+#       evaluator_uid：预期评价进程的本地 UID；默认 None。
+# 返回：(accepted, manifest)。
 def select_corpus(
     # 参数 candidates：候选线索。
     candidates,
@@ -301,11 +312,6 @@ def select_corpus(
         try:
             # 调用 verify_candidate。
             verify_candidate(candidate, evaluator_socket, evaluator_uid)
-            knowledge_hash = candidate["spans"][0]["resource_refs"].get(
-                "knowledge_manifest_hash"
-            )
-            if not knowledge_hash:
-                raise ValueError("candidate lacks frozen knowledge identity")
             quality = assess(candidate["spans"])
             if not quality["accepted"]:
                 raise ValueError("effective-step quality threshold")
@@ -352,15 +358,9 @@ def select_corpus(
             deficits[primary] = required - len(selected)
     families = len(selected_families)
     effective = sum(c["quality"]["effective_decisions"] for c in accepted)
-    knowledge_hashes = sorted(
-        {c["spans"][0]["resource_refs"]["knowledge_manifest_hash"] for c in accepted}
-    )
-    if len(knowledge_hashes) > 1:
-        raise ValueError("corpus mixes frozen knowledge snapshots")
     manifest = {
         "selection_parameters": _selection,
         "selection_parameters_hash": digest(_selection),
-        "knowledge_manifest_hash": knowledge_hashes[0] if knowledge_hashes else None,
         "corpus_version": stage,
         "independent_task_families": families,
         "max_trajectories_per_family": max(selected_families.values(), default=0),
@@ -404,7 +404,13 @@ def select_corpus(
 
 
 # ── 语料审阅与版本记录 ──
-# 按类别和教师分组确定性选取审阅轨迹。
+# 用途：按类别和教师分组确定性选取审阅轨迹。
+# 输入：candidates：候选产物、轨迹或方案。
+#       manifest：资源、图或输入的清单，保留来源和校验信息。
+#       count：本次实际输入 token 数或待累计数量；默认 32。
+#       seed：实验随机种子；默认 11。
+#       reviewer_type：轨迹人工／模型审阅方类型；默认 'human'。
+# 返回：字典（packet_hash）。
 def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"):
     if type(count) is not int or count < 1 or type(seed) is not int:
         raise ValueError("freeze a positive review count and integer seed")
@@ -455,7 +461,10 @@ def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"
     return {**body, "packet_hash": digest(body)}
 
 
-# 为审阅包生成未填写的逐轨迹判断回执。
+# 用途：为审阅包生成未填写的逐轨迹判断回执。
+# 输入：packet：供审阅的候选轨迹材料。
+# 返回：字典（packet_hash, reviewer, reviewer_type, reviewer_model, reviewed_at_utc,
+# decisions）。
 def pending_receipt(packet):
     # 返回按字段组织的记录。
     return {
@@ -476,7 +485,10 @@ def pending_receipt(packet):
     }
 
 
-# 汇总实际教师调用版本与用量。
+# 用途：汇总实际教师调用版本与用量。
+# 输入：spans：带引用和顺序信息的执行轨迹事件。
+# 返回：字典（calls, missing_provenance, response_observed_from_utc,
+# response_observed_to_utc, identities, usage）。
 def version_inventory(spans):
     calls = [r["payload"] for r in spans if r["kind"] == "llm"]
     groups, times = {}, []
@@ -535,7 +547,8 @@ def version_inventory(spans):
     }
 
 
-# 核验审阅回执与选定语料一致。
+# 输入：corpus：筛选后的训练语料集合。
+# 返回：digest(receipt)。
 def verify_corpus_review(corpus):
     """将人工抽查或全量替代审阅回执绑定到当前选定的轨迹集合。"""
 

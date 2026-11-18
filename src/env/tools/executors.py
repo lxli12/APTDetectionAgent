@@ -1,11 +1,18 @@
 """具体工具执行器；查询使用 Environment 注入的已释放数据与服务。"""
 
+# 模块关系：执行器接收已校验 ToolCall 和公开环境；返回 payload、分页信息、新证据卡、新异常卡四元组，由环境统一封装 ToolResult 和统计。
+
 from detectors.inference import compare_reference
 from env.schemas import EvidenceCard, evidence_view
 from env.tools.feedback import ContractError, PublicValidationError
 from storage import digest
 
 
+# 用途：设置 pending_advance，当前工具调用不直接公开下一窗口。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象；本实现不读取此参数，保留统一回调／协议签名。
+#       call_id：本次工具调用的审计标识；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：(payload, page, [], [])；payload 报告 advance_pending，Agent 保存检查点后才开窗。
 def advance_time(env, call, call_id):
     page = {"next_page_token": None, "truncated": False}
     env.pending_advance = True
@@ -25,48 +32,15 @@ def advance_time(env, call, call_id):
     )
 
 
-def query_knowledge(env, call, call_id):
-    a = dict(call.arguments)
-    name = call.tool_name
-    if env.knowledge_service is None:
-        raise FileNotFoundError("frozen knowledge service unavailable")
-    if (
-        name == "search_attack_knowledge"
-        and not set(a.get("evidence_refs", [])) <= env.evidence.keys()
-    ):
-        raise ContractError("unknown_knowledge_evidence_basis")
-    response = env.knowledge_service.execute(name, a, call_id)
-    return (
-        {
-            "knowledge_cards": response["knowledge_cards"],
-            "relations": response.get("relations", []),
-            "relations_truncated": response.get("relations_truncated", False),
-        },
-        response["page"],
-        [],
-        [],
-    )
-
-
-def fetch_knowledge(env, call, call_id):
-    a = dict(call.arguments)
-    page = {"next_page_token": None, "truncated": False}
-    return (
-        {
-            "knowledge_cards": [
-                env.knowledge[k].model_dump() for k in a["knowledge_ids"]
-            ]
-        },
-        page,
-        [],
-        [],
-    )
-
-
+# 用途：读取已保存证据／异常的成员页，复用首次查询边界，不重新检测。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：(含 cards 的 payload, page, [], [])；未知记录拒绝，不创建重复卡片。
 def read_records(env, call, call_id):
     a = dict(call.arguments)
     offset = env._page_token(a)
-    limit = env.task.tool_limits["read_records"]["limit"]
+    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
     cards = []
     more = False
     for key in a["record_ids"]:
@@ -103,6 +77,11 @@ def read_records(env, call, call_id):
     )
 
 
+# 用途：通过注入回调读取当前调查记忆，并把续页令牌移入统一分页元数据。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：(payload, page, [], [])；没有注入回调时抛公开错误。
 def read_memory(env, call, call_id):
     if env.memory_reader is None:
         raise PublicValidationError(
@@ -113,6 +92,11 @@ def read_memory(env, call, call_id):
     return payload, {"next_page_token": token, "truncated": bool(token)}, [], []
 
 
+# 用途：为执行层已经提交的记忆事务生成回执，禁止工具端再次提交。
+# 输入：env：实现 Environment 合同的当前调查环境；本实现不读取此参数，保留统一回调／协议签名。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识；本实现不读取此参数，保留统一回调／协议签名。
+# 返回：(operation/case_id 回执, 无续页的 page, [], [])。
 def memory_receipt(env, call, call_id):
     # Agent负责事务；工具进程只记录同名操作的预算和回执。
     return (
@@ -126,9 +110,14 @@ def memory_receipt(env, call, call_id):
     )
 
 
+# 用途：对指定检测器查询当前可见评分，按配置选取一页并附实体／事件语义视图。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识。
+# 返回：(含 anomalies/processing 的 payload, page, [], selected 异常卡)；成员续页与异常卡页各有令牌。
 def query_detector(env, call, call_id):
     a = dict(call.arguments)
-    visible = env.replay.visible
+    visible = env.query_visible
     page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     offset = env._page_token(a)
@@ -138,7 +127,9 @@ def query_detector(env, call, call_id):
         tr["end"],
         visible,
         call_id,
-        limit=None if a.get("entity_types") else offset + a["top_k"] + 1,
+        limit=(
+            None if a.get("entity_types") else offset + a["anomaly_cards_per_page"] + 1
+        ),
     )
     if a.get("entity_types"):
         cards = [
@@ -149,7 +140,7 @@ def query_detector(env, call, call_id):
                 for n in c.node_uuids
             )
         ]
-    selected = cards[offset : offset + a["top_k"]]
+    selected = cards[offset : offset + a["anomaly_cards_per_page"]]
     if offset + len(selected) < len(cards):
         page = {
             "next_page_token": env._page_token(a, offset + len(selected)),
@@ -159,7 +150,10 @@ def query_detector(env, call, call_id):
     views = []
     for card in selected:
         view = anomaly_view(
-            env, card.model_dump(), 0, env.task.tool_limits["read_records"]["limit"]
+            env,
+            card.model_dump(),
+            0,
+            env.task.tool_limits["read_records"]["record_members_per_page"],
         )
         views.append(view)
     processing = (
@@ -176,10 +170,16 @@ def query_detector(env, call, call_id):
     )
 
 
+# 用途：为异常卡补充当前允许展示的实体属性和事件示例，成员较多时生成续页入口。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       raw：尚未规范化的记录或原始图表示。
+#       offset：底层分页容量或页起点；不是模型自由填写的控制字段。
+#       limit：本次读取／处理的数量限制；其具体单位由当前函数定义。
+# 返回：带分页实体和事件语义的异常卡副本；原始卡片不改写。
 def anomaly_view(env, raw, offset, limit):
     if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
         raise ContractError("invalid_card_page")
-    visible = env.replay.visible
+    visible = env.query_visible
     if raw["edge_ids"]:
         edges = [
             env.adapter.edge(e, visible).model_dump()
@@ -219,7 +219,9 @@ def anomaly_view(env, raw, offset, limit):
             "unit": "events_then_isolated_entities" if raw["edge_ids"] else "entities",
             "next_offset": next_offset,
             "next_page_token": (
-                env._page_token({"record_ids": [raw["anomaly_id"]]}, next_offset)
+                env._page_token(
+                    {"record_ids": [raw["anomaly_id"]]}, next_offset, "read_records"
+                )
                 if next_offset is not None
                 else None
             ),
@@ -227,17 +229,25 @@ def anomaly_view(env, raw, offset, limit):
     }
 
 
+# 用途：把指定实体的可见活动与冻结正常训练参照比较，返回实际统计及覆盖限制。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识。
+# 返回：统一四元组：统计对照 payload、page、新证据列表、空异常列表。
 def compare_normal_profile(env, call, call_id):
     a = dict(call.arguments)
     name = call.tool_name
-    visible = env.replay.visible
+    visible = env.query_visible
     page = {"next_page_token": None, "truncated": False}
 
     node = env.adapter.node(a["node_uuid"], visible)
     interval = env.profiles.get("interval_ns", env.task.interval_ns)
     end = a.get("time_range", {}).get("end", visible.event_ns)
     start = a.get("time_range", {}).get("start", max(env.task.start_ns, end - interval))
-    limit = a.get("limit", env.task.tool_limits[name]["limit"])
+    limit = a.get(
+        "profile_event_read_limit",
+        env.task.tool_limits[name]["profile_event_read_limit"],
+    )
     found = env.adapter.query(
         visible,
         start,
@@ -272,9 +282,14 @@ def compare_normal_profile(env, call, call_id):
     return _evidence_result(env, call, call_id, payload, page, rows)
 
 
+# 用途：按类型、文本与事件范围查找已经公开的实体，提供可续接的结果页。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识。
+# 返回：统一四元组：匹配实体证据 payload、page、新证据列表、空异常列表。
 def search_observed_entities(env, call, call_id):
     a = dict(call.arguments)
-    visible = env.replay.visible
+    visible = env.query_visible
     page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     nodes = []
@@ -285,8 +300,8 @@ def search_observed_entities(env, call, call_id):
         ] and env.adapter.query(visible, tr["start"], tr["end"], {uuid}, limit=1):
             nodes.append(node)
     offset = env._page_token(a)
-    more = offset + a["limit"] < len(nodes)
-    nodes = nodes[offset : offset + a["limit"]]
+    more = offset + a["matched_entities_per_page"] < len(nodes)
+    nodes = nodes[offset : offset + a["matched_entities_per_page"]]
     if more:
         page = {
             "next_page_token": env._page_token(a, offset + len(nodes)),
@@ -302,10 +317,15 @@ def search_observed_entities(env, call, call_id):
     return _evidence_result(env, call, call_id, payload, page, rows)
 
 
+# 用途：执行 read_audit_events 或 query_entity_events 的实体／事件／邻居分支。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识。
+# 返回：统一证据结果四元组；时间线按事件分页，邻居按实体聚合并保留事件示例。
 def query_graph(env, call, call_id):
     a = dict(call.arguments)
     name = call.tool_name
-    visible = env.replay.visible
+    visible = env.query_visible
     page = {"next_page_token": None, "truncated": False}
     operation = a.get("operation")
     if operation == "entities":
@@ -326,7 +346,7 @@ def query_graph(env, call, call_id):
     if name == "read_audit_events" and a.get("event_ids"):
         requested = a["event_ids"]
         offset = env._page_token(a)
-        chosen = requested[offset : offset + a["sample_size"]]
+        chosen = requested[offset : offset + a["audit_events_per_page"]]
         rows = [env.adapter.edge(key, visible) for key in chosen]
         if offset + len(chosen) < len(requested):
             page = {
@@ -394,7 +414,7 @@ def query_graph(env, call, call_id):
             if len(batch) < events_per_read:
                 break
         offset = env._page_token(a)
-        keys = sorted(groups)[offset : offset + a["limit"]]
+        keys = sorted(groups)[offset : offset + a["neighbors_per_page"]]
         more = offset + len(keys) < len(groups)
         page = {
             "unit": "neighbors",
@@ -426,7 +446,11 @@ def query_graph(env, call, call_id):
             rows,
         )
     offset = env._page_token(a)
-    limit = a["sample_size"] if name == "read_audit_events" else a["limit"]
+    limit = (
+        a["audit_events_per_page"]
+        if name == "read_audit_events"
+        else a["entity_events_per_page"]
+    )
     seed = a.get("node_uuid")
     after = None
     if offset:
@@ -435,7 +459,7 @@ def query_graph(env, call, call_id):
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "page_token"}),
-            env.replay.sequence,
+            env.query_sequence,
             offset,
         )
         if key not in env.page_keys:
@@ -484,7 +508,7 @@ def query_graph(env, call, call_id):
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "page_token"}),
-            env.replay.sequence,
+            env.query_sequence,
             next_offset,
         )
         env.page_keys[key] = (
@@ -503,10 +527,18 @@ def query_graph(env, call, call_id):
     return _evidence_result(env, call, call_id, payload, page, rows)
 
 
+# 用途：将查询到的实体和事件封装为不可变证据卡，并生成工具回执与引用。
+# 输入：env：实现 Environment 合同的当前调查环境。
+#       call：工具名与参数组成的调用对象。
+#       call_id：本次工具调用的审计标识。
+#       payload：待编码、解析或提交的结构化正文。
+#       page：分页元数据，包含是否有更多结果与续页令牌。
+#       rows：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+# 返回：统一四元组：含 evidence 的 payload、page、新 EvidenceCard 列表、空异常列表。
 def _evidence_result(env, call, call_id, payload, page, rows):
     a = dict(call.arguments)
     name = call.tool_name
-    visible = env.replay.visible
+    visible = env.query_visible
     tr = a.get("time_range")
     if tr:
         skipped = env.replay.calendar.gaps(tr["start"], tr["end"])

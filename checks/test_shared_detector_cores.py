@@ -1,5 +1,7 @@
 """Shared-core numerical and visible-input contracts, without dataset claims."""
 
+# 模块关系：夹具与模拟输入 → 调用真实实现 → 核验状态、边界和返回合同；通过检查不代表真实攻击检测效果。
+
 from copy import deepcopy
 from types import SimpleNamespace
 import json
@@ -29,6 +31,10 @@ from preprocessing.features.ocr_apt import ocr_features, fit_time_bounds
 from checks.test_baseline_input import public_run
 
 
+# 用途：验证 OCR 分类型训练与原生图更新顺序一致。
+# 输入：tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
+#       device：计算设备或是否强制使用 CPU。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_ocr_independent_training_matches_original_graph_update(tmp_path, device):
     if device == "cuda" and not torch.cuda.is_available():
@@ -82,6 +88,9 @@ def test_ocr_independent_training_matches_original_graph_update(tmp_path, device
     )
 
 
+# 用途：验证时间缩放仅拟合训练数据且正反关系不混淆。
+# 输入：tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_time_scaling_is_train_only_and_reverse_relations_are_distinct(tmp_path):
     _, index = public_run(tmp_path)
     train = json.loads((index.parent / "train.json").read_text())
@@ -104,6 +113,9 @@ def test_time_scaling_is_train_only_and_reverse_relations_are_distinct(tmp_path)
     assert torch.equal(actual.edge_index[:, :2].flip(0), actual.edge_index[:, 2:])
 
 
+# 用途：验证导出的原始边保留精确事件身份。
+# 输入：tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_original_edge_export_retains_exact_event_identity(tmp_path):
     _, index = public_run(tmp_path)
     declaration = json.loads(index.read_text())
@@ -179,6 +191,9 @@ def test_original_edge_export_retains_exact_event_identity(tmp_path):
     assert rows[0]["percentile"] == 1.0
 
 
+# 用途：生成带真实成员关系的合成局部子图评分记录。
+# 输入：reference：只由正常训练数据拟合的参照统计或模型资源。
+# 返回：rows。
 def subgraph_rows(reference=(0.0, 1.0)):
     settings = {
         "number_of_hops": 1,
@@ -229,6 +244,9 @@ def subgraph_rows(reference=(0.0, 1.0)):
     return rows
 
 
+# 用途：验证子图异常线索保留真实实体成员及事件 ID。
+# 输入：无外部参数，使用函数内明确构造的测试数据。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_subgraph_leads_keep_real_membership_and_event_ids():
     rows = subgraph_rows()
     assert rows
@@ -239,13 +257,16 @@ def test_subgraph_leads_keep_real_membership_and_event_ids():
         assert row["is_anomalous"]
 
 
+# 用途：验证子图选择保留原生节点阈值，不伪造校准百分位。
+# 输入：无外部参数，使用函数内明确构造的测试数据。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_native_subgraph_decisions_preserve_node_cutoffs_without_fake_ecdf():
     rows = subgraph_rows()
     for row in rows:
         assert row["percentile"] is None
         assert row["threshold"] is None
     artifact = {
-        "template_id": "ocrapt_local_subgraph",
+        "template_id": "ocr_apt",
         "rows": rows,
         "score_hash": digest(rows),
         "threshold": {"subject": 1.0},
@@ -268,6 +289,9 @@ def test_native_subgraph_decisions_preserve_node_cutoffs_without_fake_ecdf():
     assert comparison["max_absolute_error"]["percentile"] is None
 
 
+# 用途：验证正常训练的时间角色不会按未来测试 UUID 删除节点。
+# 输入：无外部参数，使用函数内明确构造的测试数据。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_normal_temporal_roles_do_not_remove_future_test_uuids():
     nodes = pd.DataFrame({"roles": [1 | 4, 2 | 4, 1 | 2 | 4]})
     train, validation, testing = masks(nodes, "normal_validation", 42)
@@ -276,6 +300,9 @@ def test_normal_temporal_roles_do_not_remove_future_test_uuids():
     assert testing.tolist() == [True, True, True]
 
 
+# 用途：验证独立验证使用原生 TNR 且不更新模型权重。
+# 输入：device：计算设备或是否强制使用 CPU。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_independent_validation_uses_original_tnr_without_updating_weights(device):
     if device == "cuda" and not torch.cuda.is_available():
@@ -374,6 +401,9 @@ def test_whole_graph_baseline_keeps_temporal_uuid_overlap(tmp_path):
         assert saved.validation_data is None
 
 
+# 用途：验证原生推理关闭梯度但不改变实际评分。
+# 输入：device：计算设备或是否强制使用 CPU。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_native_prediction_discards_gradients_without_changing_scores(device):
     if device == "cuda" and not torch.cuda.is_available():
@@ -419,6 +449,9 @@ def test_native_prediction_discards_gradients_without_changing_scores(device):
         )
 
 
+# 用途：验证常量训练范围的概率尾部处理与原生规则一致。
+# 输入：无外部参数，使用函数内明确构造的测试数据。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_constant_train_range_matches_native_positive_tail_probability():
     native = OCRAPTModel(gpu=-1)
     native.decision_score_ = torch.zeros(3)
@@ -428,11 +461,15 @@ def test_constant_train_range_matches_native_positive_tail_probability():
     assert all(row["score"] == 3.0 for row in rows)
 
 
+# 用途：验证 OCR 准备流程保留明确子图参数。
+# 输入：tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
+#       monkeypatch：pytest 替换依赖的夹具，测试结束自动还原。
+# 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_ocr_preparation_preserves_explicit_subgraph_configuration(
     tmp_path, monkeypatch
 ):
     spec = DetectorSpec(
-        template_id="ocrapt_local_subgraph",
+        template_id="ocr_apt",
         adapter="detectors.preparation:ReconstructionPreparation",
         supported_partitions=["THEIA_E3"],
         feature_view="source_features",

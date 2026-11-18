@@ -1,5 +1,7 @@
 """采集损失、计时和资源原记录；不训练模型、不计算检测效果。"""
 
+# 模块关系：训练指标追加与恢复 → 实测曲线 → 资源与时序测量 → 日志进度辅助；显示层不改变训练样本或优化步骤。
+
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -34,7 +36,10 @@ from storage import agent_defaults, atomic_json, digest, file_hash
 
 
 # ── 训练原始记录与曲线 ──
-# 拒绝非有限测量值并持久化一次优化步指标。
+# 用途：拒绝非有限测量值并持久化一次优化步指标。
+# 输入：output：本阶段的输出位置。
+#       metrics：一次真实测量或训练更新的指标。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def append_metrics(output, metrics):
     """Append one completed update, rejecting non-finite reported measurements."""
     for name, value in metrics.items():
@@ -49,7 +54,9 @@ def append_metrics(output, metrics):
         os.fsync(handle.fileno())
 
 
-# 检查损失为有限标量后返回其数值。
+# 用途：检查损失为有限标量后返回其数值。
+# 输入：loss：本次模型计算的损失值。
+# 返回：float(loss.detach())。
 def finite_loss(loss):
     import torch
 
@@ -62,11 +69,20 @@ def finite_loss(loss):
 
 # Organization follows Transformers TrainerState and LLaMA-Factory loss plotting.
 # Independent implementation; source attribution: THIRD_PARTY_NOTICES.md.
-# 为每次训练启动保存独立的配置与环境来源快照。
+# 用途：为每次训练启动保存独立的配置与环境来源快照。
+# 输入：output：本阶段的输出位置。
+#       config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       stage：当前流水线阶段标识。
+#       identity：本阶段身份与上游依赖身份。
+#       resolved：本次解析后实际使用的配置；默认 None。
+# 返回：path。
 def record_run(output, config, *, stage, identity, resolved=None):
     """Save a per-invocation snapshot; never overwrite prior resume provenance."""
 
-    # 递归去除运行配置中的凭据与敏感连接字段。
+    # 用途：递归去除运行配置中的凭据与敏感连接字段。
+    # 输入：value：待转换、校验或计算的输入值。
+    # 返回：按推导式整理的映射；或 按推导式筛选／映射后的列表；或 value if value is None or isinstance(value,
+    # (str, int, float, bool)) else str(value)。
     def public(value):
         if isinstance(value, dict):
             return {
@@ -135,7 +151,10 @@ def record_run(output, config, *, stage, identity, resolved=None):
     return path
 
 
-# 归档恢复点之后的废弃更新并保留有效训练曲线。
+# 用途：归档恢复点之后的废弃更新并保留有效训练曲线。
+# 输入：output：本阶段的输出位置。
+#       step：训练更新步或轮次。
+# 返回：None。
 def resume_metrics(output, step):
     """Keep discarded updates as diagnostics, not points in the resumed curve."""
     root = Path(output)
@@ -157,7 +176,9 @@ def resume_metrics(output, step):
     plot_metrics(root)
 
 
-# 从原始测量记录绘制训练指标图。
+# 用途：从原始测量记录绘制训练指标图。
+# 输入：output：本阶段的输出位置。
+# 返回：[]；或 saved。
 def plot_metrics(output):
     """Render unsmoothed measurements; zero and negative RL losses are valid."""
     from matplotlib.figure import Figure
@@ -214,7 +235,11 @@ def plot_metrics(output):
 
 # ── Agent 决策与窗口计时 ──
 # 累积调查过程中的实测资源计数。
+# 类型职责：累积真实模型决策耗时、窗口活跃时间与进程资源测量，结束时生成统计。
 class ResourceMeter:
+    # 用途：初始化 ResourceMeter 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self):
         self.started = time.perf_counter()
         self.last_wall = self.started
@@ -229,7 +254,12 @@ class ResourceMeter:
         self.gpu_reserved = None
         self.gpu_status = "not available for this policy process"
 
-    # 登记单次策略决策的用量与延迟。
+    # 用途：登记单次策略决策的用量与延迟。
+    # 输入：seconds：实际耗时，单位为秒。
+    #       usage：模型或工具实际返回的用量统计；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 gpu_seconds, gpu_allocated, gpu_reserved, gpu_status, last_cpu,
+    # last_wall。
     def decision(self, seconds, usage=None):
         usage = usage or {}
         if usage.get("gpu_seconds") is not None:
@@ -250,14 +280,20 @@ class ResourceMeter:
         self.last_wall = now
         self.decisions.append(seconds)
 
-    # 结算窗口公开后到 Agent 提交的耗时，后台推理单独计量。
+    # 用途：结算窗口公开后到 Agent 提交的耗时，后台推理单独计量。
+    # 输入：at：窗口完成的单调时钟时间；None 时使用当前时间；默认 None。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 window_started。
     def close_window(self, at=None):
         now = time.perf_counter() if at is None else at
         if self.window_started is not None:
             self.windows.append(max(0, now - self.window_started))
         self.window_started = None
 
-    # 汇总已采集的运行资源指标。
+    # 用途：汇总已采集的运行资源指标。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（decision_latency_seconds, window_latency_seconds, active_seconds,
+    # active_measurement_method, end_to_end_wall_seconds, cpu_utilization_mean, cpu_…。
     def report(self):
         usage = resource.getrusage(resource.RUSAGE_SELF)
         cpu = sorted(self.cpu)
@@ -289,7 +325,10 @@ PHASES = ("feature_update_ms", "inference_ms", "state_update_ms", "materializati
 
 
 # ── 计时证据身份与校验 ──
-# 计算硬件与并发配置的联合身份。
+# 用途：计算硬件与并发配置的联合身份。
+# 输入：hardware：硬件与并发配置身份。
+#       concurrency：硬件与并发配置身份。
+# 返回：digest({'hardware': hardware, 'concurrency': concurrency})。
 def profile_identity(hardware, concurrency):
     if (
         not isinstance(hardware, dict)
@@ -308,7 +347,14 @@ def profile_identity(hardware, concurrency):
     return digest({"hardware": hardware, "concurrency": concurrency})
 
 
-# 核验真实窗口耗时、产物身份和实时准入要求。
+# 用途：核验真实窗口耗时、产物身份和实时准入要求。
+# 输入：report：已生成的报告或测量证据。
+#       partition：数据分区标识；不能与其他分区的资源混用。
+#       artifact_hashes：参与测量／核验的产物哈希。
+#       hardware：硬件与并发配置身份。
+#       concurrency：硬件与并发配置身份。
+#       require_production：是否要求证据来自真实数据执行；默认 False。
+# 返回：summary。
 def verify_timing_evidence(
     report,
     partition,
@@ -429,12 +475,20 @@ def verify_timing_evidence(
 
 
 # ── 公共进度日志 ──
-# 记录处理阶段起点。
+# 用途：记录处理阶段起点。
+# 输入：_file_：待记录的入口文件名。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def log_start(_file_: str):
     log(f"======= START SUBTASK {os.path.basename(_file_)} =======")
 
 
-# 输出当前处理信息。
+# 用途：输出当前处理信息。
+# 输入：msg：边特征或时序消息张量。
+#       return_line：日志前后是否换行；默认 False。
+#       pre_return_line：日志前后是否换行；默认 False。
+#       args：当前函数或工具操作的入参集合。
+#       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
     if pre_return_line:
         print("")
@@ -449,9 +503,15 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
 
 
 # 为迭代过程记录进度。
+# 类型职责：终端原位刷新，后台按同一进度格式输出有界频率日志。
 class Progress(tqdm):
     """终端原位刷新，后台按同一进度格式输出有界频率日志。"""
 
+    # 用途：初始化 Progress 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：iterable：被进度显示包装的可迭代对象；默认 None。
+    #       desc：显示标签或阶段说明；默认 ''。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, iterable=None, desc="", **kwargs):
         settings = agent_defaults()["progress"]
         self.started_at = datetime.now(ZoneInfo(settings["timezone"])).strftime(
@@ -474,6 +534,12 @@ class Progress(tqdm):
         kwargs.setdefault("disable", settings["mode"] == "off")
         super().__init__(iterable, desc=desc, **kwargs)
 
+    # 用途：输出带统一时间信息的进度行，并保留 tqdm 的显示返回约定。
+    # 输入：msg：边特征或时序消息张量；默认 None。
+    #       pos：当前对象中的位置或索引集合；默认 None。
+    # 返回：True；或 super().display(f'{self.started_at} - {(str(self) if msg is None else
+    # msg)}', pos)。
+    # 状态：更新实例字段 _last_completed_frame, _last_logged_text。
     def display(self, msg=None, pos=None):
         if self.log_mode:
             if msg == "":
@@ -495,6 +561,13 @@ class Progress(tqdm):
         )
 
 
+# 用途：创建符合统一进度显示配置的迭代器，不改变被迭代数据。
+# 输入：iterator：被进度显示包装的可迭代对象。
+#       desc：显示标签或阶段说明；默认 ''。
+#       logging：是否允许输出进度；默认 True。
+#       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+# 返回：Progress(iterator, desc=desc, disable=not logging or kwargs.pop('disable',
+# False) or agent_defaults()['progress']['mode'] == 'off', **kwargs)。
 def log_tqdm(iterator, desc="", logging=True, **kwargs):
     return Progress(
         iterator,
@@ -506,29 +579,54 @@ def log_tqdm(iterator, desc="", logging=True, **kwargs):
     )
 
 
+# 输入：model_class：要挂接显示回调的 Gensim 模型类。
+#       description：显示标签或阶段说明。
+#       total_epochs：预计的训练轮数或总进度数量；默认 None。
+# 返回：迭代产出：None。
 @contextmanager
 def embedding_progress(model_class, description, total_epochs=None):
     """只添加 Gensim 显示回调，不改变参数、优化步或随机数。"""
     original = model_class.train
     callbacks = WeakKeyDictionary()
 
+    # 类型职责：Gensim 训练显示回调，跟踪 epoch 进度；不修改优化器或随机状态。
     class Epochs:
+        # 用途：初始化 embedding_progress.Epochs 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+        # 输入：total：预计的训练轮数或总进度数量。
+        # 返回：None；依赖引用与初始状态保存在实例上。
         def __init__(self, total):
             self.progress = Progress(total=total, desc=description, unit="epoch")
 
+        # 用途：在训练开始回调中初始化进度显示状态。
+        # 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定；本实现不读取此参数，保留统一回调／协议签名。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def on_train_begin(self, model):
             pass
 
+        # 用途：在一轮训练开始时更新进度状态。
+        # 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定；本实现不读取此参数，保留统一回调／协议签名。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def on_epoch_begin(self, model):
             pass
 
+        # 用途：在一轮训练结束时推进显示与测量记录。
+        # 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定；本实现不读取此参数，保留统一回调／协议签名。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def on_epoch_end(self, model):
             self.progress.update(1)
 
+        # 用途：在训练结束回调中关闭进度资源。
+        # 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定；本实现不读取此参数，保留统一回调／协议签名。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def on_train_end(self, model):
             if self.progress.n >= self.progress.total:
                 self.progress.close()
 
+    # 用途：把训练调用委托给原实现，并在边界挂接测量或显示回调。
+    # 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定。
+    #       args：当前函数或工具操作的入参集合。
+    #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+    # 返回：original(model, *args, **kwargs)。
     def train(model, *args, **kwargs):
         if model not in callbacks:
             callbacks[model] = Epochs(total_epochs or kwargs["epochs"])
@@ -547,6 +645,8 @@ def embedding_progress(model_class, description, total_epochs=None):
 # ── 进程和设备资源采样 ──
 
 
+# 输入：torch_module：已加载的 Torch 模块。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def release_gpu_cache(torch_module):
     """归还各可见GPU的空闲缓存；保留活动张量、模型状态和RNG。"""
     if torch_module.cuda.is_initialized():
@@ -555,7 +655,9 @@ def release_gpu_cache(torch_module):
                 torch_module.cuda.empty_cache()
 
 
-# 采样指定设备的峰值显存；CPU 路径保持无 GPU 依赖。
+# 用途：采样指定设备的峰值显存；CPU 路径保持无 GPU 依赖。
+# 输入：device：计算设备或是否强制使用 CPU。
+# 返回：字典（peak_gpu_allocated_bytes, peak_gpu_reserved_bytes）。
 def gpu_memory_usage(device):
     if str(device).startswith("cuda"):
         import torch
@@ -570,6 +672,10 @@ def gpu_memory_usage(device):
 _timing_lock = Lock()
 
 
+# 用途：上下文管理器：采集代码块耗时与附加元数据，退出时写入测量记录。
+# 输入：stage：当前流水线阶段标识。
+#       metadata：与输入成员顺序和来源对应的元数据。
+# 返回：迭代产出：None。
 @contextmanager
 def measured(stage, **metadata):
     start = time.perf_counter()
@@ -592,8 +698,18 @@ def measured(stage, **metadata):
                 logging.getLogger(__name__).exception("Runtime timing output failed")
 
 
+# 用途：装饰器工厂：为函数调用附加指定阶段的耗时测量。
+# 输入：stage：当前流水线阶段标识。
+# 返回：decorate。
 def timed(stage):
+    # 用途：将计时逻辑包装到被装饰函数，保持参数与返回值转发。
+    # 输入：function：被计时装饰器包装的原函数。
+    # 返回：wrapper。
     def decorate(function):
+        # 用途：在测量作用域内调用原函数并原样返回结果。
+        # 输入：args：当前函数或工具操作的入参集合。
+        #       kwargs：转交下层实现的关键字参数；本函数不另造参数语义。
+        # 返回：function(*args, **kwargs)。
         @wraps(function)
         def wrapper(*args, **kwargs):
             with measured(stage):

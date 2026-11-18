@@ -1,5 +1,7 @@
 """公开命令分派入口。"""
 
+# 模块关系：公开命令分派入口。
+
 from importlib import import_module
 import sys
 
@@ -12,10 +14,12 @@ COMMANDS = {
     "agent-jobs": ("apt_agent.commands", "agent_jobs_main"),
     "detector": ("detectors.commands", "detectorctl_main"),
     "control": ("env.commands", "control_main"),
-    # "knowledge": ("env.commands", "build_knowledge_main"),  # 暂停公开入口
 }
 
 
+# 用途：解析本模块命令行入口，按参数执行对应数据处理／训练／评价流程。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None；或 getattr(import_module(module), function)()。
 def main():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print("usage: main.py {" + ",".join(COMMANDS) + "} [arguments]")

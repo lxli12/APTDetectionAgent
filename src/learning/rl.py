@@ -1,5 +1,7 @@
 """基于调查反馈执行强化学习训练。"""
 
+# 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -38,7 +40,16 @@ from storage import atomic_json, file_hash, load_tensor_artifact
 
 
 # ── 常规策略优化目标 ──
-# 计算带令牌掩码、概率比裁剪及参考策略约束的损失。
+# 用途：计算带令牌掩码、概率比裁剪及参考策略约束的损失。
+# 输入：logprobs：当前策略、采样旧策略和参考策略的 token 对数概率。
+#       old_logprobs：当前策略、采样旧策略和参考策略的 token 对数概率。
+#       reference_logprobs：当前策略、采样旧策略和参考策略的 token 对数概率。
+#       advantage：当前样本的优势值。
+#       mask：选择有效行或边的布尔掩码。
+#       clip_epsilon：策略概率比率裁剪范围；默认 0.2。
+#       beta：原生损失中的加权系数；默认 0.01。
+# 返回：-((torch.minimum(unclipped, clipped) - beta * kl) * selected).sum() /
+# selected.sum()。
 def clipped_objective(
     logprobs,
     old_logprobs,
@@ -67,7 +78,11 @@ def clipped_objective(
 # 执行真实在线采样、独立奖励评估与 DEC-GRPO LoRA 优化。
 
 
-# 计算模型对已采样输出令牌的条件对数概率。
+# 用途：计算模型对已采样输出令牌的条件对数概率。
+# 输入：model：神经网络模型或服务端模型标识；具体类型由当前适配器决定。
+#       call：工具名与参数组成的调用对象。
+# 返回：torch.log_softmax(logits.float(), dim=-1).gather(1, targets[:,
+# None]).squeeze(1)。
 def token_logprobs(model, call):
 
     ids = torch.tensor([call["input_ids"] + call["output_ids"]], device=model.device)
@@ -80,7 +95,10 @@ def token_logprobs(model, call):
 
 
 # ── 采样任务计划 ──
-# 预先展开固定轮次和采样组的精确任务白名单。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       episodes：训练或生成使用的任务配置序列。
+# 返回：tasks。
+# 调用关系：供调用方预先登记允许任务的辅助入口；train 自身按 episodes/epoch/generation 执行，不调用本函数。
 def planned_worker_tasks(config, episodes):
     """训练前展开协调器允许的完整任务集合，执行时不动态改写任务。"""
 
@@ -101,27 +119,23 @@ def planned_worker_tasks(config, episodes):
 
 
 # 校验冻结训练输入后执行采样、奖励计算和策略更新。
-# 读取 RL 任务并核对 SFT 与采样任务的知识身份。
+# 用途：读取 RL 任务并核对训练任务。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：episodes。
 def _load_training_episodes(config):
     episodes = json.loads(Path(config["episode_manifest"]).read_text())
-    knowledge_hash = config.get("knowledge_manifest_hash")
-    if not knowledge_hash or any(
-        e["task"]["resource_hashes"].get("knowledge_manifest_hash") != knowledge_hash
-        for e in episodes
-    ):
-        raise ValueError("RL episodes must use the frozen training knowledge manifest")
-    sft_manifest = Path(config["sft_checkpoint"]) / "training_manifest.json"
     if (
-        not sft_manifest.is_file()
-        or json.loads(sft_manifest.read_text()).get("knowledge_manifest_hash")
-        != knowledge_hash
+        not episodes
+        or not (Path(config["sft_checkpoint"]) / "training_manifest.json").is_file()
     ):
-        raise ValueError("RL knowledge manifest differs from SFT")
-    return episodes, knowledge_hash
+        raise ValueError("RL requires episodes and a completed SFT training manifest")
+    return episodes
 
 
 # ── RL 采样、DEC 优势与优化更新 ──
-# 数据完成校验后装配模型、恢复检查点并执行训练。
+# 用途：数据完成校验后装配模型、恢复检查点并执行训练。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def train(config):
     if {"context_tokens", "max_new_tokens"} & config.keys():
         raise ValueError(
@@ -157,8 +171,7 @@ def train(config):
         trees=("base_model_path", "sft_checkpoint"),
     )
     # 在创建模型之前验证全部输入身份与训练数据。
-    episodes, knowledge_hash = _load_training_episodes(config)
-    identity["knowledge_manifest_hash"] = knowledge_hash
+    episodes = _load_training_episodes(config)
     identity["source_checkpoints"] = {
         e["source_checkpoint"]: file_hash(e["source_checkpoint"])
         for e in episodes
@@ -252,8 +265,13 @@ def train(config):
     if resume_path is not None:
         resume_metrics(output / "training", resume_version)
 
-    # 为当前优化步发布可恢复的完整训练代际。
+    # 用途：为当前优化步发布可恢复的完整训练代际。
+    # 输入：step：训练更新步或轮次。
+    # 返回：publish_checkpoint(output, step, identity, save)。
     def save_generation(step):
+        # 用途：保存当前状态或训练检查点，供后续恢复／发布消费。
+        # 输入：path：待读取、写入或核验的路径。
+        # 返回：None；具体状态／文件更新见下方执行步骤。
         def save(path):
             model.save_pretrained(path)
             tokenizer.save_pretrained(path)
@@ -476,7 +494,9 @@ def train(config):
     )
 
 
-# 读取 YAML 训练配置并启动 DEC-GRPO。
+# 用途：读取 YAML 训练配置并启动 DEC-GRPO。
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)

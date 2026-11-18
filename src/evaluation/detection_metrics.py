@@ -1,5 +1,7 @@
 """节点检测指标与评分排序评价。"""
 
+# 模块关系：独立评价链路：读取已保存运行及必要标签 → 对齐评价范围 → 计算指标并写出报告；本模块的标签与结果不得回流调查上下文。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -29,10 +31,20 @@ from runtime_metrics import log_tqdm
 from storage import atomic_json, canonical, digest, file_hash
 
 
+# 用途：安全计算比率；分母为零时按评价合同返回约定结果。
+# 输入：numerator：比率的分子与分母。
+#       denominator：比率的分子与分母。
+# 返回：numerator / denominator if denominator else None。
 def ratio(numerator, denominator):
     return numerator / denominator if denominator else None
 
 
+# 用途：由 TP、FP、FN、TN 计算二分类指标。
+# 输入：tp：混淆矩阵的真阳性、假阳性、真阴性、假阴性计数。
+#       fp：混淆矩阵的真阳性、假阳性、真阴性、假阴性计数。
+#       tn：混淆矩阵的真阳性、假阳性、真阴性、假阴性计数。
+#       fn：混淆矩阵的真阳性、假阳性、真阴性、假阴性计数。
+# 返回：字典（tp, fp, tn, fn, precision, recall, f1, accuracy, mcc, false_positive_nodes）。
 def confusion_metrics(tp, fp, tn, fn):
     if any(not isinstance(n, int) or n < 0 for n in (tp, fp, tn, fn)):
         raise ValueError("confusion counts must be nonnegative integers")
@@ -51,6 +63,12 @@ def confusion_metrics(tp, fp, tn, fn):
     }
 
 
+# 用途：将预测与标签节点集合对齐后计算节点级指标。
+# 输入：universe：评价使用的节点全集或各分区全集。
+#       truth：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       prediction：模型给出的预测值或预测节点集合。
+# 返回：confusion_metrics(len(prediction & truth), len(prediction - truth), len(universe
+# - (prediction | truth)), len(truth - prediction))。
 def node_metrics(universe, truth, prediction):
     universe, truth, prediction = set(universe), set(truth), set(prediction)
     if not truth <= universe or not prediction <= universe:
@@ -65,6 +83,12 @@ def node_metrics(universe, truth, prediction):
     )
 
 
+# 用途：确定本次可评价的节点与时间范围，避免把未覆盖数据计入分母。
+# 输入：universe：评价使用的节点全集或各分区全集。
+#       attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+# 返回：(truth, {'policy': 'fixed_graph_population', 'universe_hash':
+# digest(sorted(universe)), 'source_nodes': len(universe), 'original_gt_nodes':
+# len(ori…。
 def evaluation_scope(universe, attacks):
     """Fixed graph population shared by Agent and baselines, independent of scores.
 
@@ -95,11 +119,16 @@ def evaluation_scope(universe, attacks):
 # 生成候选检测器在训练分区上的私有准入证据。
 
 
+# 输入：无显式参数；使用本模块声明的配置或进程参数。
+# 返回：row_digest。
 def _row_digest_factory():
     """逐窗口共享只读输入编码，保留原始完整行哈希；可供多个线程使用。"""
     inputs = {}
     lock = Lock()
 
+    # 用途：把一条评分加入增量摘要，供跨产物一致性核验。
+    # 输入：row：当前处理的一条记录或序列元素。
+    # 返回：'sha256:' + value.hexdigest()。
     def row_digest(row):
         required = row["required_edge_ids"]
         with lock:
@@ -123,6 +152,12 @@ def _row_digest_factory():
     return row_digest
 
 
+# 用途：按一个评分窗口的排序计算异常排名统计。
+# 输入：rows：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
+#       executor：当前同名工具的执行回调。
+# 返回：sorted(rows, key=lambda value: (-(value[1]['percentile'] if
+# value[1]['percentile'] is not None else value[1]['score']), value[0],
+# hashes[id(value[1…。
 def _rank_window(rows, executor):
     row_digest = _row_digest_factory()
     hashes = {
@@ -146,7 +181,14 @@ def _rank_window(rows, executor):
 
 
 # ── 评分覆盖与调查成本 ──
-# 按窗口和校准排名累计异常卡覆盖及调查成本。
+# 用途：按窗口和校准排名累计异常卡覆盖及调查成本。
+# 输入：artifacts：已经发布的评分或模型资源集合。
+#       universe：评价使用的节点全集或各分区全集。
+#       attacks：独立评价的真实标签／攻击集合，禁止进入 Agent 输入。
+#       include_curve：是否保留完整排名曲线；默认 False。
+#       workers：离线计算并行工作数；默认 1。
+# 返回：字典（node_metrics, evaluation_scope, campaign_hits, first_hit,
+# false_positive_nodes, candidate_count, selection, ranking）。
 def summarize_ranked_scores(
     artifacts, universe, attacks, *, include_curve=False, workers=1
 ):
@@ -267,7 +309,11 @@ def summarize_ranked_scores(
     }
 
 
-# 成对比较候选结果并输出描述性差异。
+# 用途：成对比较候选结果并输出描述性差异。
+# 输入：candidate：候选产物、轨迹或方案。
+#       core：原生检测器核心实现或参考结果。
+#       seeds：查询起始实体集合或实验随机种子集合，由所属模块区分。
+# 返回：字典（status, paired_results）。
 def compare_results(candidate, core, seeds):
     """Paired descriptive evidence; A/B admission is deliberately not inferred."""
     evidence = []
@@ -302,7 +348,10 @@ def compare_results(candidate, core, seeds):
 
 
 # ── Agent-Train 检测器资格评价 ──
-# 执行候选评分覆盖与成本评估并汇总证据。
+# 用途：执行候选评分覆盖与成本评估并汇总证据。
+# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：字典（protocol_hash, seeds, split_role, status, reports, artifacts,
+# paired_core_results, paired_candidate_results, timing）。
 def run_qualification(config):
     if "budget" in config or set(config["protocol"]) != {"seeds"}:
         raise ValueError(
@@ -389,7 +438,9 @@ def run_qualification(config):
     }
 
 
-# 解析资格评估参数并保存私有报告。
+# 用途：解析资格评估参数并保存私有报告。
+# 输入：argv：CLI 参数序列；None 时由 argparse 读取进程参数；默认 None。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def qualification_main(argv=None):
     parser = argparse.ArgumentParser(
         description="Evaluate detector outputs against private ground truth"
@@ -416,6 +467,9 @@ def qualification_main(argv=None):
 
 
 # ── 独立效果评价与发布 ──
+# 输入：out：当前计算的输出位置或结果映射。
+#       result：本次工具／模型／阶段的实际返回值。
+# 返回：summary。
 def write_effectiveness(out, result):
     """小型指标与逐点明细分开保存；单事件阶跃图无额外信息，不再绘制。"""
     out = Path(out)
@@ -432,7 +486,11 @@ def write_effectiveness(out, result):
     return summary
 
 
-# 读取已准备评分并生成检测效果结果。
+# 用途：读取已准备评分并生成检测效果结果。
+# 输入：base：配置合并的基础层与优先覆盖层。
+#       runs：待汇总或评价的运行目录集合。
+#       workers：离线计算并行工作数；默认 1。
+# 返回：None；具体状态／文件更新见下方执行步骤。
 def evaluate_prepared(base, runs, *, workers=1):
     source = base / "data/evaluation/source-metadata"
     manifest_path = source / "source_manifest.json"

@@ -1,5 +1,7 @@
 """公开数据范围、只读数据库查询、日期与图文件定位。"""
 
+# 模块关系：公开划分与日期边界 → 受可见性约束的数据库适配器 → 固定窗口图缓冲 → 节点元数据与原生格式辅助；攻击标签不进入调查数据流。
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -28,20 +30,29 @@ from runtime_metrics import log
 from storage import atomic_json, digest, file_hash, load_tensor_artifact
 
 
+# 输入：value：待转换、校验或计算的输入值。
+# 返回：int(dt.timestamp()) * 1000000000。
 def eastern_ns(value):
     """按上游美东本地时间解释日期，保留夏令时边界。"""
     dt = datetime.fromisoformat(value).replace(tzinfo=ZoneInfo("US/Eastern"))
     return int(dt.timestamp()) * 1_000_000_000
 
 
+# 用途：把一个公开源日期转换为美东日界的 UTC 纳秒起止区间。
+# 输入：date：公开数据源的一个日期。
+# 返回：(eastern_ns(dt.isoformat()), eastern_ns((dt + timedelta(days=1)).isoformat()))。
 def date_bounds(date):
     dt = datetime.fromisoformat(date)
     return eastern_ns(dt.isoformat()), eastern_ns((dt + timedelta(days=1)).isoformat())
 
 
+# 类型职责：仅枚举完整落在选定源日期内的窗口；日期空档不代表无活动。
 class SourceCalendar:
     """仅枚举完整落在选定源日期内的窗口；日期空档不代表无活动。"""
 
+    # 用途：初始化 SourceCalendar 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：intervals：允许处理的数据划分、日期或时间区间集合。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, intervals):
         self.intervals = tuple(sorted(tuple(pair) for pair in intervals))
         previous = None
@@ -65,15 +76,25 @@ class SourceCalendar:
             {"intervals": self.intervals, "window_ns": AGENT_WINDOW_NS}
         )
 
+    # 用途：把日期列表转换成数据源日界区间集合。
+    # 输入：dates：允许处理的数据划分、日期或时间区间集合。
+    # 返回：cls((date_bounds(day) for day in dates))。
     @classmethod
     def from_dates(cls, dates):
         return cls(date_bounds(day) for day in dates)
 
+    # 输入：partition：数据分区标识；不能与其他分区的资源混用。
+    # 返回：cls.from_dates(public_dataset(partition)['test_dates'])。
     @classmethod
     def for_partition(cls, partition):
         """调查回放使用上游测试日期，与 Agent 的训练或测试角色分开。"""
         return cls.from_dates(public_dataset(partition)["test_dates"])
 
+    # 用途：在允许日期与任务范围交集中枚举完整的固定 15 分钟窗口。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    # 返回：tuple(((s, s + AGENT_WINDOW_NS) for (lo, hi) in self.intervals for s in
+    # range(max(lo, start), min(hi, end), AGENT_WINDOW_NS) if s + AGENT_WINDOW_NS…。
     def windows(self, start, end):
         if (
             type(start) is not int
@@ -90,12 +111,20 @@ class SourceCalendar:
             if s + AGENT_WINDOW_NS <= min(hi, end)
         )
 
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    # 返回：next((day for day in self.intervals if day[0] <= start < end <= day[1]),
+    # None)。
     def source_day(self, start, end):
         """检测器闭图必须使用源日边界，不能跨日拼接尾部。"""
         return next(
             (day for day in self.intervals if day[0] <= start < end <= day[1]), None
         )
 
+    # 用途：列出指定任务区间中不属于已声明源日期的空缺区间。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    # 返回：gaps。
     def gaps(self, start, end):
         cursor, gaps = start, []
         for lo, hi in self.intervals:
@@ -117,17 +146,22 @@ class SourceCalendar:
 
 # ── 可见范围与数据访问 ──
 # 封装完整已释放窗口的右开事件时间边界。
+# 类型职责：严格右端不含的事件可见性判断。
 @dataclass(frozen=True)
 class Visibility:
+    # 字段：event_ns — 事件时间或版本记录关联的数据时间，UTC 整数纳秒。
     event_ns: int
     # Strict, exclusive event-time boundary of a complete released window.
 
-    # 判断事件是否满足当前可见性约束。
+    # 用途：判断事件是否满足当前可见性约束。
+    # 输入：edge：目标事件记录或 edge: 前缀的事件标识。
+    # 返回：edge.event_ns < self.event_ns。
     def allows(self, edge):
         return edge.event_ns < self.event_ns
 
 
 # 将原始数据库记录映射为公共节点和事件合同。
+# 类型职责：受公开日期、关系白名单与可见时间约束的 PostgreSQL 数据读取器。
 class DatasetAdapter:
     # Official PIDSMaker day graphs exclude both day boundaries. Replay/query
     # windows remain half-open within that fixed event population.
@@ -137,6 +171,14 @@ class DatasetAdapter:
     UNION ALL SELECT node_uuid, hash_id, index_id, 'subject', jsonb_build_object('path',path,'cmd',cmd) FROM subject_node_table
     UNION ALL SELECT node_uuid, hash_id, index_id, 'netflow', jsonb_build_object('src_addr',src_addr,'src_port',src_port,'dst_addr',dst_addr,'dst_port',dst_port) FROM netflow_node_table"""
 
+    # 用途：初始化 DatasetAdapter 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：dsn：数据库、RPC 连接或连接配置；不得写入公开产物。
+    #       partition：数据分区标识；不能与其他分区的资源混用。
+    #       date_intervals：允许处理的数据划分、日期或时间区间集合。
+    #       relations：允许的事件关系类型集合。
+    #       snapshot_id：源数据快照标识和转储内容摘要。
+    #       dump_hash：源数据快照标识和转储内容摘要。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self, dsn, partition, date_intervals, relations, snapshot_id, dump_hash
     ):
@@ -184,7 +226,17 @@ class DatasetAdapter:
             self.close()
             raise
 
-    # 在只读数据库连接上执行参数化查询。
+    # 用途：在只读数据库连接上执行参数化查询。
+    # 输入：visible：携带公开时间上界的 Visibility 对象。
+    #       start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       seeds：查询起始实体集合或实验随机种子集合，由所属模块区分；默认 None。
+    #       direction：图查询方向；forward 为出边，backward 为入边，both 为两者；默认 'both'。
+    #       relations：允许的事件关系类型集合；默认 ()。
+    #       after：上一页最后记录的稳定排序键，用于 keyset 续页；默认 None。
+    #       limit：本次读取／处理的数量限制；其具体单位由当前函数定义；默认 100。
+    #       source_pk：源数据库事件行的稳定主键；默认 None。
+    # 返回：按推导式筛选／映射后的列表。
     def _read(
         self,
         visible,
@@ -246,11 +298,25 @@ class DatasetAdapter:
             for r in rows
         ]
 
-    # 按稳定顺序分页扫描指定时间范围的原始事件。
+    # 用途：按稳定顺序分页扫描指定时间范围的原始事件。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       after：上一页最后记录的稳定排序键，用于 keyset 续页；默认 None。
+    #       limit：本次读取／处理的数量限制；其具体单位由当前函数定义；默认 100。
+    # 返回：self._read(Visibility(end), start, end, after=after, limit=limit)。
     def scan(self, start, end, after=None, limit=100):
         return self._read(Visibility(end), start, end, after=after, limit=limit)
 
-    # 按节点、方向和关系筛选已可见事件。
+    # 用途：按节点、方向和关系筛选已可见事件。
+    # 输入：visible：携带公开时间上界的 Visibility 对象。
+    #       start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       seeds：查询起始实体集合或实验随机种子集合，由所属模块区分；默认 None。
+    #       direction：图查询方向；forward 为出边，backward 为入边，both 为两者；默认 'both'。
+    #       relations：允许的事件关系类型集合；默认 ()。
+    #       after：上一页最后记录的稳定排序键，用于 keyset 续页；默认 None。
+    #       limit：本次读取／处理的数量限制；其具体单位由当前函数定义；默认 100。
+    # 返回：self._read(visible, start, end, seeds, direction, relations, after, limit)。
     def query(
         self,
         visible,
@@ -266,7 +332,10 @@ class DatasetAdapter:
             visible, start, end, seeds, direction, relations, after, limit
         )
 
-    # 仅通过已可见事件解析 UUID 对应的原始节点记录。
+    # 用途：仅通过已可见事件解析 UUID 对应的原始节点记录。
+    # 输入：uuid：目标实体记录或 node: 前缀的实体标识。
+    #       visible：携带公开时间上界的 Visibility 对象。
+    # 返回：rows[0]。
     def node_record(self, uuid, visible):
         """Resolve the original index only through already-visible graph events.
 
@@ -298,12 +367,19 @@ class DatasetAdapter:
             raise ValueError("ambiguous visible source UUID")
         return rows[0]
 
-    # 将原始节点属性转换为公共节点对象。
+    # 用途：将原始节点属性转换为公共节点对象。
+    # 输入：uuid：目标实体记录或 node: 前缀的实体标识。
+    #       visible：携带公开时间上界的 Visibility 对象。
+    # 返回：Node(node_uuid=uuid, node_type=kind, attributes=attrs)。
     def node(self, uuid, visible):
         _, kind, attrs = self.node_record(uuid, visible)
         return Node(node_uuid=uuid, node_type=kind, attributes=attrs)
 
-    # 按事件标识查询可见的原始边记录。
+    # 用途：按事件标识查询可见的原始边记录。
+    # 输入：edge_id：目标事件记录或 edge: 前缀的事件标识。
+    #       visible：携带公开时间上界的 Visibility 对象。
+    # 返回：None；或 next((e for e in self._read(visible, row[0], row[0] + 1, limit=1,
+    # source_pk=pk) if e.edge_id == edge_id), None)。
     def edge(self, edge_id, visible):
         # Exact index lookup first; subsequent query enforces whitelist/dates/prefix.
         try:
@@ -324,7 +400,9 @@ class DatasetAdapter:
             None,
         )
 
-    # 关闭适配器持有的数据库连接。
+    # 用途：关闭适配器持有的数据库连接。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def close(self):
         self.connection.close()
 
@@ -357,7 +435,9 @@ source_TEST = {"CADETS_E5": 2, "THEIA_E5": 1, "CLEARSCOPE_E5": 2, "optc_h051": 1
 
 
 # ── 固定公开元数据与日期划分 ──
-# 读取固定来源配置，并以字面量方式提取数据声明。
+# 用途：读取固定来源配置，并以字面量方式提取数据声明。
+# 输入：root：所属组件的根目录或产物存储对象。
+# 返回：ast.literal_eval(node.value)。
 def upstream_config(root):
     root = Path(root)
     source = root / "pidsmaker/config/config.py"
@@ -377,7 +457,9 @@ def upstream_config(root):
     raise ValueError("upstream dataset configuration unavailable")
 
 
-# 返回不含真实标签字段的独立公开数据配置。
+# 用途：返回不含真实标签字段的独立公开数据配置。
+# 输入：partition：数据分区标识；不能与其他分区的资源混用。
+# 返回：metadata['datasets'][partition]。
 def public_dataset(partition):
     """Return a fresh public dataset dictionary without any GT fields."""
     if partition not in source_TRAIN and partition not in source_TEST:
@@ -391,7 +473,9 @@ def public_dataset(partition):
     return metadata["datasets"][partition]
 
 
-# 查询分区对应的公开操作系统类型。
+# 用途：查询分区对应的公开操作系统类型。
+# 输入：partition：数据分区标识；不能与其他分区的资源混用。
+# 返回：systems[partition.split('_', 1)[0]]。
 def public_platform(partition):
     """Public host OS stated in the official PIDSMaker dataset README.
 
@@ -412,7 +496,10 @@ def public_platform(partition):
     return systems[partition.split("_", 1)[0]]
 
 
-# 依据固定数据声明构建训练与测试划分清单。
+# 用途：依据固定数据声明构建训练与测试划分清单。
+# 输入：root：所属组件的根目录或产物存储对象。
+# 返回：字典（upstream_commit, source_config_hash, ground_truth_version, train_campaigns,
+# test_campaigns, partitions）。
 def build_split_manifest(root):
     root = Path(root)
     cfg = upstream_config(root)
@@ -482,7 +569,9 @@ def build_split_manifest(root):
     }
 
 
-# 提取可供运行环境使用的公开分区信息。
+# 用途：提取可供运行环境使用的公开分区信息。
+# 输入：hidden_partition：含评价私有信息的分区描述，公开前必须剔除标签字段。
+# 返回：按推导式整理的映射。
 def public_partition(hidden_partition):
     return {
         k: v
@@ -491,7 +580,8 @@ def public_partition(hidden_partition):
     }
 
 
-# 以数据方式读取固定版本的关系类型白名单。
+# 输入：partition：数据分区标识；不能与其他分区的资源混用。
+# 返回：sorted((k for k in relations if isinstance(k, str)))。
 def source_relations(partition):
     """使用固定关系白名单，不读取另一份Python源码。"""
     public_dataset(partition)
@@ -503,20 +593,31 @@ def source_relations(partition):
 
 
 # 声明候选来源导出使用的数据库参数。
+# 类型职责：以声明字段保存 ExportDatabase 配置／状态；字段含义见下方逐项说明。
 class ExportDatabase(Strict):
+    # 字段：dsn_env — 存放数据库连接字符串的环境变量名。
     dsn_env: str = Field(min_length=1)
+    # 字段：relations — 允许的事件关系类型集合。
     relations: list[str] = Field(min_length=1)
 
 
 # 声明候选特征视图的导出配置。
+# 类型职责：以声明字段保存 SourceExport 配置／状态；字段含义见下方逐项说明。
 class SourceExport(Strict):
+    # 字段：public_source_manifest — 去除私有攻击标签的公开来源清单路径。
     public_source_manifest: Path
+    # 字段：public_source_manifest_hash — 公开来源清单的预期内容摘要。
     public_source_manifest_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    # 字段：database — 源数据库读取配置；凭据由环境变量取得。
     database: ExportDatabase
+    # 字段：window_ns — 窗口跨度，UTC 纳秒。
     window_ns: int = Field(gt=0)
 
 
-# 检查来源清单只包含允许的公开数据字段。
+# 用途：检查来源清单只包含允许的公开数据字段。
+# 输入：path：待读取、写入或核验的路径。
+#       expected_hash：调用方声明的预期内容身份。
+# 返回：manifest。
 def validate_public_manifest(path, expected_hash):
     PIN = source_PIN
     SOURCE_CONFIG_HASH = source_SOURCE_CONFIG_HASH
@@ -554,7 +655,12 @@ def validate_public_manifest(path, expected_hash):
     return manifest
 
 
-# 汇总分区、配置和来源指纹以确定导出身份。
+# 用途：汇总分区、配置和来源指纹以确定导出身份。
+# 输入：source：来源对象／源实体与目标实体，具体结构由调用点决定。
+#       manifest_path：清单文件路径。
+#       manifest_hash：调用方声明的预期内容身份。
+# 返回：字典（snapshot_id, dump_hash, source_config_hash, public_source_manifest,
+# public_source_manifest_hash）。
 def make_source_identity(source, manifest_path, manifest_hash):
     SOURCE_CONFIG_HASH = source_SOURCE_CONFIG_HASH
 
@@ -692,7 +798,9 @@ ntype2id = {
 optc_datasets = {"optc_h201", "optc_h501", "optc_h051"}
 
 
-# 按规则更新计数字典。
+# 用途：按规则更新计数字典。
+# 输入：d：待转换的编号映射。
+# 返回：按推导式整理的映射。
 def decrement_dict(d):
     return {
         k - 1 if isinstance(k, int) else k: v - 1 if isinstance(v, int) else v
@@ -701,7 +809,11 @@ def decrement_dict(d):
 
 
 # ── 关系和节点类型映射 ──
-# 读取数据集关系到类型编号的映射。
+# 用途：读取数据集关系到类型编号的映射。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       from_zero：是否把原生从 1 开始的编号转为从 0 开始；默认 False。
+# 返回：decrement_dict(rel2id_optc) if from_zero else rel2id_optc；或
+# decrement_dict(rel2id_darpa_tc) if from_zero else rel2id_darpa_tc。
 def get_rel2id(cfg, from_zero=False):
     dataset_name = cfg.dataset.name.lower()
 
@@ -711,14 +823,19 @@ def get_rel2id(cfg, from_zero=False):
         return decrement_dict(rel2id_darpa_tc) if from_zero else rel2id_darpa_tc
 
 
-# 读取节点类型编号映射。
+# 用途：读取节点类型编号映射。
+# 输入：from_zero：是否把原生从 1 开始的编号转为从 0 开始；默认 False。
+# 返回：decrement_dict(ntype2id)；或 ntype2id。
 def get_node_map(from_zero=False):
     if from_zero:
         return decrement_dict(ntype2id)
     return ntype2id
 
 
-# 返回关系类型数量。
+# 用途：返回关系类型数量。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：sum((len(events) for events in possible_events_darpa_tc.values()))；或
+# cfg.dataset.num_edge_types。
 def get_num_edge_type(cfg):
     dataset_name = cfg.dataset.name.lower()
 
@@ -734,7 +851,10 @@ def get_num_edge_type(cfg):
 
 
 # ── 原始来源准备与导出 ──
-# 在新的私有目录发布通过指纹校验的官方配置和标签文件。
+# 用途：在新的私有目录发布通过指纹校验的官方配置和标签文件。
+# 输入：output：本阶段的输出位置。
+#       fetch：可注入的公开数据下载回调；默认 None。
+# 返回：manifest。
 def prepare(output, fetch=None):
     output = Path(output).absolute()
     if output.exists():
@@ -743,7 +863,9 @@ def prepare(output, fetch=None):
     temporary = Path(tempfile.mkdtemp(prefix=".private-source-", dir=output.parent))
     base = f"https://raw.githubusercontent.com/ubc-provenance/PIDSMaker/{source_PIN}/"
 
-    # 下载单个固定来源文件并保存到目标目录。
+    # 用途：下载单个固定来源文件并保存到目标目录。
+    # 输入：relative：资源根目录内的相对路径。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
     def download(relative):
         path = temporary / relative
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -787,7 +909,13 @@ def prepare(output, fetch=None):
 # 从原始图事件冻结完整节点总体，供独立评估使用。
 
 
-# 收集单日白名单事件两端的原始节点 UUID。
+# 用途：收集单日白名单事件两端的原始节点 UUID。
+# 输入：connection：数据库、RPC 连接或连接配置；不得写入公开产物。
+#       start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+#       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+#       relations：允许的事件关系类型集合。
+#       nodes：当前图窗口的实体集合或实体映射。
+# 返回：len(indices)。
 def collect_day(connection, start, end, relations, nodes):
     sql = f"""WITH endpoints AS (
         SELECT DISTINCT v.index_id FROM event_table e
@@ -811,7 +939,13 @@ def collect_day(connection, start, end, relations, nodes):
     return len(indices)
 
 
-# 导出指定分区的完整图节点集合及来源清单。
+# 用途：导出指定分区的完整图节点集合及来源清单。
+# 输入：source_path：待读取、写入或核验的路径。
+#       credentials：数据库等连接凭据，不写入公开配置。
+#       store_root：所属组件的根目录或产物存储对象。
+#       data_root：数据、结果或工作文件根目录。
+#       timeout_ms：数据库查询或导出超时，单位毫秒；默认 3600000。
+# 返回：字典（key, path, hash）。
 def export(source_path, credentials, store_root, data_root, timeout_ms=3600000):
     root = Path(data_root).resolve()
     store_root = Path(store_root).resolve()
@@ -916,9 +1050,12 @@ def export(source_path, credentials, store_root, data_root, timeout_ms=3600000):
 
 
 # ── 原方法标识、时间和文件映射 ──
-# 生成源字符串的稳定索引摘要。
+# 输入：originstr：需要生成稳定 SHA-256 标识的原始字符串。
+# 返回：signaturemd5.hexdigest()。
 def stringtomd5(originstr):
-    """Convert string to MD5 hash (using SHA256).
+    """生成 UTF-8 字符串的 SHA-256 十六进制摘要。
+
+    函数名沿用原生检测器接口；实际算法不是 MD5，不能更换摘要算法。
 
     Args:
         originstr: String to hash
@@ -932,7 +1069,9 @@ def stringtomd5(originstr):
     return signaturemd5.hexdigest()
 
 
-# 将纳秒事件时间转换为数据集时区时间。
+# 用途：将纳秒事件时间转换为数据集时区时间。
+# 输入：ns：UTC 整数纳秒时间戳。
+# 返回：s。
 def ns_time_to_datetime_US(ns):
     """
     :param ns: int nano timestamp
@@ -947,7 +1086,9 @@ def ns_time_to_datetime_US(ns):
     return s
 
 
-# 将数据集时区时间转换为纳秒。
+# 用途：将数据集时区时间转换为纳秒。
+# 输入：date：公开数据源的一个日期。
+# 返回：int(timeStamp)。
 def datetime_to_ns_time_US(date):
     """
     :param date: str   format: %Y-%m-%d %H:%M:%S   e.g. 2013-10-10 23:40:00
@@ -964,7 +1105,9 @@ def datetime_to_ns_time_US(date):
     return int(timeStamp)
 
 
-# 从配置创建数据库连接。
+# 用途：从配置创建数据库连接。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：(cur, connect)。
 def init_database_connection(cfg):
 
     if cfg.construction.use_all_files:
@@ -993,7 +1136,10 @@ def init_database_connection(cfg):
     return cur, connect
 
 
-# 枚举输入目录中的文件。
+# 用途：枚举输入目录中的文件。
+# 输入：base_dir：数据、结果或工作文件根目录。
+#       folders：要读取的子目录集合。
+# 返回：paths。
 def get_all_files_from_folders(base_dir: str, folders: list[str]):
     paths = [
         os.path.abspath(os.path.join(base_dir, sub, f))
@@ -1005,12 +1151,18 @@ def get_all_files_from_folders(base_dir: str, folders: list[str]):
     return paths
 
 
-# 选择指定日期对应的图文件。
+# 用途：选择指定日期对应的图文件。
+# 输入：base_dir：数据、结果或工作文件根目录。
+#       dates：允许处理的数据划分、日期或时间区间集合。
+# 返回：get_all_files_from_folders(base_dir, [f'graph_{date}' for date in dates])。
 def get_all_graphs_for_dates(base_dir: str, dates: list[str]):
     return get_all_files_from_folders(base_dir, [f"graph_{date}" for date in dates])
 
 
-# 按训练、验证和测试划分图文件。
+# 用途：按训练、验证和测试划分图文件。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       base_dir：数据、结果或工作文件根目录。
+# 返回：字典（train, val, test）。
 def get_split_to_files(cfg, base_dir):
     return {
         "train": get_all_graphs_for_dates(base_dir, cfg.dataset.train_dates),
@@ -1019,7 +1171,9 @@ def get_split_to_files(cfg, base_dir):
     }
 
 
-# 展开配置中的数据集选择。
+# 用途：展开配置中的数据集选择。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：[cfg.dataset.name] + [d for d in multi_datasets if d != cfg.dataset.name]。
 def get_multi_datasets(cfg):
     # The main dataset should be always the first one
     multi_dataset = cfg.construction.multi_dataset
@@ -1032,19 +1186,29 @@ def get_multi_datasets(cfg):
     return [cfg.dataset.name] + [d for d in multi_datasets if d != cfg.dataset.name]
 
 
+# 类型职责：以声明字段保存 _DatasetNodeSpace 配置／状态；字段含义见下方逐项说明。
 @dataclass(frozen=True)
 class _DatasetNodeSpace:
+    # 字段：config — 本模块使用的已解析配置；字段约束由对应配置模型校验。
     config: dict
+    # 字段：messages — 完整聊天消息序列，含系统指令与用户数据。
     messages: dict
+    # 字段：offset — 底层分页容量或页起点；不是模型自由填写的控制字段。
     offset: int
 
 
+# 用途：加载当前数据集保存的内部节点索引到属性映射。
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：load_tensor_artifact(os.path.join(cfg.construction._dicts_dir,
+# 'indexid2msg.pkl'), weights_only=False)。
 def _load_node_messages(cfg):
     return load_tensor_artifact(
         os.path.join(cfg.construction._dicts_dir, "indexid2msg.pkl"), weights_only=False
     )
 
 
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+# 返回：迭代产出：_DatasetNodeSpace(config=cfg, messages=messages, offset=offset)。
 def _dataset_node_spaces(cfg):
     """按既有数据集顺序和最大索引累计偏移，保留原编号语义。"""
     from config import update_cfg_for_multi_dataset
@@ -1057,6 +1221,10 @@ def _dataset_node_spaces(cfg):
         offset += max(map(int, messages))
 
 
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       gather_multi_dataset：原生多数据集选项；本项目跨分区拟合入口会拒绝；默认 False。
+# 返回：messages；或 dict(sorted(_load_node_messages(cfg).items(), key=lambda item:
+# int(item[0])))。
 def get_indexid2msg(cfg, gather_multi_dataset=False):
     """读取节点属性；偏移仅应用于内部数值索引，保留属性中的原始 UUID。"""
     if gather_multi_dataset:
@@ -1073,9 +1241,16 @@ def get_indexid2msg(cfg, gather_multi_dataset=False):
     return dict(sorted(_load_node_messages(cfg).items(), key=lambda item: int(item[0])))
 
 
+# 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
+#       gather_multi_dataset：原生多数据集选项；本项目跨分区拟合入口会拒绝；默认 False。
+# 返回：splits；或 load_split(cfg)。
 def get_split2nodes(cfg, gather_multi_dataset=False):
     """读取各划分节点索引，和属性映射共享同一数据集偏移。"""
 
+    # 用途：加载当前分区保存的训练、验证、测试节点集合。
+    # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
+    # 返回：load_tensor_artifact(os.path.join(config.construction._dicts_dir,
+    # 'split2nodes.pkl'), weights_only=False)。
     def load_split(config):
         return load_tensor_artifact(
             os.path.join(config.construction._dicts_dir, "split2nodes.pkl"),
@@ -1094,6 +1269,10 @@ def get_split2nodes(cfg, gather_multi_dataset=False):
 # ── 训练与在线推理共用的固定窗口构图 ──
 
 
+# 输入：edges：当前图窗口的事件边集合。
+#       fuse：是否融合窗口内连续同类关系边；默认 True。
+#       endpoints：构图涉及的端点映射；默认 None。
+# 返回：按推导式筛选／映射后的列表。
 def fuse_window(edges, fuse=True, *, endpoints=None):
     """窗口内按节点对融合连续同关系边，保留稳定的图遍历顺序。
 
@@ -1117,9 +1296,14 @@ def fuse_window(edges, fuse=True, *, endpoints=None):
     return [data["source"] for _, _, data in graph.edges(data=True)]
 
 
+# 类型职责：按当前固定窗口构图并保留完成计数，不额外合并多个 Agent 窗口。
 class NativeGraphBuffer:
     """固定事件时间窗口；计算批大小不参与闭图，不跨窗缓存事件。"""
 
+    # 用途：初始化 NativeGraphBuffer 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
+    # 输入：construction：固定窗口构图配置。
+    #       dates：允许处理的数据划分、日期或时间区间集合。
+    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(self, construction, dates):
         self.span = int(construction.time_window_size * 60_000_000_000)
         if self.span != AGENT_WINDOW_NS:
@@ -1128,9 +1312,19 @@ class NativeGraphBuffer:
         self.days = SourceCalendar.from_dates(dates)
         self.reset()
 
+    # 用途：清空本对象的运行状态，按新任务或初始资源重新建立起点。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：None；具体状态／文件更新见下方执行步骤。
+    # 状态：更新实例字段 completed。
     def reset(self):
         self.completed = 0
 
+    # 用途：推进一个允许的数据窗口，并返回该组件已完成的窗口结果。
+    # 输入：start：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       end：当前组件处理范围的起止边界；事件范围使用 UTC 纳秒且右端不含。
+    #       edges：当前图窗口的事件边集合。
+    # 返回：迭代产出：(fuse_window(raw, self.fuse), raw)。
+    # 状态：更新实例字段 completed。
     def advance(self, start, end, edges):
         if end - start != self.span or start % self.span:
             raise ValueError("unaligned detector window")
@@ -1141,6 +1335,9 @@ class NativeGraphBuffer:
             raw = list(edges)
             yield fuse_window(raw, self.fuse), raw
 
+    # 用途：返回当前处理状态、待处理事件数与已完成图数。
+    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
+    # 返回：字典（state, pending_events, completed_graphs）。
     def status(self):
         return {
             "state": "complete",
