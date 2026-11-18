@@ -19,6 +19,10 @@ DEFAULT_ARGS=(
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="$PROJECT_ROOT/src:$PROJECT_ROOT"
 cd "$PROJECT_ROOT"
+# 帮助必须先于默认占位参数解析，否则未配置的数字 UID 会阻止 --help。
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    exec "${PYTHON:-python3}" -m main agent-jobs prepare "$@"
+fi
 if [[ $# -eq 0 || "$1" == -* ]]; then
     set -- "$DEFAULT_COMMAND" "${DEFAULT_ARGS[@]}" "$@"
 fi
