@@ -112,7 +112,7 @@ def test_historical_scope_cannot_silently_default_to_current_window():
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_published_context_configuration_reaches_model_factory():
     # 使用实际发布配置验证装配入口；合成分词器不加载任何模型权重。
-    from apt_agent.context import resolve_context
+    from apt_agent.factory import resolve_context
 
     class Tokenizer:
         name_or_path = "synthetic-contract-tokenizer"
@@ -165,7 +165,7 @@ def test_submission_exposes_only_finish_contract():
 # 输入：无外部参数，使用函数内明确构造的测试数据。
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_context_estimated_overhead_uses_configuration():
-    from apt_agent.context import resolve_context
+    from apt_agent.factory import resolve_context
 
     class Tokenizer:
         name_or_path = "fixture"
