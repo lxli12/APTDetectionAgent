@@ -33,9 +33,10 @@ defaults:
     temperature: 0.7
     # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
     prefill_chunk_size: 2048
+  # 各分页数量是上限；完整输入超预算时缩小实际展示页，并明确未展示区间及可靠续页。
   tool_limits:
     query_detector:
-      # anomaly_cards_per_page：每页返回并展示的异常卡数量，不再二次选卡。
+      # anomaly_cards_per_page：按检测器评分顺序返回的异常卡数上限；不会再按另一套卡片数静默筛选。
       anomaly_cards_per_page: 100
     read_audit_events:
       # audit_events_per_page：每页按查询顺序读取的审计事件数，不是随机采样。
