@@ -38,7 +38,7 @@ Both protocols share the same implementation. The selected seed controls split, 
 
 ORTHRUS and NODLINK use their original native systems; VELOX uses the authors' `1.0.0` release (`91ba9a1ce20be8099dc9afea270b2031ce59607c`). These experimental adapters run in separate processes, use the shared fixed UTC 900-second public source graphs, and retain the selected source profile's feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
 
-Install `baseline/requirements-native.txt` alongside the project's supported PyTorch/PyG environment; do not replace the detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
+Install the project's `native` extra alongside the supported PyTorch/PyG environment for these adapters. It includes `wget`, imported by PIDSMaker's feature dispatcher even for Word2Vec, and `igraph`, imported by its evaluation module. `baseline/requirements-native.txt` also lists dependencies for the bundled standalone system scripts. Do not replace an active detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
 
 ```bash
 PYTHON=/path/to/runtime/python-isolated bash scripts/run_baseline.sh \
