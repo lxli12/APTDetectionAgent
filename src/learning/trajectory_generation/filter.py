@@ -138,8 +138,8 @@ def assess(records):
         ops = c["operations"]
         opnames = {o["op"] + ":" + o["arguments"]["operation"] for o in ops}
         names |= opnames
-        raw_ids = {x["evidence_id"] for x in c["cards"]["evidence"]} | {
-            x["anomaly_id"]
+        raw_ids = {x["record_id"] for x in c["cards"]["evidence"]} | {
+            x["record_id"]
             # 逐项遍历下面的集合，保持结果与来源记录对齐。
             for x in c["cards"]["anomalies"]
         }

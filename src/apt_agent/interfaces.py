@@ -128,9 +128,9 @@ class Memory(Protocol):
     summaries: dict
     # 字段：alerts — 按 alert_id 保存的当前告警记录。
     alerts: dict
-    # 字段：evidence — 按 evidence_id 保存的不可变原始证据卡。
+    # 字段：evidence — 按 record_id 保存的不可变原始证据卡。
     evidence: dict
-    # 字段：anomalies — 按 anomaly_id 保存的不可变检测异常卡。
+    # 字段：anomalies — 按 record_id 保存的不可变检测异常卡。
     anomalies: dict
     # 字段：queries — 模型真实动作、补全参数和工具反馈的连续历史。
     queries: list
@@ -149,6 +149,19 @@ class Memory(Protocol):
     #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
     # 返回：None；更新当前案件焦点和复查时间。
     def set_focus(self, case_id: str, now: int) -> None: ...
+
+    # 输入：成功读取的任务 ID 和公开时间；更新所属案件的当前任务并发布记忆投影。
+    # 返回：None；不执行任务，也不更改完成状态。
+    def select_task(self, task_id: str, now: int) -> None: ...
+
+    # 输入：已有任务 ID；返回任务、相关笔记与明确来源记录，供选中任务时直接读取。
+    def task_records(self, task_id: str) -> list: ...
+
+    # 输入：已选工作集、读取操作及页上限；返回冻结页与可由 read_memory 使用的续页令牌。
+    def page_records(self, arguments: dict, rows: list, size: int) -> dict: ...
+
+    # 输入：记忆工具结果和展示上限；返回同一查询的小页，不重新检索。
+    def present_result(self, result: dict, size: int) -> dict: ...
 
     # 用途：返回当前组件实际公开的能力元数据，供装配和上下文目录使用。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
@@ -341,6 +354,9 @@ class Environment(Protocol):
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
     # 返回：当前窗口、最新工具结果、预算和能力元数据。
     def observe(self) -> dict: ...
+
+    # 输入：原工具反馈、动作和展示上限；返回带可靠续页的展示副本，不执行检测或取证。
+    def present_result(self, result: dict, action: dict, limit: int) -> dict: ...
 
     # 用途：验证当前对象合同、参数与可用范围，成功才允许后续执行。
     # 输入：action：工具名与参数组成的调用对象。

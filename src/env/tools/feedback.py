@@ -25,7 +25,7 @@ _CONTRACT_ERRORS = {
     "invalid_card_page": "invalid card page. Correct the referenced state or fields before retrying.",
     "invalid_case_seeds": "invalid case seeds. Correct the referenced state or fields before retrying.",
     "invalid_episode_bounds": "invalid episode bounds. Correct the referenced state or fields before retrying.",
-    "observable_not_supported_by_environment_schema": "Choose an observable type supported by context.L0.schema. Correct the referenced state or fields before retrying.",
+    "observable_not_supported_by_environment_schema": "Choose an observable type supported by context.environment.schema. Correct the referenced state or fields before retrying.",
     "raw_edge_evidence_requires_actual_event_bounds": "raw edge evidence requires actual event bounds. Correct the referenced state or fields before retrying.",
     "node_not_observed": "Use node_uuid from an already observed entity.",
     "stale_context": "stale context. Correct the referenced state or fields before retrying.",

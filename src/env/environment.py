@@ -887,6 +887,70 @@ class APTStreamEnv:
             self.query_visible = self.replay.visible
             self.query_sequence = self.replay.sequence
 
+    # 输入：已执行结果、原动作和展示条数上限；返回展示副本及可用续页，不再次执行工具。
+    # 原 ToolResult 和证据产物不改写；取证页缩小后通过 read_records 读取本卡余下成员。
+    def present_result(self, result, action, limit):
+        from env.schemas import evidence_view
+
+        if type(limit) is not int or limit < 1:
+            raise ValueError("presentation limit must be a positive integer")
+        self.validate(ToolCall(**action))
+        shown = copy.deepcopy(result)
+        records = shown.get("payload", {}).get("records", [])
+        name = action["tool_name"]
+        arguments = action["arguments"]
+        page = shown.get("page", {})
+        if name == "read_memory":
+            return shown  # 记忆页由其控制器持有的冻结结果处理。
+
+        def project(env, call, call_id):
+            if name == "query_detector" and len(records) > limit:
+                offset = env._page_token(arguments)
+                shown["payload"]["records"] = records[:limit]
+                page.update(
+                    end=offset + limit,
+                    next_page_token=env._page_token(arguments, offset + limit),
+                    truncated=True,
+                )
+            else:
+                for index, record in enumerate(records):
+                    if record.get("kind") != "evidence":
+                        continue
+                    # observation 是已返回的当前页，不从数据源补读，统计画像保持原统计覆盖。
+                    offset = env._page_token(arguments) if name == "read_records" else 0
+                    original = (
+                        env.evidence[record["record_id"]].model_dump()
+                        if name == "read_records"
+                        else record
+                    )
+                    observation = original["observation"]
+                    members = observation.get(
+                        "neighbors",
+                        observation.get("events") or observation.get("entities", []),
+                    )
+                    if len(members[offset:]) <= limit:
+                        continue
+                    view = evidence_view(original, offset, limit)
+                    member_page = view["page"]
+                    if member_page["next_offset"] is not None:
+                        member_page["next_page_token"] = env._page_token(
+                            {"record_ids": [record["record_id"]]},
+                            member_page["next_offset"],
+                            "read_records",
+                        )
+                        member_page["continuation_tool"] = "read_records"
+                    view.pop("coverage", None)
+                    records[index] = view
+                    if (
+                        len(records) == 1
+                        and name != "read_records"
+                        and page.get("start")
+                    ):
+                        page["end"] = page["start"] + limit - 1
+            return shown
+
+        return self.execute_query(ToolCall(**action), "context_projection", project)
+
     # 用途：校验工具、记录引用、时间边界、冻结续页和参数约束，不执行请求。
     # 输入：call：工具名与参数组成的调用对象。
     # 返回：成功返回 None；失败抛出可定位的合同错误。
@@ -970,10 +1034,10 @@ class APTStreamEnv:
             jsonschema.validate(payload, self.registry.specs[name].output_schema)
             nodes = set(payload.get("node_uuids", []))
             edges = set(payload.get("edge_ids", []))
-            for field in ("cards", "anomalies"):
+            for field in ("records",):
                 for card in payload.get(field, []):
                     nodes.update(n["node_uuid"] for n in card.get("entities", []))
-                    edges.update(e["edge_id"] for e in card.get("events", []))
+                    edges.update(e["event_id"] for e in card.get("events", []))
             for c in new_evidence + new_anomalies:
                 nodes.update(c.node_uuids)
                 edges.update(c.edge_ids)
@@ -996,8 +1060,8 @@ class APTStreamEnv:
                 state_version_after=before + 1,
                 payload=payload,
                 page=page,
-                evidence_card_ids=[c.evidence_id for c in new_evidence],
-                anomaly_card_ids=[c.anomaly_id for c in new_anomalies],
+                evidence_card_ids=[c.record_id for c in new_evidence],
+                anomaly_card_ids=[c.record_id for c in new_anomalies],
                 usage={"nodes": len(nodes), "edges": len(edges)},
             )
             size = len(canonical(result.payload).encode())
@@ -1006,9 +1070,9 @@ class APTStreamEnv:
             self.observed_nodes |= nodes
             self.observed_edges |= edges
             for c in new_evidence:
-                self.evidence.setdefault(c.evidence_id, c)
+                self.evidence.setdefault(c.record_id, c)
             for c in new_anomalies:
-                self.anomalies.setdefault(c.anomaly_id, c)
+                self.anomalies.setdefault(c.record_id, c)
             self.successful += 1
             self.invalid_streak = 0
             self.version += 1

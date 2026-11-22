@@ -36,25 +36,11 @@ def model_view(value):
         "state_version_after",
         "requested_action",
     }
-    names = {
-        "evidence_id": "record_id",
-        "anomaly_id": "record_id",
-        "payload": "data",
-        "cards": "records",
-        "anomalies": "records",
-        "evidence": "records",
-    }
     result = {
-        names.get(key, key): model_view(item)
+        key: model_view(item)
         for key, item in value.items()
         if key not in hidden and item is not None
     }
-    if "edges" in value and "node_uuids" in value:
-        result["events"] = result.pop("edges")
-    if "nodes" in value and "node_uuids" in value:
-        result["entities"] = result.pop("nodes")
-    if "edge_id" in value and "event_ns" in value:
-        result["event_id"] = result.pop("edge_id")
     # 只转换有时间语义的字段；持久原文和Validator内部仍用整数纳秒。
     time_fields = {
         "event_ns",
@@ -101,8 +87,6 @@ def model_view(value):
         result["event_fields"][
             "event_time"
         ] = "UTC event time, up to nine fractional digits"
-    if isinstance(result.get("records"), dict):
-        result["records"] = list(result["records"].values())
     if result.get("entities"):
         result.pop("node_uuids", None)
     if result.get("events"):
@@ -113,8 +97,8 @@ def model_view(value):
     observation = value.get("observation")
     if isinstance(observation, dict):
         for ids, rows, identifier in (
-            ("node_uuids", "nodes", "node_uuid"),
-            ("edge_ids", "edges", "edge_id"),
+            ("node_uuids", "entities", "node_uuid"),
+            ("edge_ids", "events", "event_id"),
         ):
             members = value.get(ids)
             details = observation.get(rows)
@@ -126,13 +110,6 @@ def model_view(value):
                 == {row.get(identifier) for row in details if isinstance(row, dict)}
             ):
                 result.pop(ids, None)
-    if "evidence_id" in value:
-        result["kind"] = "evidence"
-    elif "anomaly_id" in value:
-        result["kind"] = "anomaly"
-        result.pop("template_id", None)
-        if not result.get("events"):
-            result.pop("edge_ids", None)
     if "page" in result:
         result["page"] = {
             k: v
@@ -150,12 +127,7 @@ def model_view(value):
 
 # 类型职责：只负责模型展示投影与去重；原始反馈及持久数据不改写。
 class JSONFormatter:
-
-    # 用途：把上下文和工具合同格式化成模型消息，保持系统指令与用户数据分离。
-    # 输入：context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
-    #       tools：本轮实际允许使用的模型工具合同列表。
-    #       system：系统提示词文本。
-    # 返回：system 指令和 user 数据两条消息；user 中包含去重后的 context 与同轮 tools。
+    # 输入：上下文、实际工具合同和系统指令；输出：去重后的 system/user 消息。
     def format(self, context, tools, system):
         return [
             {"role": "system", "content": system},
@@ -163,8 +135,8 @@ class JSONFormatter:
                 "role": "user",
                 "content": canonical(
                     {
-                        "context": share_entity_attributes(
-                            deduplicate_records(model_view(reuse_memory_hits(context)))
+                        "context": deduplicate_records(
+                            model_view(reuse_memory_hits(context))
                         ),
                         "tools": tools,
                     }
@@ -173,36 +145,26 @@ class JSONFormatter:
         ]
 
 
-# 输入：context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
-# 返回：上下文深拷贝；相同 ID 且相同内容哈希的检索片段改用 content_ref。
+# 输入：本轮上下文；输出副本，同版本检索命中保留 ID 而不重复片段。
 def reuse_memory_hits(context):
-    """只复用同版本的完整记忆；旧查询快照不能伪装成当前版本。"""
+    """完整正文已在本轮时，命中保留 ID；不生成位置路径引用。"""
     body = copy.deepcopy(context)
-    known = {}
-    investigation = body.get("L1", {})
+    known = set()
+    investigation = body.get("investigation", {})
     for field in ("notes", "current_task"):
         values = investigation.get(field) or []
-        for i, item in enumerate(values if isinstance(values, list) else [values]):
+        for item in values if isinstance(values, list) else [values]:
             identity = item.get("note_id", item.get("task_id"))
             if identity:
-                known[(identity, digest(item))] = (
-                    "/context/L1/"
-                    + field
-                    + ("/" + str(i) if isinstance(values, list) else "")
-                )
+                known.add((identity, digest(item)))
 
-    # 用途：递归处理当前嵌套列表／字典，按外层函数的规则收集或投影字段。
-    # 输入：value：待转换、校验或计算的输入值。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
     def visit(value):
         if isinstance(value, list):
             for item in value:
                 visit(item)
         elif isinstance(value, dict):
-            key = (value.get("record_id"), value.get("content_hash"))
-            if "snippet" in value and key in known:
-                value.pop("snippet")
-                value["content_ref"] = known[key]
+            if (value.get("record_id"), value.get("content_hash")) in known:
+                value.pop("snippet", None)
             for item in value.values():
                 visit(item)
 
@@ -210,22 +172,16 @@ def reuse_memory_hits(context):
     return body
 
 
-# 输入：view：已投影的数据视图，不能从中推断未展示成员。
-#       root：所属组件的根目录或产物存储对象；默认 '/context'。
-# 返回：递归投影视图；完全相同的记录正文只出现一次，重复位置保留身份和 JSON Pointer。
-def deduplicate_records(view, root="/context"):
-    """相同正文只展示一次，重复位置用 JSON Pointer 定位原对象。"""
-    seen = {}
+# 输入：已投影的本轮数据；返回同身份同正文只出现一次的副本。
+def deduplicate_records(value):
+    """不同版本分别保留；重复位置只保留记录 ID，实体直接展示属性。"""
+    seen = set()
 
-    # 用途：递归处理当前嵌套列表／字典，按外层函数的规则收集或投影字段。
-    # 输入：value：待转换、校验或计算的输入值。
-    #       path：待读取、写入或核验的路径。
-    # 返回：按推导式筛选／映射后的列表；或 value；或 字典（content_ref）；或 其他分支见函数内 return。
-    def project(value, path):
-        if isinstance(value, list):
-            return [project(item, path + "/" + str(i)) for i, item in enumerate(value)]
-        if not isinstance(value, dict):
-            return value
+    def project(item):
+        if isinstance(item, list):
+            return [project(row) for row in item]
+        if not isinstance(item, dict):
+            return item
         identity = next(
             (
                 key
@@ -237,74 +193,24 @@ def deduplicate_records(view, root="/context"):
                     "event_id",
                     "node_uuid",
                 )
-                if isinstance(value.get(key), str)
+                if isinstance(item.get(key), str)
             ),
             None,
         )
-        if identity and len(value) > 1:
+        if identity and len(item) > 1:
             signature = canonical(
                 {
                     k: v
-                    for k, v in value.items()
+                    for k, v in item.items()
                     if not (k == "kind" and identity in {"task_id", "alert_id"})
                 }
             )
             if signature in seen:
-                return {identity: value[identity], "content_ref": seen[signature]}
-            seen[signature] = path
-        return {
-            key: project(item, path + "/" + key.replace("~", "~0").replace("/", "~1"))
-            for key, item in value.items()
-        }
+                return {identity: item[identity]}
+            seen.add(signature)
+        return {key: project(row) for key, row in item.items()}
 
-    return project(view, root)
-
-
-# 输入：view：已投影的数据视图，不能从中推断未展示成员。
-# 返回：较短的共享属性视图；若不能减少序列化长度则原样返回输入视图。
-def share_entity_attributes(view):
-    """模型页内共享完全相同的实体属性；身份、完整属性和原始页均保留。"""
-    if not isinstance(view, dict) or "shared_entity_attributes" in view:
-        return view
-    projected = copy.deepcopy(view)
-    groups = {}
-
-    # 用途：递归处理当前嵌套列表／字典，按外层函数的规则收集或投影字段。
-    # 输入：value：待转换、校验或计算的输入值。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def visit(value):
-        if isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            if (
-                isinstance(value.get("node_uuid"), str)
-                and isinstance(value.get("node_type"), str)
-                and isinstance(value.get("attributes"), dict)
-                and "attributes_ref" not in value
-            ):
-                groups.setdefault(canonical(value["attributes"]), []).append(value)
-            for item in value.values():
-                visit(item)
-
-    visit(projected)
-    shared = {}
-    for entities in groups.values():
-        if len(entities) < 2:
-            continue
-        key = f"EA-{len(shared) + 1}"
-        shared[key] = entities[0]["attributes"]
-        for entity in entities:
-            entity.pop("attributes")
-            entity["attributes_ref"] = key
-    if not shared:
-        return view
-    projected["shared_entity_attributes"] = shared
-    projected["entity_attribute_reference_rule"] = (
-        "An entity's attributes_ref names its complete attributes dictionary in "
-        "shared_entity_attributes. Entity UUIDs, types and record membership are unchanged."
-    )
-    return projected if len(canonical(projected)) < len(canonical(view)) else view
+    return project(value)
 
 
 # 输入：name：当前对象、资源或字段的名称。
@@ -399,10 +305,38 @@ class ContextBuilder:
     #       memory：调查记忆控制器或其受限视图。
     #       registry：当前工具或检测器注册表。
     # 返回：上下文字典：messages 供模型，decision_schema／引用集合供校验；超预算或摘要失效抛 ContextBudgetExceeded。
-    # 状态：更新实例字段 retained_context, retained_memory, summary_stale。
-    def build(self, observation, memory, registry):
+    # 状态：保存本次压缩要保留的 retained_context，不以记忆版本变化触发重压。
+    def build(
+        self,
+        observation,
+        memory,
+        registry,
+        *,
+        result_presenter=None,
+        allow_paging=False,
+        page_limit=None,
+    ):
         # 1. 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
         persisted_memory = memory
+        original_observation = observation
+        observation = copy.deepcopy(observation)
+        latest_query = memory.queries[-1] if memory.queries else None
+        if page_limit is None and latest_query:
+            page_limit = latest_query.get("display_limit")
+        if page_limit is not None and observation.get("last_result") and latest_query:
+            action = latest_query.get("resolved_action") or {
+                "tool_name": latest_query["tool"],
+                "arguments": latest_query["arguments"],
+            }
+            if observation["last_result"].get("status") == "ok":
+                if action["tool_name"] == "read_memory":
+                    observation["last_result"] = memory.present_result(
+                        observation["last_result"], page_limit
+                    )
+                elif result_presenter:
+                    observation["last_result"] = result_presenter(
+                        observation["last_result"], action, page_limit
+                    )
         if self.disable_memory:
             start = (observation.get("window") or {}).get(
                 "window_start", observation["visible_until_exclusive"]
@@ -443,11 +377,27 @@ class ContextBuilder:
         # 2. 选择焦点案件与当前问题，接入最新工具返回的完整页。
         case = memory.cases.get(focus)
         cards = {}
-        for field in ("cards", "evidence", "anomalies"):
+        record_rows = copy.deepcopy(
+            (observation.get("last_result") or {}).get("payload", {}).get("records", [])
+        )
+        for field in ("records",):
             for card in (
                 (observation.get("last_result") or {}).get("payload", {}).get(field, [])
             ):
-                key = card.get("evidence_id", card.get("anomaly_id"))
+                key = next(
+                    (
+                        card[k]
+                        for k in (
+                            "record_id",
+                            "note_id",
+                            "task_id",
+                            "alert_id",
+                            "case_id",
+                        )
+                        if k in card
+                    ),
+                    None,
+                )
                 if key:
                     cards[key] = copy.deepcopy(card)
         from apt_agent.memory.retrieval import current_task
@@ -487,17 +437,15 @@ class ContextBuilder:
                 "anomaly_card_ids",
             ):
                 last.pop(key, None)
-            if cards:
+            if record_rows:
                 last["payload"] = {
-                    k: v
-                    for k, v in last.get("payload", {}).items()
-                    if k not in {"cards", "anomalies", "evidence"}
+                    k: v for k, v in last.get("payload", {}).items() if k != "records"
                 }
         if needs_detector:
             observation_view["loop_control"]["current_detector_query_required"] = True
-        # 3. L0 放公开数据／检测能力，L1 放本轮调查状态与结果，内部校验信息在返回对象外层。
+        # 3. 公开环境与本轮调查内容分开；执行校验不依赖展示路径。
         body = {
-            "L0": {
+            "environment": {
                 "time_standard": "UTC; ranges are [start,end), end excluded",
                 "history_start_ns": observation.get("history_start_ns"),
                 "schema": observation.get("schema", {}),
@@ -510,7 +458,7 @@ class ContextBuilder:
                     else observation.get("detector_processing", {})
                 ),
             },
-            "L1": {
+            "investigation": {
                 "observation": observation_view,
                 "focus_case": (
                     {
@@ -523,6 +471,7 @@ class ContextBuilder:
                             "source_refs",
                             "seed_entities",
                             "links",
+                            "wake_matches",
                         )
                         if k in case
                     }
@@ -531,7 +480,7 @@ class ContextBuilder:
                 ),
                 "notes": notes,
                 "current_task": copy.deepcopy(task),
-                "cards": cards,
+                "records": record_rows,
             },
         }
         # 只使用本窗实际返回且已展示的成员；不把原始子图未读成员泄露给模型。
@@ -556,7 +505,11 @@ class ContextBuilder:
                     "time_range": args.get("time_range"),
                     "status": query.get("status"),
                     "record_ids": refs,
-                    "page": query.get("page"),
+                    "page": (
+                        last.get("page")
+                        if query is latest_query and last
+                        else query.get("display_page", query.get("page"))
+                    ),
                     "error": query.get("error"),
                 }
             )
@@ -578,16 +531,16 @@ class ContextBuilder:
             if len(set(refs)) > 1
         ]
         if shared:
-            body["L1"]["related_leads"] = shared
+            body["investigation"]["related_leads"] = shared
         if queries and not self.disable_detector:
-            body["L1"]["detector_queries"] = queries
+            body["investigation"]["detector_queries"] = queries
         alerts = [
             a
             for a in memory.alerts.values()
             if a["case_id"] == focus and a["status"] == "active"
         ]
         if alerts:
-            body["L1"]["alerts"] = [
+            body["investigation"]["alerts"] = [
                 {k: a[k] for k in ("alert_id", "summary", "nodes") if k in a}
                 for a in alerts
             ]
@@ -621,8 +574,27 @@ class ContextBuilder:
             item["decision_summary"] = (query.get("requested_decision") or {}).get(
                 "decision_summary"
             )
+            if index == len(memory.queries) - 1 and last:
+                item["page"] = copy.deepcopy(last.get("page", {}))
+            elif query.get("display_page"):
+                item["page"] = copy.deepcopy(query["display_page"])
             if query.get("result_ref") and index < len(memory.queries) - 1:
                 result = hydrate(self.artifact_root, {"$artifact": query["result_ref"]})
+                if query.get("display_limit") and result.get("status") == "ok":
+                    if query["tool"] == "read_memory":
+                        result = persisted_memory.present_result(
+                            result, query["display_limit"]
+                        )
+                    elif result_presenter:
+                        result = result_presenter(
+                            result,
+                            query.get("resolved_action")
+                            or {
+                                "tool_name": query["tool"],
+                                "arguments": query["arguments"],
+                            },
+                            query["display_limit"],
+                        )
                 item["result"] = result["payload"]
             else:
                 item["result_location"] = (
@@ -631,12 +603,12 @@ class ContextBuilder:
                     else "saved record IDs"
                 )
             history.append(item)
-        body["L1"]["history"] = history
+        body["investigation"]["history"] = history
         if summary and summary["text"]:
-            body["L1"]["history_summary"] = {
+            body["investigation"]["history_summary"] = {
                 k: summary[k] for k in ("text", "first_decision_id", "last_decision_id")
             }
-        body["L1"]["open_questions"] = [
+        body["investigation"]["open_questions"] = [
             {
                 k: copy.deepcopy(t[k])
                 for k in (
@@ -645,6 +617,7 @@ class ContextBuilder:
                     "question",
                     "state",
                     "wake",
+                    "wake_matches",
                 )
                 if k in t
             }
@@ -652,7 +625,7 @@ class ContextBuilder:
             if t["state"] not in {"done", "cancelled"}
             and (not task or t["task_id"] != task["task_id"])
         ]
-        body["L1"]["cases"] = [
+        body["investigation"]["cases"] = [
             {
                 k: copy.deepcopy(c[k])
                 for k in ("case_id", "question", "status", "priority")
@@ -671,37 +644,64 @@ class ContextBuilder:
             if c["case_id"] != focus and members & set(c["seed_entities"])
         ]
         if related:
-            body["L1"]["related_cases"] = related
+            body["investigation"]["related_cases"] = related
         if control.get("submission_required"):
             involved = {
                 q.get("case_id")
                 for q in memory.queries
                 if q["visible_until_exclusive"] == now
             }
-            body["L1"]["notes"] = [
+            body["investigation"]["notes"] = [
                 copy.deepcopy(n)
                 for n in memory.notes.values()
                 if n["case_id"] in involved or n["case_id"] == focus
             ]
-            body["L1"]["alerts"] = [
+            body["investigation"]["alerts"] = [
                 copy.deepcopy(a)
                 for a in memory.alerts.values()
                 if a["status"] == "active"
                 and (a["case_id"] in involved or a["case_id"] == focus)
             ]
-        # 相同记录正文只展示一次；顺序、状态和引用保留。
-        shown = {digest(card) for card in cards.values()}
-        for item in reversed(history):
-            result = item.get("result", {})
-            for field in ("cards", "evidence", "anomalies"):
-                if field in result:
-                    unique = []
-                    for card in result[field]:
-                        key = digest(card)
-                        if key not in shown:
-                            unique.append(card)
-                            shown.add(key)
-                    result[field] = unique
+        if page_limit is not None:
+            # 当前工作集分页仍由 read_memory 续接；不能把未展示目录静默裁掉。
+            for field, arguments in (
+                ("open_questions", {"operation": "tasks"}),
+                ("cases", {"operation": "cases"}),
+                ("notes", {"operation": "case", "case_id": focus}),
+                ("alerts", {"operation": "case", "case_id": focus}),
+            ):
+                rows = body["investigation"].get(field, [])
+                if len(rows) > page_limit:
+                    if field in {"notes", "alerts"}:
+                        # 提交时可能同时保留多个案件；各续页仍须严格属于自己的案件。
+                        visible_rows, pages = [], []
+                        remaining = page_limit
+                        for case_id in dict.fromkeys(row["case_id"] for row in rows):
+                            group = [row for row in rows if row["case_id"] == case_id]
+                            size = min(remaining, len(group))
+                            sliced = persisted_memory.page_records(
+                                {"operation": "case", "case_id": case_id}, group, size
+                            )
+                            visible_rows.extend(sliced["records"])
+                            pages.append(
+                                {
+                                    "case_id": case_id,
+                                    **sliced["page"],
+                                    "next_page_token": sliced.get("next_page_token"),
+                                }
+                            )
+                            remaining -= size
+                        body["investigation"][field] = visible_rows
+                        body["investigation"].setdefault("memory_pages", {})[
+                            field
+                        ] = pages
+                        continue
+                    sliced = persisted_memory.page_records(arguments, rows, page_limit)
+                    body["investigation"][field] = sliced["records"]
+                    body["investigation"].setdefault("memory_pages", {})[field] = {
+                        **sliced["page"],
+                        "next_page_token": sliced.get("next_page_token"),
+                    }
         system = (
             load_prompt("agent")
             + "\nDecision schema: "
@@ -729,46 +729,86 @@ class ContextBuilder:
             copy.deepcopy(
                 {
                     k: v
-                    for k, v in body["L1"].items()
+                    for k, v in body["investigation"].items()
                     if k not in {"history", "history_summary"}
                 }
             )
         )
-        retained_memory = {}
-        for field in (
-            "focus_case",
-            "notes",
-            "current_task",
-            "open_questions",
-            "alerts",
-        ):
-            values = body["L1"].get(field) or []
-            for value in values if isinstance(values, list) else [values]:
-                key = next(
-                    (
-                        value[k]
-                        for k in ("note_id", "task_id", "alert_id", "case_id")
-                        if k in value
-                    ),
-                    None,
-                )
-                if key:
-                    retained_memory[key] = digest(value)
-        self.retained_memory = retained_memory
-        self.summary_stale = bool(summary) and any(
-            retained_memory.get(key) != version
-            for key, version in summary.get("retained_memory", {}).items()
-        )
-        if self.summary_stale and not self.disable_compaction:
-            raise ContextBudgetExceeded(
-                "summary dependencies changed; rebuild from original history"
-            )
         # 5. 对最终消息而非局部正文计数，已为有效输出和安全余量预留空间。
+        pending_pages = {}
+
+        # 输入：最终候选正文；按查询身份合并实际展示区间，不把未展示记录登记为已读。
+        def page_coverage(value):
+            if isinstance(value, list):
+                for item in value:
+                    page_coverage(item)
+            elif isinstance(value, dict):
+                if (
+                    "query_id" in value
+                    and "total" in value
+                    and "start" in value
+                    and "end" in value
+                ):
+                    identity = value["query_id"]
+                    intervals = copy.deepcopy(
+                        persisted_memory.presented_pages.get(identity, [])
+                    )
+                    if value["start"] and value["end"] >= value["start"]:
+                        intervals.append([value["start"], value["end"]])
+                    merged = []
+                    for first, last in sorted(intervals):
+                        if merged and first <= merged[-1][1] + 1:
+                            merged[-1][1] = max(merged[-1][1], last)
+                        else:
+                            merged.append([first, last])
+                    missing, start = [], 1
+                    for first, last in merged:
+                        if first > start:
+                            missing.append([start, first - 1])
+                        start = last + 1
+                    if start <= value["total"]:
+                        missing.append([start, value["total"]])
+                    value["displayed_ranges"] = merged
+                    value["undisplayed_ranges"] = missing
+                    pending_pages[identity] = merged
+                for item in list(value.values()):
+                    page_coverage(item)
+
+        body = copy.deepcopy(body)
+        page_coverage(body)
         actual = count()
         if actual > self.token_budget:
+            if allow_paging and result_presenter and page_limit != 1:
+                current = page_limit or max(
+                    [
+                        len(cards),
+                        len(notes),
+                        len(body["investigation"]["open_questions"]),
+                        len(body["investigation"].get("cases", [])),
+                        len(body["investigation"].get("alerts", [])),
+                        *[
+                            len(c.get("observation", {}).get("events", []))
+                            for c in cards.values()
+                            if isinstance(c.get("observation"), dict)
+                        ],
+                        2,
+                    ]
+                )
+                return self.build(
+                    original_observation,
+                    persisted_memory,
+                    registry,
+                    result_presenter=result_presenter,
+                    allow_paging=True,
+                    page_limit=max(1, current // 2),
+                )
             raise ContextBudgetExceeded(
                 "current investigation state and complete result page exceed input budget; reduce configured tool page size"
             )
+        if latest_query and page_limit is not None:
+            latest_query["display_limit"] = page_limit
+            latest_query["display_page"] = copy.deepcopy((last or {}).get("page", {}))
+        persisted_memory.presented_pages.update(pending_pages)
         included = set(cards)
         for card in cards.values():
             if card:
@@ -778,8 +818,14 @@ class ContextBuilder:
             included.add(focus)
         # 展示覆盖累积保存，后续裁剪不使已读取记录失去引用资格。
         # 6. 只有能放进本轮输入的卡片才登记展示覆盖，随后生成供执行层校验的引用集合。
-        persisted_memory.presented_records.update(set(cards))
+        persisted_memory.presented_records.update(
+            key
+            for key, card in cards.items()
+            if card.get("kind") in {"evidence", "anomaly"} and "snippet" not in card
+        )
         for key, card in cards.items():
+            if card.get("kind") not in {"evidence", "anomaly"} or "snippet" in card:
+                continue
             coverage = persisted_memory.presented_members.setdefault(
                 key, {"node_uuids": [], "edge_ids": []}
             )
@@ -800,17 +846,14 @@ class ContextBuilder:
             ),
             "memory_version": memory.version,
             "visible_until_exclusive": now,
+            "window": copy.deepcopy(window),
             "focus_case_id": focus,
             "included_record_ids": sorted(included),
-            "addressable_record_ids": sorted(
-                memory.evidence.keys() | memory.anomalies.keys() | memory.cases.keys()
-            ),
             "body": body,
             "messages": messages(),
             "serialized_token_count": actual,
             "token_budget": self.token_budget,
             "model_context": self.model_context,
-            "omitted_record_counts": {"cards": 0},
         }
         context["read_record_ids"] = sorted(memory.presented_records)
         context["tool_limits"] = observation.get("tool_limits", {})
@@ -838,5 +881,4 @@ class ContextBuilder:
             },
         }
         context["context_hash"] = digest(context)
-        context["context_id"] = "CTX-" + context["context_hash"][7:27]
         return context

@@ -248,6 +248,8 @@ class DatasetAdapter:
         after=None,
         limit=100,
         source_pk=None,
+        node_types=(),
+        count_only=False,
     ):
         # event_uuid is stable upstream; repeated UUID rows are disambiguated by the
         # immutable source PK. ID preserves original UUID and is stable across pages.
@@ -282,6 +284,13 @@ class DatasetAdapter:
                 clauses.append("d.node_uuid = ANY(%s)")
                 params.append(raw)
             where.append("(" + " OR ".join(clauses) + ")")
+        if node_types:
+            where.append("(s.kind = ANY(%s) OR d.kind = ANY(%s))")
+            params.extend([list(node_types), list(node_types)])
+        # 精确计数与读取共用同一 WHERE，避免总数与分页的可见范围不同。
+        if count_only:
+            sql = f"WITH nodes AS NOT MATERIALIZED ({self.NODE_SQL}) SELECT COUNT(*) FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)}"
+            return self.connection.execute(sql, params).fetchone()[0]
         # PostgreSQL 17 otherwise materializes this twice-referenced union,
         # preventing indexed endpoint lookup even for a tiny time-gated page.
         sql = f"WITH nodes AS NOT MATERIALIZED ({self.NODE_SQL}) SELECT {key},s.node_uuid,d.node_uuid,e.operation,e.timestamp_rec,e._id FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)} ORDER BY e.timestamp_rec,{key} LIMIT %s"
@@ -327,9 +336,40 @@ class DatasetAdapter:
         relations=(),
         after=None,
         limit=100,
+        node_types=(),
     ):
         return self._read(
-            visible, start, end, seeds, direction, relations, after, limit
+            visible,
+            start,
+            end,
+            seeds,
+            direction,
+            relations,
+            after,
+            limit,
+            node_types=node_types,
+        )
+
+    # 输入与 query 相同的范围和过滤条件；输出匹配事件总数，不加载事件正文。
+    def count_events(
+        self,
+        visible,
+        start,
+        end,
+        seeds=None,
+        direction="both",
+        relations=(),
+        node_types=(),
+    ):
+        return self._read(
+            visible,
+            start,
+            end,
+            seeds,
+            direction,
+            relations,
+            node_types=node_types,
+            count_only=True,
         )
 
     # 用途：仅通过已可见事件解析 UUID 对应的原始节点记录。

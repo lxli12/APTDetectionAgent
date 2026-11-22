@@ -258,6 +258,8 @@ class ToolWorker:
             result = e.start_from_snapshot(state, self.task, verified_state_ref=ref)
         elif method == "observe":
             result = e.observe()
+        elif method == "present_result":
+            result = e.present_result(args["result"], args["action"], args["limit"])
         elif method == "invocation":
             result = e.invocation(args.get("input_tokens", 0))
         elif method == "add_input_tokens":
@@ -519,6 +521,11 @@ class RemoteEnvironment:
         self.ablations = dict(ablations)
         self.registry = self.registry.for_investigation(ablations)
         self.memory_reader = memory_reader
+
+    # 输入：已执行反馈、原动作和展示上限；工具端只签发原查询续页，不执行调查动作。
+    # 返回：用于 Context 的结果副本，原始反馈仍用于审计。
+    def present_result(self, result, action, limit):
+        return self.rpc("present_result", result=result, action=action, limit=limit)
 
     # 用途：累计真实模型输入 token；达到总预算时停止后续调用。
     # 输入：count：本次实际输入 token 数或待累计数量。

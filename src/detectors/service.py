@@ -828,6 +828,7 @@ class FrozenDetectorRegistry:
         call_id,
         *,
         limit=None,
+        include_total=False,
     ):
         if self.qualification_mode:
             raise PermissionError("qualification worker cannot serve Agent queries")
@@ -873,7 +874,7 @@ class FrozenDetectorRegistry:
                 actual_max = row.get("event_time_max", event)
                 cards.append(
                     AnomalyCard(
-                        anomaly_id=anomaly_id,
+                        record_id=anomaly_id,
                         produced_by_call_id=call_id,
                         detector_id=detector_id,
                         template_id=detector_id,
@@ -903,7 +904,7 @@ class FrozenDetectorRegistry:
                         artifact_hash=self.artifact_hashes[detector_id],
                     )
                 )
-        return cards
+        return (cards, len(candidates)) if include_total else cards
 
 
 # 声明候选检测器的公开能力描述。

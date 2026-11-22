@@ -1,28 +1,19 @@
-"""实际选择案件与当前问题；最新结果完整交付，不做第二次选卡。"""
+"""维护 Agent 已选择的调查焦点；新唤醒任务由目录交付。"""
 
-# 模块关系：先判断任务 readiness，再在案件内选择当前任务，最后选择焦点案件；此模块负责实际调度，不执行文本 BM25 检索。
+# 模块关系：检查任务状态 → 核对已选任务 → 保留有效焦点；不替 Agent 选择其他案件，也不执行检索。
 
 from env.schemas import TERMINAL_CASE_STATUSES
 
 
-# 用途：判断任务是否 ready，或时间唤醒条件是否已到；实体唤醒由触发索引处理。
-# 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
+# 用途：读取已由 wake 更新的任务状态，不自行推断是否满足唤醒条件。
+# 输入：task：持久调查任务，包含 state；now 保持调度接口的公开时间参数。
 #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
-# 返回：bool；ready 或时间条件已到返回 True，实体条件须先由 wake 置 ready。
+# 返回：bool；只有 ready 状态返回 True。
 def task_ready(task, now):
-    if task["state"] == "ready":
-        return True
-    if task["state"] != "waiting":
-        return False
-    from apt_agent.validation import utc_ns
-
-    wake = task["wake"]
-    if "after" in wake:
-        return now >= utc_ns(wake["after"])
-    return False  # 实体活动由 MemoryController.wake 实际匹配后变为 ready。
+    return task["state"] == "ready"  # 时间和实体条件均由 wake 匹配并记录具体依据。
 
 
-# 用途：在指定案件可执行任务中优先返回 current_task_id 对应项，否则使用首个可执行项。
+# 用途：返回指定案件中 Agent 已选择且处于 ready 状态的任务。
 # 输入：memory：调查记忆控制器或其受限视图。
 #       cid：现有调查案件标识。
 #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
@@ -32,14 +23,12 @@ def current_task(memory, cid, now):
         t for t in memory.tasks.values() if t["case_id"] == cid and task_ready(t, now)
     ]
     preferred = memory.cases[cid].get("current_task_id")
-    return next(
-        (t for t in tasks if t["task_id"] == preferred), tasks[0] if tasks else None
-    )
+    return next((t for t in tasks if t["task_id"] == preferred), None)
 
 
-# 类型职责：实际选择当前焦点案件；任务 readiness 与案件优先级共同决定候选。
+# 类型职责：保留有效调查焦点，不自动切换到其他 ready 任务。
 class Scheduler:
-    # 用途：从未关闭且可继续调查的案件中保留有效焦点，否则按优先级、复查时间和 ID 选择。
+    # 用途：保留未关闭且可继续调查的当前案件；否则返回 None，等待 Agent 选择。
     # 输入：memory：调查记忆控制器或其受限视图。
     #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
     # 返回：选中的 case_id；没有候选时返回 None，不直接改写 memory.focus。
@@ -60,10 +49,4 @@ class Scheduler:
         ]
         if memory.focus in {c["case_id"] for c in cases}:
             return memory.focus
-        return (
-            min(cases, key=lambda c: (-c["priority"], c["last_review"], c["case_id"]))[
-                "case_id"
-            ]
-            if cases
-            else None
-        )
+        return None  # 其他 ready 任务通过目录交付，由 Agent 明确选择。

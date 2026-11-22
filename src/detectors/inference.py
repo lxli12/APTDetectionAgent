@@ -283,14 +283,18 @@ def current_features(edges, profile):
 #       requested：模型原始提议或服务响应，不应在补全时原地改写。
 #       coverage：查询或特征处理的覆盖范围及截断说明。
 # 返回：字典（current, reference, profile_hash, coverage）。
-def compare_reference(edges, reference, requested, coverage):
+def compare_reference(edges, reference, requested, coverage, *, measured=None):
     if not requested or any(x not in BASELINE_FEATURES for x in requested):
         raise ContractError("baseline_feature_unsupported")
     valid = bool(reference)
     measured = (
-        current_features(edges, reference["profile"])
-        if valid
-        else {"event_count": len(edges), "fanout": len({e.dst_uuid for e in edges})}
+        measured
+        if measured is not None
+        else (
+            current_features(edges, reference["profile"])
+            if valid
+            else {"event_count": len(edges), "fanout": len({e.dst_uuid for e in edges})}
+        )
     )
     output = {}
     # 逐项计算请求特征与冻结正常参考的差异。

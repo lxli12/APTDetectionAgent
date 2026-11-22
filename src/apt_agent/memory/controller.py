@@ -60,6 +60,7 @@ class MemoryController:
         self.cases = {}
         self.summaries = {}
         self.query_pages = {}
+        self.presented_pages = {}
         self.notes = {}
         self.tasks = {}
         self.presented_records = set()
@@ -102,6 +103,44 @@ class MemoryController:
         ]
         return memory
 
+    # 输入：案件 ID；返回仅由案件、笔记和显式案件关联引用的事实记录 ID。
+    def case_record_ids(self, case_id):
+        case = self._case(case_id)
+        refs = set(case.get("source_refs", []))
+        for item in [
+            *case.get("links", []),
+            *(n for n in self.notes.values() if n["case_id"] == case_id),
+        ]:
+            refs.update(source["record_id"] for source in item.get("sources", []))
+        return refs
+
+    # 输入：待选任务 ID；返回当前问题及同案关联笔记、明确来源和真实唤醒依据。
+    def task_records(self, task_id):
+        if task_id not in self.tasks:
+            raise PublicValidationError("unknown_task: choose an existing task_id")
+        task = self.tasks[task_id]
+        notes = [
+            n
+            for n in self.notes.values()
+            if n["case_id"] == task["case_id"]
+            and (
+                n["kind"] == "finding"
+                or n["note_id"] in task.get("hypothesis_ids", [])
+                or n["note_id"] == task.get("completion_note_id")
+            )
+        ]
+        refs = {r["record_id"] for n in notes for r in n.get("sources", [])}
+        refs.update(self.cases[task["case_id"]].get("source_refs", []))
+        return [
+            copy.deepcopy(task),
+            *copy.deepcopy(notes),
+            *[
+                copy.deepcopy(self.evidence.get(key) or self.anomalies[key])
+                for key in sorted(refs)
+                if key in self.evidence or key in self.anomalies
+            ],
+        ]
+
     # 用途：按 operation 读取案件记录或执行词项 BM25 检索；精确命中优先，分页冻结首次结果。
     # 输入：arguments：当前函数或工具操作的入参集合。
     #       size：每页最多返回的记忆记录条数；None 时读取 memory_entries_per_page 配置。
@@ -110,6 +149,7 @@ class MemoryController:
         import base64
         import json
 
+        from apt_agent.context import model_view
         from env.tools.registry import restore_page_arguments
 
         size = (
@@ -154,7 +194,24 @@ class MemoryController:
                 raise PublicValidationError(
                     "invalid_memory_page_token: use next_page_token from the previous result"
                 ) from None
-        if arguments["operation"] == "case":
+        if arguments["operation"] == "cases":
+            rows = [
+                copy.deepcopy(c)
+                for c in self.cases.values()
+                if not c["status"].startswith("closed_")
+            ]
+            result = {}
+        elif arguments["operation"] == "tasks":
+            rows = [
+                copy.deepcopy(t)
+                for t in self.tasks.values()
+                if t["state"] not in {"done", "cancelled"}
+            ]
+            result = {}
+        elif arguments["operation"] == "task":
+            rows = self.task_records(arguments["task_id"])
+            result = {"case_id": self.tasks[arguments["task_id"]]["case_id"]}
+        elif arguments["operation"] == "case":
             cid = arguments["case_id"]
             case = self._case(cid)
             rows = (
@@ -195,6 +252,7 @@ class MemoryController:
                     if (
                         arguments.get("case_id")
                         and value.get("case_id") != arguments["case_id"]
+                        and key not in self.case_record_ids(arguments["case_id"])
                     ):
                         continue
                     tr = arguments.get("time_range")
@@ -206,7 +264,10 @@ class MemoryController:
                         timestamp is None or not tr["start"] <= timestamp < tr["end"]
                     ):
                         continue
-                    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                    # 排序和片段都使用模型可见字段；原记录及其哈希仍用于身份和版本核验。
+                    text = json.dumps(
+                        model_view(value), ensure_ascii=False, sort_keys=True
+                    )
                     documents.append((key, kind, value, text, Counter(terms(text))))
             frequencies = Counter(token for *_, counts in documents for token in counts)
             average = sum(sum(d[-1].values()) for d in documents) / max(
@@ -277,8 +338,6 @@ class MemoryController:
                     )
             rows = [row[-1] for row in sorted(ranked, key=lambda row: row[:3])]
             result = {}
-        if len(rows) <= size:
-            return {**result, "records": rows}
         self.query_pages.setdefault(
             identity,
             {
@@ -303,6 +362,13 @@ class MemoryController:
         result = {
             **copy.deepcopy(saved["result"]),
             "records": copy.deepcopy(rows[offset : offset + size]),
+            "page": {
+                "query_id": identity,
+                "unit": "memory_records",
+                "total": len(rows),
+                "start": offset + 1 if rows[offset : offset + size] else 0,
+                "end": min(offset + size, len(rows)),
+            },
         }
         if offset + size < len(rows):
             if offset + size not in saved.setdefault("issued_offsets", []):
@@ -318,6 +384,30 @@ class MemoryController:
             ).decode()
         return result
 
+    # 输入：本轮工作集和对应记忆读取操作；返回冻结页，续页走同一个 read_memory 接口。
+    # 只用于 Context 已选定的记录；原持久记录不裁剪，页大小不参与查询身份。
+    def page_records(self, arguments, rows, size):
+        identity = digest([self.run_id, arguments, rows])
+        self.query_pages.setdefault(
+            identity,
+            {
+                "arguments": copy.deepcopy(arguments),
+                "rows": copy.deepcopy(rows),
+                "result": {},
+            },
+        )
+        return self._memory_page(identity, 0, size)
+
+    # 输入：已返回的记忆结果和条数上限；返回同一冻结查询的较小页面，不重新搜索。
+    def present_result(self, result, size):
+        shown = copy.deepcopy(result)
+        page = shown["page"]
+        sliced = self._memory_page(page["query_id"], max(0, page["start"] - 1), size)
+        shown["page"] = sliced.pop("page")
+        shown["page"]["next_page_token"] = sliced.pop("next_page_token", None)
+        shown["payload"] = sliced
+        return shown
+
     # 输入：case_id：现有调查案件标识。
     #       now：当前允许公开数据的 UTC 纳秒上界，右端不含。
     # 返回：None；具体状态／文件更新见下方执行步骤。
@@ -329,6 +419,15 @@ class MemoryController:
             self.focus = case_id
             self.version += 1
             self._publish_views("focus", now)
+
+    # 输入：任务 ID 与公开时间；成功读取后记录 Agent 的选择，不替 Agent 执行任务。
+    def select_task(self, task_id, now):
+        task = self.tasks[task_id]
+        case = self._case(task["case_id"])
+        if case.get("current_task_id") != task_id:
+            case["current_task_id"] = task_id
+            self.version += 1
+            self._publish_views("select_task", now)
 
     # 用途：返回当前组件实际公开的能力元数据，供装配和上下文目录使用。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
@@ -421,8 +520,8 @@ class MemoryController:
                         + result.anomaly_card_ids
                         + [
                             c[k]
-                            for c in result.payload.get("cards", [])
-                            for k in ("evidence_id", "anomaly_id")
+                            for c in result.payload.get("records", [])
+                            for k in ("record_id",)
                             if k in c
                         ]
                     )
@@ -662,6 +761,7 @@ class MemoryController:
                 if owner.startswith("task:"):
                     task = self.tasks[owner.removeprefix("task:")]
                     task["state"] = "ready"
+                    task.setdefault("wake_matches", []).append(copy.deepcopy(hit))
                     task.pop("wake", None)
                     task.pop("waiting_since", None)
             self.cases[cid].update(
@@ -689,12 +789,3 @@ class MemoryController:
         append_versions(
             self.investigation_records, self, source=source, event_time=event_time
         )
-
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    # 状态：更新实例字段 _trigger_index。
-    def rebuild_projections(self):
-        """从权威调查版本恢复读视图，TriggerIndex 从订阅记录单独重建。"""
-        for name, value in rebuild_views(self.investigation_records).items():
-            setattr(self, name, value)
-        self._trigger_index = TriggerIndex(self._trigger_index.records)

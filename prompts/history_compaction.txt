@@ -8,7 +8,7 @@ Execution: query coverage, unread pagination, rejected actions and their actual 
 Example:
 {"summary":"Evidence: EV-12 links process P1 to file F1; execution of F1 is not established. Gaps: whether P1 created or merely read F1 remains unresolved. Execution: the outgoing-events query for P1 covered [2018-04-10T18:30:00Z,2018-04-10T18:45:00Z); a second page remains unread. The wider query was rejected and never executed."}
 
-Use this structure only for facts supported by the supplied actions. Group repeated reads; keep query coverage and changed conclusions instead of copying every row. A summary is an index, not primary evidence. An empty summary is valid if retained_context already preserves everything useful. Keep reasoning brief and complete the final JSON within the configured output budget.
+Use this structure only for facts supported by the supplied actions. Group repeated reads; keep query coverage and changed conclusions instead of copying every row. Describe past conclusions as historical: current notes and tasks in retained_context own their current state. A summary is an index, not primary evidence. An empty summary is valid if retained_context already preserves everything useful. Keep reasoning brief and complete the final JSON within the configured output budget.
 
 --- RETRY ---
 Summary rejected.

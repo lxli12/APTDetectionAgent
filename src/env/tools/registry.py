@@ -348,6 +348,13 @@ def default_registry(limits=None):
             {
                 "oneOf": [
                     object_schema(
+                        {"operation": {"enum": ["tasks", "cases"]}}, ("operation",)
+                    ),
+                    object_schema(
+                        {"operation": {"const": "task"}, "task_id": STRING},
+                        ("operation", "task_id"),
+                    ),
+                    object_schema(
                         {
                             "operation": {"const": "case"},
                             "case_id": STRING,
@@ -367,7 +374,7 @@ def default_registry(limits=None):
                     ),
                 ]
             },
-            "Read a case (also select its investigation focus), or search saved records by words, IDs or paths. Optional case_id/time narrow search. Search hits are locators, not new evidence; read_records retrieves evidence/anomaly bodies and case reads retrieve investigation records.",
+            "Read a case, list unfinished tasks, select a task with its investigation basis, or search saved records by words, IDs or paths. Optional case_id/time narrow search. Search hits are locators, not new evidence; read_records retrieves evidence/anomaly bodies and case reads retrieve investigation records.",
         ),
         "advance_time": (
             "control",
@@ -405,10 +412,10 @@ def default_registry(limits=None):
         )
     outputs = {
         "query_detector": object_schema(
-            {"anomalies": {"type": "array"}, "processing": {"type": "object"}},
-            ("anomalies", "processing"),
+            {"records": {"type": "array"}, "processing": {"type": "object"}},
+            ("records", "processing"),
         ),
-        "read_records": object_schema({"cards": {"type": "array"}}, ("cards",)),
+        "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
         "read_memory": object_schema(
             {
                 "records": {"type": "array"},
@@ -446,6 +453,7 @@ def default_registry(limits=None):
         "query_detector",
         "read_audit_events",
         "query_entity_events",
+        "compare_normal_profile",
         "search_observed_entities",
         "read_records",
         "read_memory",
@@ -477,7 +485,7 @@ def default_registry(limits=None):
             ),
             input_schema=schema,
             output_schema=outputs.get(
-                name, object_schema({"evidence": {"type": "array"}}, ("evidence",))
+                name, object_schema({"records": {"type": "array"}}, ("records",))
             ),
         )
         for name, (category, schema, description) in definitions.items()

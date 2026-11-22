@@ -13,7 +13,7 @@ from evaluation.system_metrics import distribution, summarize_usage
 
 
 # 用途：求预测攻击与真实攻击之间的最大权重一对一匹配。
-# 输入：weights：损失权重或模型参数。
+# 输入：weights：预测攻击与真实攻击的二维匹配权重矩阵；元素越大越优先匹配。
 # 返回：[]；或 sorted(((column, row) if transpose else (row, column) for (row, column) in
 # pairs))。
 def maximum_weight_matching(weights):

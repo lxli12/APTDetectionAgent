@@ -166,6 +166,7 @@ def apply_public(memory, op, env):
                 if "node_uuid" in wake and wake["node_uuid"] not in env.observed_nodes:
                     raise PublicValidationError("wake_node_not_observed")
                 task["waiting_since"] = now
+                task.pop("wake_matches", None)
             else:
                 task.pop("wake", None)
                 task.pop("waiting_since", None)

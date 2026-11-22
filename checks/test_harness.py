@@ -25,9 +25,7 @@ def context_and_environment():
     tools = model_tools(registry)
     context = {
         "decision_schema": model_schema(tools),
-        "body": {
-            "L1": {"observation": {"window": {"window_start": 10, "window_end": 20}}}
-        },
+        "window": {"window_start": 10, "window_end": 20},
     }
     env = SimpleNamespace(
         decisions=1,

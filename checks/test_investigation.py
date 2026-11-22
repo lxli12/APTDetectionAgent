@@ -146,7 +146,7 @@ def test_read_and_memory_are_separate_and_notes_restored(runtime):
     context = ContextBuilder(100000, disable_detector=True).build(
         runtime[0].observe(), clone, runtime[0].registry
     )
-    assert context["body"]["L1"]["notes"][0]["note_id"] == note_id
+    assert context["body"]["investigation"]["notes"][0]["note_id"] == note_id
     assert ref in clone.presented_records
 
 
@@ -195,7 +195,10 @@ def test_task_controls_context_and_survives_yield(runtime):
     context = ContextBuilder(100000, disable_detector=True).build(
         env.observe(), mem, env.registry
     )
-    assert context["body"]["L1"]["current_task"]["question"] == "what was written"
+    assert (
+        context["body"]["investigation"]["current_task"]["question"]
+        == "what was written"
+    )
     assert Scheduler().select(mem, env.visible_until) == cid
     assert Scheduler().select(mem, env.visible_until) == cid
     act(runtime, "advance_time")
@@ -208,12 +211,14 @@ def test_task_controls_context_and_survives_yield(runtime):
 def test_full_page_enters_context(runtime):
     act(runtime, "query_detector", detector_id="velox")
     env, mem = runtime
-    payload = env.last_result.payload["anomalies"]
+    payload = env.last_result.payload["records"]
     context = ContextBuilder(100000, disable_detector=True).build(
         env.observe(), mem, env.registry
     )
-    assert len(context["body"]["L1"]["cards"]) == len(payload) > 1
-    assert all("entities" in card for card in context["body"]["L1"]["cards"].values())
+    assert len(context["body"]["investigation"]["records"]) == len(payload) > 1
+    assert all(
+        "entities" in card for card in context["body"]["investigation"]["records"]
+    )
     with pytest.raises(ContextBudgetExceeded):
         ContextBuilder(1).build(env.observe(), mem, env.registry)
 
@@ -307,7 +312,10 @@ def test_case_link_is_consumed_on_restore(runtime):
     context = ContextBuilder(100000, disable_detector=True).build(
         runtime[0].observe(), runtime[1], runtime[0].registry
     )
-    assert context["body"]["L1"]["focus_case"]["links"][0]["related_case_id"] == first
+    assert (
+        context["body"]["investigation"]["focus_case"]["links"][0]["related_case_id"]
+        == first
+    )
 
 
 # 用途：验证等待任务截止时间未到前不会被当成 ready 调度。
@@ -326,7 +334,14 @@ def test_waiting_task_not_scheduled_before_deadline(runtime):
     )
     env, mem = runtime
     assert Scheduler().select(mem, env.visible_until) is None
-    assert Scheduler().select(mem, 1_800_000_000_000) == mem.focus
+    assert Scheduler().select(mem, 1_800_000_000_000) is None
+    act(runtime, "advance_time")
+    env.open_next_window()
+    mem.wake(env)
+    task = next(iter(mem.tasks.values()))
+    assert task["state"] == "ready"
+    assert task["wake_matches"]
+    assert Scheduler().select(mem, env.visible_until) == mem.focus
 
 
 # 用途：验证错误时间结构及旧组合记忆格式被新合同拒绝。
@@ -440,7 +455,7 @@ def test_actor_query_memory_and_trace_agree(tmp_path):
             elif self.index == 1:
                 name, args = "read_audit_events", {}
             elif self.index == 2:
-                self.ref = next(iter(context["body"]["L1"]["cards"]))
+                self.ref = context["body"]["investigation"]["records"][0]["record_id"]
                 name, args = "manage_case", {
                     "operation": "open",
                     "question": "explain writes",
@@ -503,7 +518,8 @@ def test_saved_record_pagination_and_case_memory_pagination(runtime):
     token = first.page["next_page_token"]
     second = act(runtime, "read_records", page_token=token)
     assert (
-        first.payload["cards"][0]["edge_ids"] != second.payload["cards"][0]["edge_ids"]
+        first.payload["records"][0]["edge_ids"]
+        != second.payload["records"][0]["edge_ids"]
     )
     for i in range(2):
         act(
@@ -573,8 +589,8 @@ def test_history_summary_is_used_and_bound_to_original_history(runtime, tmp_path
     )
     assert agent._summarize_context(run)
     context = agent.builder.build(env.observe(), mem, env.registry)
-    assert "history_summary" in context["body"]["L1"]
-    assert len(context["body"]["L1"]["notes"]) == 4
+    assert "history_summary" in context["body"]["investigation"]
+    assert len(context["body"]["investigation"]["notes"]) == 4
     nid = next(iter(mem.notes))
     act(
         runtime,
@@ -584,7 +600,9 @@ def test_history_summary_is_used_and_bound_to_original_history(runtime, tmp_path
     )
     assert (
         "history_summary"
-        in agent.builder.build(env.observe(), mem, env.registry)["body"]["L1"]
+        in agent.builder.build(env.observe(), mem, env.registry)["body"][
+            "investigation"
+        ]
     )
     mem.queries[0]["status"] = "tampered"
     with pytest.raises(ValueError, match="summary source mismatch"):
@@ -732,12 +750,20 @@ class FixtureDatasetAdapter:
         relations=(),
         after=None,
         limit=100,
+        node_types=(),
     ):
         return [
             e
             for e in self.edges
             if start <= e.event_ns < end
             and visible.allows(e)
+            and (
+                not node_types
+                or any(
+                    self.node(n, visible).node_type in node_types
+                    for n in (e.src_uuid, e.dst_uuid)
+                )
+            )
             and (after is None or (e.event_ns, e.edge_id) > after)
             and (not relations or e.relation in relations)
             and (
@@ -746,6 +772,29 @@ class FixtureDatasetAdapter:
                 or (direction in ("both", "backward") and e.dst_uuid in seeds)
             )
         ][:limit]
+
+    def count_events(
+        self,
+        visible,
+        start,
+        end,
+        seeds=None,
+        direction="both",
+        relations=(),
+        node_types=(),
+    ):
+        return len(
+            self.query(
+                visible,
+                start,
+                end,
+                seeds,
+                direction,
+                relations,
+                limit=len(self.edges),
+                node_types=node_types,
+            )
+        )
 
     # 仅在节点参与可见事件时返回其记录。
     # 用途：构造含明确属性的合成实体，不从标识猜测缺失字段。
@@ -838,6 +887,105 @@ def fixture_environment():
     return env, task
 
 
+# 用途：验证正常画像续页累计全范围统计；重复页不重复计入，精确计数只执行一次。
+# 输入：合成环境及 monkeypatch；每页一条事件，实际共有三条出边。
+# 返回：None；累计数、覆盖范围、续页重试或首次计数复用错误时断言失败。
+def test_profile_pages_accumulate_once_and_reuse_exact_total(runtime, monkeypatch):
+    from env.schemas import ToolCall
+
+    env, _ = runtime
+    act(runtime, "read_audit_events")
+    counts = []
+    original = env.adapter.count_events
+
+    def counted(*args, **kwargs):
+        counts.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.adapter, "count_events", counted)
+    args = {
+        "node_uuid": "node:0",
+        "time_range": {"start": 0, "end": env.visible_until},
+        "feature_set": ["event_count", "fanout"],
+        "profile_event_read_limit": 1,
+    }
+    for expected in (1, 2, 3):
+        call = ToolCall(tool_name="compare_normal_profile", arguments=args)
+        env.invocation()
+        env.step(call)
+        assert env.last_result.status == "ok", env.last_result.error
+        payload, page = (
+            env.last_result.payload["records"][0]["observation"],
+            env.last_result.page,
+        )
+        env.invocation()
+        env.step(call)
+        assert env.last_result.status == "ok", env.last_result.error
+        repeated, same_page = (
+            env.last_result.payload["records"][0]["observation"],
+            env.last_result.page,
+        )
+        assert payload["current"] == {"event_count": expected, "fanout": expected}
+        assert repeated["current"] == payload["current"]
+        assert same_page == page
+        assert page["total"] == 3
+        assert page["start"] == page["end"] == expected
+        assert payload["coverage"]["processed_events"] == expected
+        assert payload["coverage"]["truncated"] == (expected < 3)
+        if expected < 3:
+            args = {**args, "page_token": page["next_page_token"]}
+        else:
+            assert page["next_page_token"] is None
+    assert len(counts) == 1
+
+
+# 用途：验证预算缩页只改模型展示，余下异常可真实续读且不提前登记已读。
+# 输入：三张合成异常卡及真实环境；输出：None，执行次数或覆盖错误时断言失败。
+def test_context_page_projection_preserves_unread_cards_and_continuation(runtime):
+    env, memory = runtime
+    result = act(runtime, "query_detector", detector_id="velox")
+    original = result.model_dump()
+    calls = env.calls
+    builder = ContextBuilder(
+        150,
+        disable_history=True,
+        message_counter=lambda messages: 100
+        * len(
+            json.loads(messages[1]["content"])["context"]["investigation"]["records"]
+        ),
+    )
+    context = builder.build(
+        env.observe(),
+        memory,
+        env.registry,
+        result_presenter=env.present_result,
+        allow_paging=True,
+    )
+    shown = json.loads(context["messages"][1]["content"])["context"]["investigation"]
+    assert len(shown["records"]) == 1
+    assert env.calls == calls
+    assert env.last_result.model_dump() == original
+    assert len(memory.presented_records) == 1
+    page = shown["observation"]["last_result"]["page"]
+    assert page["displayed_ranges"] == [[1, 1]]
+    assert page["undisplayed_ranges"] == [[2, 3]]
+    following = act(runtime, "query_detector", page_token=page["next_page_token"])
+    assert [row["record_id"] for row in following.payload["records"]] == [
+        row["record_id"] for row in original["payload"]["records"][1:]
+    ]
+
+
+# 用途：案件限定检索包含开案的明确证据来源，不能只搜带 case_id 的笔记。
+# 输入：真实开案动作生成的合成证据；返回：None。
+def test_case_search_includes_explicit_source_evidence(runtime):
+    _, memory = runtime
+    source = opened(runtime)
+    result = memory.read_memory(
+        {"operation": "search", "query": "EVENT_WRITE", "case_id": memory.focus}
+    )
+    assert source in {row["record_id"] for row in result["records"]}
+
+
 # 用途：验证格式和动作错误统一使用连续拒绝上限。
 # 输入：runtime：本文件 fixture 提供的合成环境与调查记忆。
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
@@ -884,18 +1032,18 @@ def test_group_navigation_preserves_all_returned_records(runtime):
     env, memory = runtime
     result = act(runtime, "read_audit_events")
     observation = env.observe()
-    first = result.payload["evidence"][0]
+    first = result.payload["records"][0]
     second = deepcopy(first)
-    second["evidence_id"] = "EVIDENCE-navigation-test"
-    observation["last_result"]["payload"]["evidence"].append(second)
+    second["record_id"] = "EVIDENCE-navigation-test"
+    observation["last_result"]["payload"]["records"].append(second)
     context = ContextBuilder(100000, disable_detector=True).build(
         observation, memory, env.registry
     )
     assert any(
-        set(group["record_ids"]) == {second["evidence_id"], first["evidence_id"]}
-        for group in context["body"]["L1"]["related_leads"]
+        set(group["record_ids"]) == {second["record_id"], first["record_id"]}
+        for group in context["body"]["investigation"]["related_leads"]
     )
-    assert len(context["body"]["L1"]["cards"]) == 2
+    assert len(context["body"]["investigation"]["records"]) == 2
 
 
 # 用途：验证按事件 ID 读取的分页和实体方向参数合同。
@@ -907,9 +1055,9 @@ def test_event_id_pages_and_direction_contract(runtime):
     env.task.tool_limits["read_audit_events"]["audit_events_per_page"] = 1
     ids = sorted(env.observed_edges)
     first = act(runtime, "read_audit_events", event_ids=ids)
-    assert first.payload["evidence"][0]["edge_ids"] == ids[:1]
+    assert first.payload["records"][0]["edge_ids"] == ids[:1]
     second = act(runtime, "read_audit_events", page_token=first.page["next_page_token"])
-    assert second.payload["evidence"][0]["edge_ids"] == ids[1:2]
+    assert second.payload["records"][0]["edge_ids"] == ids[1:2]
     result = act(
         runtime,
         "query_entity_events",
@@ -919,7 +1067,7 @@ def test_event_id_pages_and_direction_contract(runtime):
     )
     assert all(
         e["src_uuid"] == "node:0"
-        for e in result.payload["evidence"][0]["observation"]["edges"]
+        for e in result.payload["records"][0]["observation"]["events"]
     )
     context = ContextBuilder(100000, disable_detector=True).build(
         env.observe(), memory, env.registry
@@ -1120,7 +1268,7 @@ class WindowPolicy(StatelessPolicy):
     # name, 'arguments': args}})。
     def act(self, context):
         self.seen.append(context)
-        control = context["body"]["L1"]["observation"]["loop_control"]
+        control = context["body"]["investigation"]["observation"]["loop_control"]
         if control.get("submission_required"):
             name, args = (
                 ("read_audit_events", {}) if self.reject else ("advance_time", {})
@@ -1156,12 +1304,16 @@ def test_last_result_reaches_submission_and_window_finishes(tmp_path, reject):
     final_inputs = [
         c
         for c in policy.seen
-        if c["body"]["L1"]["observation"]["loop_control"].get("submission_required")
+        if c["body"]["investigation"]["observation"]["loop_control"].get(
+            "submission_required"
+        )
     ]
     assert final_inputs
     first = final_inputs[0]
-    assert first["body"]["L1"]["observation"]["last_result"]["status"] == "ok"
-    assert len(first["body"]["L1"]["history"]) == 2
+    assert (
+        first["body"]["investigation"]["observation"]["last_result"]["status"] == "ok"
+    )
+    assert len(first["body"]["investigation"]["history"]) == 2
     assert [
         t["properties"]["tool_name"]["const"]
         for t in first["decision_schema"]["properties"]["action"]["oneOf"]
@@ -1249,7 +1401,7 @@ def test_end_submission_is_atomic_and_uses_existing_memory_contract(runtime):
     env.open_next_window()
     body = ContextBuilder(100000, disable_detector=True).build(
         env.observe(), memory, env.registry
-    )["body"]["L1"]
+    )["body"]["investigation"]
     assert body["current_task"]["question"] == "query node:0 neighbors"
     assert body["notes"][0]["text"] == "observed writes"
 
@@ -1264,14 +1416,14 @@ def test_neighbors_aggregate_visible_range_and_page_by_entity(runtime):
     result = act(
         runtime, "query_entity_events", operation="neighbors", node_uuid="node:0"
     )
-    first = result.payload["evidence"][0]["observation"]["neighbors"]
+    first = result.payload["records"][0]["observation"]["neighbors"]
     assert len(first) == 1 and first[0]["relations"] == {"EVENT_WRITE": 1}
     second = act(
         runtime, "query_entity_events", page_token=result.page["next_page_token"]
     )
     assert (
         first[0]["entity"]
-        != second.payload["evidence"][0]["observation"]["neighbors"][0]["entity"]
+        != second.payload["records"][0]["observation"]["neighbors"][0]["entity"]
     )
 
 
@@ -1307,7 +1459,7 @@ class SubmitProgressPolicy(StatelessPolicy):
     # 返回：ModelResponse(decision=decision, raw_response=json.dumps(decision))。
     def act(self, context):
         self.seen.append(context)
-        body = context["body"]["L1"]
+        body = context["body"]["investigation"]
         if body.get("current_task"):
             name, arguments = "advance_time", {}
         elif body.get("focus_case"):
@@ -1351,11 +1503,11 @@ class SubmitProgressPolicy(StatelessPolicy):
                     },
                 ]
             }
-        elif body["cards"]:
+        elif body["records"]:
             name, arguments = "manage_case", {
                 "operation": "open",
                 "question": "Explain writes",
-                "sources": [{"record_id": next(iter(body["cards"]))}],
+                "sources": [{"record_id": body["records"][0]["record_id"]}],
             }
         else:
             name, arguments = "read_audit_events", {}
@@ -1404,7 +1556,7 @@ def test_committed_progress_and_generated_ids_reach_resumed_context(tmp_path):
     try:
         resumed.reset(task, resume=True)
         resumed.step()
-        body = policy.seen[0]["body"]["L1"]
+        body = policy.seen[0]["body"]["investigation"]
         assert body["observation"]["loop_control"]["window_actions_remaining"] == 2
         assert body["notes"][0]["text"].startswith("Synthetic write")
         assert body["current_task"]["question"]
@@ -1468,7 +1620,14 @@ def test_same_submission_contract_through_actual_local_rpc(tmp_path):
             builder=ContextBuilder(100000, disable_detector=True),
         )
         agent.reset(task)
-        for _ in range(3):
+        agent.step()
+        original = remote.last_result.model_dump()
+        action = agent.state.memory.queries[-1]["resolved_action"]
+        shown = remote.present_result(original, action, 1)
+        assert remote.last_result.model_dump() == original
+        assert len(shown["payload"]["records"][0]["observation"]["events"]) == 1
+        assert shown["payload"]["records"][0]["page"]["next_page_token"]
+        for _ in range(2):
             agent.step()
         assert remote.visible_until == 1_800_000_000_000
         assert len(agent.state.memory.alerts) == 1
@@ -1491,7 +1650,7 @@ def test_anomaly_page_contains_every_displayed_event_endpoint(runtime):
     env, memory = runtime
     act(runtime, "read_audit_events")
     raw = {
-        "anomaly_id": "ANOM-synthetic",
+        "record_id": "ANOM-synthetic",
         "node_uuids": ["node:3", "node:2", "node:1", "node:0"],
         "edge_ids": ["edge:1", "edge:2", "edge:3"],
     }
@@ -1539,7 +1698,7 @@ def test_real_history_compaction_keeps_trace_hashes_and_resume(tmp_path):
         context = agent.builder.build(
             agent.state.observation, agent.state.memory, env.registry
         )
-        assert context["body"]["L1"]["history_summary"]["text"].startswith(
+        assert context["body"]["investigation"]["history_summary"]["text"].startswith(
             "Synthetic reads"
         )
         validate_trace(agent.state.recorder.read())
@@ -1548,7 +1707,7 @@ def test_real_history_compaction_keeps_trace_hashes_and_resume(tmp_path):
         agent.builder.token_budget = count
         agent.step()
         assert not env.done
-        assert "history_summary" in policy.seen[-1]["body"]["L1"]
+        assert "history_summary" in policy.seen[-1]["body"]["investigation"]
         validate_trace(agent.state.recorder.read())
     finally:
         agent.close()
@@ -1594,7 +1753,7 @@ def test_configured_neighbor_scan_and_examples_are_executed(
         operation="neighbors",
         node_uuid=original.src_uuid,
     )
-    neighbors = result.payload["evidence"][0]["observation"]["neighbors"]
+    neighbors = result.payload["records"][0]["observation"]["neighbors"]
     assert calls and set(calls) == {events_per_read}
     assert len(neighbors) == 1
     assert sum(neighbors[0]["relations"].values()) == 5
@@ -1605,7 +1764,7 @@ def test_configured_neighbor_scan_and_examples_are_executed(
         "tool_execution"
         not in ContextBuilder(100000, disable_detector=True).build(
             env.observe(), memory, env.registry
-        )["body"]["L1"]
+        )["body"]["investigation"]
     )
 
 
@@ -1713,7 +1872,7 @@ def test_new_window_requires_current_detector_then_allows_comparison(runtime):
         memory,
         env.registry,
     )
-    assert len(context["body"]["L1"]["detector_queries"]) == 2
+    assert len(context["body"]["investigation"]["detector_queries"]) == 2
     act(runtime, "advance_time")
     env.open_next_window()
     context = builder.build(
@@ -1743,12 +1902,12 @@ def test_event_page_survives_window_advance_and_environment_restore(runtime, tmp
     saved = env.snapshot()
     env.restore(saved)
     second = act(runtime, "read_audit_events", page_token=token)
-    card = second.payload["evidence"][0]
+    card = second.payload["records"][0]
     assert card["edge_ids"] == ["edge:2"]
     assert card["visible_until_exclusive"] == original_end < env.visible_until
     assert second.page["next_page_token"]
     third = act(runtime, "read_audit_events", page_token=second.page["next_page_token"])
-    assert third.payload["evidence"][0]["edge_ids"] == ["edge:3"]
+    assert third.payload["records"][0]["edge_ids"] == ["edge:3"]
 
 
 # 用途：验证记忆续页在记录更新和恢复后保持原查询版本。
@@ -1799,9 +1958,12 @@ def test_history_and_compaction_switches_change_actual_context(runtime):
     disabled = ContextBuilder(
         100000, disable_detector=True, disable_history=True
     ).build(env.observe(), memory, env.registry)
-    assert regular["body"]["L1"]["history"]
-    assert disabled["body"]["L1"]["history"] == []
-    assert disabled["body"]["L1"]["cards"] == regular["body"]["L1"]["cards"]
+    assert regular["body"]["investigation"]["history"]
+    assert disabled["body"]["investigation"]["history"] == []
+    assert (
+        disabled["body"]["investigation"]["records"]
+        == regular["body"]["investigation"]["records"]
+    )
     from apt_agent.context import deduplicate_records
 
     event = {"event_id": "edge:1", "relation": "EVENT_WRITE"}
@@ -1814,9 +1976,7 @@ def test_history_and_compaction_switches_change_actual_context(runtime):
 # 输入：runtime：本文件 fixture 提供的合成环境与调查记忆。
 #       tmp_path：pytest 提供的独立临时目录，结束后由测试框架管理。
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
-def test_compaction_empty_summary_retains_budget_and_refreshes_changed_memory(
-    runtime, tmp_path
-):
+def test_compaction_empty_summary_remains_valid_after_memory_changes(runtime, tmp_path):
     from apt_agent.agent import APTDetectionAgent
 
     env, memory = runtime
@@ -1855,7 +2015,9 @@ def test_compaction_empty_summary_retains_budget_and_refreshes_changed_memory(
     assert "retained_context" in json.loads(calls[0]["messages"][1]["content"])
     assert (
         "history_summary"
-        not in builder.build(env.observe(), memory, env.registry)["body"]["L1"]
+        not in builder.build(env.observe(), memory, env.registry)["body"][
+            "investigation"
+        ]
     )
     act(
         runtime,
@@ -1863,10 +2025,9 @@ def test_compaction_empty_summary_retains_budget_and_refreshes_changed_memory(
         operation="note",
         notes=[{"note_id": next(iter(memory.notes)), "text": "Changed explanation"}],
     )
-    with pytest.raises(ContextBudgetExceeded, match="dependencies changed"):
-        builder.build(env.observe(), memory, env.registry)
-    assert agent._summarize_context(run)
+    previous_calls = len(calls)
     builder.build(env.observe(), memory, env.registry)
+    assert len(calls) == previous_calls
     before = len(calls)
     builder.disable_compaction = True
     assert not agent._summarize_context(run)
@@ -1896,12 +2057,9 @@ def test_search_hit_reuses_same_version_context_note(runtime):
         env.observe(), memory, env.registry
     )
     shown = json.loads(context["messages"][1]["content"])["context"]
-    hits = shown["L1"]["observation"]["last_result"]["data"]["records"]
-    assert (
-        hits
-        and "snippet" not in hits[0]
-        and hits[0]["content_ref"].startswith("/context/L1/notes/")
-    )
+    hits = shown["investigation"]["records"]
+    assert hits and "snippet" not in hits[0] and hits[0]["record_id"] in memory.notes
+    assert "content_ref" not in json.dumps(shown)
     assert "content_hash" not in json.dumps(shown)
 
 
@@ -1959,3 +2117,81 @@ def test_runtime_resources_support_window_queries_without_offline_scores(
     weights.write_bytes(b"changed")
     with pytest.raises(ValueError, match="resource changed"):
         verify_prepared_artifact(artifact)
+
+
+# 用途：验证同层异常、证据和通用记录进入实际模型消息时均保留，输入原文不变。
+# 输入：reverse 控制容器顺序；返回：None，任一记录被覆盖或身份改变时失败。
+@pytest.mark.parametrize("reverse", [False, True])
+def test_model_message_preserves_all_record_containers(reverse):
+    import copy
+    from apt_agent.context import JSONFormatter
+
+    entries = [
+        {"record_id": "A1", "kind": "anomaly", "raw_score": 8.2},
+        {"record_id": "E1", "kind": "evidence", "observation": {"text": "write"}},
+        {"record_id": "E2", "kind": "evidence", "observation": {"text": "read"}},
+        {"record_id": "N1", "kind": "note", "text": "finding"},
+    ]
+    if reverse:
+        entries.reverse()
+    original = {"result": {"records": entries}}
+    saved = copy.deepcopy(original)
+    messages = JSONFormatter().format(original, [], "test")
+    records = json.loads(messages[1]["content"])["context"]["result"]["records"]
+    expected = ["A1", "E1", "E2", "N1"]
+    assert [row["record_id"] for row in records] == (
+        expected[::-1] if reverse else expected
+    )
+    assert {row["record_id"]: row["kind"] for row in records} == {
+        "A1": "anomaly",
+        "E1": "evidence",
+        "E2": "evidence",
+        "N1": "note",
+    }
+    assert original == saved
+
+
+# 用途：验证记忆检索不按内部字段匹配，也不在模型片段中泄露内部字段；原记录仍保留。
+# 输入：无外部数据，使用合成证据；返回：None，过滤或版本身份错误时失败。
+def test_memory_search_uses_public_record_content():
+    import copy
+    from apt_agent.context import JSONFormatter
+    from storage import digest
+
+    memory = MemoryController(
+        "audit-search", "THEIA_E3", retrieval={"snippet_after_chars": 10000}
+    )
+    card = {
+        "record_id": "E1",
+        "query_id": "internalquerysentinel",
+        "raw_refs": ["internalrawsentinel"],
+        "observation": {
+            "description": "observed write",
+            "produced_by_call_id": "internalcallsentinel",
+        },
+    }
+    memory.evidence["E1"] = copy.deepcopy(card)
+    for query in (
+        "internalquerysentinel",
+        "internalrawsentinel",
+        "internalcallsentinel",
+    ):
+        assert (
+            memory.read_memory({"operation": "search", "query": query})["records"] == []
+        )
+    result = memory.read_memory({"operation": "search", "query": "E1"})
+    assert len(result["records"]) == 1
+    assert result["records"][0]["content_hash"] == digest(card)
+    shown = json.loads(JSONFormatter().format(result, [], "test")[1]["content"])[
+        "context"
+    ]
+    snippet = shown["records"][0]["snippet"]
+    assert "observed write" in snippet
+    for internal in (
+        "query_id",
+        "raw_refs",
+        "produced_by_call_id",
+        "sentinel",
+    ):
+        assert internal not in snippet
+    assert memory.evidence["E1"] == card

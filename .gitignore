@@ -44,9 +44,6 @@ dist/
 /checkpoints/*
 !/checkpoints/README.md
 /experiments/runs/
-/result/
-/jobs/
-/evaluation-output/
 /runs/
 /result/
 /jobs/

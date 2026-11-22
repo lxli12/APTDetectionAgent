@@ -386,17 +386,33 @@ class APTDetectionAgent:
         }
         started = time.perf_counter()
         try:
-            context = self.builder.build(observation, memory, env.registry)
+            context = self.builder.build(
+                observation, memory, env.registry, result_presenter=env.present_result
+            )
         except ContextBudgetExceeded:
             while self._summarize_context(run):
                 try:
-                    context = self.builder.build(observation, memory, env.registry)
+                    context = self.builder.build(
+                        observation,
+                        memory,
+                        env.registry,
+                        result_presenter=env.present_result,
+                    )
                     break
                 except ContextBudgetExceeded:
                     continue
             else:
-                env.stop("context_budget", "token")
-                return
+                try:
+                    context = self.builder.build(
+                        observation,
+                        memory,
+                        env.registry,
+                        result_presenter=env.present_result,
+                        allow_paging=True,
+                    )
+                except ContextBudgetExceeded:
+                    env.stop("context_budget", "token")
+                    return
         context_seconds = time.perf_counter() - started
         if not env.invocation():
             return
@@ -442,8 +458,15 @@ class APTDetectionAgent:
                 run.loop_control.record_rejection()
             if result.status == "tool_error":
                 env.stop("tool_error")
-            if decision.focus_case_id:
+            if decision.focus_case_id and result.status == "ok":
                 memory.set_focus(decision.focus_case_id, env.visible_until)
+                if (
+                    decision.action.tool_name == "read_memory"
+                    and decision.action.arguments.get("operation") == "task"
+                ):
+                    memory.select_task(
+                        decision.action.arguments["task_id"], env.visible_until
+                    )
         except Exception as exc:
             if stage == "validation" and is_contract_error(exc):
                 intended = (
@@ -535,11 +558,7 @@ class APTDetectionAgent:
             return False
         memory, env = run.memory, self.env
         prior = memory.summaries.get("history", {})
-        start = (
-            0
-            if getattr(self.builder, "summary_stale", False)
-            else prior.get("count", 0)
-        )
+        start = prior.get("count", 0)
         remaining = len(memory.queries) - start - 1
         if remaining < 1:
             return False
@@ -583,9 +602,21 @@ class APTDetectionAgent:
                     "decision_summary"
                 )
                 if query.get("result_ref"):
-                    item["result"] = hydrate(
+                    saved_result = hydrate(
                         Path(self.output), {"$artifact": query["result_ref"]}
-                    ).get("payload", {})
+                    )
+                    if (
+                        query.get("display_limit")
+                        and saved_result.get("status") == "ok"
+                    ):
+                        saved_result = (
+                            memory.present_result(saved_result, query["display_limit"])
+                            if query["tool"] == "read_memory"
+                            else env.present_result(
+                                saved_result, item["action"], query["display_limit"]
+                            )
+                        )
+                    item["result"] = saved_result.get("payload", {})
                 old.append(item)
             messages = [
                 {
@@ -607,7 +638,6 @@ class APTDetectionAgent:
                                     "actions": old,
                                 }
                             ),
-                            root="",
                         ),
                         ensure_ascii=False,
                     ),
@@ -687,9 +717,6 @@ class APTDetectionAgent:
                     "first_decision_id": memory.queries[0].get("decision_id"),
                     "last_decision_id": old[-1].get("decision_id"),
                     "text": output.decision["summary"],
-                    "retained_memory": dict(
-                        getattr(self.builder, "retained_memory", {})
-                    ),
                 }
                 return True
             # 重试必须带上失败反馈；不重放可能已耗尽输出预算的原始推理。

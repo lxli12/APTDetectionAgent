@@ -265,8 +265,9 @@ class ToolSpec(Contract):
 # ── 证据与异常卡片 ──
 # 类型职责：已读取原始事实的不可变记录，包含成员、查询来源及覆盖限制。
 class EvidenceCard(Contract):
-    # 字段：evidence_id — 不可变原始证据卡的稳定标识。
-    evidence_id: str
+    # 字段：record_id / kind — 不可变记录身份及事实/异常类型。
+    record_id: str
+    kind: Literal["evidence"] = "evidence"
     # 字段：query_id — 产生证据的原查询身份，仅执行和审计层使用。
     query_id: str
     # 字段：produced_by_call_id — 首次产生该不可变卡片的工具调用 ID。
@@ -309,8 +310,9 @@ class EvidenceCard(Contract):
 
 # 类型职责：检测评分的不可变记录，保留异常分数、阈值、事件范围和来源；不等同于恶意判断。
 class AnomalyCard(Contract):
-    # 字段：anomaly_id — 不可变检测异常卡的稳定标识。
-    anomaly_id: str
+    # 字段：record_id / kind — 不可变记录身份及事实/异常类型。
+    record_id: str
+    kind: Literal["anomaly"] = "anomaly"
     # 字段：produced_by_call_id — 首次产生该不可变卡片的工具调用 ID。
     produced_by_call_id: str
     # 字段：detector_id — 当前检测器或算法实现标识。
@@ -501,6 +503,17 @@ class InternalDecisionEnvelope(Contract):
 #       offset：底层分页容量或页起点；不是模型自由填写的控制字段；默认 0。
 #       limit：本次读取／处理的数量限制；其具体单位由当前函数定义；默认 None。
 # 返回：仅含本页邻居／事件／实体的证据视图及 page 元数据，完整原卡保留。
+def event_view(edge):
+    """图边进入取证接口时形成事件记录；内部图对象不改名、不递归改写属性。"""
+    return {
+        "event_id": edge.edge_id,
+        "src_uuid": edge.src_uuid,
+        "dst_uuid": edge.dst_uuid,
+        "relation": edge.relation,
+        "event_ns": edge.event_ns,
+    }
+
+
 def evidence_view(card, offset=0, limit=None):
     """证据按邻居、事件或实体分页；原始记录保持不变。"""
     limit = (
@@ -519,13 +532,13 @@ def evidence_view(card, offset=0, limit=None):
         unit, records = "neighbors", observation["neighbors"]
         selected = records[offset : offset + limit]
         ids = {e for item in selected for e in item["event_ids"]}
-        edges = [e for e in observation.get("edges", []) if e["edge_id"] in ids]
+        edges = [e for e in observation.get("events", []) if e["event_id"] in ids]
         observation["neighbors"] = selected
-    elif observation.get("edges"):
-        unit, records = "events", observation["edges"]
+    elif observation.get("events"):
+        unit, records = "events", observation["events"]
         edges = records[offset : offset + limit]
     else:
-        unit, records = "entities", observation.get("nodes", [])
+        unit, records = "entities", observation.get("entities", [])
         edges = []
     if offset > len(records):
         raise ContractError("card_offset_exceeds_member_count")
@@ -533,22 +546,39 @@ def evidence_view(card, offset=0, limit=None):
         nodes = records[offset : offset + limit]
     else:
         endpoints = {n for e in edges for n in (e["src_uuid"], e["dst_uuid"])}
-        nodes = [n for n in observation.get("nodes", []) if n["node_uuid"] in endpoints]
-    observation["nodes"] = nodes
-    if "edges" in observation:
-        observation["edges"] = edges
+        nodes = [
+            n for n in observation.get("entities", []) if n["node_uuid"] in endpoints
+        ]
+    observation["entities"] = nodes
+    if "events" in observation:
+        observation["events"] = edges
     view["node_uuids"] = [n["node_uuid"] for n in nodes]
-    view["edge_ids"] = [e["edge_id"] for e in edges]
+    view["edge_ids"] = [e["event_id"] for e in edges]
     # 覆盖元数据也只描述展示成员，不能残留整张卡的UUID列表。
     for key in ("node_uuids", "edge_ids"):
         if key in observation:
             observation[key] = view[key]
     view["page"] = {
+        "query_id": card["record_id"] + ":members",
         "offset": offset,
         "limit": limit,
         "unit": unit,
+        "total": len(records),
+        "start": offset + 1 if records[offset : offset + limit] else 0,
+        "end": min(offset + limit, len(records)),
         "next_offset": offset + limit if offset + limit < len(records) else None,
     }
+    coverage = card.get("coverage", {})
+    if coverage.get("unit") == unit and coverage.get("query_id"):
+        # 成员来自原查询页；沿原查询坐标记展示范围，避免把第二次读取算成新集合。
+        base = max(0, coverage.get("start", 1) - 1)
+        view["page"].update(
+            query_id=coverage["query_id"],
+            total=coverage["total"],
+            start=base + offset + 1 if records[offset : offset + limit] else 0,
+            end=base + min(offset + limit, len(records)),
+        )
+    view.pop("coverage", None)
     return view
 
 

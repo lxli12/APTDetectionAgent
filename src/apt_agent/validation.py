@@ -102,6 +102,10 @@ class ActionValidator:
         action = proposed["action"]
         name, args = action["tool_name"], action["arguments"]
         if name == "advance_time":
+            if not proposed["decision_summary"].strip():
+                raise PublicValidationError(
+                    "window_end_reason_required: explain in decision_summary why this window can end; unfinished tasks remain saved"
+                )
             operations = []
             for index, update in enumerate(args.get("updates", [])):
                 try:
@@ -251,7 +255,7 @@ class ActionValidator:
             "compare_normal_profile",
             "search_observed_entities",
         }:
-            window = context["body"]["L1"]["observation"]["window"]
+            window = context["window"]
             spec = args.get("time", "current")
             start, end = window["window_start"], window["window_end"]
             if name == "read_audit_events" and args.get("event_ids"):
@@ -283,7 +287,7 @@ class ActionValidator:
             if name == "compare_normal_profile":
                 args.setdefault("feature_set", list(BASELINE_FEATURES))
         if context.get("current_detector_query_required"):
-            window = context["body"]["L1"]["observation"]["window"]
+            window = context["window"]
             if (
                 name != "query_detector"
                 or continuation

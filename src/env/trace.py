@@ -301,7 +301,7 @@ def validate_trace(records):
             raw = current["llm"]["response"]
             inputs = p["harness_inputs"]
             limits = inputs["tool_limits"]
-            l0 = context["body"]["L0"]
+            l0 = context["body"]["environment"]
             if limits != context["tool_limits"]:
                 raise ValueError("harness limits differ from serialized context")
             replay_env = SimpleNamespace(
@@ -363,8 +363,8 @@ def validate_trace(records):
             if result.get("status") != "ok" and (p["evidence"] or p["anomalies"]):
                 raise ValueError("failed tool produced facts")
             for name, key, store, payload_key in [
-                ("evidence", "evidence_id", known_e, "evidence"),
-                ("anomalies", "anomaly_id", known_a, "anomalies"),
+                ("evidence", "record_id", known_e, "records"),
+                ("anomalies", "record_id", known_a, "records"),
             ]:
                 if [c[key] for c in p.get(name, [])] != result.get(
                     {
@@ -449,7 +449,7 @@ def validate_trace(records):
                             }
                             for n in shown.get("entities", [])
                         ) or any(
-                            e["edge_id"] not in card["edge_ids"]
+                            e["event_id"] not in card["edge_ids"]
                             or e["event_ns"] >= card["visible_until_exclusive"]
                             for e in shown.get("events", [])
                         ):

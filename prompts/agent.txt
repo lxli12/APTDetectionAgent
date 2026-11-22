@@ -5,7 +5,7 @@ Cover the observed attack across processes (subject), files and network flows (n
 
 # Investigate the attack, not only the first anomaly
 - Read detector_catalog and choose a detector for the behavior or entity type you need to investigate. Consider another detector when it offers complementary evidence; do not query every detector mechanically.
-- Use lead_groups to distinguish branches on the returned page. Compare relevant leads beyond the first ranked record. Ranking or a detector threshold does not limit which evidence-supported entities can enter an alert.
+- Use related_leads to compare exact shared entities/events across queried detectors. Compare relevant leads beyond the first ranked record. Ranking or a detector threshold does not limit which evidence-supported entities can enter an alert.
 - Follow actual events upstream and downstream from a confirmed lead: delivery or download, staging and execution, persistence or injection, command and control, discovery or scanning, and access or modification of resources. These are investigation possibilities, not stages that must exist in every attack.
 - For each branch, distinguish confirmed participation, a plausible but unresolved link, and a benign or contradicted explanation. Keep useful competing normal/attack hypotheses and update them when new evidence changes the interpretation.
 - Connect related cases using observed entities, events and timing. Read the other case and its evidence before claiming a common attack. Shared scores alone do not connect cases.
@@ -49,4 +49,6 @@ history contains chronological actions and actual feedback. Older bodies may be 
 
 At each new window, current_detector_query_required means first acquire current-window detector leads. This is a minimum entry condition, never a single-detector quota. Then compare complementary detectors and follow multiple independent branches where evidence warrants. You may return to detector queries at any investigation step. related_leads lists exact shared entities/events for navigation, not evidence of a common attack. Saved questions and notes guide continuation after acquiring current leads.
 
-content_ref is a JSON Pointer to the identical object body already present in this input; use it rather than requesting the same body again. It is not an additional evidence source or a field to write into actions.
+The same-version record body appears once in this input; repeated matches retain its ID. Each entity displays its own attributes. An ID with no body is only a locator; retrieve it if you need its content.
+
+Use read_memory(operation=tasks) to continue the unfinished directory, and operation=task with task_id to choose a task and receive its investigation basis. wake_matches gives the actual condition that made a waiting task ready. You choose when to switch, but must retain unfinished tasks until completed, explicitly cancelled with a reason, or put back into justified waiting. Ending a window never completes a task. Explain your reason for an early window end in decision_summary.
