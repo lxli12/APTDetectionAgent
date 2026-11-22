@@ -14,12 +14,10 @@ import json
 import yaml
 
 from apt_agent.factory import api_policy_identity, get_agent, get_environment, get_model
-from apt_agent.interfaces import ModelResponse
 from apt_agent.loop import AgentRunner
 from apt_agent.memory import MemoryController
-from env.event_store import seed_events
 from env.schemas import AGENT_WINDOW_NS, EpisodeTask, TERMINAL_CASE_STATUSES
-from env.trace import export_checkpoint, load_checkpoint, validate_trace
+from env.trace import export_checkpoint, load_checkpoint
 from evaluation.report import read_completed_run
 from learning.sft_dataset import trace_to_decisions
 from learning.trajectory_generation.filter import (
@@ -38,7 +36,7 @@ from storage import atomic_json, canonical, digest, file_hash
 # 提供教师轨迹生成、批处理、语料筛选和 SFT 导出命令。
 
 
-# 使用统一调查循环生成教师轨迹并支持校验后的分支重执行。
+# 使用统一调查循环生成教师轨迹。
 
 generator_TEACHERS = {
     "qwen35": "Qwen3.5-397B-A17B",
@@ -77,132 +75,6 @@ def generate(task, teacher, provider, agent, *, source_checkpoint=None, resume=F
     if not result["environment"]["counters"]["done"]:
         raise ValueError("incomplete teacher rollout")
     return result
-
-
-# 类型职责：只替换首次决策的教师修订包装器，后续调用委托原策略并保留身份。
-class FirstDecisionPolicy:
-    """教师修订只替换首次动作；其余模型行为和身份委托原策略。"""
-
-    # 用途：初始化 FirstDecisionPolicy 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
-    # 输入：policy：实现 Model 合同的生成策略。
-    #       decision：已解析的动作信封或当前待校验的模型决策。
-    # 返回：None；依赖引用与初始状态保存在实例上。
-    def __init__(self, policy, decision):
-        self.policy = policy
-        self.decision = deepcopy(decision)
-        self.pending = True
-
-    # 用途：转发底层策略身份，使修订重放与原策略身份核验一致。
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：self.policy.policy_hash。
-    @property
-    def policy_hash(self):
-        return self.policy.policy_hash
-
-    # 用途：读取底层策略保留的原始响应，供失败审计使用。
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：self.policy.last_raw_response。
-    @property
-    def last_raw_response(self):
-        return self.policy.last_raw_response
-
-    # 用途：根据传入上下文产生一次模型响应；不直接执行其中的工具提议。
-    # 输入：context：本轮上下文对象，含模型消息、schema 与执行层校验元数据。
-    # 返回：ModelResponse(decision=deepcopy(self.decision),
-    # raw_response={'reviewed_decision': deepcopy(self.decision)},
-    # provider_metadata={'source': 'teacher_…；或 self.policy.act(context)。
-    # 状态：更新实例字段 pending。
-    def act(self, context):
-        if self.pending:
-            self.pending = False
-            return ModelResponse(
-                decision=deepcopy(self.decision),
-                raw_response={"reviewed_decision": deepcopy(self.decision)},
-                provider_metadata={"source": "teacher_revision"},
-            )
-        return self.policy.act(context)
-
-    # 用途：清空本对象的运行状态，按新任务或初始资源重新建立起点。
-    # 输入：task：一次调查任务，包含数据边界、身份、工具限制与总预算。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def reset(self, task):
-        self.policy.reset(task)
-
-    # 用途：捕获恢复所需的当前状态，交给调用方持久化，不推进数据窗口。
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：字典（teacher_revision, delegate）。
-    def snapshot(self):
-        return {
-            "teacher_revision": {
-                "decision_hash": digest(self.decision),
-                "pending": self.pending,
-            },
-            "delegate": self.policy.snapshot(),
-        }
-
-    # 用途：从调用方提供的快照还原状态，并执行本实现的身份或一致性检查。
-    # 输入：state：已捕获的运行状态或待恢复快照。
-    #       events：当前操作的记录序列；是否为图事件或轨迹事件由所属模块决定。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    # 状态：更新实例字段 pending。
-    def restore(self, state, events):
-        # 首次重执行读取原策略状态；后续恢复读取包装器已提交的消费标记。
-        if state is not None and "teacher_revision" in state:
-            revision = state["teacher_revision"]
-            if revision["decision_hash"] != digest(self.decision):
-                raise ValueError("reviewed decision changed on resume")
-            self.pending = revision["pending"]
-            state = state["delegate"]
-        self.policy.restore(state, events)
-
-    # 用途：释放当前对象持有的连接、文件或模型资源，供正常结束和异常清理复用。
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def close(self):
-        self.policy.close()
-
-
-# ── 审阅修订后的真实重执行 ──
-# 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
-#       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
-#       checkpoint：待读取或发布的检查点。
-#       corrected_action：经过审阅修改、需要重新执行验证的单个动作。
-#       output：本阶段的输出位置。
-# 返回：AgentRunner(agent=agent).run(task, resume=True)。
-# 调用关系：供显式审阅重执行的 Python 入口；普通生成流程不会自行改写教师动作。
-def revise_and_reexecute(config, task, checkpoint, corrected_action, output):
-    """从已提交窗口边界分支，重新执行未完成窗口及后续动作。"""
-
-    bundle = json.loads(Path(checkpoint).read_text())
-    state = bundle["state"]
-    prefix = bundle["source_spans"]
-    if digest(state) != bundle["state_hash"]:
-        raise ValueError("review checkpoint changed")
-    if state["environment"]["task"] != task.model_dump():
-        raise ValueError("review task mismatch")
-
-    validate_trace(prefix)
-    if len(prefix) != state["trace_sequence"]:
-        raise ValueError("review must start at the committed window boundary")
-    output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise ValueError("review reexecution needs a fresh output directory")
-    output.mkdir(parents=True, exist_ok=True)
-    # 审阅续跑采用同一份可读轨迹格式。
-
-    seed_events(output, prefix)
-    # 最新检查点放入状态目录。
-    atomic_json(output / "state/checkpoint.json", state)
-    policy, builder = get_model(config)
-    env = get_environment(config["environment"], task)
-    agent = get_agent(
-        config,
-        env=env,
-        policy=FirstDecisionPolicy(policy, corrected_action),
-        output=output,
-        builder=builder,
-    )
-    return AgentRunner(agent=agent).run(task, resume=True)
 
 
 # 依据公开日历、检测线索与检查点构建训练任务族。

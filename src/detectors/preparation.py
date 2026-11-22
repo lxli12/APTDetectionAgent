@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
 from pathlib import Path
@@ -16,7 +15,6 @@ import json
 import os
 import platform
 import resource
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,7 +29,7 @@ from artifacts import ArtifactStore, ResultStore, update_run
 from baseline.common import build_graph_store
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
 from baseline.native_io import verify_upstream
-from config import bind_work_paths, build_config, load_config, resource_root
+from config import load_config, resource_root
 from detectors.artifacts import (
     detector_result_root,
     iter_visible_rows,
@@ -43,13 +41,10 @@ from detectors.inference import (
     NormalReference,
     reference_profile,
 )
-from detectors.models.temporal import build_model
 from detectors.native import runtime_descriptor
-from detectors.service import _neighbor_snapshot, _tgn_graph
 from detectors.training import (
     NODLINKTrainer,
     OCRAPTTrainer,
-    SourceLineageResolver,
     _TRAIN_LOCK,
     early_stopping_config,
     models_PINS,
@@ -72,12 +67,6 @@ from preprocessing.features.ocr_apt import (
 )
 from preprocessing.features.text import fit_nodlink_text, nodlink_features
 from preprocessing.features.views import input_identity, prepare_source
-from preprocessing.graph_data import (
-    GraphReindexer,
-    custom_temporal_data_loader,
-    load_data_set,
-)
-from preprocessing.runtime import get_device
 from runtime_metrics import Progress, log_tqdm, record_run
 from storage import (
     atomic_json,
@@ -785,249 +774,6 @@ def prepare_normal_reference(config, output, adapter=None):
     finally:
         if owned:
             adapter.close()
-
-
-# 用途：准备时序检测器依赖和冻结推理资源，发布供运行时加载的描述。
-# 输入：adapter：受数据时间边界约束的源事件适配器。
-#       store_root：所属组件的根目录或产物存储对象。
-#       source_manifest：公开来源清单。
-# 返回：artifact。
-# 调用关系：当前 registry.yaml 不选择此旧内置准备旁路；正式时序准备由 CoreAdapter 调用原生 worker。
-def prepare_temporal_detector(adapter, store_root, source_manifest):
-
-    store = (
-        store_root if isinstance(store_root, ResultStore) else ArtifactStore(store_root)
-    )
-    required = {
-        "upstream_commit",
-        "snapshot_id",
-        "dump_hash",
-        "source_config_hash",
-        "partition",
-    }
-    if (
-        not required <= set(source_manifest)
-        or source_manifest["partition"] != adapter.partition
-        or source_manifest["upstream_commit"] != PIN
-    ):
-        raise ValueError("complete source manifest required")
-
-    stage = partial(materialize_stage, store)
-
-    source_key, _ = stage(
-        "source_snapshot",
-        source_manifest,
-        {},
-        lambda path: atomic_json(path / "source.json", source_manifest),
-    )
-    # Hash exact original YAML/profile inputs and template, without credentials.
-    profile_files = [
-        resource_root() / "configs/detectors/profiles" / f"{name}.yml"
-        for name in ["default", "orthrus", "orthrus_non_snooped", "velox"]
-    ]
-    profiles = {p.name: file_hash(p) for p in profile_files}
-    feature_config = {
-        "template": adapter.template_id,
-        "profiles": profiles,
-        "fit_split": "train",
-        "feature_view": adapter.feature_view,
-        "seed": adapter.seed,
-        "bundled_source": adapter.source_identity,
-        "adapter_code": file_hash(Path(__file__).parent / "training.py"),
-        "pipeline_code": file_hash(__file__),
-        "public_dataset_hash": digest(dict(adapter.cfg.dataset)),
-    }
-
-    # 用途：构建并发布核心模型所需的图特征。
-    # 输入：path：待读取、写入或核验的路径。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def features(path):
-
-        # New source/config keys get an empty preparation tree: stale graph files
-        # from a previous snapshot cannot enter a newly published feature DAG.
-        adapter.cfg = build_config(
-            adapter.cfg_profile,
-            adapter.partition,
-            path / "prepared",
-            adapter.database_config,
-            adapter.seed,
-            adapter.use_cpu,
-        )
-        adapter.apply_fit_config()
-        adapter.build_features()
-        torch.save(adapter.data, path / "batches.pt")
-
-    feature_key, feature_path = stage(
-        "features", feature_config, {"source": source_key}, features
-    )
-
-    # Both fresh and cached preparation must reference the published location,
-    # never the temporary builder directory or the adapter's mutable work tree.
-    bind_work_paths(adapter.cfg, feature_path / "prepared")
-    if adapter.data is None:
-        adapter.data = load_tensor_artifact(
-            feature_path / "batches.pt", map_location="cpu", weights_only=False
-        )
-    model_config = {
-        "template": adapter.template_id,
-        "seed": adapter.seed,
-        "epochs": adapter.cfg.training.num_epochs,
-        "profiles": profiles,
-        "selection": "last",
-        "fit_config": adapter.fit_config,
-    }
-
-    # 用途：拟合模型并保存权重、训练记录与诊断产物。
-    # 输入：path：待读取、写入或核验的路径。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def model(path):
-        adapter.fit()
-        torch.save(adapter.model.state_dict(), path / "weights.pt")
-
-        for directory in ("metadata", "metrics", "figures"):
-            if (adapter.work / directory).exists():
-                shutil.copytree(adapter.work / directory, path / directory)
-        shutil.copy2(adapter.work / "fit.json", path / "fit.json")
-
-        if isinstance(store, ResultStore):
-            organize_training_output(path, store.run)
-
-    model_key, model_path = stage(
-        "detector_weights", model_config, {"features": feature_key}, model
-    )
-    if adapter.model is None:
-        device = get_device(adapter.cfg)
-        adapter.model = build_model(
-            data_sample=adapter.data[0][0][0],
-            device=device,
-            cfg=adapter.cfg,
-            max_node_num=adapter.data[3],
-        )
-        adapter.model.load_state_dict(
-            load_tensor_artifact(model_path / "weights.pt", map_location=device)
-        )
-    calibration_key, calibration_path = stage(
-        "calibration",
-        {"method": "max_val_loss", "partition": adapter.partition},
-        {"model": model_key, "features": feature_key},
-        lambda path: atomic_json(path / "calibration.json", adapter.calibrate()),
-    )
-    adapter.calibration = json.loads(
-        (calibration_path / "calibration.json").read_text()
-    )
-
-    # 用途：整理在线推理所需的冻结资源。
-    # 输入：path：待读取、写入或核验的路径。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def runtime_resources(path):
-
-        state = {}
-        if "tgn" in adapter.cfg.training.encoder.used_methods:
-            size = (
-                adapter.cfg.batching.intra_graph_batching.edges.intra_graph_batch_size
-            )
-            capacity = int(adapter.data[3])
-            reindexer = GraphReindexer(
-                device="cpu",
-                num_nodes=capacity,
-                fix_buggy_graph_reindexer=adapter.cfg.batching.fix_buggy_graph_reindexer,
-            )
-            for split in ("train", "val"):
-                for graphs in load_data_set(adapter.cfg, split):
-                    for graph in graphs:
-                        for batch in custom_temporal_data_loader(graph, size):
-                            _tgn_graph(
-                                batch,
-                                reindexer,
-                                "cpu",
-                                capacity,
-                                adapter.cfg.batching.intra_graph_batching.tgn_last_neighbor,
-                                state,
-                            )
-        torch.save(_neighbor_snapshot(state), path / "initial-neighbors.pt")
-        # Frozen configuration contains no database credentials or mixed-stream scores.
-        atomic_json(
-            path / "configuration.json",
-            {k: v for k, v in adapter.cfg.items() if k != "database"},
-        )
-
-    runtime_key, runtime_path = stage(
-        "frozen_inference_resources",
-        {},
-        {"features": feature_key, "weights": model_key, "calibration": calibration_key},
-        runtime_resources,
-    )
-
-    # 用途：生成评分分片与源事件关联清单。
-    # 输入：path：待读取、写入或核验的路径。
-    # 返回：None；具体状态／文件更新见下方执行步骤。
-    def scores(path):
-        # score_stream's weights hash is the original model; publish it in its
-        # expected work location when resuming from a COMPLETE weight artifact.
-
-        shutil.copy2(model_path / "weights.pt", adapter.work / "final_detector.pt")
-        resolver = SourceLineageResolver(adapter.cfg)
-        try:
-            artifact = adapter.score_stream(resolver)
-        finally:
-            resolver.close()
-        shard = write_score_shards(
-            path / "shards",
-            sorted(
-                artifact.pop("rows"), key=lambda r: (r["available_ns"], r["event_ns"])
-            ),
-            max_rows=adapter.scoring_config["max_rows"],
-            shard_by=adapter.scoring_config["shard_by"],
-        )
-        artifact.update(shard)
-        artifact["score_root"] = "shards"
-        atomic_json(path / "score_stream.json", artifact)
-
-    score_key, score_path = stage(
-        "score_stream",
-        {
-            "partition": adapter.partition,
-            "frozen_weights": True,
-            "scoring": adapter.scoring_config,
-        },
-        {"model": model_key, "calibration": calibration_key, "features": feature_key},
-        scores,
-    )
-    artifact = json.loads((score_path / "score_stream.json").read_text())
-    word2vec = feature_path / "prepared/featurization/models/word2vec.model"
-    resources = {
-        "configuration": runtime_path / "configuration.json",
-        "initial_neighbors": runtime_path / "initial-neighbors.pt",
-        "weights": model_path / "weights.pt",
-        "word2vec": word2vec,
-        "calibration": calibration_path / "calibration.json",
-    }
-    artifact["runtime_backend"] = {
-        "kind": "core",
-        "template_id": adapter.template_id,
-        "max_nodes": int(adapter.data[3]),
-        "device": "cpu" if adapter.use_cpu else "cuda",
-        **{
-            name: {"path": str(path), "hash": file_hash(path)}
-            for name, path in resources.items()
-        },
-        "word2vec_auxiliary": {
-            str(p): file_hash(p) for p in word2vec.parent.glob("word2vec.model.*")
-        },
-        "update_order": "score_before_update",
-    }
-    artifact["production_data"] = True
-    artifact["score_root"] = str(score_path / "shards")
-    artifact["dependency_hashes"] = {
-        "source": source_key,
-        "features": feature_key,
-        "model": model_key,
-        "calibration": calibration_key,
-        "score_stream": score_key,
-        "runtime_resources": runtime_key,
-    }
-    atomic_json(adapter.work / "deployed_score_stream.json", artifact)
-    return artifact
 
 
 # 用途：依次准备特征、重构模型、校准和评分产物，复用内容寻址阶段。
