@@ -63,7 +63,7 @@ Native outputs include `native-config.yaml`, `native-runtime.json`, `training/mo
 - `velox`: authors' PIDSMaker package containing VELOX.
 - `nodlink`: original NODLINK source.
 
-Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Upstream source files remain unchanged and are checked against that inventory. The adapters select the requested dataset's upstream configuration and replace its split lists with dates from the shared public inputs. THEIA_E3 uses the same typed table bridge as CADETS_E3; use `--dataset THEIA_E3` with a THEIA_E3 source run. Accepting a dataset or passing an input check does not establish a completed GPU experiment.
+Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Bundled source files are checked against that inventory. VELOX has one recorded import fix: file and netflow feature descriptions belong to `Arg`, not the `AND` list constructor. `SOURCE.json` records the original file hash and patch reason, while the inventory verifies the patched file; allowed values and algorithm settings are unchanged. The adapters select the requested dataset's upstream configuration and replace its split lists with dates from the shared public inputs. THEIA_E3 uses the same typed table bridge as CADETS_E3; use `--dataset THEIA_E3` with a THEIA_E3 source run. Accepting a dataset or passing an input check does not establish a completed GPU experiment.
 
 ## NODLINK integration boundary
 

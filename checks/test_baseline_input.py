@@ -1,6 +1,7 @@
 """共享 baseline 输入只用合成图验证身份和目录边界。"""
 
 import json
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -202,6 +203,23 @@ def test_pinned_upstream_source_inventory(system):
     manifest = json.loads((root / "SOURCE.json").read_text())
     identity = verify_upstream(root, manifest["revision"])
     assert identity["verified_files"] == len(manifest["files_sha256"])
+
+
+def test_velox_argument_definitions_load_with_feature_descriptions():
+    """直接执行原生参数定义，确保导入成功且说明属于参数而非候选值列表。"""
+    root = Path(__file__).resolve().parents[1] / "baseline" / "velox"
+    definitions = runpy.run_path(str(root / "pidsmaker/config/config.py"))
+    features = definitions["TASK_ARGS"]["preprocessing"]["build_graphs"][
+        "node_label_features"
+    ]
+    for kind, values in {
+        "subject": ["type", "path", "cmd_line"],
+        "file": ["type", "path"],
+        "netflow": ["type", "remote_ip", "remote_port"],
+    }.items():
+        assert features[kind].type is str
+        assert features[kind].vals == values
+        assert features[kind].desc
 
 
 def test_native_graph_conversion_keeps_actual_events_and_separate_roles(tmp_path):

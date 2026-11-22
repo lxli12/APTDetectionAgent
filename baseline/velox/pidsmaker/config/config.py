@@ -541,17 +541,13 @@ TASK_ARGS = {
                 ),
                 "file": Arg(
                     str,
-                    vals=AND(
-                        ["type", "path"],
-                        desc="Which features use for file nodes. Features will be concatenated.",
-                    ),
+                    vals=AND(["type", "path"]),
+                    desc="Which features use for file nodes. Features will be concatenated.",
                 ),
                 "netflow": Arg(
                     str,
-                    vals=AND(
-                        ["type", "remote_ip", "remote_port"],
-                        desc="Which features use for netflow nodes. Features will be concatenated.",
-                    ),
+                    vals=AND(["type", "remote_ip", "remote_port"]),
+                    desc="Which features use for netflow nodes. Features will be concatenated.",
                 ),
             },
             "multi_dataset": Arg(

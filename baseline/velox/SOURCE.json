@@ -124,7 +124,7 @@
     "config/velox.yml": "f9b67a2c41351c5687a95bf83658ad98a129cb08b12596de66bc48fc17917e07",
     "pidsmaker/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "pidsmaker/config/__init__.py": "bdfdb7b50188e9f5536187c31f20efb10ec917e40d68f2c7508b659b76c30c21",
-    "pidsmaker/config/config.py": "2c31efdf87632e3a63cf900bcef2fc23d8b389da7e318f7a680bea2373be2cf3",
+    "pidsmaker/config/config.py": "531111cb8fb588d962c6d8df689d4d5611367a295ec0e7478e859f962c9a299e",
     "pidsmaker/config/pipeline.py": "1e44ceabebedd03375ed2e39ff763b076866f3a76c554f964bbddebaf7c29794",
     "pidsmaker/debug_tests.py": "3a545b63f911508a3a08164e6d3da600e382d9e7c3ca873464ebc08cabba6eb6",
     "pidsmaker/decoders/__init__.py": "88ef3320218aba39ee5f801a895795e27851e8fe968bcaede2b566f223a551c4",
@@ -231,5 +231,12 @@
     "scripts/run.sh": "c58769cf0c1d172345ba76698dfc8116636096abf2af1bda43585dadcab33278",
     "scripts/run_all_datasets.sh": "c3b646e910fe0aa8426cf62c67a229c8630f190d49657bd89c2e789cac4fe10f",
     "scripts/run_serial.sh": "1f523a5699326eba9e79a1e07b730e35d27c087db657d9651671e86eb94b57ec"
-  }
+  },
+  "local_patches": [
+    {
+      "file": "pidsmaker/config/config.py",
+      "upstream_sha256": "2c31efdf87632e3a63cf900bcef2fc23d8b389da7e318f7a680bea2373be2cf3",
+      "reason": "Move file and netflow feature descriptions from AND list construction to Arg; fixes import-time TypeError without changing allowed values."
+    }
+  ]
 }
