@@ -65,14 +65,14 @@ defaults:
     estimated_message_overhead_tokens: 4
     # estimated_reply_overhead_tokens：无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
-    # context_window_tokens：运行总容量上限；默认按 Qwen3-8B 官方原生 32768，不自动启用 YaRN；仍校验实际模型容量。
+    # context_window_tokens：运行总容量上限；默认 32768，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
     context_window_tokens: 32768
     # compaction_max_output_tokens：历史压缩单次生成上限（含 thinking），用于请求和容量预留；非固定词数。
     compaction_max_output_tokens: 2048
     # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
-    max_input_tokens: null
+    max_input_tokens: 23552
     # max_output_tokens：单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。
-    max_output_tokens: 4096
+    max_output_tokens: 8192
     # model_info：显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
     # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
