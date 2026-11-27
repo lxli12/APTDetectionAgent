@@ -1,18 +1,16 @@
-"""OCR-APT 特征包装及 Agent/baseline 共享统计计算。
+"""OCR-APT 关系度与空闲时间特征，统一使用共享图的纳秒时间和事件词表。
 
-来源：CoDS-GCS/OCR-APT d927daf6 src/encode_to_PyG.py（Apache-2.0）。
-调用方显式提供特征列顺序；保留上游去零列、L2 与 MinMax 计算顺序。
+计算顺序来自 CoDS-GCS/OCR-APT d927daf6 的 encode_to_PyG.py；
+关系列固定为公开词表，时间缩放范围只在正常训练窗口拟合。
 """
 
-from __future__ import annotations
-from datetime import datetime
 from itertools import product
-from pathlib import Path
-from types import SimpleNamespace
-from sklearn.preprocessing import MinMaxScaler, normalize
-from torch_geometric.data import Data
+
 import pandas as pd
+from sklearn.preprocessing import normalize
 import torch
+from torch_geometric.data import Data
+
 from apt_detection_agent.preprocessing.events import validate_view, view_manifest
 from apt_detection_agent.utils.storage import digest, file_hash
 
@@ -20,47 +18,16 @@ TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
 NODE_TYPES = ("file", "netflow", "subject")
 
 
-def typed_relation_vocabulary(relations):
-    """固定公开类型/操作空间，避免用未来边决定 RGCN 维度。"""
-    return list(product(NODE_TYPES, sorted(relations), NODE_TYPES))
-
-
-def ocr_features(view, time_bounds=None):
-    """Original incoming/outgoing relation-degree features with fixed columns.
-
-    Upstream removes zero columns separately per graph. Reindex to the frozen
-    source vocabulary so unseen validation relations cannot change dimensions.
-    Per-row L2 normalization has no mixed-stream fitting statistics.
-    """
+def ocr_features(view, time_bounds):
+    """固定关系列并复用训练时间范围，构建含反向关系的类型图张量。"""
 
     nodes, edges = validate_view(view)
-    args = SimpleNamespace(
-        host=view["partition"],
-        dataset="tc3",
-        get_timestamps_features=True,
-        timestamps_in_minutes=False,
-        get_idle_time=True,
-        get_cumulative_active_time=False,
-        get_lifespan=False,
-        fill_with_mean=False,
-        normalize_features=True,
-        time_bounds=time_bounds,
-    )
-    feature_path = Path(__file__)
-    frame = pd.DataFrame(
-        [
-            {
-                "source-id": e.src_uuid,
-                "destination-id": e.dst_uuid,
-                "edge-type": e.relation,
-                "timestamp": e.event_ns,
-            }
-            for e in edges
-        ]
-    )
-    columns = order_x_features(view["partition"], view["relation_vocabulary"])
+    frame = edge_frame(edges)
+    columns = relation_columns(view["relation_vocabulary"])
     columns = [*columns, *TIME_COLUMNS]
-    features = ocr_feature_engineering(args, frame, columns[:-3]).set_index("node_uuid")
+    features = feature_statistics(frame, columns[:-3], time_bounds).set_index(
+        "node_uuid"
+    )
     node_ids = sorted(node.node_uuid for node in nodes)
     matrix = features.reindex(index=node_ids, columns=columns, fill_value=0).to_numpy(
         dtype="float32"
@@ -100,8 +67,7 @@ def ocr_features(view, time_bounds=None):
         node_ids,
         digest(
             {
-                "extractor": file_hash(feature_path),
-                "ordering": file_hash(__file__),
+                "extractor": file_hash(__file__),
                 "columns": columns,
                 "normalization": "original_l2_and_idle_time",
                 "time_bounds": time_bounds,
@@ -112,34 +78,13 @@ def ocr_features(view, time_bounds=None):
 
 
 def fit_time_bounds(views):
-    """只在正常训练窗口拟合时间列，之后验证和测试复用。"""
+    """拟合正常训练窗口的时间列范围，供全部数据角色统一变换。"""
     bounds = {column: [float("inf"), float("-inf")] for column in TIME_COLUMNS}
     for view in views:
         _, edges = validate_view(view)
-        frame = pd.DataFrame(
-            [
-                {
-                    "source-id": e.src_uuid,
-                    "destination-id": e.dst_uuid,
-                    "edge-type": e.relation,
-                    "timestamp": e.event_ns,
-                }
-                for e in edges
-            ]
+        values = feature_statistics(
+            edge_frame(edges), relation_columns(view["relation_vocabulary"])
         )
-        args = SimpleNamespace(
-            host=view["partition"],
-            dataset="tc3",
-            get_timestamps_features=True,
-            timestamps_in_minutes=False,
-            get_idle_time=True,
-            get_cumulative_active_time=False,
-            get_lifespan=False,
-            fill_with_mean=False,
-            normalize_features=False,
-        )
-        columns = order_x_features(view["partition"], view["relation_vocabulary"])
-        values = ocr_feature_engineering(args, frame, columns)
         for column in TIME_COLUMNS:
             series = values[column] if column in values else pd.Series([0.0])
             bounds[column][0] = min(bounds[column][0], float(series.min()))
@@ -147,300 +92,57 @@ def fit_time_bounds(views):
     return bounds
 
 
-def ocr_feature_engineering(args, graph_df, sorted_edge_types):
-
-    all_nodes_uuid = set(
-        graph_df["source-id"].unique().tolist()
-        + graph_df["destination-id"].unique().tolist()
-    )
-    edge_types_dic = {edge: 0 for edge in sorted_edge_types}
-    x_list = {node: edge_types_dic.copy() for node in all_nodes_uuid}
-    if args.dataset == "optc":
-        date_format = "%Y-%m-%d %H:%M:%S.%f"
-    dict_columns = {elem: idx for idx, elem in enumerate(graph_df.columns.tolist())}
-    for row in graph_df.itertuples(index=False):
-        src_uuid = str(row[dict_columns["source-id"]])
-        dst_uuid = str(row[dict_columns["destination-id"]])
-        edge_type = str(row[dict_columns["edge-type"]]).replace("EVENT_", "").lower()
-        if args.dataset == "optc":
-            edge_time = datetime.strptime(row[dict_columns["timestamp"]], date_format)
-        else:
-            edge_time = row[dict_columns["timestamp"]]
-        x_list[src_uuid]["out_" + edge_type] += 1
-        x_list[dst_uuid]["in_" + edge_type] += 1
-        if args.get_timestamps_features:
-            for uuid in (src_uuid, dst_uuid):
-                x_list[uuid].setdefault("event_timestamp_lst", []).append(edge_time)
-    if args.get_timestamps_features:
-        second_threshold = 1.00
-        for node_uuid in x_list:
-            if len(x_list[node_uuid]["event_timestamp_lst"]) > 1:
-                x_list[node_uuid]["event_timestamp_lst"].sort()
-                event_timestamps = pd.Series(x_list[node_uuid]["event_timestamp_lst"])
-                gaps_durations = event_timestamps.diff().dropna()
-                if args.dataset == "optc":
-                    gaps_durations_sec = gaps_durations.dt.total_seconds()
-                elif args.host in ["SimulatedW10", "SimulatedWS12"]:
-                    gaps_durations_sec = gaps_durations / 1000
-                else:
-                    gaps_durations_sec = gaps_durations / 1000000000
-                if args.get_cumulative_active_time:
-                    active_durations = gaps_durations_sec[
-                        gaps_durations_sec < second_threshold
-                    ]
-                    idle_durations = gaps_durations_sec[
-                        gaps_durations_sec >= second_threshold
-                    ]
-                else:
-                    idle_durations = gaps_durations_sec
-                if args.get_idle_time:
-                    if len(idle_durations) > 0:
-                        x_list[node_uuid]["avg_idle_time"] = int(
-                            round(idle_durations.mean())
-                        )
-                        x_list[node_uuid]["max_idle_time"] = int(
-                            round(idle_durations.max())
-                        )
-                        x_list[node_uuid]["min_idle_time"] = int(
-                            round(idle_durations.min())
-                        )
-                    else:
-                        x_list[node_uuid]["avg_idle_time"] = 0
-                        x_list[node_uuid]["max_idle_time"] = 0
-                        x_list[node_uuid]["min_idle_time"] = 0
-                if args.get_cumulative_active_time:
-                    if len(active_durations) > 0:
-                        x_list[node_uuid]["cumulative_active_time"] = int(
-                            round(active_durations.sum())
-                        )
-                    else:
-                        x_list[node_uuid]["cumulative_active_time"] = 0
-                if args.get_lifespan:
-                    x_list[node_uuid]["lifespan"] = int(round(gaps_durations_sec.sum()))
-            else:
-                if args.get_idle_time:
-                    x_list[node_uuid]["avg_idle_time"] = 0
-                    x_list[node_uuid]["max_idle_time"] = 0
-                    x_list[node_uuid]["min_idle_time"] = 0
-                if args.get_cumulative_active_time:
-                    x_list[node_uuid]["cumulative_active_time"] = 0
-                if args.get_lifespan:
-                    x_list[node_uuid]["lifespan"] = 0
-            del x_list[node_uuid]["event_timestamp_lst"]
-    x_list_df = pd.DataFrame.from_dict(x_list, orient="index")
-    # # removes all columns in x_list_df that are entirely zeros. Not necessary to keep
-    x_list_df = x_list_df.loc[:, (x_list_df != 0).any(axis=0)]
-    del x_list
-
-    if args.timestamps_in_minutes:
-        time_features = []
-        if args.get_idle_time:
-            time_features.extend(["max_idle_time", "min_idle_time", "avg_idle_time"])
-        if args.get_cumulative_active_time:
-            time_features.append("cumulative_active_time")
-        if args.get_lifespan:
-            time_features.append("lifespan")
-        time_features = [name for name in time_features if name in x_list_df.columns]
-        if time_features:
-            x_list_df[time_features] = x_list_df[time_features] / 60
-    x_list_df = x_list_df.reset_index()
-    x_list_df.rename(columns={"index": "node_uuid"}, inplace=True)
-    if args.fill_with_mean:
-        # 缺失值处理沿用原始特征算法。
-        mean_features = x_list_df.loc[:, x_list_df.columns != "node_uuid"].mean()
-        x_list_df = x_list_df.fillna(mean_features)
-    else:
-        # 缺失关系度为零。
-        x_list_df = x_list_df.fillna(0)
-    if args.normalize_features:
-        sorted_edge_types = [
-            action for action in sorted_edge_types if action in x_list_df.columns
-        ]
-        timestamp_features = [
-            column
-            for column in x_list_df.columns
-            if (column not in sorted_edge_types) and (column != "node_uuid")
-        ]
-
-        normalized_x_list_df = x_list_df[["node_uuid"]].copy()
-
-        # Normalize L2 Unit vector normalization (L2) for actions , and MinMax
-        normalized_data = normalize(x_list_df[sorted_edge_types], norm="l2", axis=1)
-        normalized_x_list_df[sorted_edge_types] = pd.DataFrame(
-            normalized_data, columns=sorted_edge_types
-        )
-        if timestamp_features and (
-            args.get_idle_time or args.get_cumulative_active_time or args.get_lifespan
-        ):
-
-            bounds = getattr(args, "time_bounds", None)
-            if bounds is None:
-                scaled = MinMaxScaler().fit_transform(x_list_df[timestamp_features])
-            else:
-                scaled = x_list_df[timestamp_features].copy()
-                for column in timestamp_features:
-                    low, high = bounds[column]
-                    scaled[column] = (scaled[column] - low) / max(high - low, 1)
-            normalized_x_list_df[timestamp_features] = pd.DataFrame(
-                scaled,
-                columns=timestamp_features,
-            )
-        del x_list_df
-        x_list_df = normalized_x_list_df
-
-    return x_list_df
+def typed_relation_vocabulary(relations):
+    """固定公开类型与操作的组合，避免未来事件改变网络维度。"""
+    return list(product(NODE_TYPES, sorted(relations), NODE_TYPES))
 
 
-def order_x_features(host, edge_types):
-    if host == "cadets":
-        edge_types = [
-            "execute",
-            "unlink",
-            "change_principal",
-            "modify_file_attributes",
-            "rename",
-            "link",
-            "write",
-            "read",
-            "sendto",
-            "recvfrom",
-            "sendmsg",
-            "recvmsg",
-            "modify_process",
-            "connect",
-            "mmap",
-            "fcntl",
-            "fork",
-            "truncate",
-            "lseek",
-            "flows_to",
-            "accept",
-            "create_object",
-            "close",
-            "exit",
-            "open",
-            "bind",
-            "signal",
-            "other",
-        ]
-    elif host == "theia":
-        edge_types = [
-            "execute",
-            "unlink",
-            "modify_file_attributes",
-            "write",
-            "read",
-            "sendto",
-            "recvfrom",
-            "sendmsg",
-            "recvmsg",
-            "connect",
-            "write_socket_params",
-            "read_socket_params",
-            "clone",
-            "mmap",
-            "shm",
-            "mprotect",
-            "open",
-            "boot",
-        ]
-    elif host == "trace":
-        edge_types = [
-            "execute",
-            "unlink",
-            "change_principal",
-            "modify_file_attributes",
-            "update",
-            "rename",
-            "link",
-            "write",
-            "read",
-            "connect",
-            "sendmsg",
-            "recvmsg",
-            "clone",
-            "fork",
-            "loadlibrary",
-            "mmap",
-            "mprotect",
-            "truncate",
-            "accept",
-            "create_object",
-            "close",
-            "exit",
-            "open",
-            "unit",
-        ]
-    elif host == "SysClient0051":
-        edge_types = [
-            "DELETE",
-            "MODIFY",
-            "RENAME",
-            "WRITE",
-            "READ",
-            "CREATE",
-            "MESSAGE_OUTBOUND",
-            "MESSAGE_INBOUND",
-            "LOAD",
-            "REMOTE_CREATE",
-            "OPEN_INBOUND",
-            "OPEN",
-            "REMOVE",
-            "EDIT",
-            "ADD",
-            "START",
-            "TERMINATE",
-            "START_INBOUND",
-            "START_OUTBOUND",
-        ]
-    elif host in {"SysClient0501", "SysClient0201"}:
-        edge_types = [
-            "COMMAND",
-            "DELETE",
-            "MODIFY",
-            "RENAME",
-            "WRITE",
-            "READ",
-            "CREATE",
-            "MESSAGE_OUTBOUND",
-            "MESSAGE_INBOUND",
-            "LOAD",
-            "REMOTE_CREATE",
-            "OPEN_INBOUND",
-            "OPEN",
-            "REMOVE",
-            "EDIT",
-            "ADD",
-            "START",
-            "TERMINATE",
-            "START_INBOUND",
-            "START_OUTBOUND",
-        ]
-    elif host == "SimulatedUbuntu":
-        edge_types = [
-            "execve",
-            "rmdir",
-            "chmod",
-            "rename",
-            "write",
-            "writev",
-            "read",
-            "readv",
-            "sendto",
-            "send",
-            "recvfrom",
-            "sendmsg",
-            "recvmsg",
-            "clone",
-            "fork",
-            "pipe",
-            "fcntl",
-        ]
-    elif host in {"SimulatedW10", "SimulatedWS12"}:
-        edge_types = ["Write", "Read", "Send", "Recv", "Start", "Load"]
-    sorted_edge_types = [
-        direction + edge.replace("EVENT_", "").lower()
-        for edge in edge_types
+def relation_columns(relations):
+    """按公开关系顺序为每个操作建立出度、入度两列。"""
+    return [
+        direction + relation.replace("EVENT_", "").lower()
+        for relation in relations
         for direction in ("out_", "in_")
     ]
-    return sorted_edge_types
+
+
+def edge_frame(edges):
+    """将已校验事件转为特征计算使用的固定表格。"""
+    return pd.DataFrame(
+        [(e.src_uuid, e.dst_uuid, e.relation, e.event_ns) for e in edges],
+        columns=["source-id", "destination-id", "edge-type", "timestamp"],
+    )
+
+
+def feature_statistics(frame, columns, time_bounds=None):
+    """统计关系度和四舍五入后的秒级空闲时间，按原顺序去零列与归一化。"""
+    nodes = set(frame["source-id"]) | set(frame["destination-id"])
+    values = {node: dict.fromkeys(columns, 0) for node in nodes}
+    timestamps = {node: [] for node in nodes}
+    for source, target, relation, timestamp in frame.itertuples(index=False, name=None):
+        operation = relation.replace("EVENT_", "").lower()
+        values[source]["out_" + operation] += 1
+        values[target]["in_" + operation] += 1
+        timestamps[source].append(timestamp)
+        timestamps[target].append(timestamp)
+    for node, times in timestamps.items():
+        gaps = pd.Series(sorted(times)).diff().dropna() / 1_000_000_000
+        values[node].update(
+            zip(
+                TIME_COLUMNS,
+                (
+                    int(round(value)) if not gaps.empty else 0
+                    for value in (gaps.mean(), gaps.max(), gaps.min())
+                ),
+            )
+        )
+    result = pd.DataFrame.from_dict(values, orient="index")
+    result = result.loc[:, (result != 0).any(axis=0)].fillna(0)
+    if time_bounds is not None and not result.empty:
+        actions = [column for column in columns if column in result]
+        result[actions] = normalize(result[actions], norm="l2", axis=1)
+        for column in TIME_COLUMNS:
+            if column in result:
+                low, high = time_bounds[column]
+                result[column] = (result[column] - low) / max(high - low, 1)
+    return result.rename_axis("node_uuid").reset_index()

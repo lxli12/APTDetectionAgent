@@ -306,6 +306,6 @@ def load_ocr_model(descriptor):
         weights_only=False,
     )
     profile = descriptor["profile"]
-    model = TypedOCRAPTModel(**profile)
+    model = TypedOCRAPTModel(profile, descriptor["device"])
     model.restore(weights)
     return model

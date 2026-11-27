@@ -22,8 +22,7 @@ spec:
     dropout: 0.0
     weight_decay: 0.0
     beta: 0.5
-    warmup: 2
-    gpu: 0
+    eps: 0.001
 training: {}
 subgraphs:
   number_of_hops: 1

@@ -539,6 +539,7 @@ class OCRPreparation:
             "graph_mode",
             "subgraphs",
             "cpu_threads",
+            "device",
         }
         if set(params) - allowed:
             raise ValueError("unsupported candidate adapter parameters")
@@ -960,7 +961,7 @@ class OCRAPTTrainer:
     """按节点类型分别训练 OCR-APT，并以正常验证分位数校准。"""
 
     def __init__(
-        self, partition, profile, frozen_inventory=None, frozen_config_hash=None
+        self, partition, profile, device, frozen_inventory=None, frozen_config_hash=None
     ):
         """检查实验划分，固定随机状态并构建按类型独立训练的 OCR 模型。"""
         if partition in TEST:
@@ -971,28 +972,26 @@ class OCRAPTTrainer:
             raise ValueError("partition outside registered split")
         self.partition = partition
         set_seed()
-        self.model = TypedOCRAPTModel(**profile)
+        self.profile = profile
+        self.model = TypedOCRAPTModel(profile, device)
 
     def fit(self, features, manifest, output=None):
         """逐类型独立优化；每个输入图保留原始中心/半径更新顺序。"""
         graphs = features.to_data_list()
         self.model.in_dim = features.x.shape[1]
-        self.model.prototype.in_dim = features.x.shape[1]
         self.model.models = torch.nn.ModuleDict()
         for type_id in sorted(features.node_type.unique().tolist()):
             set_seed()
-            model = self.model.prototype.init_model(**self.model.prototype.kwargs)
+            model = self.model.create_type(self.model.in_dim)
             self.model.models[str(type_id)] = model
             name = self.model.type_names[type_id]
             optimizer = torch.optim.Adam(
                 model.parameters(),
-                lr=self.model.prototype.lr,
-                weight_decay=self.model.prototype.weight_decay,
+                lr=self.profile["lr"],
+                weight_decay=self.profile["weight_decay"],
             )
-            epochs = log_tqdm(
-                None, f"OCR {name} epochs", total=self.model.prototype.epoch
-            )
-            for epoch in range(self.model.prototype.epoch):
+            epochs = log_tqdm(None, f"OCR {name} epochs", total=self.profile["epoch"])
+            for epoch in range(self.profile["epoch"]):
                 model.train()
                 total, count = (0.0, 0)
                 for graph in log_tqdm(
@@ -1132,7 +1131,7 @@ def prepare_ocr(config):
     profile = dict(config["profile"])
     vocabulary = next(iter(vocabularies))
     profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
-    adapter = OCRAPTTrainer(partition, profile, **freeze)
+    adapter = OCRAPTTrainer(partition, profile, config["device"], **freeze)
     combine = Batch.from_data_list
     store = (
         ResultStore(config["artifact_store"], config["result_run"], partition)
@@ -1313,7 +1312,6 @@ def prepare_ocr(config):
                     metadata,
                     view["edges"],
                     settings,
-                    SEED,
                     adapter.threshold,
                     adapter.benign_scores,
                 )
@@ -1413,7 +1411,10 @@ def prepare_ocr(config):
         },
     }
     artifact["runtime_backend"] = {
-        "kind": "reconstruction",
+        "kind": "ocr_apt",
+        "device": load_yaml(resource_root() / "configs/execution.yaml")[
+            "detector_inference"
+        ]["devices"][template],
         "template_id": template,
         "partition": partition,
         "profile": profile,

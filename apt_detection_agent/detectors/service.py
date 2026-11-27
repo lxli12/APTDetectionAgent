@@ -469,7 +469,7 @@ def measure_window(backend: Detector, detector_id: str, start: int, end: int, ed
 
 
 # OCR采样与VAE使用PyTorch随机流；后端独立保存，回滚不改变下一次评分。
-_RECONSTRUCTION_RNG_LOCK = Lock()
+_OCR_RNG_LOCK = Lock()
 
 
 # ── OCR-APT 与 NODLINK 流式后端 ──
@@ -496,7 +496,7 @@ class FrozenOCRBackend(BatchedDetector):
         )
         self.calibration = calibration["sorted_benign_scores"]
         self.threshold = calibration["threshold"]
-        with _RECONSTRUCTION_RNG_LOCK, torch.random.fork_rng():
+        with _OCR_RNG_LOCK, torch.random.fork_rng():
             torch.manual_seed(SEED)
             self.model = load_ocr_model(descriptor)
         self.device = self.model.device
@@ -535,7 +535,7 @@ class FrozenOCRBackend(BatchedDetector):
 
     def restore(self, state):
         if state["identity"] != self.identity:
-            raise ValueError("reconstruction snapshot identity differs")
+            raise ValueError("OCR snapshot identity differs")
         self.end = state["end"]
         if self.graph_buffer is not None:
             self.graph_buffer.completed = state["completed_windows"]
@@ -565,9 +565,9 @@ class FrozenOCRBackend(BatchedDetector):
         if any((not start <= e.event_ns < end for e in edges)):
             raise ValueError("future/outside-window event")
         if list(edges) != sorted(edges, key=lambda e: (e.event_ns, e.edge_id)):
-            raise ValueError("unordered reconstruction input")
+            raise ValueError("unordered OCR input")
         if len({e.edge_id for e in edges}) != len(edges):
-            raise ValueError("duplicate reconstruction input")
+            raise ValueError("duplicate OCR input")
         if self.graph_buffer is not None:
             for selected, raw in self.graph_buffer.advance(start, end, edges):
                 yield (start, end, tuple(selected), end, [e.edge_id for e in raw])
@@ -609,7 +609,7 @@ class FrozenOCRBackend(BatchedDetector):
 
     def infer(self, features):
         devices = [torch.device(self.device)] if self.cuda_rng is not None else []
-        with _RECONSTRUCTION_RNG_LOCK, torch.random.fork_rng(devices=devices):
+        with _OCR_RNG_LOCK, torch.random.fork_rng(devices=devices):
             torch.set_rng_state(self.cpu_rng)
             if self.cuda_rng is not None:
                 torch.cuda.set_rng_state(self.cuda_rng, self.device)
@@ -629,11 +629,9 @@ class FrozenOCRBackend(BatchedDetector):
             features[1],
             features[2],
             self.descriptor["subgraphs"],
-            SEED,
             self.threshold,
             self.calibration,
         )
-        return rows
 
 
 # ── 后端装配 ──
@@ -649,7 +647,7 @@ def load_backends(descriptors, dataset):
             continue
         if descriptor.get("update_order") != "score_before_update":
             raise ValueError("frozen score-before-update descriptor required")
-        if descriptor["kind"] == "reconstruction":
+        if descriptor["kind"] == "ocr_apt":
             backend = FrozenOCRBackend(descriptor, dataset)
         else:
             raise ValueError(

@@ -120,7 +120,10 @@ def load_config(path):
             for partition in source["partitions"]
         }
         spec["parameters"] = (
-            {"cpu_threads": execution["detector_training"]["cpu_threads"]}
+            {
+                name: execution["detector_training"][name]
+                for name in ("cpu_threads", "device")
+            }
             if name == "ocr_apt"
             else {}
         )
