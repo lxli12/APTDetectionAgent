@@ -153,20 +153,11 @@ Dataset/result/model paths are configured in configs/paths.yaml.
 
 ## Labels and splits
 
-For labels and dataset date metadata, manually download the upstream PIDSMaker
-repository archive from [GitHub](https://github.com/ubc-provenance/PIDSMaker).
-Copy `pidsmaker/config/config.py` and `Ground_Truth/orthrus/`, preserving their
-relative structure, into the configured data.evaluation_source_metadata folder.
-The evaluator reads those files; they are not Agent inputs. This project uses
-ORTHRUS node-UUID labels, not labels inferred from model output. The upstream
-[dataset documentation](https://ubc-provenance.github.io/PIDSMaker/guide/datasets/)
-describes the available label sources. Do not mix a dataset configuration from
-one upstream snapshot with labels from an unrelated snapshot.
-
-Edit train_partitions and test_partitions in configs/experiment.yaml to choose
-Agent training and evaluation datasets. Attack counts are derived from the
-selected label files, not configured beside the partition names. Per-dataset
-normal train/validation/test dates are distinct from this Agent-level split.
+Evaluation reads the pinned `data/metadata/labels-manifest.json` and its
+`Ground_Truth/orthrus` CSV files. The manifest records campaign time ranges,
+UUID counts and SHA-256 checksums. Public dataset dates are stored in
+`preprocessing/metadata/dataset_public.json`. Agent training and test membership
+is defined in `configs/experiment.yaml` and must agree with the label manifest.
 
 ## Prepare splits
 
@@ -177,7 +168,7 @@ After placing the private metadata and labels, generate the split manifests
 with the existing `control split` command, specifying those configured paths:
 
 ```bash
-PYTHONPATH=src python -m main control split --help
+python -m main control split --help
 ```
 
 ## Prepare detectors and run the Agent
@@ -202,7 +193,7 @@ constant; they are not experiment configuration choices.
 Display CLI usage without model API calls:
 
 ```bash
-PYTHONPATH=src python -m main --help
+python -m main --help
 ```
 
 A real investigation requires prepared graphs, detector weights and model credentials; the commands below use those inputs. Debugging fixtures are not an experiment dependency.
@@ -230,7 +221,7 @@ For a fresh experiment, use a new `experiment` name and processed-artifact direc
 After preparing the dataset, export the shared evaluation population. The source receipt identifies the dataset snapshot. This command reads public provenance events, not attack labels.
 
 ```bash
-PYTHONPATH=src python -m preprocessing.source_cli \
+python -m preprocessing.source_cli \
   --source /path/to/verified-source-receipt.json
 ```
 
@@ -337,7 +328,7 @@ Teacher generation uses the shared Agent loop; filtering precedes SFT conversion
 
 ## Source conventions
 
-Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
+Public commands are implemented in `` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
 Design documents remain local and are excluded from source releases. Implementation comments may be Chinese; runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
 

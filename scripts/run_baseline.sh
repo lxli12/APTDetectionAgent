@@ -8,5 +8,5 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
 export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
 cd "$PROJECT_ROOT"
-export PYTHONPATH="$PROJECT_ROOT/src:$PROJECT_ROOT"
+export PYTHONPATH="$PROJECT_ROOT"
 exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m baseline "$@"

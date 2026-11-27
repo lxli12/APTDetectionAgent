@@ -8,7 +8,7 @@ data:
   datasets: data/datasets
   public_source_manifest: data/public/source-manifest.json
   processed: data/processed
-  evaluation_source_metadata: data/evaluation/source-metadata
+  evaluation_source_metadata: data/metadata
   evaluation_universes: data/evaluation/universes
   sft_dataset: data/sft/v1/decisions.jsonl
   sft_corpus_manifest: data/sft/v1/corpus_manifest.json

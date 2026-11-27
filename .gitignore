@@ -35,7 +35,6 @@ htmlcov/
 .cache/
 .venv/
 venv/
-/env/
 *.egg-info/
 build/
 dist/
@@ -56,8 +55,10 @@ dist/
 /experiments-result/
 /sft-checkpoints/
 
-# Large files belong on the configured data disk
-/data/
+# Large files belong on the configured data disk; metadata under data/ is tracked
+/data/datasets/
+# Upstream config copy kept locally for reference only
+/data/metadata/pidsmaker/
 /datasets/
 /raw-datasets/
 /sft-data/

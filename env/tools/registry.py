@@ -1,0 +1,499 @@
+"""工具合同与模型目录共用同一名称；执行器仅在同名入口内分派子操作。"""
+
+
+import base64
+import json
+
+from copy import deepcopy
+
+import jsonschema
+
+from detectors.inference import BASELINE_FEATURES
+from env.schemas import ToolSpec, default_tool_limits
+from env.tools.executors import DEFAULT_EXECUTORS
+from env.tools.feedback import ContractError, PublicValidationError
+from storage import digest
+
+
+def configure_investigation(environment, ablations, memory_reader=None):
+    """本地环境与远程代理复用同一工具可见性和调查状态绑定。"""
+    environment.ablations = dict(ablations)
+    environment.registry = environment.registry.for_investigation(ablations)
+    environment.memory_reader = memory_reader
+
+
+def object_schema(properties, required=()):
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+STRING = {"type": "string", "minLength": 1}
+STRINGS = {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True}
+TIME = {
+    "oneOf": [
+        {"enum": ["current"]},
+        object_schema({"start": STRING, "end": STRING}, ("start", "end")),
+        object_schema({"record_id": STRING}, ("record_id",)),
+    ]
+}
+SOURCE = object_schema(
+    {"record_id": STRING},
+    ("record_id",),
+)
+SOURCES = {"type": "array", "items": SOURCE, "minItems": 1}
+
+
+def memory_schemas():
+    """仅暴露实际由事务与恢复上下文消费的字段。"""
+    case = {"case_id": STRING}
+    note = object_schema(
+        {
+            "note_id": STRING,
+            "kind": {"enum": ["hypothesis", "finding"]},
+            "text": STRING,
+            "judgment": {"enum": ["unknown", "benign", "malicious"]},
+            "status": {"enum": ["open", "supported", "refuted"]},
+            "sources": SOURCES,
+        },
+        ("text",),
+    )
+    node = object_schema(
+        {
+            "node_uuid": STRING,
+            "attack_stage": {
+                "enum": [
+                    "delivery",
+                    "execution",
+                    "control",
+                    "scanning",
+                    "persistence",
+                    "exfiltration",
+                    "other",
+                ]
+            },
+            "reason": STRING,
+            "sources": SOURCES,
+        },
+        ("node_uuid", "reason", "sources"),
+    )
+
+    # ('operation', *required))。
+    def branch(operation, fields, required=()):
+        return object_schema(
+            {**case, "operation": {"const": operation}, **fields},
+            ("operation", *required),
+        )
+
+    return {
+        "manage_case": {
+            "oneOf": [
+                branch(
+                    "open",
+                    {
+                        "question": STRING,
+                        "sources": SOURCES,
+                        "priority": {"type": "integer", "minimum": 0, "maximum": 10},
+                    },
+                    ("question", "sources"),
+                ),
+                branch(
+                    "update",
+                    {
+                        "question": STRING,
+                        "priority": {"type": "integer", "minimum": 0, "maximum": 10},
+                    },
+                ),
+                branch(
+                    "close",
+                    {
+                        "outcome": {"enum": ["benign", "malicious", "inconclusive"]},
+                        "conclusion_note_id": STRING,
+                    },
+                    ("outcome", "conclusion_note_id"),
+                ),
+            ]
+        },
+        "update_investigation": {
+            "oneOf": [
+                branch(
+                    "note",
+                    {"notes": {"type": "array", "items": note, "minItems": 1}},
+                    ("notes",),
+                ),
+                branch(
+                    "task",
+                    {
+                        "task_id": STRING,
+                        "question": STRING,
+                        "hypothesis_ids": STRINGS,
+                        "state": {"enum": ["ready", "waiting", "done", "cancelled"]},
+                        "wake": {
+                            "oneOf": [
+                                object_schema({"after": STRING}, ("after",)),
+                                object_schema({"node_uuid": STRING}, ("node_uuid",)),
+                            ]
+                        },
+                        "reason": STRING,
+                        "completion_note_id": STRING,
+                    },
+                ),
+                branch(
+                    "link",
+                    {"related_case_id": STRING, "reason": STRING, "sources": SOURCES},
+                    ("related_case_id", "reason", "sources"),
+                ),
+            ]
+        },
+        "manage_alert": {
+            "oneOf": [
+                branch(
+                    "publish",
+                    {
+                        "summary": STRING,
+                        "nodes": {"type": "array", "items": node, "minItems": 1},
+                    },
+                    ("summary", "nodes"),
+                ),
+                branch(
+                    "update",
+                    {
+                        "alert_id": STRING,
+                        "summary": STRING,
+                        "nodes": {"type": "array", "items": node, "minItems": 1},
+                    },
+                    ("alert_id", "summary", "nodes"),
+                ),
+                branch(
+                    "retract",
+                    {"alert_id": STRING, "reason": STRING},
+                    ("alert_id", "reason"),
+                ),
+            ]
+        },
+    }
+
+
+MEMORY_TOOLS = frozenset(memory_schemas())
+
+
+class ToolRegistry:
+    def __init__(self, specs, executors=None):
+        self.specs = {s.name: s for s in specs}
+        self.executors = dict(executors or {})
+        if len(self.specs) != len(specs) or self.executors.keys() - self.specs.keys():
+            raise ValueError("invalid tool registry")
+        for spec in specs:
+            jsonschema.Draft202012Validator.check_schema(spec.input_schema)
+            jsonschema.Draft202012Validator.check_schema(spec.output_schema)
+        self.hash = digest(
+            [s.model_dump() for s in sorted(specs, key=lambda s: s.name)]
+        )
+
+    def validate(self, call):
+        if call.tool_name not in self.specs:
+            raise ContractError("unknown_tool")
+        # Public time is resolved once by the harness; backend limits are frozen config.
+        args = {
+            k: v
+            for k, v in call.arguments.items()
+            if k
+            not in {
+                "time_range",
+                *default_tool_limits().get(call.tool_name, {}),
+            }
+        }
+        if "page_token" in args and len(args) > 1:
+            args.pop("page_token")
+        jsonschema.validate(args, self.specs[call.tool_name].input_schema)
+
+    def execute(self, env, call, call_id):
+        return env.execute_query(call, call_id, self.executors[call.tool_name])
+
+    def filtered(self, names):
+        names = set(names)
+        return ToolRegistry(
+            [s for n, s in self.specs.items() if n in names],
+            {n: f for n, f in self.executors.items() if n in names},
+        )
+
+    # (ablations.get('disable_detector') and s.category == 'detector' or
+    # (ablations.get('disable…。
+    def for_investigation(self, ablations):
+        return self.filtered(
+            n
+            for n, s in self.specs.items()
+            if not (
+                (ablations.get("disable_detector") and s.category == "detector")
+                or (ablations.get("disable_memory") and n in {"read_memory"})
+            )
+        )
+
+
+def default_registry(limits=None):
+    limits = default_tool_limits() if limits is None else limits
+    query = {"time": TIME, "page_token": STRING}
+    definitions = {
+        "query_detector": (
+            "detector",
+            object_schema(
+                {
+                    **query,
+                    "detector_id": STRING,
+                    "entity_types": {
+                        "type": "array",
+                        "items": {"enum": ["subject", "file", "netflow"]},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                },
+                ("detector_id",),
+            ),
+            "Read published anomaly scores with entity properties and event summaries. Page size is configured; page_token continues the identical query.",
+        ),
+        "read_audit_events": (
+            "provenance",
+            object_schema(
+                {
+                    **query,
+                    "event_ids": STRINGS,
+                    "relation_types": STRINGS,
+                    "dst_addr": STRING,
+                    "exclude_dst_ports": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": 65535},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                    "node_types": {
+                        "type": "array",
+                        "items": {"enum": ["subject", "file", "netflow"]},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                }
+            ),
+            "Read exact observed event IDs or a chronological time page, including endpoint properties. For a range, match netflow destination address or exclude known destination ports before paging. Exact event IDs take no filters.",
+        ),
+        "query_entity_events": (
+            "provenance",
+            object_schema(
+                {
+                    **query,
+                    "operation": {"enum": ["entities", "events", "neighbors"]},
+                    "node_uuid": STRING,
+                    "direction": {"enum": ["outgoing", "incoming", "both"]},
+                    "relation_types": STRINGS,
+                },
+                ("operation", "node_uuid"),
+            ),
+            "Read entity properties, chronological events, or one-hop neighbors. Neighbor relation counts cover the requested visible range; event_ids are bounded supporting examples per neighbor, not the full event history. Neighbor pages count entities; event pages count events. Returned entity properties need not be queried again.",
+        ),
+        "compare_normal_profile": (
+            "provenance",
+            object_schema(
+                {
+                    "time": TIME,
+                    "node_uuid": STRING,
+                    "feature_set": {
+                        "type": "array",
+                        "items": {"enum": list(BASELINE_FEATURES)},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                },
+                ("node_uuid",),
+            ),
+            "Compare observed activity with frozen normal-training reference; reports coverage for each feature.",
+        ),
+        "search_observed_entities": (
+            "provenance",
+            object_schema(
+                {**query, "attribute_name": STRING, "attribute_value": STRING},
+                ("attribute_name", "attribute_value"),
+            ),
+            "Find already observed entities by exact property value and visible activity time.",
+        ),
+        "read_records": (
+            "memory_read",
+            object_schema(
+                {"record_ids": STRINGS, "page_token": STRING}, ("record_ids",)
+            ),
+            "Read saved records by their IDs; type is inferred. Use the returned page_token to continue.",
+        ),
+        "read_memory": (
+            "memory_read",
+            {
+                "oneOf": [
+                    object_schema(
+                        {"operation": {"enum": ["tasks", "cases"]}}, ("operation",)
+                    ),
+                    object_schema(
+                        {"operation": {"const": "task"}, "task_id": STRING},
+                        ("operation", "task_id"),
+                    ),
+                    object_schema(
+                        {
+                            "operation": {"const": "case"},
+                            "case_id": STRING,
+                            "page_token": STRING,
+                        },
+                        ("operation",),
+                    ),
+                    object_schema(
+                        {
+                            "operation": {"const": "search"},
+                            "query": STRING,
+                            "case_id": STRING,
+                            "time": TIME,
+                            "page_token": STRING,
+                        },
+                        ("operation", "query"),
+                    ),
+                ]
+            },
+            "Read a case, list unfinished tasks, select a task with its investigation basis, or search saved records by words, IDs or paths. Optional case_id/time narrow search. Search hits are locators, not new evidence; read_records retrieves evidence/anomaly bodies and case reads retrieve investigation records.",
+        ),
+        "advance_time": (
+            "control",
+            object_schema(
+                {
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                object_schema(
+                                    {
+                                        "tool_name": {"const": name},
+                                        "arguments": memory_schemas()[name],
+                                    },
+                                    ("tool_name", "arguments"),
+                                )
+                                for name in ("update_investigation", "manage_alert")
+                            ]
+                        },
+                    }
+                }
+            ),
+            "Finish this window, atomically save optional memory updates, then checkpoint before releasing the next window. Updates use ordinary memory tool arguments. Only pre-existing case/note/task/alert IDs may be referenced; new IDs are returned. Empty updates are allowed. No retrieval inside updates.",
+        ),
+    }
+    for name, schema in memory_schemas().items():
+        definitions[name] = (
+            "control",
+            schema,
+            {
+                "manage_case": "Open, update or close an investigation case.",
+                "update_investigation": "Save changed findings/hypotheses, an unresolved question with readiness or wake conditions, or a case link. Unchanged state needs no rewrite.",
+                "manage_alert": "Publish, replace or retract evidence-supported malicious nodes, including processes, files and flows.",
+            }[name],
+        )
+    outputs = {
+        "query_detector": object_schema(
+            {"records": {"type": "array"}, "processing": {"type": "object"}},
+            ("records", "processing"),
+        ),
+        "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
+        "read_memory": object_schema(
+            {
+                "records": {"type": "array"},
+                "case_id": STRING,
+                "question": STRING,
+                "state": STRING,
+            },
+            ("records",),
+        ),
+        "advance_time": object_schema(
+            {
+                "advance_pending": {"type": "boolean"},
+                "window": {"type": ["object", "null"]},
+                "detector_processing": {"type": "object"},
+            },
+            ("advance_pending", "window", "detector_processing"),
+        ),
+    }
+    for name in MEMORY_TOOLS:
+        outputs[name] = object_schema(
+            {"operation": STRING, "case_id": STRING}, ("operation", "case_id")
+        )
+
+    def initial_schema(schema):
+        schema = deepcopy(schema)
+        if "oneOf" in schema:
+            schema["oneOf"] = [initial_schema(branch) for branch in schema["oneOf"]]
+        schema.get("properties", {}).pop("page_token", None)
+        return schema
+
+    for name in (
+        "query_detector",
+        "read_audit_events",
+        "query_entity_events",
+        "compare_normal_profile",
+        "search_observed_entities",
+        "read_records",
+        "read_memory",
+    ):
+        category, schema, description = definitions[name]
+        definitions[name] = (
+            category,
+            {
+                "oneOf": [
+                    initial_schema(schema),
+                    object_schema({"page_token": STRING}, ("page_token",)),
+                ]
+            },
+            description.replace(
+                "continues the identical query", "alone continues the frozen query"
+            ),
+        )
+    specs = [
+        ToolSpec(
+            name=name,
+            category=category,
+            description=description
+            + (
+                " Configured page limits: "
+                + ", ".join(f"{key}={value}" for key, value in limits[name].items())
+                + "."
+                if name in limits
+                else ""
+            ),
+            input_schema=schema,
+            output_schema=outputs.get(
+                name, object_schema({"records": {"type": "array"}}, ("records",))
+            ),
+        )
+        for name, (category, schema, description) in definitions.items()
+    ]
+    return ToolRegistry(specs, {n: DEFAULT_EXECUTORS[n] for n in definitions})
+
+
+def model_tools(registry, submission_required=False):
+    return [
+        {
+            "name": s.name,
+            "description": s.description,
+            "parameters": deepcopy(s.input_schema),
+        }
+        for s in registry.specs.values()
+        if not submission_required or s.name == "advance_time"
+    ]
+
+
+def restore_page_arguments(arguments):
+    """续页从不透明令牌恢复查询，执行时再次核验运行/可见边界及偏移。"""
+    if set(arguments) != {"page_token"}:
+        return arguments
+    try:
+        token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
+        query = token["arguments"]
+        if not isinstance(query, dict) or "page_token" in query:
+            raise ValueError()
+        return {**query, "page_token": arguments["page_token"]}
+    except (ValueError, KeyError, TypeError):
+        raise PublicValidationError(
+            "invalid_page_token: use next_page_token from the previous result"
+        ) from None

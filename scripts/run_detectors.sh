@@ -11,7 +11,7 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
 export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
-export PYTHONPATH="$PROJECT_ROOT/src:$PROJECT_ROOT"
+export PYTHONPATH="$PROJECT_ROOT"
 cd "$PROJECT_ROOT"
 if [[ $# -eq 0 || "$1" == -* ]]; then
     set -- "$DEFAULT_COMMAND" "${DEFAULT_ARGS[@]}" "$@"
