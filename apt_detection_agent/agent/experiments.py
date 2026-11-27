@@ -7,7 +7,7 @@ from typing import Literal
 import json
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
-from apt_detection_agent.detectors.configuration import merge
+from apt_detection_agent.utils.configuration import merge
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.preprocessing.dataset import source_TEST as TEST
 from apt_detection_agent.utils.configuration import SEED

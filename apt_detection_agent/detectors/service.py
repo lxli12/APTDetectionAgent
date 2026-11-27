@@ -12,130 +12,43 @@ from threading import Lock
 from types import SimpleNamespace
 from typing import Literal
 import heapq
-import io
 import json
 import math
 import re
 import time
-from gensim.models import FastText, Word2Vec
+from gensim.models import FastText
 from pydantic import BaseModel, ConfigDict
-import numpy as np
 import torch
-from apt_detection_agent.detectors.configuration import CORE, as_config
 from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
-from apt_detection_agent.detectors.inference import core_score_rows, score_is_anomalous, load_reconstruction_model, reconstruction_rows, reconstruction_scores
-from apt_detection_agent.detectors.models.temporal import build_model
+from apt_detection_agent.detectors.inference import (
+    score_is_anomalous,
+    load_reconstruction_model,
+    reconstruction_rows,
+    reconstruction_scores,
+)
 from apt_detection_agent.detectors.native import FrozenNativeBackend
 from apt_detection_agent.detectors.interface import Detector, BatchedDetector
-from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.agent.memory.records import AnomalyCard
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.environment.windows import Visibility
-from apt_detection_agent.preprocessing.graph_data import get_node_map, get_rel2id
-from apt_detection_agent.preprocessing.dataset import source_TEST as TEST, source_TRAIN, source_TRAIN as TRAIN
+from apt_detection_agent.preprocessing.dataset import (
+    source_TEST as TEST,
+    source_TRAIN,
+    source_TRAIN as TRAIN,
+)
 from apt_detection_agent.detectors.features.ocr_apt import ocr_features
-from apt_detection_agent.detectors.features.velox import gen_relation_onehot
-from apt_detection_agent.detectors.features.velox import cal_word_weight, tokenize_label
 from apt_detection_agent.detectors.features.nodlink import nodlink_features
-from apt_detection_agent.preprocessing.graph_data import CollatableTemporalData, GraphReindexer, LastNeighborLoader, compute_tgn_graphs, extract_msg_from_data, run_reindexing_preprocessing
 from apt_detection_agent.environment.windows import verify_timing_evidence
 from apt_detection_agent.utils.configuration import WINDOW_NS
-from apt_detection_agent.utils.runtime import gpu_memory_usage, release_gpu_cache, measured, profile_identity
-from apt_detection_agent.utils.storage import digest, file_hash, load_tensor_artifact
-
-
-
-
-
-
-
-
-class _NeighborColumn:
-    """用稳定事件编号查找仍被邻居槽位引用的特征。"""
-
-    def __init__(self, ids, values):
-        self.ids, self.values = ids, values
-
-    def __getitem__(self, ids):
-
-        return self.values[torch.searchsorted(self.ids, ids.cpu())]
-
-
-def _tgn_graph(raw, reindexer, device, capacity, loader_cfg, state):
-    """沿用原生邻居更新顺序，仅保留有效槽位引用的边特征。"""
-
-    fields = ("src", "dst", "msg", "t", "edge_type")
-    offset = state["neighbor_loader"].cur_e_id if state else 0
-    saved = state.get("features", {})
-    ids = torch.cat(
-        [
-            saved.get("ids", torch.empty(0, dtype=torch.long)),
-            torch.arange(offset, offset + len(raw.src)),
-        ]
-    )
-    values = {
-        k: (
-            torch.cat([saved[k], getattr(raw, k).cpu()])
-            if k in saved
-            else getattr(raw, k).cpu()
-        )
-        for k in fields
-    }
-    full = SimpleNamespace(**{k: _NeighborColumn(ids, v) for k, v in values.items()})
-    current = raw.clone()
-    compute_tgn_graphs(
-        [[], [], [[current]]],
-        full,
-        reindexer,
-        device,
-        capacity,
-        loader_cfg,
-        raw.x_src.shape[1],
-        raw.node_type_src.shape[1],
-        state=state,
-    )
-    retained = state["neighbor_loader"].e_id.cpu().unique()
-    retained = retained[retained >= 0]
-    positions = torch.searchsorted(ids, retained)
-    state["features"] = {
-        "ids": retained,
-        **{k: v[positions].clone() for k, v in values.items()},
-    }
-    return [[], [], [[current]]]
-
+from apt_detection_agent.utils.runtime import (
+    gpu_memory_usage,
+    release_gpu_cache,
+    measured,
+    profile_identity,
+)
+from apt_detection_agent.utils.storage import digest, file_hash
 
 # features）。
-def _neighbor_snapshot(state):
-    if not state:
-        return None
-    loader = state["neighbor_loader"]
-    return {
-        "neighbors": loader.neighbors.masked_fill(loader.e_id < 0, 0).cpu(),
-        "e_id": loader.e_id.cpu(),
-        "cur_e_id": loader.cur_e_id,
-        "node_feat_cache": state["node_feat_cache"].cpu(),
-        "node_type_cache": state["node_type_cache"].cpu(),
-        "features": state["features"],
-    }
-
-
-def _restore_neighbors(saved, capacity, config, device):
-
-    if saved is None:
-        return {}
-    loader = LastNeighborLoader(
-        capacity, config.tgn_neighbor_size, directed=config.directed, device=device
-    )
-    loader.neighbors = saved["neighbors"].to(device).clone()
-    loader.e_id = saved["e_id"].to(device).clone()
-    loader.cur_e_id = saved["cur_e_id"]
-    return {
-        "neighbor_loader": loader,
-        "assoc": torch.empty(capacity, dtype=torch.long, device=device),
-        "node_feat_cache": saved["node_feat_cache"].to(device).clone(),
-        "node_type_cache": saved["node_type_cache"].to(device).clone(),
-        "features": saved["features"],
-    }
 
 
 # 基于已释放原始事件执行冻结核心模型的因果流式推理。
@@ -143,279 +56,10 @@ def _restore_neighbors(saved, capacity, config, device):
 
 # ── 原生节点映射 ──
 # 将可见节点 UUID 解析为核心模型所需的原始索引与属性。
-class CoreNodeResolver:
-    def __init__(self, dataset):
-        self.dataset = dataset
-
-    def __call__(self, uuid, boundary):
-
-        index, kind, attributes = self.dataset.node_record(uuid, Visibility(boundary))
-        attrs = {**attributes, "type": kind}
-        attrs["cmd_line"] = attrs.get("cmd", "")
-        attrs["remote_ip"] = attrs.get("dst_addr", "")
-        attrs["remote_port"] = attrs.get("dst_port", "")
-        return int(index), kind, attrs
 
 
 # ── Velox 与 ORTHRUS 流式后端 ──
 # 管理冻结核心模型、原生图状态及流式推理阶段。
-class FrozenCoreBackend(BatchedDetector):
-    uses_precomputed_scores = False
-    update_order = "score_before_update"
-
-    def __init__(self, descriptor, node_resolver):
-
-        for name in (
-            "weights",
-            "word2vec",
-            "configuration",
-            "calibration",
-            "initial_neighbors",
-        ):
-            item = descriptor[name]
-            if file_hash(item["path"]) != item["hash"]:
-                raise ValueError("frozen core inference resource changed")
-        for path, sha in descriptor.get("word2vec_auxiliary", {}).items():
-            if file_hash(path) != sha:
-                raise ValueError("frozen word2vec sidecar changed")
-        self.cfg = as_config(
-            json.loads(Path(descriptor["configuration"]["path"]).read_text())
-        )
-        self.calibration = json.loads(
-            Path(descriptor["calibration"]["path"]).read_text()
-        )
-        if (
-            self.calibration["split"] != "validation"
-            or self.cfg.featurization.training_split != "train"
-        ):
-            raise ValueError("frozen normal feature/calibration boundary required")
-        # Preserve the native core contract; unreviewed memory/GRU variants fail closed.
-        if (
-            self.cfg.training.encoder.tgn.use_memory
-            or self.cfg.training.encoder.tgn.use_time_order_encoding
-            or "time_encoding" in self.cfg.batching.edge_features
-        ):
-            raise ValueError(
-                "only the frozen published core inference profile is supported"
-            )
-        self.descriptor = deepcopy(descriptor)
-        self.identity = digest(descriptor)
-        self.node_resolver = node_resolver
-        self.model = None
-        self.word2vec = None
-        self.device = descriptor.get("device", "cpu")
-        self.capacity = descriptor["max_nodes"]
-
-        self.graph_buffer = NativeGraphBuffer(
-            self.cfg.construction, self.cfg.dataset.test_dates
-        )
-        self.reset()
-
-    def reset(self):
-        saved = load_tensor_artifact(
-            self.descriptor["initial_neighbors"]["path"],
-            map_location="cpu",
-            weights_only=False,
-        )
-        self.neighbor_state = _restore_neighbors(
-            saved,
-            self.capacity,
-            self.cfg.batching.intra_graph_batching.tgn_last_neighbor,
-            self.device,
-        )
-        self.graph_buffer.reset()
-        self.batch_index = 0
-        self.window_edges = []
-        if self.model is not None:
-            self.model.reset_state()
-
-    def synchronize(self):
-        if str(self.device).startswith("cuda"):
-
-            torch.cuda.synchronize(self.device)
-
-    def memory_usage(self):
-        return gpu_memory_usage(self.device)
-
-    def restore(self, state):
-        """恢复窗口末的有效邻居，不重放累计原始图。"""
-        if state["identity"] != self.identity:
-            raise ValueError("detector checkpoint identity differs")
-        self.batch_index = state["batch_index"]
-        saved = (
-            None
-            if state["neighbors"] is None
-            else load_tensor_artifact(
-                io.BytesIO(state["neighbors"].data),
-                map_location="cpu",
-                weights_only=False,
-            )
-        )
-        self.neighbor_state = _restore_neighbors(
-            saved,
-            self.capacity,
-            self.cfg.batching.intra_graph_batching.tgn_last_neighbor,
-            self.device,
-        )
-        if self.model is not None:
-            self.model.reset_state()
-        self.graph_buffer.completed = state["completed_windows"]
-
-    def snapshot(self):
-        """冻结权重独立引用；仅序列化后续计算会读取的邻居状态。"""
-
-        blob = None
-        if self.neighbor_state:
-            stream = io.BytesIO()
-            torch.save(_neighbor_snapshot(self.neighbor_state), stream)
-            blob = BinaryState(stream.getvalue())
-        return {
-            "identity": self.identity,
-            "neighbors": blob,
-            "batch_index": self.batch_index,
-            "completed_windows": self.graph_buffer.completed,
-        }
-
-    def native_batches(self, start, end, edges):
-        self.boundary = end
-        size = self.cfg.batching.intra_graph_batching.edges.intra_graph_batch_size
-        for selected, raw in self.graph_buffer.advance(start, end, edges):
-            self.window_edges = raw
-            self.graph_event_max = max(e.event_ns for e in raw)
-            self.required = [e.edge_id for e in raw]
-            for pos in range(0, len(selected), size):
-                yield selected[pos : pos + size]
-                self.batch_index += 1
-
-    def _embedding(self, kind, attrs):
-
-        if self.word2vec is None:
-
-            self.word2vec = Word2Vec.load(self.descriptor["word2vec"]["path"])
-        names = self.cfg.construction.node_label_features[kind].split(",")
-        label = " ".join(str(attrs[name.strip()]) for name in names)
-        tokens = tokenize_label(label, kind)
-        zero = np.zeros(self.cfg.featurization.emb_dim)
-        if not tokens:
-            return zero
-        vectors = [
-            self.word2vec.wv[word] if word in self.word2vec.wv else zero
-            for word in tokens
-        ]
-        vector = np.mean(
-            [
-                w * v
-                for w, v in zip(
-                    cal_word_weight(
-                        len(tokens), self.cfg.featurization.word2vec.decline_rate
-                    ),
-                    vectors,
-                )
-            ],
-            axis=0,
-        )
-        return vector / (np.linalg.norm(vector) + 1e-12)
-
-    def feature_update(self, batch):
-        if not batch:
-            return None
-
-        types = gen_relation_onehot(get_node_map())
-        relations = gen_relation_onehot(get_rel2id(self.cfg))
-        nodes = {}
-        for uuid in sorted(
-            {n for edge in batch for n in (edge.src_uuid, edge.dst_uuid)}
-        ):
-            index, kind, attrs = self.node_resolver(uuid, self.boundary)
-            if index < 0 or index >= self.capacity:
-                raise ValueError("source index exceeds frozen model capacity")
-            nodes[uuid] = (index, kind, torch.as_tensor(self._embedding(kind, attrs)))
-        src = []
-        dst = []
-        msg = []
-        for edge in batch:
-            a, ak, av = nodes[edge.src_uuid]
-            b, bk, bv = nodes[edge.dst_uuid]
-            src.append(a)
-            dst.append(b)
-            msg.append(
-                torch.cat([types[ak], av, relations[edge.relation], types[bk], bv])
-            )
-        raw = CollatableTemporalData(
-            src=torch.tensor(src),
-            dst=torch.tensor(dst),
-            t=torch.tensor([e.event_ns for e in batch]),
-            msg=torch.vstack(msg).float(),
-            y=torch.zeros(len(batch), dtype=torch.long),
-        )
-        extract_msg_from_data([raw], self.cfg)
-        use_tgn = "tgn" in self.cfg.training.encoder.used_methods
-        reindexer = GraphReindexer(
-            device=self.device,
-            num_nodes=self.capacity,
-            fix_buggy_graph_reindexer=self.cfg.batching.fix_buggy_graph_reindexer,
-        )
-        if use_tgn:
-            datasets = _tgn_graph(
-                raw,
-                reindexer,
-                self.device,
-                self.capacity,
-                self.cfg.batching.intra_graph_batching.tgn_last_neighbor,
-                self.neighbor_state,
-            )
-        else:
-            datasets = [[], [], [[raw.clone()]]]
-        datasets = run_reindexing_preprocessing(
-            datasets, reindexer, self.device, self.cfg
-        )
-        return {"graph": datasets[2][0][-1].to(self.device), "raw": raw, "edges": batch}
-
-    def infer(self, features):
-        if features is None:
-            return []
-
-        if self.model is None:
-
-            self.model = build_model(
-                features["graph"], self.device, self.cfg, self.capacity
-            )
-            self.model.load_state_dict(
-                load_tensor_artifact(
-                    self.descriptor["weights"]["path"],
-                    map_location=self.device,
-                    weights_only=True,
-                )
-            )
-            self.model.eval()
-            self.model.reset_state()
-        with torch.no_grad():
-            result = self.model(features["graph"], inference=True, validation=False)[
-                "loss"
-            ]
-        if not torch.isfinite(result).all() or len(result) != len(features["edges"]):
-            raise ValueError("native score alignment invalid")
-        return result.detach().cpu().tolist()
-
-    def update_state(self, features, scores):
-        # 邻居已在构图阶段按原生顺序更新；失败时由窗口恢复边界重新计算。
-        pass
-
-    # self.calibration['sorted_benign_scores'], self.descriptor['template_id'],
-    # self.required, self.graph_even…。
-    def materialize_rows(self, features, scores):
-        if features is None:
-            return []
-        return core_score_rows(
-            features["edges"],
-            scores,
-            self.calibration["sorted_benign_scores"],
-            self.descriptor["template_id"],
-            self.required,
-            self.graph_event_max,
-            self.boundary,
-            self.batch_index,
-        )
 
 
 # 统一推进冻结检测器时钟并提供可见窗口内的异常查询。
@@ -432,7 +76,7 @@ class FrozenDetectorRegistry:
         self,
         partition,
         artifacts,
-        templates=None,
+        templates,
         *,
         runtime_descriptors=None,
         profile="warm_cached",
@@ -447,7 +91,7 @@ class FrozenDetectorRegistry:
         if profile not in {"warm_cached", "cold_integrated"}:
             raise ValueError("explicit detector execution profile required")
         self.partition = partition
-        self.templates = dict(CORE if templates is None else templates)
+        self.templates = dict(templates)
         self.artifacts = deepcopy(artifacts)
         self.hash = digest(self.templates)
         self.profile = profile
@@ -1044,9 +688,7 @@ def load_backends(descriptors, dataset):
             continue
         if descriptor.get("update_order") != "score_before_update":
             raise ValueError("frozen score-before-update descriptor required")
-        if descriptor["kind"] == "core":
-            backend = FrozenCoreBackend(descriptor, CoreNodeResolver(dataset))
-        elif descriptor["kind"] == "reconstruction":
+        if descriptor["kind"] == "reconstruction":
             backend = FrozenReconstructionBackend(descriptor, dataset)
         else:
             raise ValueError(

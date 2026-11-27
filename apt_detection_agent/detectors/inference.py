@@ -1,20 +1,20 @@
 """原生检测器评分、正常训练参考及取证比较。"""
 
 from __future__ import annotations
+
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from math import isfinite
-from pathlib import Path
 import json
+from math import isfinite
 import math
-from apt_detection_agent.environment.tools.feedback import ContractError
-from apt_detection_agent.utils.storage import digest, load_tensor_artifact
+from pathlib import Path
+
 import torch
+
 from apt_detection_agent.detectors.models.nodlink import NODLINKModel
 from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
-
-
-
+from apt_detection_agent.environment.tools.feedback import ContractError
+from apt_detection_agent.utils.storage import digest, load_tensor_artifact
 
 
 def score_is_anomalous(row, thresholds):
@@ -28,37 +28,6 @@ def score_is_anomalous(row, thresholds):
 
 
 # ── 原生批次评分转换 ──
-def core_score_rows(
-    edges, scores, calibration, template_id, required, event_max, boundary, batch_index
-):
-    """One shared representation for independent offline and online inference."""
-    rows = []
-    for edge, score in zip(edges, scores):
-        row = {
-            "event_ns": edge.event_ns,
-            "score_event_time": edge.event_ns,
-            "event_time_max": event_max,
-            "available_ns": boundary,
-            "available_until_exclusive": boundary,
-            "batch_index": batch_index,
-            "score": float(score),
-            "percentile": bisect_right(calibration, score) / len(calibration),
-            "node_uuids": [edge.src_uuid, edge.dst_uuid],
-            "edge_ids": [edge.edge_id],
-            "required_edge_ids": required,
-        }
-        if template_id == "orthrus":
-            rows.extend({**row, "node_uuids": [node]} for node in row["node_uuids"])
-        else:
-            rows.append(row)
-    if template_id == "orthrus":
-        grouped = {}
-        for row in rows:
-            key = row["node_uuids"][0]
-            if key not in grouped or row["score"] > grouped[key]["score"]:
-                grouped[key] = row
-        rows = list(grouped.values())
-    return rows
 
 
 # 提供分区内的确定性活动统计、参考比较与异常校准。

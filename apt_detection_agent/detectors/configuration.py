@@ -1,61 +1,37 @@
-"""检测器配置及上游 Config 边界转换。"""
+"""加载方法配置、数据来源与执行资源，形成训练发布所需的统一配置。"""
 
 from __future__ import annotations
+
 from pathlib import Path
 from typing import Any, Literal
-import copy
+
 from pydantic import Field, field_validator
-from apt_detection_agent.utils.configuration import Strict
-from apt_detection_agent.utils.configuration import EXPERIMENT
-from apt_detection_agent.utils.storage import digest, file_hash
-from apt_detection_agent.utils.configuration import WINDOW_NS, load_yaml, project_paths, resource_root
 
-
-
+from apt_detection_agent.utils.configuration import (
+    EXPERIMENT,
+    Strict,
+    WINDOW_NS,
+    load_yaml,
+    project_paths,
+    resource_root,
+)
+from apt_detection_agent.utils.storage import digest
 
 TRAIN = tuple(EXPERIMENT["train_partitions"])
 TEST = tuple(EXPERIMENT["test_partitions"])
 
-CORE = {
-    "velox": {
-        "granularity": "edge",
-        "anomaly_view": "semantic",
-        "architecture": "linear",
-        "upstream_config": "velox",
-    },
-    "orthrus": {
-        "granularity": "node",
-        "anomaly_view": "temporal_neighborhood",
-        "architecture": "temporal_gnn",
-        "upstream_config": "orthrus_non_snooped",
-    },
-}
-
-CANDIDATES = {"ocr_apt", "nodlink"}
-
-CANDIDATE_METADATA = {
-    "ocr_apt": {
-        "granularity": "local_subgraph",
-        "anomaly_view": "topology",
-        "architecture": "ocrgcn",
-        "upstream_config": "ocrapt",
-    },
-    "nodlink": {
-        "granularity": "node",
-        "anomaly_view": "reconstruction",
-        "architecture": "vae",
-        "upstream_config": "nodlink",
-    },
-}
-
 
 class Scoring(Strict):
+    """声明冻结分数的分片格式和每片规模。"""
+
     shard_by: Literal["event_day", "rows"] = "rows"
     state_policy: Literal["frozen"] = "frozen"
     max_rows: int = Field(default=10000, gt=0)
 
 
 class DetectorSpec(Strict):
+    """定义一个检测方法的公开能力、训练参数与支持分区。"""
+
     template_id: str = Field(pattern=r"^[a-z][a-z0-9_]+$")
     enabled: bool = True
     supported_partitions: list[str] = Field(min_length=1)
@@ -69,8 +45,8 @@ class DetectorSpec(Strict):
 
     partition_parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
-    # supported_partitions）。
     def public_metadata(self):
+        """只导出 Agent 可见的能力描述，不暴露训练资源或标签。"""
         return {
             "granularity": self.output_granularity,
             "description": self.description,
@@ -82,17 +58,22 @@ class DetectorSpec(Strict):
     @field_validator("supported_partitions")
     @classmethod
     def partitions(cls, values):
+        """确保分区没有重复且属于固定实验划分。"""
         if len(set(values)) != len(values) or not set(values) <= set(TRAIN) | set(TEST):
             raise ValueError("unique official partitions required")
         return values
 
 
 class PartitionSource(Strict):
+    """标识分区数据快照和数据准备参数。"""
+
     snapshot_id: str = Field(min_length=1)
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 class DetectorConfig(Strict):
+    """统一持有方法清单、路径、分区及测试输入冻结信息。"""
+
     data_root: Path
     result_root: Path
     experiment: str = "default"
@@ -108,10 +89,12 @@ class DetectorConfig(Strict):
 
     @property
     def registry_hash(self):
+        """标识当前启用方法的完整配置，用于冻结资源匹配。"""
         return digest([x.model_dump(mode="json") for x in self.detectors if x.enabled])
 
 
 def load_config(path):
+    """分别读取方法、预处理和资源配置，再按唯一来源组装训练入口。"""
     settings = load_yaml(Path(path))
     paths = project_paths(settings.get("data_root"), settings.get("result_root"))
     defaults = {
@@ -127,61 +110,26 @@ def load_config(path):
         method = load_yaml(resource_root() / f"configs/detectors/{name}.yaml")
         spec = method["spec"]
         spec["supported_partitions"] = list(source["partitions"])
-        spec["partition_parameters"] = {partition: {"source_export": {"public_source_manifest": source["public_source_manifest"], "window_ns": WINDOW_NS}} for partition in source["partitions"]}
-        spec["parameters"] = {"cpu_threads": execution["detector_training"]["cpu_threads"]} if name == "ocr_apt" else {}
-        definitions.append(spec)
-    return DetectorConfig.model_validate({**defaults, **settings, "detectors": definitions, "partitions": source["partitions"]})
-
-
-class Config(dict):
-    def __getattr__(self, key):
-        try:
-            return self[key]
-        except KeyError:
-            raise AttributeError(key) from None
-
-    def __setattr__(self, key, value):
-        self[key] = value
-
-
-def as_config(value):
-    if isinstance(value, dict):
-        return Config({k: as_config(v) for k, v in value.items()})
-    if isinstance(value, list):
-        return [as_config(v) for v in value]
-    return value
-
-
-def merge(base, overlay):
-    result = copy.deepcopy(base)
-    for key, value in overlay.items():
-        result[key] = (
-            merge(result[key], value)
-            if isinstance(value, dict) and isinstance(result.get(key), dict)
-            else copy.deepcopy(value)
+        spec["partition_parameters"] = {
+            partition: {
+                "source_export": {
+                    "public_source_manifest": source["public_source_manifest"],
+                    "window_ns": WINDOW_NS,
+                }
+            }
+            for partition in source["partitions"]
+        }
+        spec["parameters"] = (
+            {"cpu_threads": execution["detector_training"]["cpu_threads"]}
+            if name == "ocr_apt"
+            else {}
         )
-    return result
-
-
-
-
-
-
-
-
-
-
-def get_darpa_tc_node_feats_from_cfg(cfg):
-    features = cfg.construction.node_label_features
-    return {
-        kind: [x.strip() for x in features[kind].split(",")]
-        for kind in ("subject", "file", "netflow")
-    }
-
-
-def get_dates_from_cfg(cfg):
-    return cfg.dataset.train_dates + cfg.dataset.val_dates + cfg.dataset.test_dates
-
-
-def decoder_matches_objective(decoder, objective):
-    return decoder == "edge_mlp" and objective == "predict_edge_type"
+        definitions.append(spec)
+    return DetectorConfig.model_validate(
+        {
+            **defaults,
+            **settings,
+            "detectors": definitions,
+            "partitions": source["partitions"],
+        }
+    )

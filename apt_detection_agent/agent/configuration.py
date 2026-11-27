@@ -6,7 +6,7 @@ import logging
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 from apt_detection_agent.agent.factory import MemorySettings
-from apt_detection_agent.detectors.configuration import merge
+from apt_detection_agent.utils.configuration import merge
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import agent_defaults, load_yaml, resolve_root_paths

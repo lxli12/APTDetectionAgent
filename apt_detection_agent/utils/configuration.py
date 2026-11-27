@@ -126,3 +126,15 @@ def _agent_defaults():
     return yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())[
         "defaults"
     ]
+
+
+def merge(base, overlay):
+    """递归合并配置层，并复制覆盖值，避免修改调用方的原始配置。"""
+    result = copy.deepcopy(base)
+    for key, value in overlay.items():
+        result[key] = (
+            merge(result[key], value)
+            if isinstance(value, dict) and isinstance(result.get(key), dict)
+            else copy.deepcopy(value)
+        )
+    return result

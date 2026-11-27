@@ -6,17 +6,20 @@
 
 from pathlib import Path
 from typing import Tuple
+
 import torch
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 from torch_geometric.nn import TransformerConv
+
 from apt_detection_agent.detectors.features.orthrus import custom_temporal_data_loader
 
 
-
 class LastNeighborLoader:
+    """保存每个节点最近的双向邻居和全局事件编号。"""
+
     def __init__(self, num_nodes: int, size: int, device=None):
+        """分配邻居槽位和临时编号映射，并清空事件计数。"""
         self.size = size
 
         self.neighbors = torch.empty((num_nodes, size), dtype=torch.long, device=device)
@@ -26,15 +29,14 @@ class LastNeighborLoader:
         self.reset_state()
 
     def __call__(self, n_id: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """读取有效邻居并将返回子图重编号为连续节点索引。"""
         neighbors = self.neighbors[n_id]
         nodes = n_id.view(-1, 1).repeat(1, self.size)
         e_id = self.e_id[n_id]
 
-        # Filter invalid neighbors (identified by `e_id < 0`).
         mask = e_id >= 0
         neighbors, nodes, e_id = neighbors[mask], nodes[mask], e_id[mask]
 
-        # Relabel node indices.
         n_id = torch.cat([n_id, neighbors]).unique()
         self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
         neighbors, nodes = self._assoc[neighbors], self._assoc[nodes]
@@ -42,10 +44,7 @@ class LastNeighborLoader:
         return n_id, torch.stack([neighbors, nodes]), e_id
 
     def insert(self, src: Tensor, dst: Tensor):
-        # Inserts newly encountered interactions into an ever-growing
-        # (undirected) temporal graph.
-
-        # Collect central nodes, their neighbors and the current event ids.
+        """合并新旧双向交互，按事件编号保留各节点最近的邻居。"""
         neighbors = torch.cat([src, dst], dim=0)
         nodes = torch.cat([dst, src], dim=0)
         e_id = torch.arange(
@@ -53,8 +52,6 @@ class LastNeighborLoader:
         ).repeat(2)
         self.cur_e_id += src.numel()
 
-        # Convert newly encountered interaction ids so that they point to
-        # locations of a "dense" format of shape [num_nodes, size].
         nodes, perm = nodes.sort()
         neighbors, e_id = neighbors[perm], e_id[perm]
 
@@ -64,7 +61,6 @@ class LastNeighborLoader:
         edge_counts = torch.bincount(self._assoc[nodes], minlength=n_id.numel())
         temp_size = edge_counts.max().item() if edge_counts.numel() > 0 else 1
 
-        # Compute cumulative start indices
         cum_edge_counts = torch.cat(
             [torch.tensor([0], device=nodes.device), edge_counts.cumsum(0)]
         )
@@ -74,7 +70,6 @@ class LastNeighborLoader:
         )
         dense_id = local_slots + (self._assoc[nodes] * temp_size)
 
-        # Initialize dense tensors with temporary size
         dense_e_id = e_id.new_full((n_id.numel() * temp_size,), -1)
         dense_e_id[dense_id] = e_id
         dense_e_id = dense_e_id.view(-1, temp_size)
@@ -83,31 +78,26 @@ class LastNeighborLoader:
         dense_neighbors[dense_id] = neighbors
         dense_neighbors = dense_neighbors.view(-1, temp_size)
 
-        # Collect new and old interactions...
         e_id = torch.cat([self.e_id[n_id, : self.size], dense_e_id], dim=-1)
         neighbors = torch.cat(
             [self.neighbors[n_id, : self.size], dense_neighbors], dim=-1
         )
 
-        # And sort them based on `e_id`.
         e_id, perm = e_id.topk(self.size, dim=-1)
         self.e_id[n_id] = e_id
         self.neighbors[n_id] = torch.gather(neighbors, 1, perm)
 
     def reset_state(self):
+        """清空有效事件标记，重新开始邻居事件计数。"""
         self.cur_e_id = 0
         self.e_id.fill_(-1)
 
 
 class GraphReindexer:
-    """
-    Simply transforms an edge_index and its src/dst node features of shape (E, d)
-    to a reindexed edge_index with node IDs starting from 0 and src/dst node features of shape
-    (max_num_node + 1, d).
-    This reindexing is essential for the graph to be computed by a standard GNN model with PyG.
-    """
+    """缓存已观察端点特征，并为当前计算图建立连续节点编号。"""
 
     def __init__(self, num_nodes, device):
+        """记录节点容量和设备，延迟分配特征缓存。"""
         self.num_nodes = num_nodes
         self.device = device
 
@@ -116,10 +106,7 @@ class GraphReindexer:
         self.x_dst_cache = None
 
     def node_features_reshape(self, edge_index, x_src, x_dst, max_num_node=None):
-        """
-        Converts node features in shape (E, d) to a shape (N, d).
-        Returns x as a tuple (x_src, x_dst).
-        """
+        """更新可见端点特征；写入前断开旧计算图，保留当前批次梯度。"""
         if self.x_src_cache is None:
             self.x_src_cache = torch.zeros(
                 (self.num_nodes, x_src.shape[1]), device=self.device
@@ -130,8 +117,6 @@ class GraphReindexer:
 
         max_num_node = max_num_node + 1 if max_num_node else edge_index.max() + 1
 
-        # To avoid storing gradients from all nodes, we detach() BEFORE caching. If we detach()
-        # after storing, we loose the gradient for all operations happening before the reindexing.
         self.x_src_cache = self.x_src_cache.detach()
         self.x_dst_cache = self.x_dst_cache.detach()
 
@@ -142,10 +127,7 @@ class GraphReindexer:
         return x
 
     def reindex_graph(self, data):
-        """
-        Reindexes edge_index from 0 + reshapes node features.
-        The old edge_index is stored in `data.original_edge_index`
-        """
+        """复制当前批次、保留原始边索引，并转换端点特征。"""
         data = data.clone()
         data.original_edge_index = data.edge_index
         (data.x_src, data.x_dst), data.edge_index = self._reindex_graph(
@@ -154,10 +136,7 @@ class GraphReindexer:
         return data
 
     def _reindex_graph(self, edge_index, x_src, x_dst):
-        """
-        Reindexes edge_index with indices starting from 0.
-        Also reshapes the node features.
-        """
+        """构造连续节点编号及对应的源端和目标端特征矩阵。"""
         if self.assoc is None:
             self.assoc = torch.empty(
                 (self.num_nodes,), dtype=torch.long, device=self.device
@@ -167,16 +146,18 @@ class GraphReindexer:
         self.assoc[n_id] = torch.arange(n_id.size(0), device=edge_index.device)
         edge_index = self.assoc[edge_index]
 
-        # Associates each feature vector to each reindexed node ID
         x = self.node_features_reshape(edge_index, x_src, x_dst)
 
         return x, edge_index
 
 
 class GraphTransformer(nn.Module):
+    """使用两层图注意力聚合当前可见邻居的端点特征。"""
+
     def __init__(
         self, in_dim, hid_dim, out_dim, edge_dim, dropout, activation, num_heads
     ):
+        """按原方法层顺序建立注意力网络、激活和随机失活层。"""
         super(GraphTransformer, self).__init__()
 
         self.conv = TransformerConv(
@@ -194,6 +175,7 @@ class GraphTransformer(nn.Module):
         self.activation = activation
 
     def forward(self, x, edge_index, edge_feats=None, **kwargs):
+        """执行两层邻居消息传递并返回节点表示。"""
         x = self.activation(self.conv(x, edge_index, edge_feats))
         x = self.dropout(x)
         x = self.conv2(x, edge_index, edge_feats)
@@ -201,6 +183,8 @@ class GraphTransformer(nn.Module):
 
 
 class OrthrusEncoder(nn.Module):
+    """组合时序邻居采样、端点投影和图注意力编码。"""
+
     def __init__(
         self,
         encoder,
@@ -214,6 +198,7 @@ class OrthrusEncoder(nn.Module):
         num_nodes,
         edge_dim,
     ):
+        """绑定邻居状态与特征缓存，建立端点投影层。"""
         super(OrthrusEncoder, self).__init__()
         self.encoder = encoder
         self.neighbor_loader = neighbor_loader
@@ -230,8 +215,7 @@ class OrthrusEncoder(nn.Module):
         self.graph_reindexer = graph_reindexer
 
     def forward(self, edge_index, t, msg, x, full_data, inference=False, **kwargs):
-        # NOTE: full_data is the full list of all edges in the entire dataset (train/val/test)
-
+        """按可见事件更新邻居，读取历史特征并编码当前边端点。"""
         src, dst = edge_index
         x_src, x_dst = x
         batch_edge_index = edge_index.clone()
@@ -248,7 +232,6 @@ class OrthrusEncoder(nn.Module):
 
         h = x_proj
 
-        # Edge features
         edge_feats = []
         if "edge_type" in self.edge_features:
             curr_msg = full_data.edge_type[e_id.cpu()].to(self.device)
@@ -268,13 +251,17 @@ class OrthrusEncoder(nn.Module):
         return h_src, h_dst
 
     def reset_state(self):
+        """重置邻居事件编号，供下一轮训练重新播放数据。"""
         self.neighbor_loader.reset_state()
 
 
 class EdgeTypeDecoder(nn.Module):
+    """根据边两端表示预测关系类型并计算交叉熵。"""
+
     def __init__(
         self, in_dim, num_edge_types, loss_fn, dropout, num_layers, activation
     ):
+        """建立原方法的源端、目标端投影及关系分类网络。"""
         super(EdgeTypeDecoder, self).__init__()
         self.lin_src = nn.Linear(in_dim, in_dim * 2)
         self.lin_dst = nn.Linear(in_dim, in_dim * 2)
@@ -302,6 +289,7 @@ class EdgeTypeDecoder(nn.Module):
         self.loss_fn = loss_fn
 
     def forward(self, h_src, h_dst, edge_type, inference, **kwargs):
+        """计算训练平均损失或推理逐边损失。"""
         h = torch.cat([self.lin_src(h_src), self.lin_dst(h_dst)], dim=-1)
         h = self.lin_seq(h)
 
@@ -311,6 +299,8 @@ class EdgeTypeDecoder(nn.Module):
 
 
 class Orthrus(nn.Module):
+    """组织 ORTHRUS 编码、关系预测和原方法的邻居状态更新。"""
+
     def __init__(
         self,
         encoder: nn.Module,
@@ -322,6 +312,7 @@ class Orthrus(nn.Module):
         device,
         graph_reindexer,
     ):
+        """绑定编码器、关系解码器及节点索引缓存。"""
         super(Orthrus, self).__init__()
 
         self.encoder = encoder
@@ -337,6 +328,7 @@ class Orthrus(nn.Module):
             )
 
     def forward(self, batch, full_data, inference=False):
+        """读取当前批次的可见邻居并返回关系预测损失。"""
         train_mode = not inference
         x = (batch.x_src, batch.x_dst)
         edge_index = batch.edge_index
@@ -369,7 +361,6 @@ class Orthrus(nn.Module):
                     [involved_nodes, self.last_h_non_empty_nodes]
                 ).unique()
 
-            # Train mode: loss | Inference mode: edge scores
             loss_or_scores = (
                 torch.zeros(1)
                 if train_mode
@@ -397,10 +388,7 @@ class Orthrus(nn.Module):
 
 
 def build_model(data_sample, device, cfg, max_node_num):
-    """
-    Builds and loads the initial model into memory.
-    The `data_sample` is required to infer the shape of the layers.
-    """
+    """从样例特征推导维度，依次装配索引缓存、编码器和解码器。"""
     msg_dim, edge_dim, in_dim = get_dimensions_from_data_sample(data_sample)
 
     graph_reindexer = GraphReindexer(
@@ -436,6 +424,7 @@ def build_model(data_sample, device, cfg, max_node_num):
 def model_factory(
     encoder, decoders, cfg, in_dim, graph_reindexer, device, max_node_num
 ):
+    """将已构造组件装配为 ORTHRUS 并迁移到目标设备。"""
     return Orthrus(
         encoder=encoder,
         decoders=decoders,
@@ -452,11 +441,11 @@ def model_factory(
 def encoder_factory(
     cfg, msg_dim, in_dim, edge_dim, graph_reindexer, device, max_node_num
 ):
+    """按原参数建立图注意力、邻居缓存和时序编码器。"""
     node_hid_dim = cfg.detection.gnn_training.node_hid_dim
     node_out_dim = cfg.detection.gnn_training.node_out_dim
     temporal_dim = cfg.detection.gnn_training.encoder.temporal_dim
 
-    # If edge features are used, we set them here
     edge_dim = 0
     edge_features = list(
         map(
@@ -512,6 +501,7 @@ def encoder_factory(
 
 
 def decoder_factory(cfg, in_dim, device, max_node_num):
+    """按配置建立关系预测解码器及交叉熵目标。"""
     node_out_dim = cfg.detection.gnn_training.node_out_dim
 
     decoders = []
@@ -521,6 +511,7 @@ def decoder_factory(cfg, in_dim, device, max_node_num):
         if method == "predict_edge_type":
 
             def cross_entropy(x, y, inference=False, **kwargs):
+                """训练时对边损失取均值，推理时保留每条边的损失。"""
                 reduction = "none" if inference else "mean"
                 return F.cross_entropy(x, y, reduction=reduction)
 
@@ -546,12 +537,14 @@ def decoder_factory(cfg, in_dim, device, max_node_num):
 
 
 def batch_loader_factory(cfg, data, graph_reindexer):
+    """按方法配置的批大小顺序切分当前窗口。"""
     return custom_temporal_data_loader(
         data, batch_size=cfg.detection.gnn_training.encoder.batch_size
     )
 
 
 def activation_fn_factory(activation: str):
+    """将明确配置的激活名称解析为 PyTorch 层。"""
     if activation == "sigmoid":
         return nn.Sigmoid()
     if activation == "relu":
@@ -564,6 +557,7 @@ def activation_fn_factory(activation: str):
 
 
 def optimizer_factory(cfg, parameters):
+    """按方法配置创建 Adam 优化器。"""
     lr = cfg.detection.gnn_training.lr
     weight_decay = cfg.detection.gnn_training.weight_decay
 
@@ -571,6 +565,7 @@ def optimizer_factory(cfg, parameters):
 
 
 def get_dimensions_from_data_sample(data):
+    """从样例张量获取消息、边和节点特征维度。"""
     msg_dim = data.msg.shape[1]
     edge_dim = data.edge_feats.shape[1] if hasattr(data, "edge_feats") else None
     in_dim = data.x_src.shape[1]
@@ -579,6 +574,7 @@ def get_dimensions_from_data_sample(data):
 
 
 def save_model(model, path):
+    """保存冻结权重和训练末尾的邻居状态。"""
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), path / "state_dict.pkl")
@@ -590,6 +586,7 @@ def save_model(model, path):
 
 
 def load_model(model, path):
+    """恢复权重与邻居事件槽位，供正常验证预热和在线推理。"""
     path = Path(path)
     model.load_state_dict(
         torch.load(

@@ -1,112 +1,237 @@
 """统一组织四种方法的特征拟合、模型训练、正常校准和冻结产物发布。"""
 
 from __future__ import annotations
-from apt_detection_agent.utils.configuration import SEED
+
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
-from pathlib import Path
-from threading import Lock
-import math
-import random
-import shutil
-import numpy as np
-import torch
-from apt_detection_agent.detectors.inference import reconstruction_rows, reconstruction_scores
-from apt_detection_agent.preprocessing.dataset import source_TEST as TEST, source_TRAIN as TRAIN
-from apt_detection_agent.preprocessing.runtime import set_seed
-from apt_detection_agent.utils.runtime import append_metrics, finite_loss, log, log_tqdm
-from apt_detection_agent.utils.storage import ROOT, digest, file_hash, require_test_inputs
-from apt_detection_agent.utils.configuration import load_yaml
+import fcntl
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
-from types import SimpleNamespace
-import fcntl
 import json
+import math
+from multiprocessing import get_context
 import os
+from pathlib import Path
 import platform
+import random
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
+from types import SimpleNamespace
+
 from gensim.models import FastText
+import numpy as np
+import torch
 from torch_geometric.data import Batch
-import yaml
-from apt_detection_agent.utils.artifacts import ArtifactStore, ResultStore, update_run
-from apt_detection_agent.preprocessing.graphs import build_graph_store
-from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
-from apt_detection_agent.detectors.configuration import load_config, resource_root
-from apt_detection_agent.detectors.artifacts import detector_result_root, iter_visible_rows, load_deployment, verify_prepared_artifact, write_score_shards
-from apt_detection_agent.detectors.inference import NormalReference, reference_profile
-from apt_detection_agent.detectors.native import runtime_descriptor
-from apt_detection_agent.preprocessing.dataset import DatasetAdapter, date_bounds, public_dataset, source_TEST as TEST, source_TRAIN as TRAIN
-from apt_detection_agent.environment.windows import Visibility
-from apt_detection_agent.preprocessing.graph_data import get_rel2id
-from apt_detection_agent.detectors.features.ocr_apt import ocr_features, fit_time_bounds, typed_relation_vocabulary
-from apt_detection_agent.detectors.features.nodlink import fit_nodlink_text, nodlink_features
-from apt_detection_agent.preprocessing.events import input_identity, prepare_source
-from apt_detection_agent.utils.runtime import Progress, log_tqdm, record_run
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash, load_tensor_artifact, require_test_inputs
-from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
-from apt_detection_agent.detectors.models.nodlink import NODLINKModel
 from yacs.config import CfgNode
-from apt_detection_agent.detectors.features.orthrus import OrthrusFeatures, extract_msg_from_data
+import yaml
+
+from apt_detection_agent.detectors.artifacts import (
+    detector_result_root,
+    iter_visible_rows,
+    load_deployment,
+    verify_prepared_artifact,
+    write_score_shards,
+)
+from apt_detection_agent.detectors.configuration import load_config, resource_root
+from apt_detection_agent.detectors.features.nodlink import (
+    fit_nodlink_text,
+    nodlink_features,
+)
+from apt_detection_agent.detectors.features.ocr_apt import (
+    fit_time_bounds,
+    ocr_features,
+    typed_relation_vocabulary,
+)
+from apt_detection_agent.detectors.features.orthrus import (
+    OrthrusFeatures,
+    extract_msg_from_data,
+)
+from apt_detection_agent.detectors.features.velox import VeloxFeatures
+from apt_detection_agent.detectors.inference import (
+    NormalReference,
+    reconstruction_rows,
+    reconstruction_scores,
+    reference_profile,
+)
 from apt_detection_agent.detectors.models import orthrus
-from apt_detection_agent.preprocessing.events import Edge
-from apt_detection_agent.preprocessing.graphs import readonly_store
-from apt_detection_agent.utils.storage import atomic_json
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from functools import partial
-from multiprocessing import get_context
-
-
+from apt_detection_agent.detectors.models.nodlink import NODLINKModel
+from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
+from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
+from apt_detection_agent.detectors.models.velox import VeloxModel
+from apt_detection_agent.detectors.native import runtime_descriptor
+from apt_detection_agent.environment.windows import Visibility
+from apt_detection_agent.preprocessing.dataset import (
+    DatasetAdapter,
+    date_bounds,
+    public_dataset,
+    source_TEST as TEST,
+    source_TRAIN as TRAIN,
+)
+from apt_detection_agent.preprocessing.events import (
+    DARPA_RELATIONS,
+    Edge,
+    NODE_TYPES,
+    OPTC_RELATIONS,
+    input_identity,
+    prepare_source,
+)
+from apt_detection_agent.preprocessing.graph_data import get_rel2id
+from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
+from apt_detection_agent.preprocessing.runtime import set_seed
+from apt_detection_agent.utils.artifacts import ArtifactStore, ResultStore, update_run
+from apt_detection_agent.utils.configuration import SEED, load_yaml
+from apt_detection_agent.utils.runtime import (
+    Progress,
+    append_metrics,
+    finite_loss,
+    log,
+    log_tqdm,
+    record_run,
+)
+from apt_detection_agent.utils.storage import (
+    ROOT,
+    atomic_json,
+    digest,
+    file_hash,
+    load_tensor_artifact,
+    require_test_inputs,
+)
 
 _TRAIN_LOCK = Lock()
 
-def fit_native_velox(cfg, native, output):
-    """原生模型与训练批次；固定末轮选模，训练循环不调用验证或测试。"""
-    native.set_seed(cfg)
-    device = native.get_device(cfg)
-    train, validation, testing, capacity = native.get_preprocessed_graphs(cfg)
-    model = native.build_model(train[0][0], device, cfg, capacity)
-    optimizer = native.optimizer_factory(cfg, parameters=set(model.parameters()))
-    epochs = log_tqdm(
-        range(cfg.detection.gnn_training.num_epochs), "VELOX training epochs"
+
+def train_velox(store, output, settings, partition):
+    """拟合正常训练文本并训练关系预测网络，以正常验证边损失最大值校准。"""
+    set_seed()
+    torch.set_num_threads(settings["cpu_threads"])
+    output = Path(output)
+    cfg = load_yaml(ROOT / "configs/detectors/velox.yaml")["algorithm"]
+    cfg["relation_vocabulary"] = list(
+        OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS
     )
-    for epoch in epochs:
-        model.reset_state()
-        model.to_fine_tuning(False)
-        total = count = 0
-        for graph_batch in train:
-            accumulated = torch.zeros(1, device=device)
-            for index, graph in enumerate(
-                log_tqdm(graph_batch, f"VELOX epoch {epoch + 1} train", leave=False)
+    (output / "native-config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    directory = output / "training"
+    directory.mkdir(parents=True, exist_ok=True)
+    with readonly_store(store) as db:
+        records = list(
+            db.execute(
+                "SELECT i.id,n.uuid,n.type,n.attrs,n.roles FROM native_ids i JOIN nodes n ON i.uuid=n.uuid ORDER BY i.id"
+            )
+        )
+        ids = {uuid: index for index, uuid, *_ in records}
+        nodes = {
+            uuid: {
+                "node_uuid": uuid,
+                "node_type": kind,
+                "attributes": json.loads(attrs),
+            }
+            for _, uuid, kind, attrs, _ in records
+        }
+        features = VeloxFeatures(cfg, ids, partition)
+        text_path = directory / "word2vec.model"
+        features.fit(
+            [nodes[uuid] for _, uuid, _, _, roles in records if roles & 1],
+            text_path,
+            settings["embedding_workers"],
+        )
+        graphs = {"train": [], "validation": []}
+        for split, target in graphs.items():
+            for (window,) in db.execute(
+                "SELECT id FROM windows WHERE split=? ORDER BY start_ns,id", (split,)
             ):
-                graph.to(device)
-                model.train()
+                edges = [
+                    Edge(
+                        edge_id=row[0],
+                        src_uuid=row[1],
+                        dst_uuid=row[2],
+                        relation=row[3],
+                        event_ns=row[4],
+                        source_row_key=row[5],
+                    )
+                    for row in db.execute(
+                        "SELECT id,src,dst,relation,ns,source_row_key FROM edges WHERE window_id=? ORDER BY ns,source_order",
+                        (window,),
+                    )
+                ]
+                if edges:
+                    graph, _ = features.encode(edges, nodes)
+                    target.append(graph)
+    if not all(graphs.values()):
+        raise ValueError("VELOX requires nonempty benign train and validation")
+    device = torch.device(settings["device"])
+    network = VeloxModel(
+        cfg["text"]["dimensions"] + len(NODE_TYPES),
+        cfg["model"]["output_dim"],
+        len(cfg["relation_vocabulary"]),
+        cfg["model"]["projection_factor"],
+    ).to(device)
+    optimization = cfg["optimization"]
+    optimizer = torch.optim.Adam(
+        network.parameters(),
+        lr=optimization["learning_rate"],
+        weight_decay=optimization["weight_decay"],
+    )
+    for epoch in log_tqdm(range(optimization["epochs"]), "VELOX training"):
+        network.train()
+        losses = []
+        for graph in graphs["train"]:
+            for batch in features.batches(graph, device):
                 optimizer.zero_grad()
-                loss = model(graph)["loss"]
-                accumulated = accumulated + loss
-                total += finite_loss(loss)
-                count += 1
-                if (index + 1) % cfg.detection.gnn_training.grad_accumulation == 0:
-                    accumulated.backward()
-                    optimizer.step()
-                    accumulated = torch.zeros(1, device=device)
-                graph.to("cpu")
-            if accumulated.requires_grad:
-                accumulated.backward()
+                loss = network(batch)
+                losses.append(finite_loss(loss))
+                loss.backward()
                 optimizer.step()
-        epochs.set_postfix(loss=total / count)
         append_metrics(
             output,
             {
                 "algorithm": "detector",
                 "epoch": epoch + 1,
                 "step": epoch + 1,
-                "loss": total / count,
+                "loss": float(np.mean(losses)),
             },
         )
-    return model, validation, testing
+    checkpoint = directory / "weights.pt"
+    torch.save(network.state_dict(), checkpoint)
+    network.eval()
+    with torch.no_grad():
+        maximum = max(
+            network(batch, inference=True).max().item()
+            for graph in graphs["validation"]
+            for batch in features.batches(graph, device)
+        )
+    atomic_json(
+        output / "scores/calibration.json",
+        {
+            "threshold": maximum,
+            "source": "benign_validation",
+            "score_unit": "edge_loss",
+            "selection_rule": "max_val_loss",
+            "selected_epoch": epoch + 1,
+        },
+    )
+    atomic_json(
+        directory / "model-selection.json",
+        {
+            "selection_rule": "fixed_last_epoch",
+            "selected_epoch": epoch + 1,
+            "files": [
+                {
+                    "path": str(path.resolve()),
+                    "hash": file_hash(path),
+                    "bytes": path.stat().st_size,
+                }
+                for path in sorted(directory.glob("*"))
+                if path.is_file()
+            ],
+        },
+    )
+
 
 models_PINS = {
     "ocr_apt": (
@@ -118,6 +243,7 @@ models_PINS = {
         "https://github.com/ubc-provenance/PIDSMaker",
     ),
 }
+
 
 def check_features(manifest, partition, split):
     if (
@@ -139,6 +265,7 @@ def check_features(manifest, partition, split):
         n.startswith("node:") for n in manifest["node_uuids"]
     ):
         raise ValueError("missing raw UUID lineage")
+
 
 class ReconstructionTrainer:
     def __init__(
@@ -240,6 +367,7 @@ class ReconstructionTrainer:
 
         return reconstruction_scores(self.template, self.model, features)
 
+
 class OCRAPTTrainer(ReconstructionTrainer):
     def __init__(self, root, partition, profile, **freeze):
         defaults = load_yaml(ROOT / "configs/detectors/ocr_apt.yaml")["spec"]["fit"]
@@ -306,6 +434,7 @@ class OCRAPTTrainer(ReconstructionTrainer):
         self.selection = "fixed_last_epoch"
         return self.model
 
+
 class NODLINKTrainer(ReconstructionTrainer):
     """PIDSMaker 图级 MSE；固定轮数、最低训练损失选模。"""
 
@@ -363,6 +492,7 @@ class NODLINKTrainer(ReconstructionTrainer):
         }
         return self.model
 
+
 def organize_training_output(path, run):
     """发布权重前将训练记录归入实验目录，清除已恢复的最佳权重暂存。"""
     path, run = Path(path), Path(run)
@@ -379,6 +509,7 @@ def organize_training_output(path, run):
             source.rename(target)
     if (path / "weights.pt").exists():
         (path / "best_validation.pt").unlink(missing_ok=True)
+
 
 def train_orthrus(store, output, settings):
     """训练原生 ORTHRUS，固定末轮并用 benign validation 最大边损失校准。"""
@@ -533,6 +664,7 @@ def train_orthrus(store, output, settings):
         },
     )
 
+
 def train(config, split="agent_train") -> list[dict]:
     """统一安排四种方法的训练、校准和冻结发布。"""
 
@@ -544,13 +676,18 @@ def train(config, split="agent_train") -> list[dict]:
     if execution["workers"] == 1:
         return [prepare_one(config, job) for job in selected]
     executor = (
-        ProcessPoolExecutor if execution["executor"] == "process" else ThreadPoolExecutor
+        ProcessPoolExecutor
+        if execution["executor"] == "process"
+        else ThreadPoolExecutor
     )
     options = (
-        {"mp_context": get_context("spawn")} if execution["executor"] == "process" else {}
+        {"mp_context": get_context("spawn")}
+        if execution["executor"] == "process"
+        else {}
     )
     with executor(max_workers=execution["workers"], **options) as pool:
         return list(pool.map(partial(prepare_one, config), selected))
+
 
 def materialize_stage(store, kind, parameters, dependencies, builder):
     """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
@@ -563,6 +700,7 @@ def materialize_stage(store, kind, parameters, dependencies, builder):
         progress.update(1)
     return result
 
+
 def runtime_versions():
     result = {"python": platform.python_version()}
     for name in ("torch", "torch-geometric", "numpy", "scipy", "pydantic"):
@@ -571,6 +709,7 @@ def runtime_versions():
         except PackageNotFoundError:
             result[name] = None
     return result
+
 
 def jobs(config, split):
     allowed = set(TRAIN if split == "agent_train" else TEST)
@@ -603,6 +742,7 @@ def jobs(config, split):
                     }
                     yield spec, partition, digest(identity), identity
 
+
 def gate(config, split):
     if split not in ("agent_train", "agent_test"):
         raise ValueError("invalid Agent split")
@@ -622,6 +762,7 @@ def gate(config, split):
             or pinned.partitions != config.partitions
         ):
             raise ValueError("detector configuration changed after freeze")
+
 
 def state(config, job, verify=False):
     spec, partition, key, identity = job
@@ -666,6 +807,7 @@ def state(config, job, verify=False):
         "error": error,
         "manifest": str(path),
     }
+
 
 def prepare_one(config, job):
     """准备一次实验；大文件由 ResultStore 直接写入最终职责目录。"""
@@ -757,6 +899,7 @@ def prepare_one(config, job):
                 update_run(root, status="failed", error_type=type(exc).__name__)
                 raise
 
+
 def execute(config, command, split):
     gate(config, split)
     selected = list(jobs(config, split))
@@ -765,6 +908,7 @@ def execute(config, command, split):
     if command in ("status", "verify"):
         return [state(config, job, verify=command == "verify") for job in selected]
     raise ValueError("unsupported operation")
+
 
 def _parameters(spec, partition, source):
     """按模板、数据来源、分区覆盖的顺序合并；保留原来的浅合并语义。
@@ -778,6 +922,7 @@ def _parameters(spec, partition, source):
         **spec.partition_parameters.get(partition, {}),
     }
 
+
 class CoreAdapter:
     """原始评分核心的独立进程入口；完整系统通过同一方法驱动选择后续阶段。"""
 
@@ -786,7 +931,9 @@ class CoreAdapter:
         params = _parameters(spec, partition, source)
         return {
             **input_identity(params, partition, source),
-            "method_config": file_hash(resource_root() / f"configs/detectors/{spec.template_id}.yaml"),
+            "method_config": file_hash(
+                resource_root() / f"configs/detectors/{spec.template_id}.yaml"
+            ),
         }
 
     # production_data, upstream_commit, stage, runtime_backend, source_identity…。
@@ -800,14 +947,26 @@ class CoreAdapter:
             "orthrus": "orthrus",
             "nodlink": "nodlink",
         }[spec.template_id]
-        settings = {**load_yaml(resource_root() / f"configs/detectors/{method}.yaml")["training"], **load_yaml(resource_root() / "configs/execution.yaml")["detector_training"]}
+        settings = {
+            **load_yaml(resource_root() / f"configs/detectors/{method}.yaml")[
+                "training"
+            ],
+            **load_yaml(resource_root() / "configs/execution.yaml")[
+                "detector_training"
+            ],
+        }
         settings = {**settings, **params.get("method", {})}
-        if method == "orthrus":
+        if method in {"orthrus", "velox"}:
             native_source = None
             identity = {
                 "repository": "https://github.com/ubc-provenance/orthrus",
                 "revision": "e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543",
             }
+            if method == "velox":
+                identity = {
+                    "repository": "https://github.com/ubc-provenance/PIDSMaker",
+                    "revision": "91ba9a1ce20be8099dc9afea270b2031ce59607c",
+                }
         else:
             native_source = resource_root() / "baseline" / method
             identity = {
@@ -866,13 +1025,16 @@ class CoreAdapter:
         )
         if settings.get("blas_coretype"):
             environment["OPENBLAS_CORETYPE"] = settings["blas_coretype"]
-        if method == "orthrus":
+        if method in {"orthrus", "velox"}:
             if config.offline_scoring:
                 raise ValueError(
                     "ORTHRUS scores are published by window inference; prepare frozen resources first"
                 )
 
-            train_orthrus(graph_store, root, settings)
+            if method == "orthrus":
+                train_orthrus(graph_store, root, settings)
+            else:
+                train_velox(graph_store, root, settings, partition)
         else:
             subprocess.run(
                 [sys.executable, "-m", "baseline.native_worker", "--job", str(job)],
@@ -885,7 +1047,9 @@ class CoreAdapter:
             if config.offline_scoring
             else {"artifact_kind": "runtime_resources"}
         )
-        runtime = load_yaml(resource_root() / "configs/execution.yaml")["detector_inference"]
+        runtime = load_yaml(resource_root() / "configs/execution.yaml")[
+            "detector_inference"
+        ]
         runtime["device"] = runtime.pop("devices")[method]
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
@@ -897,7 +1061,7 @@ class CoreAdapter:
             runtime["fuse_edges"] = settings["fuse_edges"]
         else:
             native = yaml.safe_load((root / "native-config.yaml").read_text())
-            runtime["fuse_edges"] = native["preprocessing"]["build_graphs"]["fuse_edge"]
+            runtime["fuse_edges"] = native["fuse_edges"]
         return {
             **stream,
             "partition": partition,
@@ -938,6 +1102,7 @@ class CoreAdapter:
             "weights_hash": file_hash(root / "training/model-selection.json"),
             "calibration_hash": file_hash(root / "scores/calibration.json"),
         }
+
 
 class ReconstructionPreparation:
     @staticmethod
@@ -1001,6 +1166,7 @@ class ReconstructionPreparation:
                 }
             )
 
+
 def public_source(config):
     partition = config["partition"]
     metadata = public_dataset(partition)
@@ -1032,6 +1198,7 @@ def public_source(config):
         "frozen_config_hash": config.get("frozen_config_hash"),
     }
 
+
 def iter_windows(adapter, dates, interval_ns, page_size=10000):
     """Stable prefix order; official date endpoints are excluded by the adapter."""
     for date in dates:
@@ -1053,6 +1220,7 @@ def iter_windows(adapter, dates, interval_ns, page_size=10000):
             yield cursor, end, rows
             cursor = end
 
+
 def source_adapter(config, source, splits):
     bounds = [date_bounds(date) for split in splits for date in source["dates"][split]]
     return DatasetAdapter(
@@ -1061,6 +1229,7 @@ def source_adapter(config, source, splits):
         source["relations"],
         source["snapshot_id"],
     )
+
 
 def prepare_normal_reference(config, output, adapter=None):
     """Fit only normal training references; do not calibrate or score a detector."""
@@ -1095,6 +1264,7 @@ def prepare_normal_reference(config, output, adapter=None):
     finally:
         if owned:
             adapter.close()
+
 
 def prepare_reconstruction_detector(config):
 
@@ -1518,9 +1688,7 @@ def prepare_reconstruction_detector(config):
         "update_order": "score_before_update",
         "time_bounds": time_bounds,
         "subgraphs": config.get("subgraphs")
-        or load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
-            "subgraphs"
-        ],
+        or load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")["subgraphs"],
     }
     artifact["resource_files"] = [
         {"path": value["path"], "hash": value["hash"]}
@@ -1534,6 +1702,7 @@ def prepare_reconstruction_detector(config):
         )
     # 正式发布由 prepare_one 写入 run.json，不在临时目录重复发布同一清单。
     return artifact
+
 
 def preparation_method(name: str):
     return {
