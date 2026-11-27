@@ -626,12 +626,12 @@ def measure_main(argv=None):
     calendar = SourceCalendar.for_partition(partition)
     bounds = list(calendar.intervals)
     windows = [list(window) for window in calendar.windows(bounds[0][0], bounds[-1][1])]
-    db = cfg.get("database", {})
+    source = cfg["dataset"]
     adapter = DatasetAdapter(
         partition,
         bounds,
-        db.get("relations") or cfg.get("relations"),
-        db.get("snapshot_id") or cfg.get("snapshot_id"),
+        source["relations"],
+        source["snapshot_id"],
     )
     try:
         manager = FrozenDetectorRegistry(

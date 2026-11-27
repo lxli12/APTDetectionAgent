@@ -194,6 +194,9 @@ class ToolRegistry:
         self.validators = {
             s.name: jsonschema.Draft202012Validator(s.input_schema) for s in specs
         }
+        self.result_validators = {
+            s.name: jsonschema.Draft202012Validator(s.output_schema) for s in specs
+        }
         self.hash = digest(
             [s.model_dump() for s in sorted(specs, key=lambda s: s.name)]
         )
@@ -215,6 +218,10 @@ class ToolRegistry:
         if "page_token" in args and len(args) > 1:
             args.pop("page_token")
         self.validators[call.tool_name].validate(args)
+
+    def validate_result(self, name, payload):
+        """复用对应工具的输出校验器，检查执行反馈合同。"""
+        self.result_validators[name].validate(payload)
 
     def execute(self, env, call, call_id):
         """通过环境的统一查询入口执行已注册工具。"""
@@ -491,13 +498,6 @@ def model_tools(registry, submission_required=False):
         for s in registry.specs.values()
         if not submission_required or s.name == "advance_time"
     ]
-
-
-def configure_investigation(environment, ablations, memory_reader=None):
-    """按消融配置绑定工具可见性和记忆读取接口。"""
-    environment.ablations = dict(ablations)
-    environment.registry = environment.registry.for_investigation(ablations)
-    environment.memory_reader = memory_reader
 
 
 def restore_page_arguments(arguments):

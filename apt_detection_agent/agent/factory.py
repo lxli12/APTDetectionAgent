@@ -14,7 +14,7 @@ from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.memory.retrieval import Scheduler
 from apt_detection_agent.agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_detection_agent.agent.validation import ActionValidator
-from apt_detection_agent.environment.apt_env import create_environment
+from apt_detection_agent.environment.apt_env import build_environment
 from apt_detection_agent.utils.configuration import agent_defaults
 from transformers import AutoTokenizer
 import tiktoken
@@ -113,7 +113,7 @@ def _context_components(config):
 
 
 def get_environment(config, task):
-    return create_environment(config, task)
+    return build_environment(config, task)[0]
 
 
 def get_agent(config, *, env, policy, output, builder, memory_factory=None):

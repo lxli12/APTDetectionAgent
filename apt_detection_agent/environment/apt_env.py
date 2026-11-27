@@ -14,7 +14,6 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-import jsonschema
 import yaml
 
 from apt_detection_agent.agent.memory.records import (
@@ -27,7 +26,7 @@ from apt_detection_agent.detectors.artifacts import (
     iter_visible_rows,
     verify_prepared_artifact,
 )
-from apt_detection_agent.detectors.configuration import DetectorSpec
+from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.inference import validate_reference
 from apt_detection_agent.detectors.service import (
     FrozenDetectorRegistry,
@@ -43,20 +42,25 @@ from apt_detection_agent.environment.tools.feedback import (
     rejection_feedback,
 )
 from apt_detection_agent.environment.tools.interface import ToolCall, ToolResult
-from apt_detection_agent.environment.tools.registry import (
-    configure_investigation,
-    default_registry,
+from apt_detection_agent.environment.tools.registry import default_registry
+from apt_detection_agent.environment.windows import (
+    EpisodeTask,
+    SourceCalendar,
+    Visibility,
+    task_inputs,
+    verify_timing_evidence,
 )
-from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
 from apt_detection_agent.preprocessing.dataset import (
     DatasetAdapter,
     public_platform,
     source_TRAIN,
 )
-from apt_detection_agent.environment.windows import SourceCalendar, Visibility
 from apt_detection_agent.preprocessing.events import source_relations
-from apt_detection_agent.utils.configuration import WINDOW_NS, load_yaml, project_paths
-from apt_detection_agent.environment.windows import verify_timing_evidence
+from apt_detection_agent.utils.configuration import (
+    WINDOW_NS,
+    load_yaml,
+    resource_root,
+)
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest, read_json
 
 
@@ -69,13 +73,12 @@ def build_environment(config, task=None):
 
     task = EpisodeTask.model_validate(config["task"]) if task is None else task
     execution, templates, artifacts, descriptors = execution_resources(config, task)
-    database = config.get("database", {})
-    intervals = database.get("date_intervals_ns", database.get("date_intervals"))
+    source = config["dataset"]
     adapter = DatasetAdapter(
         task.partition,
-        intervals,
-        database.get("relations") or config.get("relations"),
-        database.get("snapshot_id") or config.get("snapshot_id"),
+        source["date_intervals_ns"],
+        source["relations"],
+        source["snapshot_id"],
     )
     try:
         manager = FrozenDetectorRegistry(
@@ -114,24 +117,16 @@ def build_environment(config, task=None):
         raise
 
 
-def create_environment(config, task):
-    """构造环境并按任务配置初始化调查工具。"""
-    env, _ = build_environment(config, task)
-    return env
-
-
 def prepare_agent_environment(settings, job):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
     partition = settings["partition"]
     if partition not in source_TRAIN:
         raise ValueError("this entry is for Agent-Train only")
-    root = project_paths()["result"]["detectors"]
     artifacts, descriptors, templates = {}, {}, {}
-    configuration = load_yaml(Path(settings["detector_configuration"]))
+    configuration = load_config(settings["detector_configuration"])
+    root = configuration.output_root
     specifications = {
-        spec.template_id: spec
-        for spec in map(DetectorSpec.model_validate, configuration["detectors"])
-        if spec.enabled
+        spec.template_id: spec for spec in configuration.detectors if spec.enabled
     }
     selected = settings["detectors"]
     if (
@@ -174,11 +169,13 @@ def prepare_agent_environment(settings, job):
             "memory_limit_bytes": Path("/sys/fs/cgroup/memory.max").read_text().strip(),
         },
         "concurrency_profile": {
-            "workers": settings["detector_workers"],
+            "workers": load_yaml(resource_root() / "configs/execution.yaml")[
+                "detector_inference"
+            ]["workers"],
             "order": list(artifacts),
         },
     }
-    source = configuration["partitions"][partition]
+    source = configuration.partitions[partition]
     task = EpisodeTask(
         run_id=settings["run_id"],
         partition=partition,
@@ -216,10 +213,10 @@ def prepare_agent_environment(settings, job):
         "detector_artifacts": artifacts,
         "detector_backends": descriptors,
         "normal_profiles": settings["normal_profiles"],
-        "database": {
+        "dataset": {
             "date_intervals_ns": intervals,
             "relations": source_relations(partition),
-            "snapshot_id": source["snapshot_id"],
+            "snapshot_id": source.snapshot_id,
         },
     }
     atomic_json(job / "environment.json", env, indent=2)
@@ -229,6 +226,8 @@ def prepare_agent_environment(settings, job):
         **{
             k: settings[k]
             for k in (
+                "data_root",
+                "result_root",
                 "policy",
                 "context",
                 "artifacts",
@@ -279,21 +278,16 @@ def execution_resources(config, task):
     admitted = {
         key
         for key, meta in templates.items()
-        if task.partition in meta.get("supported_partitions", [task.partition])
+        if task.partition in meta["supported_partitions"]
     }
     if not admitted or set(config["detector_artifacts"]) != admitted:
         raise ValueError("every admitted partition detector must be deployed")
     artifacts = {}
     for key, path in config["detector_artifacts"].items():
-        body = read_json(path)
-        if Path(path).name == "run.json":
-            # 直接引用训练产物，无须复制 score_artifact 或建立链接。
-            deployment = body.get("deployment")
-            if not deployment:
-                raise FileNotFoundError("detector run has no completed deployment")
-            body = deployment["artifact"]
-            if Path(body["deployment_manifest"]).resolve() != Path(path).resolve():
-                raise ValueError("detector run points to a different deployment")
+        deployment = read_json(path)["deployment"]
+        body = deployment["artifact"]
+        if Path(body["deployment_manifest"]).resolve() != Path(path).resolve():
+            raise ValueError("detector run points to a different deployment")
         artifacts[key] = body
     if any(
         a.get("production_data") is not True or a.get("partition") != task.partition
@@ -410,7 +404,7 @@ class TimeGatedReplayEngine:
         """绑定公开源日历和任务范围，初始化事件回放游标。"""
         page_size = task.tool_execution.replay_events_per_read
         if type(page_size) is not int or page_size <= 0:
-            raise ValueError("database page size must be positive")
+            raise ValueError("source page size must be positive")
         self.adapter, self.task = adapter, task
         self.page_size = page_size
         intervals = getattr(adapter, "date_intervals", None)
@@ -681,7 +675,9 @@ class APTStreamEnv:
 
     def configure_investigation(self, ablations, memory_reader=None):
         """按消融配置绑定调查工具与记忆读取接口。"""
-        configure_investigation(self, ablations, memory_reader)
+        self.ablations = dict(ablations)
+        self.registry = self.registry.for_investigation(ablations)
+        self.memory_reader = memory_reader
 
     def configure_storage(self, root):
         """设置窗口结果和恢复状态的存储位置。"""
@@ -767,7 +763,7 @@ class APTStreamEnv:
                     "dst_uuid": "Destination entity identifier",
                     "relation": "Recorded audit operation",
                     "event_ns": "Event timestamp in nanoseconds",
-                    "source_row_key": "Source database row identifier",
+                    "source_row_key": "Source table row identifier",
                 },
                 "evidence_scope": "Entity attributes and timestamped audit operations within the released time prefix",
                 "relations": list(getattr(self.adapter, "relations", ())),
@@ -837,7 +833,7 @@ class APTStreamEnv:
                 self, call, call_id
             )
             execution_phase = "result"
-            jsonschema.validate(payload, self.registry.specs[name].output_schema)
+            self.registry.validate_result(name, payload)
             nodes = set(payload.get("node_uuids", []))
             edges = set(payload.get("edge_ids", []))
             for field in ("records",):
@@ -1170,11 +1166,7 @@ class APTStreamEnv:
             self.stop("policy_decision_limit", "decision")
             return False
         self.decisions += 1
-        self.input_tokens += input_tokens
-        if self.input_tokens >= self.task.budgets.total_input_token_limit:
-            self.stop("total_input_token_limit", "token")
-            return False
-        return True
+        return self.record_input_tokens(input_tokens)
 
     def stop(self, reason, kind=None):
         """保存环境终止原因与终止类型。"""
@@ -1233,7 +1225,7 @@ class APTStreamEnv:
             raise ContractError("node_not_observed")
 
     def execute_query(self, call, call_id, executor):
-        """执行查询事务，在失败时恢复查询相关状态。"""
+        """使用分页查询冻结的可见边界执行工具，结束后恢复当前窗口边界。"""
         self._query_tool = call.tool_name
         self.query_visible = self.replay.visible
         self.query_sequence = self.replay.sequence

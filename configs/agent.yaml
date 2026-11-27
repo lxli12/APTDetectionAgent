@@ -11,18 +11,14 @@ defaults:
     terminal_refresh_seconds: 0.5
   # 运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
   detectors: [velox, orthrus, ocr_apt, nodlink]
-  # 同一已释放窗口并行计算的 detector 数量。
-  detector_workers: 4
   # 是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
   detector_prefetch: true
   # 正常训练参考产物路径；null 表示未提供比较参考。
   normal_profiles: null
-  # 工具工作进程调用超时秒数。
-  tool_timeout_seconds: 3600
   tool_execution:
-    # replay_events_per_read：EnvStream 回放每次从数据库读取的事件数；不改变 15 分钟数据窗口。
+    # replay_events_per_read：窗口回放每次从 Parquet 读取的事件数；不改变 15 分钟数据窗口。
     replay_events_per_read: 10000
-    # 邻居聚合每次从数据库读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
+    # 邻居聚合每次从 Parquet 读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
     neighbor_query_events_per_read: 1000
     # 每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
     neighbor_event_example_limit: 10
