@@ -32,22 +32,19 @@
           "campaign_id": "E3-CADETS/node_Nginx_Backdoor_06.csv",
           "uuid_count": 8,
           "attack_start_ns": 1523028000000000000,
-          "attack_end_ns": 1523030940000000000,
-          "file_hash": "sha256:8905ffa57f99e4cbbf4b78179850073020a70089ff3ce05716f15eb3e2357c69"
+          "attack_end_ns": 1523030940000000000
         },
         {
           "campaign_id": "E3-CADETS/node_Nginx_Backdoor_12.csv",
           "uuid_count": 43,
           "attack_start_ns": 1523555940000000000,
-          "attack_end_ns": 1523558340000000000,
-          "file_hash": "sha256:41b60345dcb551b5899b11fb116dc240493931a97ea3acd92c19d9a8a7730e88"
+          "attack_end_ns": 1523558340000000000
         },
         {
           "campaign_id": "E3-CADETS/node_Nginx_Backdoor_13.csv",
           "uuid_count": 24,
           "attack_start_ns": 1523624580000000000,
-          "attack_end_ns": 1523625360000000000,
-          "file_hash": "sha256:1234a11304ba52cc7a9f0e6a4d006f1c14dc044a5a9201eec1e7ba7e42fa2bff"
+          "attack_end_ns": 1523625360000000000
         }
       ],
       "unselected_attack_windows": []
@@ -77,15 +74,13 @@
           "campaign_id": "E3-THEIA/node_Browser_Extension_Drakon_Dropper.csv",
           "uuid_count": 61,
           "attack_start_ns": 1523551200000000000,
-          "attack_end_ns": 1523554200000000000,
-          "file_hash": "sha256:3744eb81ee3b9c9daf913b98dd8a85335fbc1c29736ad345f7a13236ccb91250"
+          "attack_end_ns": 1523554200000000000
         },
         {
           "campaign_id": "E3-THEIA/node_Firefox_Backdoor_Drakon_In_Memory.csv",
           "uuid_count": 58,
           "attack_start_ns": 1523385000000000000,
-          "attack_end_ns": 1523386800000000000,
-          "file_hash": "sha256:290da59a00161618e08020ccea25873a65c81c8ae26706b3f1b42257f4b62ca6"
+          "attack_end_ns": 1523386800000000000
         }
       ],
       "unselected_attack_windows": []
@@ -114,8 +109,7 @@
           "campaign_id": "E3-CLEARSCOPE/node_clearscope_e3_firefox_0411.csv",
           "uuid_count": 41,
           "attack_start_ns": 1523469240000000000,
-          "attack_end_ns": 1523472480000000000,
-          "file_hash": "sha256:4960ce62439656152acb93a6f01448b8cacab3d67939cbe917d60c1375aba76c"
+          "attack_end_ns": 1523472480000000000
         }
       ],
       "unselected_attack_windows": []
@@ -144,15 +138,13 @@
           "campaign_id": "E3-FIVEDIRECTIONS/node_fivedirections_e3_firefox_0411.csv",
           "uuid_count": 56,
           "attack_start_ns": 1523455140000000000,
-          "attack_end_ns": 1523457660000000000,
-          "file_hash": "sha256:f3918c8ea54a14cf284f9f877b0d87a1350fb402c7f161cdbed0f0b0a40961ed"
+          "attack_end_ns": 1523457660000000000
         },
         {
           "campaign_id": "E3-FIVEDIRECTIONS/node_fivedirections_e3_excel_0409.csv",
           "uuid_count": 63,
           "attack_start_ns": 1523300760000000000,
-          "attack_end_ns": 1523302980000000000,
-          "file_hash": "sha256:0845671f1c69d78f10d7e20cffc2582ee638cba08ca57b28814fe7be3bb55eda"
+          "attack_end_ns": 1523302980000000000
         }
       ],
       "unselected_attack_windows": []
@@ -183,22 +175,19 @@
           "campaign_id": "E3-TRACE/node_trace_e3_firefox_0410.csv",
           "uuid_count": 11,
           "attack_start_ns": 1523367900000000000,
-          "attack_end_ns": 1523373000000000000,
-          "file_hash": "sha256:f25388a6793aa3980ce95ae5bc6068b98f3c6db0c6babeddcbb82030c11c3761"
+          "attack_end_ns": 1523373000000000000
         },
         {
           "campaign_id": "E3-TRACE/node_trace_e3_phishing_executable_0413.csv",
           "uuid_count": 11,
           "attack_start_ns": 1523643240000000000,
-          "attack_end_ns": 1523644140000000000,
-          "file_hash": "sha256:b7b735fcd8fd33ace203983e75e569fc783c430b82659d347c255db75f27f67e"
+          "attack_end_ns": 1523644140000000000
         },
         {
           "campaign_id": "E3-TRACE/node_trace_e3_pine_0413.csv",
           "uuid_count": 14,
           "attack_start_ns": 1523637720000000000,
-          "attack_end_ns": 1523638440000000000,
-          "file_hash": "sha256:6d968b38aff1648c09fb6e62eaf85b0ab4ae5e8090ad9038720b9116877ccbdb"
+          "attack_end_ns": 1523638440000000000
         }
       ],
       "unselected_attack_windows": []
@@ -226,29 +215,25 @@
           "campaign_id": "E5-FIVEDIRECTIONS/node_fivedirections_e5_bits_0515.csv",
           "uuid_count": 54,
           "attack_start_ns": 1557940440000000000,
-          "attack_end_ns": 1557941700000000000,
-          "file_hash": "sha256:0841d453aff67c8254cc1d4a47265ed5cc0c8d7a79c1708ca0ab2019574b8cd4"
+          "attack_end_ns": 1557941700000000000
         },
         {
           "campaign_id": "E5-FIVEDIRECTIONS/node_fivedirections_e5_copykatz_0509.csv",
           "uuid_count": 87,
           "attack_start_ns": 1557422700000000000,
-          "attack_end_ns": 1557424620000000000,
-          "file_hash": "sha256:9ba7f64b45aacb670a395356c14bf2a2a992ce9fccffd6dda40065752e6130de"
+          "attack_end_ns": 1557424620000000000
         },
         {
           "campaign_id": "E5-FIVEDIRECTIONS/node_fivedirections_e5_dns_0517.csv",
           "uuid_count": 11,
           "attack_start_ns": 1558111560000000000,
-          "attack_end_ns": 1558112220000000000,
-          "file_hash": "sha256:c4ca6910338afec0555128d15f00c9ff1bce80b44ffebfe39d84ab84f8b640e3"
+          "attack_end_ns": 1558112220000000000
         },
         {
           "campaign_id": "E5-FIVEDIRECTIONS/node_fivedirections_e5_drakon_0517.csv",
           "uuid_count": 6,
           "attack_start_ns": 1558123800000000000,
-          "attack_end_ns": 1558124160000000000,
-          "file_hash": "sha256:bedd5adeda44654add866eb54752f87da2e71b8fb711018975dc015aef6e954f"
+          "attack_end_ns": 1558124160000000000
         }
       ],
       "unselected_attack_windows": []
@@ -274,8 +259,7 @@
           "campaign_id": "h201/node_h201_0923.csv",
           "uuid_count": 2905,
           "attack_start_ns": 1569252180000000000,
-          "attack_end_ns": 1569259500000000000,
-          "file_hash": "sha256:b43c03d547b8d00b27a7b6faee6efdec4d4dcb47d992419147ce80363ad26d0e"
+          "attack_end_ns": 1569259500000000000
         }
       ],
       "unselected_attack_windows": []
@@ -301,8 +285,7 @@
           "campaign_id": "h501/node_h501_0924.csv",
           "uuid_count": 749,
           "attack_start_ns": 1569335280000000000,
-          "attack_end_ns": 1569353340000000000,
-          "file_hash": "sha256:16ed69a63742431d35bed1ca3ff27a314a21c3ef673eaaf6a346b1410abd5a42"
+          "attack_end_ns": 1569353340000000000
         }
       ],
       "unselected_attack_windows": []
@@ -327,15 +310,13 @@
           "campaign_id": "E5-CADETS/node_Nginx_Drakon_APT.csv",
           "uuid_count": 19,
           "attack_start_ns": 1558013460000000000,
-          "attack_end_ns": 1558015920000000000,
-          "file_hash": "sha256:2e5327b94fef4751c9edc8f530b5ff6b5cea867ef403fff33280d2672fa42c07"
+          "attack_end_ns": 1558015920000000000
         },
         {
           "campaign_id": "E5-CADETS/node_Nginx_Drakon_APT_17.csv",
           "uuid_count": 107,
           "attack_start_ns": 1558102500000000000,
-          "attack_end_ns": 1558121580000000000,
-          "file_hash": "sha256:10c3d8f11aa11f53a1fefa7fb84519e5a7a52be31ba805a696bb92e034949918"
+          "attack_end_ns": 1558121580000000000
         }
       ],
       "unselected_attack_windows": []
@@ -360,8 +341,7 @@
           "campaign_id": "E5-THEIA/node_THEIA_1_Firefox_Drakon_APT_BinFmt_Elevate_Inject.csv",
           "uuid_count": 70,
           "attack_start_ns": 1557946020000000000,
-          "attack_end_ns": 1557947280000000000,
-          "file_hash": "sha256:f13984a6cbdb01039605a8aa6ed1ab735bb49258a1cb543ab42bc5f1f6cd8a9b"
+          "attack_end_ns": 1557947280000000000
         }
       ],
       "unselected_attack_windows": []
@@ -389,15 +369,13 @@
           "campaign_id": "E5-CLEARSCOPE/node_clearscope_e5_appstarter_0515.csv",
           "uuid_count": 26,
           "attack_start_ns": 1557949080000000000,
-          "attack_end_ns": 1557951540000000000,
-          "file_hash": "sha256:6f2253b0eb68f15d856d4764b034786e4eb83c5c7457ad0dfb3d7a185de6fef6"
+          "attack_end_ns": 1557951540000000000
         },
         {
           "campaign_id": "E5-CLEARSCOPE/node_clearscope_e5_tester_0517.csv",
           "uuid_count": 8,
           "attack_start_ns": 1558124400000000000,
-          "attack_end_ns": 1558124880000000000,
-          "file_hash": "sha256:484fd8b9689a827c5c6c8dbcd6876954f37463823a6599f6da46dcfd4d2e8567"
+          "attack_end_ns": 1558124880000000000
         }
       ],
       "unselected_attack_windows": [
@@ -425,8 +403,7 @@
           "campaign_id": "h051/node_h051_0925.csv",
           "uuid_count": 114,
           "attack_start_ns": 1569421740000000000,
-          "attack_end_ns": 1569435900000000000,
-          "file_hash": "sha256:ff8af2562c6746b48f81445fa36a5860ebd9a4402fa6b83cd47ddda35bfdeb3b"
+          "attack_end_ns": 1569435900000000000
         }
       ],
       "unselected_attack_windows": []
