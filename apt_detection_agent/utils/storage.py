@@ -141,3 +141,18 @@ def verify_input_manifest(inventory):
     if inventory.get("freeze_hash") != digest(body):
         raise ValueError("input manifest identity mismatch")
     return inventory["freeze_hash"]
+
+
+def sync_directory(path):
+    """同步目录元数据，保证原子发布后的目录项持久化。"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def durable_json(path, value):
+    """原子保存紧凑 JSON 并同步父目录，作为可恢复提交点。"""
+    atomic_json(path, value, indent=None)
+    sync_directory(Path(path).parent)

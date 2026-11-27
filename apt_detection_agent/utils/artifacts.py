@@ -16,6 +16,7 @@ from apt_detection_agent.utils.storage import (
     digest,
     file_hash,
     path_component,
+    sync_directory,
 )
 
 
@@ -106,7 +107,7 @@ class ResultStore:
                     builder(temporary)
                     checksums = _sync_payload_checksums(temporary)
                     temporary.rename(path)
-                    _sync_directory(path.parent)
+                    sync_directory(path.parent)
                     with (locks / "index").open("a") as catalog_lock:
                         fcntl.flock(catalog_lock, fcntl.LOCK_EX)
                         catalog = self._index()
@@ -251,10 +252,10 @@ class ArtifactStore:
                     key=lambda p: len(p.parts),
                     reverse=True,
                 ):
-                    _sync_directory(directory)
-                _sync_directory(tmp)
+                    sync_directory(directory)
+                sync_directory(tmp)
                 os.rename(tmp, path)
-                _sync_directory(self.root)
+                sync_directory(self.root)
                 path.with_suffix(".failed.json").unlink(missing_ok=True)
             except BaseException as exc:
                 atomic_json(
@@ -349,12 +350,3 @@ def _sync_payload_checksums(path):
             os.fsync(handle.fileno())
         checksums[name] = file_hash(payload)
     return checksums
-
-
-def _sync_directory(path):
-    """同步目录元数据，保证原子发布后的目录项持久化。"""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
