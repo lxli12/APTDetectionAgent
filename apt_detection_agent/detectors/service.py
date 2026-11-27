@@ -1,74 +1,70 @@
 """按时间推进已部署检测器，发布当前可见评分。"""
 
 from __future__ import annotations
-from apt_detection_agent.utils.configuration import SEED
-from apt_detection_agent.detectors.artifacts import verify_prepared_artifact
-from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
+
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from itertools import groupby
-from pathlib import Path
-from threading import Lock
-from types import SimpleNamespace
-from typing import Literal
 import heapq
+from itertools import groupby
 import json
 import math
+from pathlib import Path
 import re
+from threading import Lock
 import time
+from types import SimpleNamespace
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict
 import torch
-from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
+
+from apt_detection_agent.agent.memory.records import AnomalyCard
+from apt_detection_agent.detectors.artifacts import (
+    iter_visible_rows,
+    load_deployment,
+    verify_prepared_artifact,
+)
+from apt_detection_agent.detectors.features.ocr_apt import ocr_features
 from apt_detection_agent.detectors.inference import (
-    score_is_anomalous,
     load_ocr_model,
     ocr_score_rows,
     ocr_scores,
+    score_is_anomalous,
 )
+from apt_detection_agent.detectors.interface import BatchedDetector, Detector
+from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.detectors.native import FrozenNativeBackend
-from apt_detection_agent.detectors.interface import Detector, BatchedDetector
-from apt_detection_agent.agent.memory.records import AnomalyCard
-from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
-from apt_detection_agent.environment.windows import Visibility
+from apt_detection_agent.environment.windows import Visibility, verify_timing_evidence
 from apt_detection_agent.preprocessing.dataset import (
     source_TEST as TEST,
-    source_TRAIN,
     source_TRAIN as TRAIN,
 )
-from apt_detection_agent.detectors.features.ocr_apt import ocr_features
-from apt_detection_agent.environment.windows import verify_timing_evidence
-from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
+from apt_detection_agent.utils.configuration import SEED, WINDOW_NS
 from apt_detection_agent.utils.runtime import (
     gpu_memory_usage,
-    release_gpu_cache,
     measured,
     profile_identity,
+    release_gpu_cache,
 )
 from apt_detection_agent.utils.storage import digest, file_hash
 
-# features）。
+_OCR_RNG_LOCK = Lock()
 
 
-# 基于已释放原始事件执行冻结核心模型的因果流式推理。
+class PublicMetadata(BaseModel):
+    """限制公开方法能力字段，排除标签与私有评估信息。"""
+
+    model_config = ConfigDict(extra="forbid")
+    granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
+    anomaly_view: str
+    feature_view: str
+    description: str = ""
+    supported_partitions: list[str]
 
 
-# ── 原生节点映射 ──
-# 将可见节点 UUID 解析为核心模型所需的原始索引与属性。
-
-
-# ── Velox 与 ORTHRUS 流式后端 ──
-# 管理冻结核心模型、原生图状态及流式推理阶段。
-
-
-# 统一推进冻结检测器时钟并提供可见窗口内的异常查询。
-
-# 声明内置核心检测器的公开粒度、异常视角与上游配置。
-
-
-# ── 检测器注册与窗口调用 ──
-# 管理检测器产物、执行配置与已释放评分。
 class FrozenDetectorRegistry:
-    """Background frozen detector clock; Agent queries never execute a model."""
+    """按固定并行计划推进全部冻结检测器，Agent 查询只读取已发布评分。"""
 
     def __init__(
         self,
@@ -85,7 +81,7 @@ class FrozenDetectorRegistry:
         qualification_mode=False,
         training_diagnostic=False,
     ):
-
+        """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
         if profile not in {"warm_cached", "cold_integrated"}:
             raise ValueError("explicit detector execution profile required")
         self.partition = partition
@@ -110,9 +106,8 @@ class FrozenDetectorRegistry:
         self.qualification_mode = qualification_mode
         self.training_diagnostic = training_diagnostic
         if training_diagnostic:
-
             if (
-                partition not in source_TRAIN
+                partition not in TRAIN
                 or profile != "cold_integrated"
                 or qualification_mode
             ):
@@ -132,7 +127,6 @@ class FrozenDetectorRegistry:
             ):
                 raise ValueError("score checksum mismatch")
             if artifact.get("production_data") is True:
-
                 if not artifact.get("deployment_manifest"):
                     raise FileNotFoundError(
                         "production artifact lacks verified deployment"
@@ -184,6 +178,7 @@ class FrozenDetectorRegistry:
         self.reset()
 
     def reset(self):
+        """清空已发布窗口并恢复各后端初始状态。"""
         self.end = None
         self.failed = False
         self.windows = []
@@ -192,6 +187,7 @@ class FrozenDetectorRegistry:
             backend.reset()
 
     def snapshot(self):
+        """保存已提交窗口和后端状态，拒绝记录失败的半完成窗口。"""
         if self.failed:
             raise RuntimeError("cannot checkpoint an uncommitted detector window")
         return {
@@ -202,6 +198,7 @@ class FrozenDetectorRegistry:
         }
 
     def restore(self, state):
+        """校验资源及执行配置后恢复同一窗口进度。"""
         if (
             state["registry_hash"] != self.hash
             or state["profile_hash"] != self.profile_hash
@@ -213,6 +210,7 @@ class FrozenDetectorRegistry:
             backend.restore(state["backends"][key])
 
     def capabilities(self):
+        """返回 Agent 可见的方法能力与部署就绪状态。"""
         allowed = {
             "description",
             "granularity",
@@ -233,10 +231,8 @@ class FrozenDetectorRegistry:
             for key, meta in self.templates.items()
         ]
 
-    catalog = capabilities
-
     def advance_window(self, start_ns, end_ns, edges):
-
+        """并行完成当前窗口的全部方法推理，验证结果后统一发布。"""
         if (
             end_ns - start_ns != WINDOW_NS
             or start_ns % WINDOW_NS
@@ -249,7 +245,7 @@ class FrozenDetectorRegistry:
         edges = tuple(edges)
         if any(not start_ns <= edge.event_ns < end_ns for edge in edges):
             raise ValueError("detector input contains an event outside this window")
-        # A failure leaves backend state uncommitted; only reset/restore may resume it.
+
         self.failed = True
         began = time.perf_counter_ns()
         ids = self.concurrency_profile["order"]
@@ -337,6 +333,7 @@ class FrozenDetectorRegistry:
         limit=None,
         include_total=False,
     ):
+        """从已发布评分中筛选时间范围和异常结果，再按分数生成告警卡。"""
         if self.qualification_mode:
             raise PermissionError("qualification worker cannot serve Agent queries")
         boundary = visible.event_ns
@@ -414,23 +411,8 @@ class FrozenDetectorRegistry:
         return (cards, len(candidates)) if include_total else cards
 
 
-# 声明候选检测器的公开能力描述。
-
-
-# ── 公开能力注册表 ──
-# 只读取不含标签的冻结准入注册表。
-# 约束公开注册表中允许出现的检测器元数据。
-class PublicMetadata(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
-    anomaly_view: str
-    feature_view: str
-    description: str = ""
-    supported_partitions: list[str]
-
-
 def load_public_registry(path, expected_hash):
-    """Read only a frozen, GT-free admission projection, never its private report."""
+    """读取并验证冻结的公开方法注册表与实验分区。"""
 
     body = json.loads(Path(path).read_text())
     templates = body["templates"]
@@ -438,7 +420,6 @@ def load_public_registry(path, expected_hash):
         raise ValueError("nonempty frozen registry required")
 
     for key, value in templates.items():
-
         if not re.fullmatch(r"[a-z][a-z0-9_]+", key):
             raise ValueError("invalid public template identity")
         metadata = PublicMetadata.model_validate(value)
@@ -454,32 +435,43 @@ def load_public_registry(path, expected_hash):
     return templates
 
 
-# 调度冻结后端的窗口推理，并分别记录各执行阶段耗时。
+def load_backends(descriptors, dataset):
+    """只装载当前支持的冻结后端，不调用训练入口。"""
+
+    result = {}
+    for detector_id, descriptor in descriptors.items():
+        if descriptor["kind"] == "native":
+            backend = FrozenNativeBackend(descriptor, dataset)
+            backend.descriptor_hash = digest(descriptor)
+            result[detector_id] = backend
+            continue
+        if descriptor.get("update_order") != "score_before_update":
+            raise ValueError("frozen score-before-update descriptor required")
+        if descriptor["kind"] == "ocr_apt":
+            backend = FrozenOCRBackend(descriptor, dataset)
+        else:
+            raise ValueError(
+                "native cold backend is not implemented/admitted for this descriptor"
+            )
+        backend.descriptor_hash = digest(descriptor)
+        result[detector_id] = backend
+    return result
 
 
-# ── 单窗口执行与原始计时 ──
-# (time.perf_counter_ns() - began) / 1000000.0, **backend.metrics})；或 (rows, telemetry)。
 def measure_window(backend: Detector, detector_id: str, start: int, end: int, edges):
+    """执行一个冻结后端窗口并附加方法身份和耗时。"""
     result = backend.advance_window(start, end, edges)
     return result.rows, {"detector_id": detector_id, **result.metrics}
 
 
-# ── 统计流式后端 ──
-# 按原生统计间隔运行冻结统计模型。
-
-
-# OCR采样与VAE使用PyTorch随机流；后端独立保存，回滚不改变下一次评分。
-_OCR_RNG_LOCK = Lock()
-
-
-# ── OCR-APT 与 NODLINK 流式后端 ──
 class FrozenOCRBackend(BatchedDetector):
-    """从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。"""
+    """由当前已释放事件构图，执行冻结 OCR-APT 类型网络与子图关联。"""
 
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
     def __init__(self, descriptor, dataset):
+        """校验并装载冻结模型、校准及构图资源，建立独立随机状态。"""
         self.descriptor = deepcopy(descriptor)
         self.identity = digest(descriptor)
         self.dataset = dataset
@@ -500,7 +492,6 @@ class FrozenOCRBackend(BatchedDetector):
             torch.manual_seed(SEED)
             self.model = load_ocr_model(descriptor)
         self.device = self.model.device
-        self.reference = None
         self.graph_buffer = None
         if descriptor.get("graph_mode") == "pidsmaker":
             self.graph_buffer = NativeGraphBuffer(
@@ -512,6 +503,7 @@ class FrozenOCRBackend(BatchedDetector):
         self.reset()
 
     def reset(self):
+        """恢复图缓冲、时间进度及固定种子的随机状态。"""
         self.end = None
         if self.graph_buffer is not None:
             self.graph_buffer.reset()
@@ -523,6 +515,7 @@ class FrozenOCRBackend(BatchedDetector):
         )
 
     def snapshot(self):
+        """保存当前窗口、图缓冲进度及独立随机状态。"""
         return {
             "identity": self.identity,
             "end": self.end,
@@ -534,6 +527,7 @@ class FrozenOCRBackend(BatchedDetector):
         }
 
     def restore(self, state):
+        """验证冻结资源身份并恢复窗口处理状态。"""
         if state["identity"] != self.identity:
             raise ValueError("OCR snapshot identity differs")
         self.end = state["end"]
@@ -547,13 +541,16 @@ class FrozenOCRBackend(BatchedDetector):
         )
 
     def synchronize(self):
+        """等待本后端 CUDA 操作完成以获得准确阶段耗时。"""
         if str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.device)
 
     def memory_usage(self):
+        """报告当前设备的显存使用量。"""
         return gpu_memory_usage(self.device)
 
     def native_batches(self, start, end, edges):
+        """按冻结构图规则生成当前完整窗口的原生批次。"""
         if (
             start % self.interval
             or end % self.interval
@@ -586,6 +583,7 @@ class FrozenOCRBackend(BatchedDetector):
         self.end = end
 
     def feature_update(self, batch):
+        """将可见事件和节点转换为训练词表对应的 OCR 特征。"""
         start, end, edges, release_end, required = batch
         nodes = [
             self.dataset.node(uuid, Visibility(release_end)).model_dump()
@@ -608,6 +606,7 @@ class FrozenOCRBackend(BatchedDetector):
         return (data, metadata, view["edges"])
 
     def infer(self, features):
+        """在独立随机状态下执行冻结网络，随后保存本后端随机进度。"""
         devices = [torch.device(self.device)] if self.cuda_rng is not None else []
         with _OCR_RNG_LOCK, torch.random.fork_rng(devices=devices):
             torch.set_rng_state(self.cpu_rng)
@@ -620,9 +619,11 @@ class FrozenOCRBackend(BatchedDetector):
         return scores
 
     def update_state(self, features, scores):
+        """冻结网络不更新权重、中心或半径。"""
         pass
 
     def materialize_rows(self, features, scores):
+        """将节点分数转换为当前窗口异常子图与原始事件引用。"""
         rows = ocr_score_rows(scores, features[1], self.calibration)
         return score_window_subgraphs(
             rows,
@@ -632,27 +633,3 @@ class FrozenOCRBackend(BatchedDetector):
             self.threshold,
             self.calibration,
         )
-
-
-# ── 后端装配 ──
-def load_backends(descriptors, dataset):
-    """Tool-process loader: frozen resources only, never imports offline fit paths."""
-
-    result = {}
-    for detector_id, descriptor in descriptors.items():
-        if descriptor["kind"] == "native":
-            backend = FrozenNativeBackend(descriptor, dataset)
-            backend.descriptor_hash = digest(descriptor)
-            result[detector_id] = backend
-            continue
-        if descriptor.get("update_order") != "score_before_update":
-            raise ValueError("frozen score-before-update descriptor required")
-        if descriptor["kind"] == "ocr_apt":
-            backend = FrozenOCRBackend(descriptor, dataset)
-        else:
-            raise ValueError(
-                "native cold backend is not implemented/admitted for this descriptor"
-            )
-        backend.descriptor_hash = digest(descriptor)
-        result[detector_id] = backend
-    return result

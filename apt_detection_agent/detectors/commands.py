@@ -1,20 +1,19 @@
 """检测器准备、评价和测量命令。"""
 
 from __future__ import annotations
-from pathlib import Path
+
 import argparse
 import json
-from apt_detection_agent.detectors.configuration import (
-    DetectorConfig,
-    load_config as detectorctl_load_config,
-)
-from apt_detection_agent.utils.storage import atomic_json
+from pathlib import Path
+
+from apt_detection_agent.detectors.configuration import DetectorConfig, load_config
+from apt_detection_agent.detectors.training import execute, train
 from apt_detection_agent.utils.configuration import resolve_root_paths
-from apt_detection_agent.detectors.training import execute
-from apt_detection_agent.detectors.training import train
+from apt_detection_agent.utils.storage import atomic_json
 
 
 def detectorctl_main(argv=None):
+    """解析统一训练、验证、状态及配置结构命令并输出结果。"""
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"
     )
@@ -30,9 +29,8 @@ def detectorctl_main(argv=None):
         return 0
     if not args.config:
         parser.error("--config required for a reproducible resource selection")
-    # 解析帮助和配置 schema 后才装载 detector 的可选训练依赖。
 
-    config = detectorctl_load_config(args.config)
+    config = load_config(args.config)
     if (
         args.output
         and config.result_root.resolve() not in args.output.resolve().parents

@@ -19,6 +19,12 @@ from apt_detection_agent.utils.storage import digest
 
 TRAIN = tuple(EXPERIMENT["train_partitions"])
 TEST = tuple(EXPERIMENT["test_partitions"])
+CALIBRATION_SPLITS = {
+    "velox": "validation",
+    "orthrus": "validation",
+    "nodlink": "train",
+    "ocr_apt": "validation",
+}
 
 
 class Scoring(Strict):

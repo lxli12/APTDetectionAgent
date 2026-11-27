@@ -26,27 +26,19 @@ def score_is_anomalous(row, thresholds):
     return row["score"] > cutoff
 
 
-# ── 原生批次评分转换 ──
-
-
 # 提供分区内的确定性活动统计、参考比较与异常校准。
 
 
-# ── 统计参考拟合与评分 ──
 # 管理正常训练活动分布与辅助异常评分。
 class NormalReference:
     """正常训练活动参考，供 compare_normal_profile 取证比较使用。"""
 
     def __init__(self, partition, interval_ns):
+        """固定正常参考所属分区和统计窗口长度。"""
         self.partition, self.interval_ns = partition, interval_ns
 
     def fit_windows(self, windows, scratch, progress=None):
-        """Exact fit with only one native window's entity sets resident at a time.
-
-        The temporary summary lives beside the data-disk artifact. Global relation
-        probabilities are applied after the train stream ends, never estimated
-        from a prefix or from validation/test data.
-        """
+        """逐窗汇总正常训练活动；流结束后再用完整训练频率计算参考分布。"""
 
         scratch = Path(scratch)
         relations, destinations = Counter(), Counter()
@@ -127,8 +119,8 @@ class NormalReference:
                 scratch.unlink(missing_ok=True)
 
 
-# ── 统计基线对比 ──
 def reference_profile(profile, source, feature_distributions):
+    """封装统计分布、训练来源及固定参考身份。"""
     body = {
         "profile_kind": "auxiliary_outgoing_entity_window_statistics",
         "partition": profile["partition"],
@@ -153,6 +145,7 @@ def reference_profile(profile, source, feature_distributions):
 
 
 def validate_reference(body, partition):
+    """验证正常参考的分区、训练来源、窗口和排序分布。"""
     if body["fit_split"] != "train":
         raise ValueError("normal reference requires training data")
     if (
@@ -180,12 +173,12 @@ def validate_reference(body, partition):
     return body
 
 
-# 工具合同与计算共用同一组特征；别名只用于读取历史调用。
+# 工具合同与计算共用同一组正常活动特征。
 BASELINE_FEATURES = ("event_count", "fanout", "rarity", "destination_novelty")
 
 
 def current_features(edges, profile):
-    """Raw outgoing activity measures; reference probabilities are train-only."""
+    """计算当前出向活动统计，稀有度和新目的地只参照正常训练资源。"""
     total = max(1, profile["total"])
     return {
         "event_count": len(edges),
@@ -208,6 +201,7 @@ def current_features(edges, profile):
 
 
 def compare_reference(edges, reference, requested, coverage, *, measured=None):
+    """报告指定活动特征与正常参考的差异及比较覆盖范围。"""
     if not requested or any(x not in BASELINE_FEATURES for x in requested):
         raise ContractError("baseline_feature_unsupported")
     valid = bool(reference)
@@ -262,7 +256,6 @@ def compare_reference(edges, reference, requested, coverage, *, measured=None):
     }
 
 
-# ── 重构模型评分与权重加载 ──
 def ocr_scores(model, features):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
     with torch.no_grad():
@@ -278,8 +271,8 @@ def ocr_score_rows(values, metadata, calibration):
         raise ValueError("invalid reconstruction scores/lineage")
     rows = []
     for index, (node, value) in enumerate(zip(metadata["node_uuids"], values)):
-        kind = metadata.get("node_types", [None] * len(values))[index]
-        reference = calibration[kind] if isinstance(calibration, dict) else calibration
+        kind = metadata["node_types"][index]
+        reference = calibration[kind]
         rows.append(
             {
                 "node_uuids": [node],

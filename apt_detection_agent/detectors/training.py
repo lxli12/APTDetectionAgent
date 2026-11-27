@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import fcntl
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
@@ -15,7 +15,6 @@ import platform
 import resource
 import shutil
 import tempfile
-from threading import Lock
 import time
 from types import SimpleNamespace
 
@@ -32,7 +31,7 @@ from apt_detection_agent.detectors.artifacts import (
     verify_prepared_artifact,
     write_score_shards,
 )
-from apt_detection_agent.detectors.configuration import load_config, resource_root
+from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS, load_config
 from apt_detection_agent.detectors.features.nodlink import NodlinkFeatures
 from apt_detection_agent.detectors.features.ocr_apt import (
     fit_time_bounds,
@@ -79,7 +78,7 @@ from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.artifacts import ArtifactStore, ResultStore, update_run
-from apt_detection_agent.utils.configuration import SEED, load_yaml
+from apt_detection_agent.utils.configuration import SEED, load_yaml, resource_root
 from apt_detection_agent.utils.runtime import (
     Progress,
     append_metrics,
@@ -115,7 +114,6 @@ METHOD_SOURCES = {
         "revision": "d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3",
     },
 }
-_TRAIN_LOCK = Lock()
 
 
 def train(config, split="agent_train") -> list[dict]:
@@ -128,17 +126,9 @@ def train(config, split="agent_train") -> list[dict]:
     execution = load_yaml(ROOT / "configs/execution.yaml")["detector_training"]
     if execution["workers"] == 1:
         return [prepare_one(config, job) for job in selected]
-    executor = (
-        ProcessPoolExecutor
-        if execution["executor"] == "process"
-        else ThreadPoolExecutor
-    )
-    options = (
-        {"mp_context": get_context("spawn")}
-        if execution["executor"] == "process"
-        else {}
-    )
-    with executor(max_workers=execution["workers"], **options) as pool:
+    with ProcessPoolExecutor(
+        max_workers=execution["workers"], mp_context=get_context("spawn")
+    ) as pool:
         return list(pool.map(partial(prepare_one, config), selected))
 
 
@@ -191,7 +181,6 @@ def prepare_normal_reference(config, output, adapter=None):
 def jobs(config, split):
     """按启用方法和指定 Agent 划分展开分区任务及输入身份。"""
     allowed = set(TRAIN if split == "agent_train" else TEST)
-    # 展开已启用检测器的分区和随机种子任务。
     for spec in config.detectors:
         if spec.enabled:
             plugin = preparation_method(spec.template_id)
@@ -480,7 +469,7 @@ class GraphPreparation:
             "template_id": spec.template_id,
             "threshold": calibration["threshold"],
             "fit_split": "train",
-            "calibration_split": "train" if method == "nodlink" else "validation",
+            "calibration_split": CALIBRATION_SPLITS[method],
             "production_data": True,
             "upstream_repository": identity["repository"],
             "stage": "native_score" if config.offline_scoring else "runtime_ready",
@@ -527,11 +516,10 @@ class OCRPreparation:
     def prepare(self, spec, partition, source, config, work):
         """准备固定窗口来源，再顺序构建 OCR 特征、训练和校准产物。"""
         params = _parameters(spec, partition, source)
-        if spec.template_id == "ocr_apt":
-            defaults = load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
-                "subgraphs"
-            ]
-            params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
+        defaults = load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
+            "subgraphs"
+        ]
+        params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
         allowed = {
             "source_index",
             "source_index_hash",
@@ -548,31 +536,30 @@ class OCRPreparation:
         params.pop("source_export", None)
         params.pop("source_index_hash", None)
         params["source_index"] = str(source_index)
-        with _TRAIN_LOCK:
-            return prepare_ocr(
-                {
-                    **params,
-                    "profile": spec.fit,
-                    "template": spec.template_id,
-                    "artifact_store": str(config.artifact_store),
-                    "result_run": str(
-                        detector_result_root(
-                            config.output_root,
-                            partition,
-                            spec.template_id,
-                            config.experiment,
-                        )
-                    ),
-                    "output": str(work),
-                    "frozen_inventory": config.frozen_inventory,
-                    "scoring": spec.scoring.model_dump(),
-                    "offline_scoring": config.offline_scoring,
-                    "feature_view": spec.feature_view,
-                    "source_identity": source.model_dump(
-                        mode="json", exclude={"parameters"}
-                    ),
-                }
-            )
+        return prepare_ocr(
+            {
+                **params,
+                "profile": spec.fit,
+                "template": spec.template_id,
+                "artifact_store": str(config.artifact_store),
+                "result_run": str(
+                    detector_result_root(
+                        config.output_root,
+                        partition,
+                        spec.template_id,
+                        config.experiment,
+                    )
+                ),
+                "output": str(work),
+                "frozen_inventory": config.frozen_inventory,
+                "scoring": spec.scoring.model_dump(),
+                "offline_scoring": config.offline_scoring,
+                "feature_view": spec.feature_view,
+                "source_identity": source.model_dump(
+                    mode="json", exclude={"parameters"}
+                ),
+            }
+        )
 
 
 def train_velox(store, output, settings, partition):
@@ -1250,7 +1237,7 @@ def prepare_ocr(config):
         weights_path / "weights.pt", map_location="cpu", weights_only=False
     )
     adapter.model.restore(weights)
-    calibration_split = "validation"
+    calibration_split = CALIBRATION_SPLITS[template]
 
     def calibrate(path):
         """使用正常验证窗口确定类型阈值和分数参考分布。"""

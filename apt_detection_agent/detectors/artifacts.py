@@ -1,9 +1,12 @@
 """检测器评分数据合同、部署加载与结果路径。"""
 
 from __future__ import annotations
+
+import json
 from math import isfinite
 from pathlib import Path
-import json
+
+from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
 from apt_detection_agent.utils.artifacts import ResultStore
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.storage import (
@@ -25,9 +28,8 @@ def detector_result_root(detector_output_root, dataset, method, experiment="defa
     )
 
 
-# WINDOW_NS - 1) // WINDOW_NS * WINDOW_NS)。
 def score_release_end(row):
-    """First closed Agent window in which all scorer inputs are available."""
+    """计算全部输入可用后的首个完整 Agent 窗口结束时刻。"""
 
     event = row.get("score_event_time", row["event_ns"])
     event_max = row.get("event_time_max", event)
@@ -38,12 +40,7 @@ def score_release_end(row):
 
 
 def compact_score_rows(rows, inputs=None):
-    """Use the same content-addressed input references as on-disk score shards.
-
-    Runtime rows may share a large immutable native graph input list. Hash each
-    shared list once per traversal, without serializing it once per score row.
-    Optional inputs makes a diagnostic self-contained without duplicating lists.
-    """
+    """将共享输入列表转为内容引用，同一列表每次遍历只计算一次摘要。"""
     references = {}
     for original in rows:
         row = dict(original)
@@ -60,6 +57,7 @@ def compact_score_rows(rows, inputs=None):
 
 
 def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
+    """按行数或日期写入评分分片，将重复输入列表单独保存。"""
     if shard_by not in {"rows", "event_day"}:
         raise ValueError("invalid shard policy")
     if max_rows < 1:
@@ -74,6 +72,7 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
     shard_inputs = {}
 
     def flush():
+        """发布当前评分缓冲及其输入引用，随后清空分片状态。"""
         if not buffer:
             return
         path = root / f"scores-{len(shards):06}.jsonl"
@@ -141,6 +140,7 @@ def read_score_stream(path):
 
 
 def iter_visible_rows(artifact, visible_until_exclusive):
+    """校验并读取已释放评分，复用当前输入列表以控制常驻内存。"""
     if artifact.get("artifact_kind") == "runtime_resources":
         raise ValueError("runtime resources require window inference, not score replay")
     if "rows" in artifact:
@@ -179,13 +179,14 @@ def iter_visible_rows(artifact, visible_until_exclusive):
                             or digest(values) != ref
                         ):
                             raise ValueError("scorer input identity mismatch")
-                        inputs.clear()  # retain only the current native window
+                        inputs.clear()
                         inputs[ref] = values
                     row["required_edge_ids"] = inputs[ref]
                 yield row
 
 
 def verify_score_artifact(artifact):
+    """校验离线分数、方法校准划分及事件来源和时间边界。"""
     if artifact.get("artifact_kind") == "runtime_resources":
         raise ValueError(
             "offline scores unavailable; prepare a separate experiment with offline_scoring=true"
@@ -194,7 +195,8 @@ def verify_score_artifact(artifact):
         raise ValueError("score index checksum mismatch")
     if (
         artifact.get("fit_split") != "train"
-        or artifact.get("calibration_split") != "validation"
+        or artifact.get("calibration_split")
+        != CALIBRATION_SPLITS[artifact["template_id"]]
     ):
         raise ValueError("detector fit/calibration split mismatch")
     thresholds = artifact["threshold"]
@@ -209,8 +211,6 @@ def verify_score_artifact(artifact):
     required_object, required_set = None, None
     # 逐行核验全部评分及其共享输入关联。
     for row in iter_visible_rows(artifact, 2**63 - 1):
-        # The shard reader owns each checksummed input list and never mutates it.
-        # Keep only the current window, while checking lineage for every score.
         required = row["required_edge_ids"]
         if required is not required_object:
             required_object, required_set = required, set(required)
@@ -239,11 +239,13 @@ def verify_score_artifact(artifact):
 
 
 def verify_prepared_artifact(artifact):
+    """验证在线冻结资源；离线评分使用同一来源合同。"""
     if artifact.get("artifact_kind") != "runtime_resources":
         return verify_score_artifact(artifact)
     if (
         artifact.get("fit_split") != "train"
-        or artifact.get("calibration_split") != "validation"
+        or artifact.get("calibration_split")
+        != CALIBRATION_SPLITS[artifact["template_id"]]
     ):
         raise ValueError("detector fit/calibration split mismatch")
     if any(key in artifact for key in ("rows", "shards", "score_hash", "score_root")):
@@ -266,70 +268,25 @@ def verify_prepared_artifact(artifact):
 
 
 def load_deployment(path, expected_hash=None):
+    """从当前 run.json 部署清单装载冻结产物并验证依赖。"""
     path = Path(path)
-    if path.name == "run.json":
-        run = json.loads(path.read_text())
-        manifest = run.get("deployment")
-        if not manifest:
-            raise FileNotFoundError("detector preparation is incomplete")
-        body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
-        if (
-            digest(body) != manifest.get("deployment_hash")
-            or digest(manifest["identity"]) != manifest["job_key"]
-        ):
-            raise ValueError("deployment identity changed")
-        if expected_hash and expected_hash != manifest["deployment_hash"]:
-            raise ValueError("deployment differs from pinned resource")
-        artifact = manifest["artifact"]
-        if verify_prepared_artifact(artifact) != manifest["verification"]:
-            raise ValueError("deployment score stream changed")
-        # 权重与特征复用前也校验；不能只验证小型 run.json。
-        store = ResultStore(
-            manifest["artifact_store"], path.parent, artifact["partition"]
-        )
-        for key in manifest.get("parents", {}).values():
-            store.read(key)
-        return artifact, manifest
-    if any(
-        (path.parent / name).is_symlink()
-        for name in (
-            "manifest.json",
-            "READY",
-            "cards-index.json",
-            "score_artifact.json",
-        )
-    ):
-        raise ValueError("deployment files must be regular immutable files")
-    if not (path.parent / "READY").is_file():
-        raise FileNotFoundError("deployment not ready")
-    manifest = json.loads(path.read_text())
+    run = json.loads(path.read_text())
+    manifest = run.get("deployment")
+    if not manifest:
+        raise FileNotFoundError("detector preparation is incomplete")
     body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
-    if manifest.get("status") != "COMPLETE" or digest(body) != manifest.get(
-        "deployment_hash"
+    if (
+        digest(body) != manifest.get("deployment_hash")
+        or digest(manifest["identity"]) != manifest["job_key"]
     ):
         raise ValueError("deployment identity changed")
-    if digest(manifest["identity"]) != manifest["job_key"]:
-        raise ValueError("deployment job key differs from source/code identity")
     if expected_hash and expected_hash != manifest["deployment_hash"]:
         raise ValueError("deployment differs from pinned resource")
-    if (path.parent / "READY").read_text().strip() != manifest["deployment_hash"]:
-        raise ValueError("deployment READY identity differs")
-    if file_hash(path.parent / "cards-index.json") != manifest["cards_index_hash"]:
-        raise ValueError("cards index changed")
-    artifact_path = path.parent / "score_artifact.json"
-    if file_hash(artifact_path) != manifest["artifact_file_hash"]:
-        raise ValueError("deployment artifact changed")
-    artifact = json.loads(artifact_path.read_text())
-    verification = verify_score_artifact(artifact)
-    if verification != manifest["verification"] or verification != json.loads(
-        (path.parent / "cards-index.json").read_text()
-    ):
-        raise ValueError("deployment verification summary differs from score stream")
-    if manifest["parents"] != artifact.get("dependency_hashes", {}):
-        raise ValueError("deployment dependency identity differs")
-    if (
-        artifact.get("shards") is not None
-        and sum(s["count"] for s in artifact["shards"]) != verification["row_count"]
-    ):
-        raise ValueError("deployment score row count differs from shard index")
+    artifact = manifest["artifact"]
+    if verify_prepared_artifact(artifact) != manifest["verification"]:
+        raise ValueError("deployment score stream changed")
+    # 权重与特征复用前也校验；不能只验证小型 run.json。
+    store = ResultStore(manifest["artifact_store"], path.parent, artifact["partition"])
+    for key in manifest.get("parents", {}).values():
+        store.read(key)
     return artifact, manifest

@@ -48,7 +48,11 @@ from apt_detection_agent.environment.tools.registry import (
     default_registry,
 )
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
-from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform, source_TRAIN
+from apt_detection_agent.preprocessing.dataset import (
+    DatasetAdapter,
+    public_platform,
+    source_TRAIN,
+)
 from apt_detection_agent.environment.windows import SourceCalendar, Visibility
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import WINDOW_NS, load_yaml, project_paths
@@ -748,7 +752,7 @@ class APTStreamEnv:
         """返回当前公开窗口、处理状态和剩余预算。"""
         return {
             "available_tools": [name for name, spec in self.registry.specs.items()],
-            "catalog": self.detectors.catalog(),
+            "catalog": self.detectors.capabilities(),
             "schema": {
                 "node_types": ["subject", "file", "netflow"],
                 # 公开适配器实际返回的字段及其证据含义，供策略确定查询范围。
