@@ -1,18 +1,19 @@
 """轨迹质量检查、去重、配额筛选及调用版本核验。"""
 
 from __future__ import annotations
+
 from collections import Counter, defaultdict, deque
 from datetime import datetime
-from pathlib import Path
 import json
+from pathlib import Path
+
 import yaml
+
 from apt_detection_agent.agent.trace import validate_trace
 from apt_detection_agent.evaluation.evaluation import read_completed_run
 from apt_detection_agent.learning.reward import score_run
-from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.configuration import SEED, resource_root
 from apt_detection_agent.utils.storage import canonical, digest
-from apt_detection_agent.utils.configuration import resource_root
-
 
 # 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
@@ -26,12 +27,13 @@ MINIMUM = _selection["minimum"]
 STAGES = _selection["stages"]
 
 
-# 'ops': c['operations'], 'facts': [[x['raw_refs'] for x in c['cards…。
 def semantic_signature(calls):
+    """归一化调查记录编号，计算保持源事实身份的语义去重签名。"""
     aliases = {}
     counters = Counter()
 
     def normalize(value, key=""):
+        """递归去除自由文本并统一生成记录的引用编号。"""
         if isinstance(value, dict):
             return {
                 k: normalize(v, k)
@@ -82,12 +84,11 @@ def semantic_signature(calls):
     )
 
 
-# ── 质量检查与有效决策掩码 ──
-# effective_step_ratio, accepted, signature, skill_tags, error_recovered）。
 def assess(records):
+    """依据实际执行及证据使用判断轨迹技能和有效决策比例。"""
     calls = validate_trace(records)
     T = len(calls)
-    if calls[-1].get("result", {}).get("status") != "ok":
+    if (calls[-1].get("result") or {}).get("status") != "ok":
         raise ValueError("trajectory ends in illegal tool state")
     later_refs = [set() for _ in calls]
     used = set()
@@ -109,7 +110,6 @@ def assess(records):
     focus_improved = False
     initial = next(
         (s["payload"]["memory"] for s in records if s["kind"] == "initial_state"),
-        # 没有匹配记录时明确返回空值。
         None,
     )
     if initial:
@@ -122,14 +122,12 @@ def assess(records):
         )
     # 仅依据实际成功执行的动作统计调查技能和有效性。
     for i, c in enumerate(calls):
-        success = c.get("result", {}).get("status") == "ok"
+        success = (c.get("result") or {}).get("status") == "ok"
         ops = c["operations"]
         opnames = {o["op"] + ":" + o["arguments"]["operation"] for o in ops}
         names |= opnames
         raw_ids = {x["record_id"] for x in c["cards"]["evidence"]} | {
-            x["record_id"]
-            # 逐项遍历下面的集合，保持结果与来源记录对齐。
-            for x in c["cards"]["anomalies"]
+            x["record_id"] for x in c["cards"]["anomalies"]
         }
         new = raw_ids - seen_cards
         seen_cards |= raw_ids
@@ -162,7 +160,9 @@ def assess(records):
                 changed = True
         wake_cases.update(c.get("wake", {}))
         recovery = (
-            success and i > 0 and calls[i - 1].get("result", {}).get("status") != "ok"
+            success
+            and i > 0
+            and (calls[i - 1].get("result") or {}).get("status") != "ok"
         )
         recovered |= recovery
         if opnames & {"update_investigation:link"} and new & later_refs[i]:
@@ -190,22 +190,20 @@ def assess(records):
         primary = "competing_hypotheses"
     elif any(
         c["valid"]
-        and c.get("result", {}).get("tool_name") == "query_entity_events"
+        and (c.get("result") or {}).get("tool_name") == "query_entity_events"
         and c["end"]["decision"]["action"]["arguments"]["operation"] == "neighbors"
         for c in calls
     ):
         primary = "causal_investigation"
     elif any(
-        c["valid"] and c.get("result", {}).get("tool_name") == "query_detector"
+        c["valid"] and (c.get("result") or {}).get("tool_name") == "query_detector"
         for c in calls
     ):
         primary = "detector_triage"
-    # 其余情况使用下面的替代路径。
     else:
         primary = "monitor_benign"
     count = sum(effective)
     minimum, ratio = MINIMUM[primary]
-    # 返回按字段组织的记录。
     return {
         "primary_type": primary,
         "effective_mask": effective,
@@ -219,9 +217,8 @@ def assess(records):
     }
 
 
-# ── 候选来源核验 ──
 def verify_candidate(candidate, label_metadata=None, universe_path=None):
-
+    """核验教师来源、完整执行及训练奖励对应的候选身份。"""
     run = read_completed_run(candidate["run_path"])
     identity = json.loads((Path(candidate["run_path"]) / "attempt.json").read_text())
     if (
@@ -262,13 +259,10 @@ def verify_candidate(candidate, label_metadata=None, universe_path=None):
         or run["manifest"]["termination_reason"] == "protocol_invalid_limit"
     ):
         raise ValueError("candidate is not a legal production trajectory")
-    # 返回已执行调查。
     return run
 
 
-# ── 语料选择和去重 ──
 def select_corpus(
-    # 参数 candidates：候选线索。
     candidates,
     # 所选择的语料规模阶段。
     stage,
@@ -279,19 +273,17 @@ def select_corpus(
     # 完整评价节点集合。
     universe_path=None,
 ):
+    """按质量、任务族上限、语义去重和类别配额选择语料。"""
     target, families_required, family_cap, effective_required = STAGES[stage]
     buckets = defaultdict(lambda: defaultdict(deque))
     rejected = []
     # 验证并分组候选轨迹，同时记录拒绝原因。
     for candidate in sorted(candidates, key=lambda c: c["trajectory_id"]):
-        # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
         try:
-            # 调用 verify_candidate。
             verify_candidate(candidate, label_metadata, universe_path)
             quality = assess(candidate["spans"])
             if not quality["accepted"]:
                 raise ValueError("effective-step quality threshold")
-        # 捕获此类失败，按下面规则恢复或拒绝继续。
         except (ValueError, KeyError, FileNotFoundError) as exc:
             rejected.append(
                 {"trajectory_id": candidate["trajectory_id"], "reason": str(exc)}
@@ -372,15 +364,14 @@ def select_corpus(
         and effective >= effective_required
         and not deficits,
     }
-    # 返回选定轨迹、manifest。
     return accepted, manifest
 
 
 # 生成绑定轨迹身份的审阅样本与待填写回执。
 
 
-# ── 语料审阅与版本记录 ──
 def review_packet(candidates, manifest, count=32, reviewer_type="human"):
+    """按技能和教师分层生成确定性的审阅样本包。"""
     if type(count) is not int or count < 1:
         raise ValueError("freeze a positive review count")
     if reviewer_type not in {"human", "assistant"}:
@@ -394,7 +385,6 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
         raise ValueError("review sample must cover every observed skill/teacher group")
     ordered = []
     for key in sorted(groups):
-        # 调用 groups[key].sort；目标为 groups[key]。
         groups[key].sort(
             key=lambda c: digest(
                 {
@@ -425,13 +415,11 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
             for c in ordered
         ],
     }
-    # 返回按字段组织的记录。
     return {**body, "packet_hash": digest(body)}
 
 
-# decisions）。
 def pending_receipt(packet):
-    # 返回按字段组织的记录。
+    """生成绑定样本身份的待填写审阅回执。"""
     return {
         "packet_hash": packet["packet_hash"],
         "reviewer": None,
@@ -450,8 +438,8 @@ def pending_receipt(packet):
     }
 
 
-# response_observed_to_utc, identities, usage）。
 def version_inventory(spans):
+    """汇总实际教师调用的版本证据、时间范围及用量。"""
     calls = [r["payload"] for r in spans if r["kind"] == "llm"]
     groups, times = {}, []
     missing = 0
@@ -495,7 +483,6 @@ def version_inventory(spans):
         group["response_observed_to_utc"] = max(group["response_observed_to_utc"], when)
         group["calls"] += 1
         times.append(when)
-    # 返回按字段组织的记录。
     return {
         "calls": len(calls),
         "missing_provenance": missing,
@@ -547,12 +534,10 @@ def verify_corpus_review(corpus):
         raise ValueError(
             "assistant review requires every trace, model identity and individual notes"
         )
-    # 执行可失败的操作，由下面的异常或收尾分支处理恢复。
     try:
         reviewed = datetime.fromisoformat(receipt["reviewed_at_utc"])
         if reviewed.tzinfo is None:
             raise ValueError("timezone missing")
-    # 捕获此类失败，按下面规则恢复或拒绝继续。
     except (ValueError, TypeError, KeyError) as exc:
         raise ValueError(
             "trajectory review requires a timezone-aware timestamp"
@@ -567,9 +552,7 @@ def verify_corpus_review(corpus):
         or {(d["trajectory_id"], d["source_span_hash"]) for d in decisions} != expected
         or any(d.get("verdict") != "approve" for d in decisions)
         or any(
-            s["source_span_hash"] not in corpus["source_span_hashes"]
-            # 逐项遍历下面的集合，保持结果与来源记录对齐。
-            for s in samples
+            s["source_span_hash"] not in corpus["source_span_hashes"] for s in samples
         )
         or len(samples)
         != min(packet["requested_count"], len(corpus["source_span_hashes"]))
@@ -577,7 +560,6 @@ def verify_corpus_review(corpus):
         raise ValueError(
             "review sample pending/rejected/changed; reexecute corrections and reselect"
         )
-    # 返回独立评价或审阅回执的内容指纹。
     return digest(receipt)
 
 
@@ -585,15 +567,14 @@ def verify_corpus_review(corpus):
 
 
 def trace_to_decisions(trajectory):
+    """将合格轨迹转为完整上下文与原始决策输出的监督样本。"""
     quality = assess(trajectory["spans"])
     if not quality["accepted"]:
         raise ValueError("trajectory fails quality policy")
     decisions = [s for s in trajectory["spans"] if s["kind"] == "decision_end"]
     # 完整上下文在单轨迹中只保存一次，按决策起点定位。
     contexts = {
-        # 用起点跨度标识关联一次调用的输入。
         s["span_id"]: s["payload"]["context"]
-        # 遍历原始轨迹，不追加历史对话副本。
         for s in trajectory["spans"]
         if s["kind"] == "decision_start"
     }
@@ -608,10 +589,10 @@ def trace_to_decisions(trajectory):
     for index, span in enumerate(decisions):
         row = span["payload"]
         context = contexts[row["context_ref"]]
-        decision = row["decision"]
-        result = row["result"]
+        decision = row["decision"] or {}
+        result = row["result"] or {}
         prefix = context["messages"][:]
-        valid = result["status"] == "ok"
+        valid = result.get("status") == "ok"
         terminate = (
             decision.get("action", {}).get("tool_name") == "advance_time"
             and index == len(decisions) - 1
@@ -635,12 +616,12 @@ def trace_to_decisions(trajectory):
             )
     for sample in targets:
         sample["weight"] = 1 / len(targets)
-    # 返回待导出的监督样本。
     return targets
 
 
 def tokenize_target(sample, tokenizer, max_length):
     # 与本地策略共用对话模板；上下文令牌全部屏蔽，只监督决策输出。
+    """复用策略模板编码完整上下文，仅监督决策输出 token。"""
     prompt = tokenizer.apply_chat_template(
         sample["messages"],
         tokenize=False,
@@ -655,7 +636,6 @@ def tokenize_target(sample, tokenizer, max_length):
         raise ValueError(
             "full replay prefix exceeds frozen sequence length; cannot truncate history"
         )
-    # 返回按字段组织的记录。
     return {
         "input_ids": ids,
         "attention_mask": [1] * len(ids),

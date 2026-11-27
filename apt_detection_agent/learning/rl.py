@@ -1,85 +1,47 @@
 """基于调查反馈执行强化学习训练。"""
 
 from __future__ import annotations
-from pathlib import Path
+
 import hashlib
 import json
 import math
+from pathlib import Path
 import time
+
+from peft import PeftModel
 import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.environment.windows import EpisodeTask
-from apt_detection_agent.learning.reward import advantages, trace_credit
-from apt_detection_agent.learning.checkpoint import archive_incomplete_group, optimizer_options, prepare_training, publish_checkpoint, run_training_cli, training_identity, validate_final_checkpoint
-from apt_detection_agent.utils.runtime import append_metrics, finite_loss, plot_metrics, record_run, resume_metrics
+from apt_detection_agent.learning.checkpoint import (
+    archive_incomplete_group,
+    optimizer_options,
+    prepare_training,
+    publish_checkpoint,
+    run_training_cli,
+    training_identity,
+    validate_final_checkpoint,
+)
+from apt_detection_agent.learning.reward import advantages, score_run, trace_credit
 from apt_detection_agent.utils.configuration import SEED
-from apt_detection_agent.utils.storage import atomic_json, file_hash, load_tensor_artifact
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from peft import PeftModel
-from apt_detection_agent.learning.reward import score_run
+from apt_detection_agent.utils.runtime import (
+    append_metrics,
+    finite_loss,
+    plot_metrics,
+    record_run,
+    resume_metrics,
+)
+from apt_detection_agent.utils.storage import (
+    atomic_json,
+    file_hash,
+    load_tensor_artifact,
+)
 
 
-
-
-
-# 根据独立评估信号计算证据信用、组内优势和裁剪优化目标。
-
-
-# ── 常规策略优化目标 ──
-# selected.sum()。
-def clipped_objective(
-    logprobs,
-    old_logprobs,
-    reference_logprobs,
-    advantage,
-    mask,
-    clip_epsilon=0.2,
-    beta=0.01,
-):
-
-    ratio = torch.exp(logprobs - old_logprobs)
-    unclipped = ratio * advantage
-    clipped = ratio.clamp(1 - clip_epsilon, 1 + clip_epsilon) * advantage
-    # 用参考与当前策略的对数概率差构造非负采样惩罚。
-    log_ratio = reference_logprobs - logprobs
-    kl = torch.exp(log_ratio) - log_ratio - 1
-    selected = mask.to(logprobs.dtype)
-    if selected.sum() == 0:
-        raise ValueError("no trainable assistant tokens")
-    return (
-        -((torch.minimum(unclipped, clipped) - beta * kl) * selected).sum()
-        / selected.sum()
-    )
-
-
-# 执行真实在线采样、独立奖励评估与 DEC-GRPO LoRA 优化。
-
-
-# None]).squeeze(1)。
-def token_logprobs(model, call):
-
-    ids = torch.tensor([call["input_ids"] + call["output_ids"]], device=model.device)
-    start = len(call["input_ids"]) - 1
-    logits = model(input_ids=ids).logits[0, start:-1] / call["temperature"]
-    targets = ids[0, start + 1 :]
-    return (
-        torch.log_softmax(logits.float(), dim=-1).gather(1, targets[:, None]).squeeze(1)
-    )
-
-
-def _load_training_episodes(config):
-    episodes = json.loads(Path(config["episode_manifest"]).read_text())
-    if (
-        not episodes
-        or not (Path(config["sft_checkpoint"]) / "training_manifest.json").is_file()
-    ):
-        raise ValueError("RL requires episodes and a completed SFT training manifest")
-    return episodes
-
-
-# ── RL 采样、DEC 优势与优化更新 ──
 def train(config):
+    """复用调查循环采样，独立计算奖励并执行同策略 LoRA 更新。"""
     if {"context_tokens", "max_new_tokens"} & config.keys():
         raise ValueError(
             "configure RL token limits in context.max_input_tokens/max_output_tokens"
@@ -94,8 +56,6 @@ def train(config):
         raise ValueError("max_grad_norm must be finite and positive")
 
     optimization = optimizer_options(config)
-
-
 
     if config["epochs"] < 1 or config["num_generations"] < 2:
         raise ValueError(
@@ -207,7 +167,10 @@ def train(config):
         resume_metrics(output / "training", resume_version)
 
     def save_generation(step):
+        """保存当前策略更新代际及训练曲线。"""
+
         def save(path):
+            """写入适配器、分词器、优化器和随机状态。"""
             model.save_pretrained(path)
             tokenizer.save_pretrained(path)
             torch.save(
@@ -412,7 +375,55 @@ def train(config):
     )
 
 
+def clipped_objective(
+    logprobs,
+    old_logprobs,
+    reference_logprobs,
+    advantage,
+    mask,
+    clip_epsilon=0.2,
+    beta=0.01,
+):
+    """计算按有效输出 token 平均的裁剪策略目标及参考策略惩罚。"""
+    ratio = torch.exp(logprobs - old_logprobs)
+    unclipped = ratio * advantage
+    clipped = ratio.clamp(1 - clip_epsilon, 1 + clip_epsilon) * advantage
+    # 用参考与当前策略的对数概率差构造非负采样惩罚。
+    log_ratio = reference_logprobs - logprobs
+    kl = torch.exp(log_ratio) - log_ratio - 1
+    selected = mask.to(logprobs.dtype)
+    if selected.sum() == 0:
+        raise ValueError("no trainable assistant tokens")
+    return (
+        -((torch.minimum(unclipped, clipped) - beta * kl) * selected).sum()
+        / selected.sum()
+    )
+
+
+def token_logprobs(model, call):
+    """用采样温度计算实际输出 token 的条件对数概率。"""
+    ids = torch.tensor([call["input_ids"] + call["output_ids"]], device=model.device)
+    start = len(call["input_ids"]) - 1
+    logits = model(input_ids=ids).logits[0, start:-1] / call["temperature"]
+    targets = ids[0, start + 1 :]
+    return (
+        torch.log_softmax(logits.float(), dim=-1).gather(1, targets[:, None]).squeeze(1)
+    )
+
+
+def _load_training_episodes(config):
+    """读取训练任务并要求具备完整 SFT 检查点。"""
+    episodes = json.loads(Path(config["episode_manifest"]).read_text())
+    if (
+        not episodes
+        or not (Path(config["sft_checkpoint"]) / "training_manifest.json").is_file()
+    ):
+        raise ValueError("RL requires episodes and a completed SFT training manifest")
+    return episodes
+
+
 def main():
+    """解析配置并启动强化学习。"""
     run_training_cli(train)
 
 

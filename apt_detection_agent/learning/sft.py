@@ -1,73 +1,48 @@
 """监督微调的数据加载、训练和模型保存。"""
 
 from __future__ import annotations
-from apt_detection_agent.utils.configuration import SEED
+
 from collections import defaultdict
-from pathlib import Path
 import json
 import math
+from pathlib import Path
 import random
 import time
-from apt_detection_agent.learning.dataset import tokenize_target
-from apt_detection_agent.learning.checkpoint import optimizer_options, prepare_training, publish_checkpoint, run_training_cli, training_identity, validate_final_checkpoint
-from apt_detection_agent.learning.dataset import verify_corpus_review
-from apt_detection_agent.utils.runtime import append_metrics, finite_loss, plot_metrics, record_run, resume_metrics
-from apt_detection_agent.utils.storage import atomic_json, file_hash, load_tensor_artifact
+
+from peft import LoraConfig, PeftModel, get_peft_model
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
-from peft import LoraConfig, get_peft_model, PeftModel
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    get_linear_schedule_with_warmup,
+)
+
+from apt_detection_agent.learning.checkpoint import (
+    optimizer_options,
+    prepare_training,
+    publish_checkpoint,
+    run_training_cli,
+    training_identity,
+    validate_final_checkpoint,
+)
+from apt_detection_agent.learning.dataset import tokenize_target, verify_corpus_review
+from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.runtime import (
+    append_metrics,
+    finite_loss,
+    plot_metrics,
+    record_run,
+    resume_metrics,
+)
+from apt_detection_agent.utils.storage import (
+    atomic_json,
+    file_hash,
+    load_tensor_artifact,
+)
 
 
-
-
-
-# 以原子代际检查点保存模型、优化器状态和固定训练身份。
-
-
-def balanced_order(samples, epoch):
-    rng = random.Random(SEED + epoch)
-    hierarchy = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    for sample in samples:
-        hierarchy[sample["primary_type"]][sample["task_family_id"]][
-            sample["trajectory_id"]
-        ].append(sample)
-    # 依次平衡类别、任务族、轨迹和决策；每轮抽样数等于语料决策数。
-    output = []
-    for _ in range(len(samples)):
-        primary = rng.choice(sorted(hierarchy))
-        family = rng.choice(sorted(hierarchy[primary]))
-        trajectory = rng.choice(sorted(hierarchy[primary][family]))
-        output.append(rng.choice(hierarchy[primary][family][trajectory]))
-    return output
-
-
-# 校验语料和冻结配置，执行 SFT 并发布最后检查点。
-def _load_training_samples(config):
-    corpus = json.loads(Path(config["corpus_manifest"]).read_text())
-
-    verify_corpus_review(corpus)
-    if (
-        not corpus.get("complete")
-        or not corpus.get("all_programmatically_verified")
-        or corpus.get("split_roles") != ["agent_train"]
-    ):
-        raise ValueError("corpus is not released for training")
-    if corpus.get("decisions_hash") != file_hash(config["dataset"]):
-        raise ValueError("decision dataset differs from released corpus")
-    if config.get("corpus_manifest_hash") and config[
-        "corpus_manifest_hash"
-    ] != file_hash(config["corpus_manifest"]):
-        raise ValueError("corpus manifest changed")
-    samples = [
-        json.loads(line) for line in Path(config["dataset"]).read_text().splitlines()
-    ]
-    if not samples or not all(s.get("verified") for s in samples):
-        raise ValueError("SFT requires accepted verified decision samples")
-    return samples
-
-
-# ── SFT 模型装配与优化 ──
 def train(config):
+    """加载训练资源，按完整决策样本更新 LoRA 并发布可恢复检查点。"""
     max_grad_norm = config.get("max_grad_norm", 1.0)
     if (
         isinstance(max_grad_norm, bool)
@@ -79,18 +54,13 @@ def train(config):
 
     optimization = optimizer_options(config)
 
-
-
-
     if config["epochs"] < 1 or config["learning_rate"] <= 0:
         raise ValueError("epochs and learning_rate must be positive")
     if config.get("eval_dataset") is not None:
         raise ValueError(
             "this SFT trainer does not implement validation dataset evaluation"
         )
-    # 初始化随机数状态；目标为 random。
     random.seed(SEED)
-    # 设置张量采样种子；目标为 torch。
     torch.manual_seed(SEED)
     # 在创建模型之前验证全部输入身份与训练数据。
     samples = _load_training_samples(config)
@@ -211,7 +181,10 @@ def train(config):
         resume_metrics(out / "training", resume_step)
 
     def save_generation(step):
+        """保存当前优化器代际并更新训练曲线。"""
+
         def save(path):
+            """写入适配器、分词器和完整优化器及随机状态。"""
             model.save_pretrained(path)
             atomic_json(
                 path / "training_manifest.json",
@@ -318,7 +291,51 @@ def train(config):
     )
 
 
+def balanced_order(samples, epoch):
+    """使用固定种子和轮次平衡抽取类型、任务族、轨迹及决策。"""
+    rng = random.Random(SEED + epoch)
+    hierarchy = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for sample in samples:
+        hierarchy[sample["primary_type"]][sample["task_family_id"]][
+            sample["trajectory_id"]
+        ].append(sample)
+    # 依次平衡类别、任务族、轨迹和决策；每轮抽样数等于语料决策数。
+    output = []
+    for _ in range(len(samples)):
+        primary = rng.choice(sorted(hierarchy))
+        family = rng.choice(sorted(hierarchy[primary]))
+        trajectory = rng.choice(sorted(hierarchy[primary][family]))
+        output.append(rng.choice(hierarchy[primary][family][trajectory]))
+    return output
+
+
+def _load_training_samples(config):
+    """核验已发布语料身份与审阅回执后读取决策样本。"""
+    corpus = json.loads(Path(config["corpus_manifest"]).read_text())
+
+    verify_corpus_review(corpus)
+    if (
+        not corpus.get("complete")
+        or not corpus.get("all_programmatically_verified")
+        or corpus.get("split_roles") != ["agent_train"]
+    ):
+        raise ValueError("corpus is not released for training")
+    if corpus.get("decisions_hash") != file_hash(config["dataset"]):
+        raise ValueError("decision dataset differs from released corpus")
+    if config.get("corpus_manifest_hash") and config[
+        "corpus_manifest_hash"
+    ] != file_hash(config["corpus_manifest"]):
+        raise ValueError("corpus manifest changed")
+    samples = [
+        json.loads(line) for line in Path(config["dataset"]).read_text().splitlines()
+    ]
+    if not samples or not all(s.get("verified") for s in samples):
+        raise ValueError("SFT requires accepted verified decision samples")
+    return samples
+
+
 def main():
+    """解析配置并启动监督微调。"""
     run_training_cli(train)
 
 

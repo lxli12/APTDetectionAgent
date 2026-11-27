@@ -2,19 +2,32 @@
 
 import argparse
 from dataclasses import dataclass
-from pathlib import Path
 import json
 import math
 import os
+from pathlib import Path
 import shutil
 import tempfile
 import uuid
+
 import yaml
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
+
 from apt_detection_agent.utils.configuration import load_yaml
+from apt_detection_agent.utils.storage import (
+    atomic_json,
+    digest,
+    file_hash,
+    sync_directory,
+)
 
 
+@dataclass(frozen=True)
+class TrainingPreparation:
+    """保存训练输出目录及已核验的恢复代际。"""
 
+    output: Path
+    resume_path: Path | None
+    resume_manifest: dict | None
 
 
 def run_training_cli(train):
@@ -24,6 +37,101 @@ def run_training_cli(train):
     args = parser.parse_args()
     config = load_yaml(args.config)
     train(config)
+
+
+def prepare_training(config, identity) -> TrainingPreparation:
+    """绑定训练输出，保存配置，并验证恢复身份和最新已提交代际。"""
+    output = bind_output(config["output"], identity, bool(config.get("resume_from")))
+    (output / "config.yaml").write_text(
+        yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+    )
+    entry = (
+        verify_checkpoint(config["resume_from"], identity)
+        if config.get("resume_from")
+        else None
+    )
+    require_latest_generation(output, entry, identity)
+    return TrainingPreparation(
+        output=output,
+        resume_path=entry[0] if entry else None,
+        resume_manifest=entry[1] if entry else None,
+    )
+
+
+def publish_checkpoint(output, step, identity, save):
+    """完整保存模型和优化器后原子发布检查点及恢复指针。"""
+    root = Path(output).resolve()
+    directory = root / "checkpoints"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"step-{step:08d}"
+    # 复用已校验代际，或在临时目录完整保存后发布新代际。
+    if target.exists():
+        verify_checkpoint(target, identity)
+    else:
+        temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=directory))
+        try:
+            save(temporary)
+            checksums = {
+                str(p.relative_to(temporary)): file_hash(p)
+                for p in temporary.rglob("*")
+                if p.is_file()
+            }
+            if not checksums:
+                raise ValueError("empty checkpoint")
+            atomic_json(
+                temporary / "checkpoint_manifest.json",
+                {"step": step, "identity": identity, "checksums": checksums},
+            )
+            (temporary / "READY").write_text("complete\n")
+            for p in temporary.rglob("*"):
+                if p.is_file():
+                    with p.open("rb") as f:
+                        os.fsync(f.fileno())
+            sync_directory(temporary)
+            os.replace(temporary, target)
+            sync_directory(directory)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+    atomic_json(
+        root / "recovery.json",
+        {
+            "path": str(target),
+            "manifest_hash": file_hash(target / "checkpoint_manifest.json"),
+        },
+    )
+    return target
+
+
+def archive_incomplete_group(output, run_ids, policy_hash):
+    """归档未提交采样组，供恢复后从同一优化器代际重新采样。"""
+    root = Path(output)
+    existing = [
+        root / "rollouts" / name
+        for name in run_ids
+        if (root / "rollouts" / name).exists()
+    ]
+    if not existing:
+        return None
+    archive = root / "aborted_groups" / uuid.uuid4().hex
+    archive.mkdir(parents=True)
+    atomic_json(
+        archive / "reason.json",
+        {
+            "reason": "optimizer generation was not committed; entire group will be resampled",
+            "next_policy_hash": policy_hash,
+            "run_ids": run_ids,
+        },
+    )
+    for path in existing:
+        os.replace(path, archive / path.name)
+    return archive
+
+
+def validate_final_checkpoint(checkpoint):
+    """检查选中检查点；实际路径由 training/summary.json 记录，不另建 final。"""
+    if checkpoint is None or not Path(checkpoint).is_dir():
+        raise ValueError("training did not produce a checkpoint")
 
 
 def optimizer_options(config):
@@ -55,7 +163,18 @@ def optimizer_options(config):
     return {**options, "betas": tuple(betas)}
 
 
+def training_identity(config, files=(), trees=()):
+    """固定恢复时不得改变的训练参数与输入资源。"""
+    fixed = {k: v for k, v in config.items() if k not in {"resume_from", "output"}}
+    return {
+        "config_hash": digest(fixed),
+        "files": {key: file_hash(config[key]) for key in files},
+        "trees": {key: tree_identity(config[key]) for key in trees},
+    }
+
+
 def tree_identity(root):
+    """计算训练资源目录内容身份。"""
     root = Path(root).resolve()
     files = {
         str(p.relative_to(root)): file_hash(p)
@@ -67,17 +186,8 @@ def tree_identity(root):
     return digest(files)
 
 
-# ── 训练身份与输出目录 ──
-def training_identity(config, files=(), trees=()):
-    fixed = {k: v for k, v in config.items() if k not in {"resume_from", "output"}}
-    return {
-        "config_hash": digest(fixed),
-        "files": {key: file_hash(config[key]) for key in files},
-        "trees": {key: tree_identity(config[key]) for key in trees},
-    }
-
-
 def bind_output(output, identity, resuming):
+    """绑定训练身份并防止无恢复配置覆盖既有训练。"""
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
     path = root / "training_identity.json"
@@ -95,36 +205,8 @@ def bind_output(output, identity, resuming):
     return root
 
 
-@dataclass(frozen=True)
-class TrainingPreparation:
-    output: Path
-    resume_path: Path | None
-    resume_manifest: dict | None
-
-
-# 返回类型：TrainingPreparation：TrainingPreparation(output=output, resume_path=entry[0]
-# if entry else None, resume_manifest=entry[1] if entry else None)。
-def prepare_training(config, identity) -> TrainingPreparation:
-    """绑定训练输出，保存配置，并验证恢复身份和最新已提交代际。"""
-    output = bind_output(config["output"], identity, bool(config.get("resume_from")))
-    (output / "config.yaml").write_text(
-        yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-    )
-    entry = (
-        verify_checkpoint(config["resume_from"], identity)
-        if config.get("resume_from")
-        else None
-    )
-    require_latest_generation(output, entry, identity)
-    return TrainingPreparation(
-        output=output,
-        resume_path=entry[0] if entry else None,
-        resume_manifest=entry[1] if entry else None,
-    )
-
-
-# ── 检查点校验与发布 ──
 def verify_checkpoint(path, identity):
+    """核验完整检查点，恢复指针滞后时选择最新已提交代际。"""
     path = Path(path)
     if path.is_file():
         pointer = json.loads(path.read_text())
@@ -153,89 +235,8 @@ def verify_checkpoint(path, identity):
     return path, manifest
 
 
-def publish_checkpoint(output, step, identity, save):
-    root = Path(output).resolve()
-    directory = root / "checkpoints"
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"step-{step:08d}"
-    # 复用已校验代际，或在临时目录完整保存后发布新代际。
-    if target.exists():
-        verify_checkpoint(target, identity)
-    else:
-        temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=directory))
-        try:
-            save(temporary)
-            checksums = {
-                str(p.relative_to(temporary)): file_hash(p)
-                for p in temporary.rglob("*")
-                if p.is_file()
-            }
-            if not checksums:
-                raise ValueError("empty checkpoint")
-            atomic_json(
-                temporary / "checkpoint_manifest.json",
-                {"step": step, "identity": identity, "checksums": checksums},
-            )
-            (temporary / "READY").write_text("complete\n")
-            for p in temporary.rglob("*"):
-                if p.is_file():
-                    with p.open("rb") as f:
-                        os.fsync(f.fileno())
-            handle = os.open(temporary, os.O_RDONLY)
-            try:
-                os.fsync(handle)
-            finally:
-                os.close(handle)
-            os.replace(temporary, target)
-            handle = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(handle)
-            finally:
-                os.close(handle)
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary)
-    atomic_json(
-        root / "recovery.json",
-        {
-            "path": str(target),
-            "manifest_hash": file_hash(target / "checkpoint_manifest.json"),
-        },
-    )
-    return target
-
-
-def archive_incomplete_group(output, run_ids, policy_hash):
-    root = Path(output)
-    existing = [
-        root / "rollouts" / name
-        for name in run_ids
-        if (root / "rollouts" / name).exists()
-    ]
-    if not existing:
-        return None
-    archive = root / "aborted_groups" / uuid.uuid4().hex
-    archive.mkdir(parents=True)
-    atomic_json(
-        archive / "reason.json",
-        {
-            "reason": "optimizer generation was not committed; entire group will be resampled",
-            "next_policy_hash": policy_hash,
-            "run_ids": run_ids,
-        },
-    )
-    for path in existing:
-        os.replace(path, archive / path.name)
-    return archive
-
-
-def validate_final_checkpoint(checkpoint):
-    """检查选中检查点；实际路径由 training/summary.json 记录，不另建 final。"""
-    if checkpoint is None or not Path(checkpoint).is_dir():
-        raise ValueError("training did not produce a checkpoint")
-
-
 def require_latest_generation(output, entry, identity):
+    """拒绝从早于已提交输出的代际继续训练。"""
     if entry is None:
         return
     for candidate in (Path(output) / "checkpoints").glob("step-*"):
