@@ -1,3 +1,0 @@
-The provided document contains log events related to anomaly detection alerts. 
-
-    Extract the list of IoCs from the document {DOC_ID}. Return the output only as a Python list, formatted as: ["IoC1", "IoC2", "IoC3", etc].

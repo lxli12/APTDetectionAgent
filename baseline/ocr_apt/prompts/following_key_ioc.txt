@@ -1,5 +1,0 @@
-Select the following highest-priority {IOC_TYPE} IoC. 
-
-    Don't select any visited IoC, visited IoCs are: {VISITED_IOC}. 
-
-    Return the IoC only, formatted as ["IoC"].

@@ -59,6 +59,8 @@ dist/
 /data/datasets/
 # Upstream config copy kept locally for reference only
 /data/metadata/pidsmaker/
+# 上游参考仓库仅保留在本地，不参与公开仓库发布。
+/baseline/
 /datasets/
 /raw-datasets/
 /sft-data/
