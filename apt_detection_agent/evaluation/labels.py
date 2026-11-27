@@ -70,10 +70,7 @@ def export_universe(source_path, store_root, data_root):
         raise ValueError("data-disk artifact root required")
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN or source.get("status") not in {
-        "RESTORED_VERIFIED",
-        "PARQUET_READY",
-    }:
+    if partition not in TRAIN or source.get("status") != "PARQUET_READY":
         raise ValueError("ready Agent-Train source receipt required")
     dates = [date_bounds(d) for d in public_dataset(partition)["test_dates"]]
     relations = source_relations(partition)
@@ -214,7 +211,7 @@ def preflight_main(argv=None):
     parser.add_argument(
         "--excluded-partitions",
         type=Path,
-        help="Explicit JSON partition -> reason; never changes the 17/6 split",
+        help="Explicit JSON partition -> reason; preserves the configured split",
     )
     parser.add_argument("--frozen-inventory", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -376,10 +373,7 @@ def audit(source_path, upstream):
     """核对攻击 UUID 的原始节点映射及其在公开混合图中的可见性。"""
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN or source.get("status") not in {
-        "RESTORED_VERIFIED",
-        "PARQUET_READY",
-    }:
+    if partition not in TRAIN or source.get("status") != "PARQUET_READY":
         raise ValueError("ready official training dataset receipt required")
     manifest = load_label_manifest(upstream)
     attacks, _ = load_ground_truth(upstream, partition, manifest)

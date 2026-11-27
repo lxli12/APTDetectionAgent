@@ -1,35 +1,44 @@
 """计算节点检测、案件与告警、时效及证据指标，组织 detector 评估。"""
 
 from __future__ import annotations
-from collections import defaultdict
-from math import isfinite
-from apt_detection_agent.utils.configuration import WINDOW_NS
-from statistics import mean, median
-from math import ceil
-from bisect import bisect_right
-import numpy as np
-from scipy.optimize import linear_sum_assignment
-from concurrent.futures import ThreadPoolExecutor
-from sklearn.metrics import accuracy_score, precision_recall_fscore_support, matthews_corrcoef
-from pathlib import Path
-from threading import Lock
+
 import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import json
-import sys
+from math import ceil, isfinite
+import os
+from pathlib import Path
+from statistics import median
+from threading import Lock
 import time
-from apt_detection_agent.utils.artifacts import refresh_result_index, update_run
-from apt_detection_agent.detectors.configuration import CANDIDATE_METADATA, CORE
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+from sklearn.metrics import (
+    accuracy_score,
+    matthews_corrcoef,
+    precision_recall_fscore_support,
+)
+
+from apt_detection_agent.detectors.artifacts import (
+    iter_visible_rows,
+    load_deployment,
+    read_score_stream,
+    score_release_end,
+)
 from apt_detection_agent.detectors.inference import score_is_anomalous
-from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment, read_score_stream, score_release_end
 from apt_detection_agent.evaluation.labels import load_ground_truth
-from apt_detection_agent.preprocessing.dataset import source_TRAIN as TRAIN
+from apt_detection_agent.utils.artifacts import refresh_result_index, update_run
+from apt_detection_agent.utils.configuration import (
+    WINDOW_NS,
+    project_paths,
+    resolve_root_paths,
+)
 from apt_detection_agent.utils.runtime import log_tqdm
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest, file_hash
-from apt_detection_agent.utils.configuration import project_paths, resolve_root_paths
-import os
-
 
 
 def maximum_weight_matching(weights):
@@ -44,9 +53,9 @@ def maximum_weight_matching(weights):
 
 
 def graph_matching(predictions, attacks):
-    """Maximum cardinality first, intersection size only as a secondary score."""
+    """优先最大化命中攻击数，再以节点交集数量打破平局。"""
     intersections = [[len(p & g) for g in attacks] for p in predictions]
-    # One additional positive match must dominate every possible overlap sum.
+    # 多命中一个攻击的权重必须超过全部节点重叠得分。
     dominance = 1 + sum(max(row, default=0) for row in intersections)
     weights = [
         [dominance + overlap if overlap else 0 for overlap in row]
@@ -54,12 +63,16 @@ def graph_matching(predictions, attacks):
     ]
     return [(i, j) for i, j in maximum_weight_matching(weights) if intersections[i][j]]
 
+
 def _record(value):
+    """将领域记录转为独立评估字典。"""
     return (
         value.model_dump(mode="json") if hasattr(value, "model_dump") else dict(value)
     )
 
+
 def _alerts(values):
+    """检查最终告警编号唯一性并提取活动告警。"""
     alerts = [_record(value) for value in values]
     ids = [a["alert_id"] for a in alerts]
     if len(ids) != len(set(ids)):
@@ -68,7 +81,9 @@ def _alerts(values):
         (a for a in alerts if a["status"] == "active"), key=lambda a: a["alert_id"]
     )
 
+
 def _history_by_lineage(history):
+    """按告警编号验证完整版本序列、时间和撤回生命周期。"""
     grouped = defaultdict(list)
     for value in history:
         record = _record(value)
@@ -106,8 +121,9 @@ def _history_by_lineage(history):
             previous = timestamp
     return grouped
 
+
 def time_to_detection(attacks, active_alerts, history, attack_starts):
-    """Earliest start of a continuously valid final hit, not stale past hits."""
+    """计算持续到最终状态的有效命中起点，排除后来失效的旧命中。"""
     grouped = _history_by_lineage(history)
     rows = []
     active_ids = {a["alert_id"] for a in active_alerts}
@@ -137,8 +153,7 @@ def time_to_detection(attacks, active_alerts, history, attack_starts):
             if not set(alert["predicted_malicious_nodes"]) & nodes:
                 continue
             versions = grouped[alert["alert_id"]]
-            # A node-set update which removes the hit invalidates the earlier
-            # detection, even if the same lineage acquires a hit again later.
+
             suffix = len(versions) - 1
             while suffix > 0 and (
                 versions[suffix - 1]["status"] == "active"
@@ -180,7 +195,9 @@ def time_to_detection(attacks, active_alerts, history, attack_starts):
     summary["missed_attacks"] = len(rows) - summary["detected_attacks_with_ttd"]
     return summary, rows
 
+
 def _evidence_size(alert):
+    """统计告警所含去重节点及证据边。"""
     nodes = set(alert.get("predicted_malicious_nodes", ())) | set(
         alert.get("anchor_nodes", ())
     )
@@ -191,15 +208,11 @@ def _evidence_size(alert):
         nodes.update((edge["src_uuid"], edge["dst_uuid"]))
     return nodes, edges
 
+
 def evaluate_run(
     universe, attacks, final_alerts, alert_history, attack_starts, usage=None
 ):
-    """Score one partition and one seed. Inputs never reach Agent observations.
-
-    attacks maps stable campaign IDs to node sets; attack_starts maps the same
-    IDs to pinned official nanosecond starts. A complete alert history is
-    required for TTD; detector-only predictions use evaluate_node_submission.
-    """
+    """在固定节点总体上计算节点、攻击、告警图及检测延迟，标签不进入 Agent。"""
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
     if any(not nodes for nodes in attacks.values()):
         raise ValueError("empty ground-truth attack")
@@ -296,8 +309,9 @@ def evaluate_run(
     }
     return result
 
+
 def evaluate_node_submission(universe, attacks, predicted_nodes):
-    """Baseline adapter without invented alert groups, continuous scores or TTD."""
+    """评估 detector 的节点预测，不推造告警分组或检测延迟。"""
     attacks = {key: set(value) for key, value in attacks.items()}
     if any(not value for value in attacks.values()):
         raise ValueError("empty ground-truth attack")
@@ -328,10 +342,14 @@ def evaluate_node_submission(universe, attacks, predicted_nodes):
         "per_attack": rows,
     }
 
+
 def ratio(numerator, denominator):
+    """计算比值，分母为零时返回不可用。"""
     return numerator / denominator if denominator else None
 
+
 def confusion_metrics(tp, fp, tn, fn):
+    """用标准指标库从混淆计数计算节点指标。"""
     if any(not isinstance(n, int) or n < 0 for n in (tp, fp, tn, fn)):
         raise ValueError("confusion counts must be nonnegative integers")
     if tp + fp + tn + fn == 0:
@@ -358,7 +376,9 @@ def confusion_metrics(tp, fp, tn, fn):
         "mcc": float(matthews_corrcoef(truth, prediction, sample_weight=weights)),
     }
 
+
 def node_metrics(universe, truth, prediction):
+    """检查预测所属总体并计算节点混淆计数。"""
     universe, truth, prediction = set(universe), set(truth), set(prediction)
     if not truth <= universe or not prediction <= universe:
         raise ValueError(
@@ -371,14 +391,9 @@ def node_metrics(universe, truth, prediction):
         len(truth - prediction),
     )
 
-def evaluation_scope(universe, attacks):
-    """Fixed graph population shared by Agent and baselines, independent of scores.
 
-    References PIDSMaker node_evaluation.py at the pinned source commit: labels
-    are assigned within the evaluated population. Unlike a method-specific score
-    population, this project freezes one complete graph population for all methods.
-    Original campaign sets remain intact for campaign-level reporting.
-    """
+def evaluation_scope(universe, attacks):
+    """固定完整图节点总体；图外真实标签单独报告，攻击集合保持原样。"""
 
     universe = set(universe)
     original = (
@@ -394,12 +409,14 @@ def evaluation_scope(universe, attacks):
         "excluded_gt_nodes": len(original - universe),
     }
 
+
 def _row_digest_factory():
     """逐窗口共享只读输入编码，保留原始完整行哈希；可供多个线程使用。"""
     inputs = {}
     lock = Lock()
 
     def row_digest(row):
+        """复用共享输入编码，计算完整评分行的稳定摘要。"""
         required = row["required_edge_ids"]
         with lock:
             identity = id(required)
@@ -421,7 +438,9 @@ def _row_digest_factory():
 
     return row_digest
 
+
 def _rank_window(rows, executor):
+    """按分位数或本方法原生分数排序，以内容摘要稳定处理并列项。"""
     row_digest = _row_digest_factory()
     hashes = {
         id(row): value
@@ -442,17 +461,11 @@ def _rank_window(rows, executor):
         ),
     )
 
+
 def summarize_ranked_scores(
     artifacts, universe, attacks, *, include_curve=False, workers=1
 ):
-    """Chronological windows, descending calibrated rank within each window.
-
-    One score row is one potential AnomalyCard, as in FrozenDetectorRegistry.
-    A card is indivisible: its UUID cost is measured after opening the whole card,
-    never by ordering its nodes using labels. Repeated nodes count once. Points
-    with the same UUID cost are retained because an additional card can still
-    consume work. No-hit position is null, not an invented budget+1 penalty.
-    """
+    """按窗口排序完整异常卡，统计节点成本及首个攻击命中；不借助标签拆分卡片。"""
     by_window = defaultdict(list)
     universe = set(universe)
     truth, scope = evaluation_scope(universe, attacks)
@@ -565,113 +578,6 @@ def summarize_ranked_scores(
         "ranking": "Chronological windows; benign ECDF where defined, otherwise within-method native score; content-hash ties.",
     }
 
-def compare_results(candidate, core):
-    """Paired descriptive evidence; A/B admission is deliberately not inferred."""
-    evidence = []
-    for partition in sorted(TRAIN):
-        run, baseline = candidate[partition], core[partition]
-        errors, base_errors = set(run["false_positive_nodes"]), set(
-            baseline["false_positive_nodes"]
-        )
-        union = errors | base_errors
-        evidence.append(
-            {
-                "partition": partition,
-                "additional_campaigns": sorted(
-                    set(run["campaign_hits"]) - set(baseline["campaign_hits"])
-                ),
-                "missing_core_campaigns": sorted(
-                    set(baseline["campaign_hits"]) - set(run["campaign_hits"])
-                ),
-                "error_jaccard": (
-                    len(errors & base_errors) / len(union) if union else None
-                ),
-                "candidate_cards": run["candidate_count"],
-                "core_cards": baseline["candidate_count"],
-            }
-        )
-    return {
-        "status": "evidence_only_awaiting_admission_decision",
-        "paired_results": evidence,
-    }
-
-def run_qualification(config):
-    if set(config["partitions"]) != set(TRAIN):
-        raise ValueError(
-            "qualification report requires all eight Agent-Train partitions"
-        )
-    manifest = json.loads(Path(config["expected_manifest"]).read_text())
-    core, candidates, identities = {}, defaultdict(dict), []
-    # 遍历分区读取冻结评分并生成私有资格报告。
-    for partition, item in config["partitions"].items():
-        resource = item["universe"]
-        if file_hash(resource["path"]) != resource["hash"]:
-            raise ValueError("source universe changed")
-        universe = json.loads(Path(resource["path"]).read_text())
-        attacks, _ = load_ground_truth(config["upstream"], partition, manifest)
-        core[partition] = {}
-        paths = item["detectors"]
-        artifacts = {}
-        for template, resource in paths.items():
-            if template not in {*CORE, *CANDIDATE_METADATA}:
-                raise ValueError("unknown candidate/core template")
-            if file_hash(resource["path"]) != resource["hash"]:
-                raise ValueError("qualification artifact changed")
-            artifact = json.loads(Path(resource["path"]).read_text())
-            if (
-                artifact["partition"],
-                artifact["template_id"],
-            ) != (partition, template):
-                raise ValueError("qualification artifact identity mismatch")
-            artifacts[template] = artifact
-            identities.append(
-                {
-                    "partition": partition,
-                    "template": template,
-                    "hash": resource["hash"],
-                }
-            )
-        if not CORE.keys() <= artifacts.keys():
-            raise ValueError("both core scorers are required for paired qualification")
-        core[partition] = summarize_ranked_scores(
-            [artifacts[key] for key in sorted(CORE)], universe, attacks
-        )
-        for template in CANDIDATE_METADATA:
-            if template in artifacts:
-                candidates[template][partition] = summarize_ranked_scores(
-                    [artifacts[template]], universe, attacks
-                )
-    reports = {}
-    for template in CANDIDATE_METADATA:
-        results = candidates.get(template, {})
-        if set(results) != set(TRAIN):
-            reports[template] = {
-                "status": "incomplete",
-                "reason": "missing paired real scorer artifacts",
-            }
-        else:
-            reports[template] = compare_results(results, core)
-    return {
-        "split_role": "agent_train",
-        "status": "evidence_only_awaiting_admission_decision",
-        "reports": reports,
-        "artifacts": identities,
-        "paired_core_results": core,
-        "paired_candidate_results": dict(candidates),
-        "timing": "Use measured cold-execution reports; ranking evaluation does not measure inference latency.",
-    }
-
-def qualification_main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Evaluate detector outputs against private ground truth"
-    )
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--private-report", type=Path, required=True)
-    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
-    atomic_json(
-        args.private_report, run_qualification(json.loads(args.config.read_text()))
-    )
-    args.private_report.chmod(0o600)
 
 def write_effectiveness(out, result):
     """小型指标与逐点明细分开保存；单事件阶跃图无额外信息，不再绘制。"""
@@ -688,10 +594,12 @@ def write_effectiveness(out, result):
     atomic_json(out / "metrics.json", summary, indent=2)
     return summary
 
+
 def evaluate_prepared(base, runs, *, workers=1):
+    """独立读取标签并逐方法评估已冻结的完整离线评分。"""
     evaluation_paths = project_paths(base)["data"]
     source = evaluation_paths["metadata"]
-    manifest_path = source / "source_manifest.json"
+    manifest_path = source / "labels-manifest.json"
     source_manifest = json.loads(manifest_path.read_text())
     for run in runs:
         artifact, manifest = load_deployment(run / "run.json")
@@ -747,9 +655,11 @@ def evaluate_prepared(base, runs, *, workers=1):
             flush=True,
         )
 
+
 def detector_evaluation_main(argv=None):
     # 评价进程独立加载私有标签，不与策略进程共享输入。
 
+    """解析冻结评分评估参数并启动独立评估。"""
     parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--runs", type=Path, nargs="+", required=True)
@@ -763,6 +673,7 @@ def detector_evaluation_main(argv=None):
 
 
 def distribution(values):
+    """计算实测样本的最小值、中位数、九十分位数及最大值。"""
     values = sorted(values)
     if not values:
         return {"min": None, "median": None, "p90": None, "max": None}
@@ -773,15 +684,9 @@ def distribution(values):
         "max": values[-1],
     }
 
-def summarize_usage(usage):
-    """Consume runner counters and raw latency samples, without inventing data.
 
-    Durations are seconds, sizes bytes. input_tokens is TOTAL input, including
-    cached_input_tokens; cache hits must not be added twice. active_seconds
-    includes all frozen detector phases and LLM/tool/DB/harness/retries for
-    cold_integrated; warm_cached omits precomputation and is an extension only.
-    Offline fit/calibration and replay waits are excluded in either profile.
-    """
+def summarize_usage(usage):
+    """汇总实际用量和嵌套耗时；缓存 token 已计入总输入，不重复累加。"""
     count_keys = (
         "policy_decisions",
         "tool_calls_attempted",
@@ -822,6 +727,7 @@ def summarize_usage(usage):
         cost["analytical_tool_calls"] = expected
 
     def measured_ratio(numerator, denominator):
+        """仅在分子和分母均有实测值时计算比率。"""
         a, b = usage.get(numerator), usage.get(denominator)
         return ratio(a, b) if a is not None and b is not None else None
 
@@ -908,15 +814,16 @@ def summarize_usage(usage):
         "peak_gpu_reserved_bytes",
     ):
         efficiency[key] = usage.get(key)
-    # 锁步事件时钟 TTD 与实际计算耗时分开；已有数据库读取不是日志导入建图。
+    # 事件时间的检测延迟与实际耗时分开；读取已有 Parquet 不等于原始日志建图。
     efficiency["measurement_scope"] = usage.get("measurement_scope")
     efficiency["raw_log_to_graph_seconds"] = None
-    efficiency["raw_log_to_graph_status"] = "preexisting_database_not_measured"
+    efficiency["raw_log_to_graph_status"] = "preexisting_parquet_not_measured"
     efficiency["replay_mode"] = "lockstep_event_time"
     efficiency["asynchronous_end_to_end_delay_seconds"] = None
     phases = {}
 
     def add_samples(name, samples):
+        """验证阶段耗时并汇总样本数量、总量及分布。"""
         if any(
             not isinstance(v, (int, float)) or not isfinite(v) or v < 0 for v in samples
         ):

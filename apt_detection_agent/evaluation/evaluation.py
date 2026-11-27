@@ -1,44 +1,66 @@
 """读取已完成执行轨迹，组织独立标签评估、资源测量并输出报告。"""
 
 from __future__ import annotations
-from collections import defaultdict
-from pathlib import Path
-from statistics import mean, pstdev
+
 import argparse
-import json
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
-from apt_detection_agent.agent.trace import read_investigation, read_trace_document, run_metadata_path
-from apt_detection_agent.evaluation.metrics import confusion_metrics, ratio, distribution, summarize_usage
-from apt_detection_agent.evaluation.labels import load_ground_truth
-from apt_detection_agent.evaluation.metrics import _history_by_lineage, evaluate_node_submission, evaluate_run
-from apt_detection_agent.preprocessing.dataset import source_TEST as TEST
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash, require_test_inputs
 from bisect import bisect_right
+from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, version as package_version
-from math import ceil, isfinite
-from statistics import median
+import json
 import math
 import os
+from pathlib import Path
 import platform
+from statistics import mean, pstdev
 import time
+
+import torch
+
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+from apt_detection_agent.agent.trace import (
+    read_investigation,
+    read_trace_document,
+    run_metadata_path,
+)
+from apt_detection_agent.detectors.artifacts import (
+    compact_score_rows,
+    iter_visible_rows,
+    load_deployment,
+    score_release_end,
+)
 from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.inference import score_is_anomalous
-from apt_detection_agent.detectors.artifacts import compact_score_rows, iter_visible_rows, load_deployment, score_release_end
-from apt_detection_agent.evaluation.metrics import ratio
-from apt_detection_agent.preprocessing.dataset import DatasetAdapter, source_TRAIN as TRAIN
-from apt_detection_agent.environment.windows import SourceCalendar
-from apt_detection_agent.environment.windows import verify_timing_evidence
-from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.detectors.service import (
+    FrozenDetectorRegistry,
+    load_backends,
+    load_public_registry,
+)
+from apt_detection_agent.environment.windows import (
+    SourceCalendar,
+    verify_timing_evidence,
+)
+from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.metrics import (
+    _history_by_lineage,
+    confusion_metrics,
+    evaluate_run,
+    ratio,
+)
+from apt_detection_agent.preprocessing.dataset import (
+    DatasetAdapter,
+    source_TRAIN as TRAIN,
+)
+from apt_detection_agent.utils.configuration import (
+    WINDOW_NS,
+    load_yaml,
+    project_paths,
+    resolve_root_paths,
+)
 from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
-from apt_detection_agent.utils.configuration import load_yaml, project_paths, resolve_root_paths
-from apt_detection_agent.learning.reward import training_signals
-import torch
-from apt_detection_agent.detectors.service import load_public_registry
-from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends
-
 
 
 def build_report(config):
+    """核对分区、冻结配置与执行资源后汇总独立评估报告。"""
     partitions = config["partitions"]
     if not partitions or len(set(partitions)) != len(partitions):
         raise ValueError("report partitions must be nonempty and unique")
@@ -143,7 +165,9 @@ def build_report(config):
         "inputs": inputs,
     }
 
+
 def report_main(argv=None):
+    """读取报告配置并保存跨分区汇总。"""
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"
     )
@@ -152,23 +176,11 @@ def report_main(argv=None):
     args = parser.parse_args(argv)
     atomic_json(args.output, build_report(json.loads(args.config.read_text())))
 
+
 def read_completed_run(path):
+    """核验当前格式的完整训练轨迹并重建决策和临时案件快照。"""
     root = Path(path)
-    names = (
-        (
-            "run.json",
-            "events.jsonl" if (root / "events.jsonl").exists() else "trace.json",
-            "investigation.json",
-        )
-        if (root / "run.json").exists()
-        else (
-            "manifest.json",
-            "spans.jsonl",
-            "final_alerts.json",
-            "alert_history.jsonl",
-            "provisional_snapshots.jsonl",
-        )
-    )
+    names = ("run.json", "events.jsonl", "investigation.json")
     for name in names:
         source = root / name
         if source.is_symlink() or not source.is_file():
@@ -206,11 +218,7 @@ def read_completed_run(path):
     pending = None
     context = None
     # 顺序验证跨度链并重建实际执行的状态和卡片来源。
-    trace_path = root / (
-        "events.jsonl"
-        if (root / "events.jsonl").exists()
-        else "trace.json" if (root / "trace.json").exists() else "spans.jsonl"
-    )
+    trace_path = root / "events.jsonl"
     for row in read_trace_document(trace_path)["events"]:
         body = {key: value for key, value in row.items() if key != "span_hash"}
         if (
@@ -286,12 +294,6 @@ def read_completed_run(path):
     if task.get("source_checkpoint_hash") and initial_state is None:
         raise ValueError("warm task lacks its pinned source memory")
     investigation = read_investigation(root)
-    # 旧产物存在重复摘要时仍验证一致性；新格式直接使用唯一轨迹重建卡片。
-    if (
-        "provisional_snapshots" in investigation
-        and investigation["provisional_snapshots"] != snapshots
-    ):
-        raise ValueError("provisional snapshots differ from executed trace")
     history = investigation["alert_history"]
     grouped = _history_by_lineage(history)
     alerts = investigation["alerts"]
@@ -319,112 +321,9 @@ def read_completed_run(path):
         "source_run_hash": digest(hashes),
     }
 
-def evaluate_main():
-    parser = argparse.ArgumentParser(
-        description="Evaluate system performance, investigation outcomes and detection delays"
-    )
-    parser.add_argument("--upstream", type=Path, required=True)
-    parser.add_argument("--partition")
-    parser.add_argument(
-        "--universe",
-        type=Path,
-        required=True,
-        help="JSON unique source node:UUID array",
-    )
-    parser.add_argument(
-        "--submission", type=Path, help="JSON active alert array or baseline node array"
-    )
-    parser.add_argument(
-        "--run",
-        type=Path,
-        help="Completed Agent-Train run; output post-rollout scalar training signals",
-    )
-    parser.add_argument(
-        "--alert-history", type=Path, help="Complete versioned alert JSONL"
-    )
-    parser.add_argument(
-        "--usage",
-        type=Path,
-        help="Measured runner usage, including execution profile/hardware/concurrency",
-    )
-    parser.add_argument(
-        "--expected-manifest",
-        type=Path,
-        required=True,
-        help="Previously frozen hidden split manifest",
-    )
-    parser.add_argument("--node-only", action="store_true")
-    parser.add_argument("--frozen-inventory", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    if not args.run and not args.usage:
-        parser.error(
-            "formal metric scoring requires --usage with execution profile identity"
-        )
-    if not args.run and (not args.partition or not args.submission):
-        parser.error("metric scoring requires --partition and --submission")
-    if not args.run and not args.node_only and not args.alert_history:
-        parser.error("alert scoring requires complete --alert-history")
-    if args.run and (
-        args.node_only or args.submission or args.alert_history or args.usage
-    ):
-        parser.error(
-            "--run training signals cannot be combined with metric submission options"
-        )
-    manifest = json.loads(args.expected_manifest.read_text())
-    run = read_completed_run(args.run) if args.run else None
-    partition = run["manifest"]["task"]["partition"] if run else args.partition
-    if run and args.partition and partition != args.partition:
-        parser.error("run partition differs from --partition")
-
-    freeze_hash = None
-    if partition in TEST:
-        if not args.frozen_inventory:
-            parser.error("Agent-Test scoring requires the test input manifest")
-
-        freeze_hash = require_test_inputs(args.frozen_inventory)
-    attacks, starts = load_ground_truth(args.upstream, partition, manifest)
-    universe = json.loads(args.universe.read_text())
-    submission = json.loads(args.submission.read_text()) if args.submission else None
-    usage = json.loads(args.usage.read_text()) if args.usage else {}
-    if not run:
-
-        summarize_usage(usage)
-        if not usage.get("execution_profile"):
-            parser.error("usage must identify cold_integrated or warm_cached execution")
-    if run:
-
-        result = training_signals(run, attacks, universe)
-    elif args.node_only:
-        result = evaluate_node_submission(universe, attacks, submission)
-    else:
-        history = [
-            json.loads(line)
-            for line in args.alert_history.read_text().splitlines()
-            if line.strip()
-        ]
-        result = evaluate_run(universe, attacks, submission, history, starts, usage)
-    if not run:
-        result["metadata"] = {
-            **{
-                k: usage[k]
-                for k in (
-                    "execution_profile",
-                    "warm_cached",
-                    "hardware_profile",
-                    "concurrency_profile",
-                )
-            },
-            "partition": partition,
-            "node_only": args.node_only,
-            "freeze_hash": freeze_hash,
-            "ground_truth_manifest_hash": digest(manifest),
-            "universe_hash": file_hash(args.universe),
-            "submission_hash": file_hash(args.submission),
-        }
-    atomic_json(args.output, result)
 
 def mean_std(values):
+    """统计有效分区的均值、总体标准差及缺失数量。"""
     valid = [value for value in values if value is not None]
     return {
         "mean": mean(valid) if valid else None,
@@ -433,8 +332,9 @@ def mean_std(values):
         "n_unavailable": len(values) - len(valid),
     }
 
+
 def aggregate_partitions(results):
-    """Aggregate metrics across the configured dataset partitions."""
+    """分别聚合节点、攻击和告警图指标，保留微平均与宏平均。"""
     if not results:
         raise ValueError("at least one partition result is required")
     counts = {
@@ -477,9 +377,11 @@ def aggregate_partitions(results):
         }
     return output
 
+
 def evaluate_agent_output(settings, output):
     # GT 仅在独立的完成后评价命令中加载，不进入准备配置、工具或策略。
 
+    """读取独立标签评估已保存调查，保留原始运行用量。"""
     attacks, starts = load_ground_truth(
         settings["evaluation"]["source_metadata"], settings["partition"]
     )
@@ -494,9 +396,7 @@ def evaluate_agent_output(settings, output):
         if (output / "metrics.json").exists()
         else {}
     )
-    usage = current.get("runtime")
-    if usage is None:
-        usage = json.loads((output / "resource_usage.json").read_text())
+    usage = current["runtime"]
     result = evaluate_run(
         universe,
         attacks,
@@ -524,8 +424,8 @@ def evaluate_agent_output(settings, output):
     return result["node"]
 
 
-
 def hardware_inventory():
+    """读取当前 CPU、GPU 与依赖版本供实测资源登记。"""
     result = {
         "system": platform.system(),
         "machine": platform.machine(),
@@ -544,7 +444,6 @@ def hardware_inventory():
         except PackageNotFoundError:
             result[package] = None
     if result["torch"]:
-
         result["cuda_runtime"] = torch.version.cuda
         result["gpus"] = [
             {
@@ -555,8 +454,9 @@ def hardware_inventory():
         ]
     return result
 
+
 def measurement_templates(cfg, partition):
-    """Private Train preparation does not imply an admitted public Registry."""
+    """读取训练测量配置或冻结注册表的公开方法能力。"""
 
     if "preparation_config" in cfg:
         if partition not in TRAIN:
@@ -575,9 +475,11 @@ def measurement_templates(cfg, partition):
         return {s.template_id: s.public_metadata() for s in selected}
     return load_public_registry(cfg["detector_registry"], cfg["detector_registry_hash"])
 
+
 def measure_main(argv=None):
     # 只有冷推理测量需要 core 模型依赖。
 
+    """按完整窗口实测冻结 detector 并核对离线评分。"""
     parser = argparse.ArgumentParser(
         description="Evaluate system performance, investigation outcomes and detection delays"
     )
@@ -614,7 +516,7 @@ def measure_main(argv=None):
     selected = {
         key
         for key, meta in templates.items()
-        if partition in meta.get("supported_partitions", [partition])
+        if partition in meta["supported_partitions"]
     }
     if set(artifacts) != selected or any(
         a.get("production_data") is not True for a in artifacts.values()
@@ -655,21 +557,14 @@ def measure_main(argv=None):
     finally:
         adapter.close()
 
+
 def comparison_summary(
     actual, expected, atol=1e-8, rtol=1e-5, threshold=None, calibration=None
 ):
-    """PyTorch allclose defaults/formula; cached values are the reference.
+    """按绝对及相对误差比较分数，精确核对身份、阈值决策与冻结 ECDF。"""
 
-    https://docs.pytorch.org/docs/2.8/generated/torch.allclose.html
-    Identity fields and strict score > threshold decisions remain exact.
-    Nonfinite scores are invalid even when both executions produce them.
-    ECDF is a step function, so validate each percentile from its own score
-    against the same frozen calibration rather than tolerancing CDF jumps.
-    https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ecdf.html
-    """
-
-    # 'percentile'}})。
     def key(row):
+        """排除数值分数字段后计算评分行身份。"""
         return digest(
             {k: v for k, v in row.items() if k not in {"score", "percentile"}}
         )
@@ -768,6 +663,7 @@ def comparison_summary(
     )
     return result
 
+
 def collect(
     manager,
     adapter,
@@ -778,7 +674,7 @@ def collect(
     page_size=10000,
     stop_on_mismatch=False,
 ):
-
+    """按完整十五分钟窗口比较冷推理与缓存评分，记录耗时及首个差异。"""
     if manager.profile != "cold_integrated" or not manager.qualification_mode:
         raise ValueError("cold preparation registry required")
     if (
@@ -883,8 +779,8 @@ def collect(
                         "cold": list(compact_score_rows(actual, mismatch_inputs)),
                         "cached": list(compact_score_rows(expected, mismatch_inputs)),
                     }
-            # Preserve the first example of each failure class. A harmless
-            # numeric difference must not hide a later structural/decision bug.
+            # 每类差异分别保留首例，避免数值误差掩盖后续结构或决策错误。
+
             failures = (
                 ("identity", "identity_equal"),
                 ("alarm", "alarm_decisions_equal"),
@@ -902,8 +798,8 @@ def collect(
                 if not (output / f"first-{category}-mismatch.json").exists()
             ]
             if pending:
-                # Multiple categories in one window share one payload; the
-                # remaining files point to it instead of copying large inputs.
+                # 同窗多类差异共享详细输入，避免复制大型评分产物。
+
                 diagnostic = f"first-{pending[0]}-mismatch.json"
                 atomic_json(
                     output / diagnostic,

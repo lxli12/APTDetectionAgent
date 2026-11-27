@@ -12,10 +12,6 @@ COMMANDS = {
         "apt_detection_agent.evaluation.metrics",
         "detector_evaluation_main",
     ),
-    "qualify-detectors": (
-        "apt_detection_agent.evaluation.metrics",
-        "qualification_main",
-    ),
     "measure": ("apt_detection_agent.evaluation.evaluation", "measure_main"),
     "agent-jobs": ("apt_detection_agent.agent.commands", "agent_jobs_main"),
     "detector": ("apt_detection_agent.detectors.commands", "detectorctl_main"),
