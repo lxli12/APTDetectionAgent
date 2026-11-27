@@ -1,25 +1,30 @@
 """单动作校验：仅补机械参数；证据、时间与事务分别校验。"""
 
-from types import SimpleNamespace
 from copy import deepcopy
-from apt_detection_agent.environment.tools.feedback import utc_ns
-import re
 import json
+from types import SimpleNamespace
+
 import jsonschema
-from apt_detection_agent.detectors.inference import BASELINE_FEATURES
+
 from apt_detection_agent.agent.interface import InternalDecisionEnvelope
-from apt_detection_agent.environment.tools.feedback import PublicValidationError, public_validation_error, generation_error
-from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, restore_page_arguments
-
-
-
-
-
+from apt_detection_agent.detectors.inference import BASELINE_FEATURES
+from apt_detection_agent.environment.tools.feedback import (
+    PublicValidationError,
+    generation_error,
+    public_validation_error,
+    utc_ns,
+)
+from apt_detection_agent.environment.tools.registry import (
+    MEMORY_TOOLS,
+    restore_page_arguments,
+)
 
 
 class ActionValidator:
-    # action。
+    """校验模型动作并解析当前窗口、案件及证据引用。"""
+
     def resolve(self, response, context, env, memory=None):
+        """保留原始提议，在内部副本上补齐机械参数。"""
         failure = generation_error(response)
         if failure:
             raise PublicValidationError(
@@ -198,6 +203,7 @@ class ActionValidator:
         if operations:
 
             def sources(value):
+                """递归收集记忆操作引用的来源记录。"""
                 if isinstance(value, dict):
                     for source in value.get("sources", []):
                         yield source["record_id"]
@@ -287,6 +293,7 @@ class ActionValidator:
         )
 
     def validate(self, response, context, memory, env):
+        """校验上下文版本、工具合同并预演记忆事务。"""
         if context["memory_version"] != memory.version:
             raise PublicValidationError("stale_context")
         decision = self.resolve(response, context, env, memory)

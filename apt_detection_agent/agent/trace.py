@@ -1,24 +1,22 @@
 """当前轨迹读取、检查点关联和执行证据核验。"""
 
 from __future__ import annotations
-from pathlib import Path
-from types import SimpleNamespace
+
 import copy
 import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from apt_detection_agent.agent.interface import InternalDecisionEnvelope
+from apt_detection_agent.agent.memory.records import evidence_view
 from apt_detection_agent.agent.validation import ActionValidator
 from apt_detection_agent.environment.event_store import read_events
-from apt_detection_agent.agent.interface import InternalDecisionEnvelope
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.utils.storage import atomic_json, digest
-from apt_detection_agent.agent.memory.records import evidence_view
 
 
-
-
-
-# ── 当前产物读取 ──
-# 'stream_exhausted' and (metadata.get('status') != 'failed')。
 def investigation_completed(metadata):
+    """判断调查是否完整处理了数据流。"""
     return (
         metadata.get("done") is True
         and metadata.get("termination_reason") == "stream_exhausted"
@@ -27,10 +25,12 @@ def investigation_completed(metadata):
 
 
 def trace_path(root):
+    """定位追加式执行事件文件。"""
     return Path(root) / "events.jsonl"
 
 
 def run_metadata_path(root):
+    """定位运行元数据文件。"""
     return Path(root) / "run.json"
 
 
@@ -44,6 +44,7 @@ def read_trace_document(path):
 
 
 def iter_artifact_records(path, record=None):
+    """逐条读取产物或选取指定序号，避免整体载入 JSONL。"""
     path = Path(path)
     if record is not None and record < 1:
         raise ValueError("record must be a positive one-based index")
@@ -78,23 +79,23 @@ def iter_artifact_records(path, record=None):
 
 
 def read_investigation(root):
+    """读取最终调查报告。"""
     return json.loads((Path(root) / "investigation.json").read_text())
 
 
-# ── 检查点导出与恢复校验 ──
 def public_identity(environment, memory):
+    """计算排除运行标识和额度后的环境及记忆身份。"""
     env = copy.deepcopy(environment)
     mem = copy.deepcopy(memory)
     task = env.get("task", {})
     for key in ("run_id", "budgets"):
         task.pop(key, None)
     mem.pop("run_id", None)
-    env.pop("worker_state_ref", None)
     return digest(env), digest(mem)
 
 
 def export_checkpoint(run_root, state_hash, output):
-
+    """导出已提交检查点及其对应执行证据。"""
     root = Path(run_root)
     if (
         not state_hash.startswith("sha256:")
@@ -127,7 +128,7 @@ def export_checkpoint(run_root, state_hash, output):
 
 
 def load_checkpoint(path, expected_hash=None):
-
+    """核验检查点内容与提交边界后返回恢复包。"""
     bundle = json.loads(Path(path).read_text())
     if expected_hash and digest(bundle) != expected_hash:
         raise ValueError("source checkpoint differs from task")
@@ -153,8 +154,8 @@ def load_checkpoint(path, expected_hash=None):
     return bundle
 
 
-# ── 当前执行轨迹的证据核验 ──
 def validate_trace(records):
+    """核验决策顺序、工具执行及证据可见性并返回逐决策记录。"""
     previous = None
     known_e = {}
     known_a = {}
@@ -353,7 +354,6 @@ def validate_trace(records):
                         raise ValueError("future evidence")
                     shown = payload_cards.get(card[key])
                     if shown != card:
-
                         if not shown:
                             raise ValueError("fabricated card span")
                         page = shown.get("page", {})

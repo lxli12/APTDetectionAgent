@@ -1,29 +1,36 @@
 """调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
 
 from __future__ import annotations
+
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
-from urllib.error import HTTPError
-import copy
 import json
 import logging
+from pathlib import Path
 import time
+from urllib.error import HTTPError
+
 from apt_detection_agent.agent.context import ContextBudgetExceeded
-from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
+from apt_detection_agent.agent.interface import (
+    Environment,
+    Memory,
+    MemoryFactory,
+    StepResult,
+)
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
+from apt_detection_agent.agent.trace import load_checkpoint
 from apt_detection_agent.environment.event_store import EventRecorder, store_payload
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+from apt_detection_agent.environment.tools.feedback import (
+    is_contract_error,
+    public_validation_error,
+)
 from apt_detection_agent.environment.tools.interface import ToolCall
 from apt_detection_agent.environment.windows import task_inputs
-from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error
-from apt_detection_agent.agent.trace import load_checkpoint
 from apt_detection_agent.utils.runtime import ResourceMeter, timed
 from apt_detection_agent.utils.storage import digest, durable_json, sync_directory
-
-
-
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -59,6 +66,7 @@ class APTDetectionAgent:
         retain_checkpoints=False,
         memory_config=None,
     ):
+        """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
         self.env, self.policy, self.output = env, policy, output
         self.memory_factory = memory_factory
         self.validator = validator
@@ -113,11 +121,13 @@ class APTDetectionAgent:
         )
 
     def finish(self):
+        """结束调查并汇总最终报告及资源用量。"""
         if self.state is None or not self.env.done:
             raise RuntimeError("finish requires a terminated episode")
         return self._finish_run(self.task, self.state)
 
     def close(self):
+        """依次关闭事件记录、策略和环境资源。"""
         try:
             if self._recorder is not None:
                 self._recorder.close()
@@ -127,8 +137,8 @@ class APTDetectionAgent:
             finally:
                 self.env.close()
 
-    # ── 初始化与恢复：公开任务、工具状态、调查记忆和运行身份 ──
     def _initialize_run(self, task, resume, source_checkpoint):
+        """按新运行、原地恢复或独立续跑装配状态，并绑定记忆读取接口。"""
         checkpoint = Path(self.output) / "state/checkpoint.json"
         if resume and not checkpoint.is_file():
             raise FileNotFoundError("resume requires an existing checkpoint.json")
@@ -256,11 +266,7 @@ class APTDetectionAgent:
         """恢复时核对任务、模型和状态合同，不限制源码修复。"""
         if state["policy_hash"] != self.policy.policy_hash:
             raise ValueError("policy changed: cannot resume rollout")
-        previous_settings = {
-            key: value
-            for key, value in (state.get("runner_settings") or {}).items()
-            if key != "implementation_hash"
-        }
+        previous_settings = state["runner_settings"]
         current_settings = settings
         if previous_settings != current_settings:
             raise ValueError("resume changes context or memory settings")
@@ -271,6 +277,7 @@ class APTDetectionAgent:
 
     @staticmethod
     def _record_model_response(recorder, output, parent):
+        """保存模型原始输出、解析结果、用量和 token 轨迹。"""
         recorder.append(
             "llm",
             {
@@ -284,8 +291,8 @@ class APTDetectionAgent:
             parent,
         )
 
-    # ── 单步执行：观察 → 模型提议 → 校验 → 执行 → 记录 ──
     def _step(self, task, run):
+        """路由窗口控制，依次构建上下文、生成、校验、提交记忆并执行工具。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
         recovery = run.loop_control.route(env.visible_until, task.budgets)
@@ -437,7 +444,6 @@ class APTDetectionAgent:
                     {
                         "stage": stage,
                         "error_type": type(exc).__name__,
-                        **self._rpc_error_fields(exc),
                         **(
                             {"http_status": exc.code}
                             if isinstance(exc, HTTPError)
@@ -508,18 +514,8 @@ class APTDetectionAgent:
         memory.summaries["history"] = {**provenance, "count": end, "text": text}
         return True
 
-    @staticmethod
-    def _rpc_error_fields(error):
-        """只记录接口与固定错误码，首错误定位不依赖另存完整报文。"""
-        method, code = getattr(error, "method", None), getattr(error, "code", None)
-        return (
-            {"rpc_method": method, "rpc_code": code}
-            if isinstance(method, str) and isinstance(code, str)
-            else {}
-        )
-
     def _error_observation(self, reason, original):
-        """尝试正常停止；远端不可用时保留首异常，不伪造完成或检查点。"""
+        """尝试保存终止状态；清理失败时保留原始异常，不伪造检查点。"""
         try:
             if not self.env.done:
                 self.env.stop(reason)
@@ -583,6 +579,7 @@ class APTDetectionAgent:
         run.observation = observation
 
     def _commit_memory(self, run, decision, context, parent):
+        """提交已预演的事务并记录本轮记忆变更及其调用依据。"""
         memory, recorder, env = run.memory, run.recorder, self.env
         prior = memory.version
         before = {
@@ -628,6 +625,7 @@ class APTDetectionAgent:
         ]
 
     def _ingest_result(self, run, result, parent):
+        """将实际工具结果持久化并接入记忆，返回结果引用。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         if result:
             recorder.append("tool", result.model_dump(), parent)
@@ -647,6 +645,7 @@ class APTDetectionAgent:
 
     @timed("checkpoint.agent_total")
     def _save_checkpoint(self, run):
+        """同步当前产物后发布完整恢复状态，可按配置保留历史提交点。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         settings, initial_decisions = run.settings, run.initial_decisions
         state = {
@@ -690,6 +689,7 @@ class APTDetectionAgent:
             )
 
     def _print_window_summary(self, run):
+        """每个已完成窗口只输出一次模型调查摘要。"""
         boundary = self.env.visible_until
         if run.printed_window != boundary:
             logger.info(
@@ -699,8 +699,8 @@ class APTDetectionAgent:
             )
             run.printed_window = boundary
 
-    # ── 收尾：结果摘要、时间资源与停止原因 ──
     def _build_reports(self, task, run, events):
+        """从已提交事件与最终状态汇总调查输出和实际资源用量。"""
         env, memory, meter = self.env, run.memory, run.meter
         investigation = {
             "cases": memory.cases,
@@ -808,6 +808,7 @@ class APTDetectionAgent:
         }, result
 
     def _finish_run(self, task, run):
+        """记录结束状态并导出本次运行的最终报告。"""
         self._print_window_summary(run)
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
@@ -818,6 +819,7 @@ class APTDetectionAgent:
     # 的汇总映射。
     @staticmethod
     def _event_totals(events):
+        """从事件序列累计策略用量和工具耗时，不重复计入压缩事件。"""
         totals = {
             "usage": {"output_tokens": 0, "cached_input_tokens": 0},
             "memory_write_operations": 0,

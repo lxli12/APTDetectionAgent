@@ -1,27 +1,28 @@
 """上下文视图：组合检索记录、保护必要依据并控制输入预算。"""
 
 from __future__ import annotations
+
 import copy
-from apt_detection_agent.agent.memory.records import model_view
+from functools import cache
+
 from apt_detection_agent.agent.interface import Formatter
-from apt_detection_agent.agent.memory.retrieval import Scheduler
+from apt_detection_agent.agent.memory.records import model_view
+from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task
 from apt_detection_agent.environment.tools.interface import model_schema
 from apt_detection_agent.environment.tools.registry import model_tools
-from apt_detection_agent.utils.storage import canonical, digest
 from apt_detection_agent.utils.configuration import agent_defaults, resource_root
-from apt_detection_agent.agent.memory.retrieval import current_task
+from apt_detection_agent.utils.storage import canonical, digest
 
 
-
-
-
-
-
-
+class ContextBudgetExceeded(ValueError):
+    """必需上下文超过预算；与实现错误分开处理。"""
 
 
 class JSONFormatter:
+    """将模型可见调查视图、工具目录和系统提示组织为聊天消息。"""
+
     def format(self, context: dict, tools: list[dict], system: str) -> list[dict]:
+        """投影模型字段并消除重复正文，保留可回溯的记录身份。"""
         return [
             {"role": "system", "content": system},
             {
@@ -38,116 +39,9 @@ class JSONFormatter:
         ]
 
 
-def reuse_memory_hits(context):
-    """完整正文已在本轮时，命中保留 ID；不生成位置路径引用。"""
-    body = copy.deepcopy(context)
-    known = set()
-    investigation = body.get("investigation", {})
-    for field in ("notes", "current_task"):
-        values = investigation.get(field) or []
-        for item in values if isinstance(values, list) else [values]:
-            identity = item.get("note_id", item.get("task_id"))
-            if identity:
-                known.add((identity, digest(item)))
-
-    def visit(value):
-        if isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            if (value.get("record_id"), value.get("content_hash")) in known:
-                value.pop("snippet", None)
-            for item in value.values():
-                visit(item)
-
-    visit(body)
-    return body
-
-
-def deduplicate_records(value):
-    """不同版本分别保留；重复位置只保留记录 ID，实体直接展示属性。"""
-    seen = set()
-
-    def project(item):
-        if isinstance(item, list):
-            return [project(row) for row in item]
-        if not isinstance(item, dict):
-            return item
-        identity = next(
-            (
-                key
-                for key in (
-                    "record_id",
-                    "note_id",
-                    "task_id",
-                    "alert_id",
-                    "event_id",
-                    "node_uuid",
-                )
-                if isinstance(item.get(key), str)
-            ),
-            None,
-        )
-        if identity and len(item) > 1:
-            signature = canonical(
-                {
-                    k: v
-                    for k, v in item.items()
-                    if not (k == "kind" and identity in {"task_id", "alert_id"})
-                }
-            )
-            if signature in seen:
-                return {identity: item[identity]}
-            seen.add(signature)
-        return {key: project(row) for key, row in item.items()}
-
-    return project(value)
-
-
-def load_prompt(name):
-    """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
-    return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
-
-
-def has_window_detector_result(
-    queries: list[dict], window: dict, visible_until: int
-) -> bool:
-    interval = {"start": window.get("window_start"), "end": window.get("window_end")}
-    for query in reversed(queries):
-        if query.get("visible_until_exclusive") != visible_until:
-            continue
-        if query.get("tool") != "query_detector" or query.get("status") != "ok":
-            continue
-        arguments = (query.get("resolved_action") or {}).get(
-            "arguments", query.get("arguments", {})
-        )
-        if not arguments.get("page_token") and arguments.get("time_range") == interval:
-            return True
-    return False
-
-
-class ContextBudgetExceeded(ValueError):
-    """必需上下文超过预算；与实现错误分开处理。"""
-
-
-def compact_schema(value):
-    """去掉 schema 自动生成的展示标题；保留类型、说明和所有校验约束。"""
-    if isinstance(value, dict):
-        return {
-            k: (
-                {name: compact_schema(schema) for name, schema in v.items()}
-                if k in ("properties", "$defs")
-                else compact_schema(v)
-            )
-            for k, v in value.items()
-            if k != "title"
-        }
-    if isinstance(value, list):
-        return [compact_schema(v) for v in value]
-    return value
-
-
 class ContextBuilder:
+    """选择调查工作集、组装上下文并控制实际序列化输入预算。"""
+
     def __init__(
         self,
         token_budget=None,
@@ -161,6 +55,7 @@ class ContextBuilder:
         disable_history=False,
         disable_compaction=False,
     ):
+        """绑定调度、格式化和真实 token 计数接口，配置独立消融选项。"""
         self.disable_memory = disable_memory
         self.disable_detector = disable_detector
         self.disable_history = disable_history
@@ -194,6 +89,7 @@ class ContextBuilder:
         page_limit=None,
     ):
         # 1. 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
+        """依次选择工具、调查内容、历史及分页；只有完整输入满足预算才返回展示回执。"""
         persisted_memory = memory
         original_observation = observation
         observation = copy.deepcopy(observation)
@@ -406,49 +302,7 @@ class ContextBuilder:
             ]
         # 旧结果不再伪装成新卡；按真实动作顺序恢复历史，并复用原工具产物。
         # 4. 已覆盖前缀用带来源哈希的摘要，未覆盖动作按真实顺序保留；最新结果不再重复复制。
-        summary = None if self.disable_history else memory.summaries.get("history")
-        covered = summary["count"] if summary else 0
-        if summary and digest(memory.queries[:covered]) != summary["source_hash"]:
-            raise ValueError("history summary source mismatch")
-        history = []
-        for index, query in enumerate(
-            [] if self.disable_history else memory.queries[covered:], covered
-        ):
-            item = {
-                k: copy.deepcopy(query.get(k))
-                for k in (
-                    "decision_id",
-                    "case_id",
-                    "tool",
-                    "arguments",
-                    "status",
-                    "error",
-                    "feedback",
-                    "card_refs",
-                    "page",
-                    "visible_until_exclusive",
-                    "memory_changes",
-                )
-                if query.get(k) is not None
-            }
-            item["decision_summary"] = (query.get("requested_decision") or {}).get(
-                "decision_summary"
-            )
-            if index == len(memory.queries) - 1 and last:
-                item["page"] = copy.deepcopy(last.get("page", {}))
-            elif query.get("display_page"):
-                item["page"] = copy.deepcopy(query["display_page"])
-            item["result_location"] = (
-                "latest observation"
-                if index == len(memory.queries) - 1
-                else "saved record IDs"
-            )
-            history.append(item)
-        body["investigation"]["history"] = history
-        if summary and summary["text"]:
-            body["investigation"]["history_summary"] = {
-                k: summary[k] for k in ("text", "first_decision_id", "last_decision_id")
-            }
+        body["investigation"].update(history_view(memory, last, self.disable_history))
         body["investigation"]["open_questions"] = [
             {
                 k: copy.deepcopy(t[k])
@@ -550,46 +404,7 @@ class ContextBuilder:
         )
 
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
-        pending_pages = {}
-
-        def page_coverage(value):
-            if isinstance(value, list):
-                for item in value:
-                    page_coverage(item)
-            elif isinstance(value, dict):
-                if (
-                    "query_id" in value
-                    and "total" in value
-                    and "start" in value
-                    and "end" in value
-                ):
-                    identity = value["query_id"]
-                    intervals = copy.deepcopy(
-                        persisted_memory.presented_pages.get(identity, [])
-                    )
-                    if value["start"] and value["end"] >= value["start"]:
-                        intervals.append([value["start"], value["end"]])
-                    merged = []
-                    for first, last in sorted(intervals):
-                        if merged and first <= merged[-1][1] + 1:
-                            merged[-1][1] = max(merged[-1][1], last)
-                        else:
-                            merged.append([first, last])
-                    missing, start = [], 1
-                    for first, last in merged:
-                        if first > start:
-                            missing.append([start, first - 1])
-                        start = last + 1
-                    if start <= value["total"]:
-                        missing.append([start, value["total"]])
-                    value["displayed_ranges"] = merged
-                    value["undisplayed_ranges"] = missing
-                    pending_pages[identity] = merged
-                for item in list(value.values()):
-                    page_coverage(item)
-
-        body = copy.deepcopy(body)
-        page_coverage(body)
+        pending_pages = page_coverage(body, persisted_memory.presented_pages)
         messages = self.formatter.format(body, tools, system)
         actual = (
             self.message_counter(messages)
@@ -693,3 +508,207 @@ class ContextBuilder:
         }
         context["context_hash"] = digest(context)
         return context
+
+
+@cache
+def load_prompt(name):
+    """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
+    return (
+        (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt")
+        .read_text()
+        .rstrip("\n")
+    )
+
+
+def has_window_detector_result(
+    queries: list[dict], window: dict, visible_until: int
+) -> bool:
+    """检查当前窗口是否已有成功的首次检测器查询。"""
+    interval = {"start": window.get("window_start"), "end": window.get("window_end")}
+    for query in reversed(queries):
+        if query.get("visible_until_exclusive") != visible_until:
+            continue
+        if query.get("tool") != "query_detector" or query.get("status") != "ok":
+            continue
+        arguments = (query.get("resolved_action") or {}).get(
+            "arguments", query.get("arguments", {})
+        )
+        if not arguments.get("page_token") and arguments.get("time_range") == interval:
+            return True
+    return False
+
+
+def history_view(memory, last, disabled):
+    """验证摘要来源并按真实动作顺序保留未覆盖历史，最新结果不重复放入正文。"""
+    summary = None if disabled else memory.summaries.get("history")
+    covered = summary["count"] if summary else 0
+    if summary and digest(memory.queries[:covered]) != summary["source_hash"]:
+        raise ValueError("history summary source mismatch")
+    history = []
+    for index, query in enumerate(
+        [] if disabled else memory.queries[covered:], covered
+    ):
+        item = {
+            k: copy.deepcopy(query.get(k))
+            for k in (
+                "decision_id",
+                "case_id",
+                "tool",
+                "arguments",
+                "status",
+                "error",
+                "feedback",
+                "card_refs",
+                "page",
+                "visible_until_exclusive",
+                "memory_changes",
+            )
+            if query.get(k) is not None
+        }
+        item["decision_summary"] = (query.get("requested_decision") or {}).get(
+            "decision_summary"
+        )
+        if index == len(memory.queries) - 1 and last:
+            item["page"] = copy.deepcopy(last.get("page", {}))
+        elif query.get("display_page"):
+            item["page"] = copy.deepcopy(query["display_page"])
+        item["result_location"] = (
+            "latest observation"
+            if index == len(memory.queries) - 1
+            else "saved record IDs"
+        )
+        history.append(item)
+    result = {"history": history}
+    if summary and summary["text"]:
+        result["history_summary"] = {
+            k: summary[k] for k in ("text", "first_decision_id", "last_decision_id")
+        }
+    return result
+
+
+def page_coverage(body, presented_pages):
+    """为当前展示页补充累计已读和未读范围，返回待提交的覆盖回执。"""
+    pending_pages = {}
+
+    def visit(value):
+        """合并当前查询的展示区间并递归处理嵌套分页。"""
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            if (
+                "query_id" in value
+                and "total" in value
+                and "start" in value
+                and "end" in value
+            ):
+                identity = value["query_id"]
+                intervals = copy.deepcopy(presented_pages.get(identity, []))
+                if value["start"] and value["end"] >= value["start"]:
+                    intervals.append([value["start"], value["end"]])
+                merged = []
+                for first, last in sorted(intervals):
+                    if merged and first <= merged[-1][1] + 1:
+                        merged[-1][1] = max(merged[-1][1], last)
+                    else:
+                        merged.append([first, last])
+                missing, start = [], 1
+                for first, last in merged:
+                    if first > start:
+                        missing.append([start, first - 1])
+                    start = last + 1
+                if start <= value["total"]:
+                    missing.append([start, value["total"]])
+                value["displayed_ranges"] = merged
+                value["undisplayed_ranges"] = missing
+                pending_pages[identity] = merged
+            for item in list(value.values()):
+                visit(item)
+
+    visit(body)
+    return pending_pages
+
+
+def reuse_memory_hits(context):
+    """完整正文已在本轮时，命中保留 ID；不生成位置路径引用。"""
+    body = copy.deepcopy(context)
+    known = set()
+    investigation = body.get("investigation", {})
+    for field in ("notes", "current_task"):
+        values = investigation.get(field) or []
+        for item in values if isinstance(values, list) else [values]:
+            identity = item.get("note_id", item.get("task_id"))
+            if identity:
+                known.add((identity, digest(item)))
+
+    def visit(value):
+        """已完整展示的调查记录只保留命中身份，避免再复制搜索片段。"""
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            if (value.get("record_id"), value.get("content_hash")) in known:
+                value.pop("snippet", None)
+            for item in value.values():
+                visit(item)
+
+    visit(body)
+    return body
+
+
+def deduplicate_records(value):
+    """不同版本分别保留；重复位置只保留记录 ID，实体直接展示属性。"""
+    seen = set()
+
+    def project(item):
+        """递归保留首份相同内容，后续重复项仅呈现其标识。"""
+        if isinstance(item, list):
+            return [project(row) for row in item]
+        if not isinstance(item, dict):
+            return item
+        identity = next(
+            (
+                key
+                for key in (
+                    "record_id",
+                    "note_id",
+                    "task_id",
+                    "alert_id",
+                    "event_id",
+                    "node_uuid",
+                )
+                if isinstance(item.get(key), str)
+            ),
+            None,
+        )
+        if identity and len(item) > 1:
+            signature = digest(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if not (k == "kind" and identity in {"task_id", "alert_id"})
+                }
+            )
+            if signature in seen:
+                return {identity: item[identity]}
+            seen.add(signature)
+        return {key: project(row) for key, row in item.items()}
+
+    return project(value)
+
+
+def compact_schema(value):
+    """去掉 schema 自动生成的展示标题；保留类型、说明和所有校验约束。"""
+    if isinstance(value, dict):
+        return {
+            k: (
+                {name: compact_schema(schema) for name, schema in v.items()}
+                if k in ("properties", "$defs")
+                else compact_schema(v)
+            )
+            for k, v in value.items()
+            if k != "title"
+        }
+    if isinstance(value, list):
+        return [compact_schema(v) for v in value]
+    return value

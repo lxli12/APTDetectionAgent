@@ -1,29 +1,29 @@
 """组件装配入口：配置选择实现，Runner 不参与模型和存储初始化。"""
 
-from contextlib import ExitStack
 from collections.abc import Mapping
+from contextlib import ExitStack
 import json
 import os
 import urllib.request
+
 from pydantic import BaseModel, ConfigDict, Field
+import tiktoken
+from transformers import AutoTokenizer
+
 from apt_detection_agent.agent.agent import APTDetectionAgent
 from apt_detection_agent.agent.context import ContextBuilder, JSONFormatter
-from apt_detection_agent.agent.memory.memory import MemoryController
-from apt_detection_agent.agent.memory.memory import RetrievalConfig
-from apt_detection_agent.agent.memory.triggers import TriggerLimits
+from apt_detection_agent.agent.memory.memory import MemoryController, RetrievalConfig
 from apt_detection_agent.agent.memory.retrieval import Scheduler
+from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_detection_agent.agent.validation import ActionValidator
 from apt_detection_agent.environment.apt_env import build_environment
 from apt_detection_agent.utils.configuration import agent_defaults
-from transformers import AutoTokenizer
-import tiktoken
-
-
-
 
 
 class MemorySettings(BaseModel):
+    """约束记忆检索和触发器的装配参数。"""
+
     model_config = ConfigDict(extra="forbid")
     trigger_limits: TriggerLimits = Field(default_factory=TriggerLimits)
     retrieval: RetrievalConfig = Field(
@@ -31,60 +31,6 @@ class MemorySettings(BaseModel):
             agent_defaults()["memory"]["retrieval"]
         )
     )
-
-
-def _local_model(config, context_components, resources=None):
-    options = dict(config["policy"])
-    options.pop("kind", None)
-    if resources is not None:
-        model, tokenizer, policy_hash = resources
-        builder, output_limit = resolve_context(
-            config, options, tokenizer, model, **context_components
-        )
-        return (
-            LocalPolicy(
-                model,
-                tokenizer,
-                policy_hash,
-                temperature=options.get(
-                    "temperature", agent_defaults()["generation"]["temperature"]
-                ),
-                max_new_tokens=output_limit,
-                enable_thinking=builder.model_context["chat_template_kwargs"][
-                    "enable_thinking"
-                ],
-            ),
-            builder,
-        )
-    policy, tokenizer = load_local_policy(options)
-    builder, output_limit = resolve_context(
-        config,
-        {"max_new_tokens": policy.max_new_tokens, **options},
-        tokenizer,
-        policy.model,
-        **context_components,
-    )
-    return (
-        LocalPolicy(
-            policy.model,
-            tokenizer,
-            policy.policy_hash,
-            temperature=policy.temperature,
-            max_new_tokens=output_limit,
-            enable_thinking=builder.model_context["chat_template_kwargs"][
-                "enable_thinking"
-            ],
-        ),
-        builder,
-    )
-
-
-def _api_model(config, context_components, resources=None):
-    options = dict(config["policy"])
-    options.pop("kind", None)
-    builder, output_limit = resolve_context(config, options, **context_components)
-    options["max_tokens"] = output_limit
-    return APIClient(**options), builder
 
 
 def get_model(config, *, resources=None):
@@ -96,23 +42,8 @@ def get_model(config, *, resources=None):
     return constructors[kind](config, _context_components(config), resources=resources)
 
 
-def _context_components(config):
-    return {
-        "scheduler": Scheduler(),
-        "formatter": JSONFormatter(),
-        **{
-            name: config.get("ablations", {}).get(name, False)
-            for name in (
-                "disable_memory",
-                "disable_detector",
-                "disable_history",
-                "disable_compaction",
-            )
-        },
-    }
-
-
 def get_environment(config, task):
+    """加载冻结 detector 并构建窗口环境。"""
     return build_environment(config, task)[0]
 
 
@@ -138,6 +69,7 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None):
         if memory_factory is None:
 
             def memory_factory(run_id, partition):
+                """为每次调查建立独立记忆。"""
                 return MemoryController(run_id, partition, **options)
 
         agent = APTDetectionAgent(
@@ -277,7 +209,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         raise ValueError("local context must use the actual policy/training tokenizer")
     if backend == "huggingface":
         if tokenizer is None or (model is None and token_options.get("name")):
-
             name = token_options.get("name") or policy_config.get("model_path")
             if not name:
                 raise ValueError("API context requires an explicit tokenizer.name")
@@ -295,8 +226,8 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             raise ValueError("local context template requires boolean enable_thinking")
         if getattr(tokenizer, "chat_template", None):
 
-            # encoded)。
             def counter(messages):
+                """按实际分词方式统计完整消息输入长度。"""
                 encoded = tokenizer.apply_chat_template(
                     messages,
                     tokenize=True,
@@ -313,8 +244,8 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             if model is not None:
                 raise ValueError("local tokenizer has no chat template")
 
-            # message_overhead for m in messages)) + reply_overhead。
             def counter(messages):
+                """按实际分词方式统计完整消息输入长度。"""
                 return (
                     sum(
                         len(tokenizer.encode(m["content"], add_special_tokens=False))
@@ -326,14 +257,13 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
             method = "huggingface_content_estimate"
     elif backend == "tiktoken":
-
         name = token_options.get("name")
         if not name:
             raise ValueError("tiktoken requires an explicit encoding name")
         encoder = tiktoken.get_encoding(name)
 
-        # message_overhead for m in messages)) + reply_overhead。
         def counter(messages):
+            """按实际分词方式统计完整消息输入长度。"""
             return (
                 sum(
                     len(encoder.encode(m["content"], disallowed_special=()))
@@ -372,3 +302,76 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         ),
         output,
     )
+
+
+def _context_components(config):
+    """装配上下文调度、格式化及消融开关。"""
+    return {
+        "scheduler": Scheduler(),
+        "formatter": JSONFormatter(),
+        **{
+            name: config.get("ablations", {}).get(name, False)
+            for name in (
+                "disable_memory",
+                "disable_detector",
+                "disable_history",
+                "disable_compaction",
+            )
+        },
+    }
+
+
+def _local_model(config, context_components, resources=None):
+    """装配本地策略及与实际分词器一致的上下文预算。"""
+    options = dict(config["policy"])
+    options.pop("kind", None)
+    if resources is not None:
+        model, tokenizer, policy_hash = resources
+        builder, output_limit = resolve_context(
+            config, options, tokenizer, model, **context_components
+        )
+        return (
+            LocalPolicy(
+                model,
+                tokenizer,
+                policy_hash,
+                temperature=options.get(
+                    "temperature", agent_defaults()["generation"]["temperature"]
+                ),
+                max_new_tokens=output_limit,
+                enable_thinking=builder.model_context["chat_template_kwargs"][
+                    "enable_thinking"
+                ],
+            ),
+            builder,
+        )
+    policy, tokenizer = load_local_policy(options)
+    builder, output_limit = resolve_context(
+        config,
+        {"max_new_tokens": policy.max_new_tokens, **options},
+        tokenizer,
+        policy.model,
+        **context_components,
+    )
+    return (
+        LocalPolicy(
+            policy.model,
+            tokenizer,
+            policy.policy_hash,
+            temperature=policy.temperature,
+            max_new_tokens=output_limit,
+            enable_thinking=builder.model_context["chat_template_kwargs"][
+                "enable_thinking"
+            ],
+        ),
+        builder,
+    )
+
+
+def _api_model(config, context_components, resources=None):
+    """装配 API 策略并统一输入输出额度。"""
+    options = dict(config["policy"])
+    options.pop("kind", None)
+    builder, output_limit = resolve_context(config, options, **context_components)
+    options["max_tokens"] = output_limit
+    return APIClient(**options), builder

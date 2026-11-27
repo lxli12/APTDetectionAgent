@@ -1,26 +1,23 @@
 """模型适配：APIClient 请求与响应解析；LocalPolicy 本地生成；参数与身份校验。"""
 
 from __future__ import annotations
-from datetime import datetime, timezone
-from pathlib import Path
+
 from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import os
-import urllib.request
-from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
-from apt_detection_agent.utils.runtime import release_gpu_cache
-from apt_detection_agent.utils.configuration import SEED
-from apt_detection_agent.utils.storage import canonical, digest, file_hash
-from apt_detection_agent.utils.configuration import agent_defaults
+import urllib.request
+
+from peft import PeftModel
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from peft import PeftModel
 
-# ActionValidator。
-
-
-
+from apt_detection_agent.utils.configuration import SEED, agent_defaults
+from apt_detection_agent.utils.runtime import release_gpu_cache
+from apt_detection_agent.utils.storage import canonical, digest, file_hash
 
 
 @dataclass(frozen=True)
@@ -35,58 +32,31 @@ class ModelResponse:
 
 
 class Model(Protocol):
+    """统一远程 API 和本地策略的生成及恢复接口。"""
+
     policy_hash: str
 
     last_raw_response: Any
 
-    def act(self, context: dict) -> ModelResponse: ...
+    def act(self, context: dict) -> ModelResponse:
+        """根据当前上下文生成结构化决策响应。"""
+        ...
 
-    def reset(self, task) -> None: ...
+    def reset(self, task) -> None:
+        """重置一次调查的策略状态。"""
+        ...
 
-    def snapshot(self) -> dict | None: ...
+    def snapshot(self) -> dict | None:
+        """导出继续采样所需状态。"""
+        ...
 
-    def restore(self, state: dict | None, events: list[dict]) -> None: ...
+    def restore(self, state: dict | None, events: list[dict]) -> None:
+        """恢复随机状态并接入已提交调用记录。"""
+        ...
 
-    def close(self) -> None: ...
-
-
-
-
-# ── 远程模型：配置、传输与响应解析 ──
-def parse_decision(text):
-    try:
-        value = json.loads(text)
-        if not isinstance(value, dict):
-            return {"invalid_raw_response": text}
-        return value
-    except (json.JSONDecodeError, TypeError):
-        return {"invalid_raw_response": text}
-
-
-def parse_generation(text, *, thinking=False, limit_reached=False):
-    if thinking:
-        _, closed, answer = text.partition("</think>")
-        if not closed:
-            return {
-                "invalid_generation_response": (
-                    "thinking_limit" if limit_reached else "thinking_unclosed"
-                )
-            }
-        text = answer.strip()
-    decision = parse_decision(text)
-    if "invalid_raw_response" in decision and limit_reached:
-        # 生成上限是截断证据；完整对象即便恰好达到上限仍交给 schema 校验。
-        if isinstance(text, str) and text.lstrip().startswith("{"):
-            try:
-                json.loads(text)
-            except json.JSONDecodeError as exc:
-                if exc.pos >= len(text.rstrip()) or exc.msg.startswith("Unterminated"):
-                    return {"invalid_generation_response": "final_json_limit"}
-            # 明确位于正文中间的语法错误仍按格式错误处理，不因触及额度改称截断。
-            return decision
-        if not isinstance(text, str) or not text.strip():
-            return {"invalid_generation_response": "output_limit"}
-    return decision
+    def close(self) -> None:
+        """释放策略持有的外部资源。"""
+        ...
 
 
 class StatelessPolicy:
@@ -95,30 +65,26 @@ class StatelessPolicy:
     last_raw_response = None
 
     def reset(self, task):
+        """清空上一响应，无需恢复采样状态。"""
         self.last_raw_response = None
 
     def snapshot(self):
+        """无状态策略不产生随机状态快照。"""
         return None
 
     def restore(self, state, events):
+        """无状态策略只接受空采样快照。"""
         if state is not None:
             raise ValueError("stateless policy received sampling state")
 
     def close(self):
+        """无常驻模型资源需要释放。"""
         pass
 
 
 class APIClient(StatelessPolicy):
-    #       temperature：生成采样温度；影响概率分布，不是上下文容量；默认 None。
-    #       max_tokens：当前生成调用允许的最大输出 token 数；默认 None。
-    #       response_mode：服务端结构化输出模式；默认 'json_object'。
-    #       wire_model：实际发给服务端的模型名称；默认 None。
-    #       reported_model：预期服务返回的模型身份；默认 None。
-    #       supports_seed：供应商接口是否接受 seed 参数；默认 False。
-    #       generation_options：传给供应商的额外生成选项；默认 None。
-    #       version_kind：模型版本证据类别；默认 'provider_snapshot'。
-    #       request_timeout_seconds：请求或进程等待上限，单位秒；默认 180。
-    #       version_evidence：供应商模型版本的可核验依据；默认 None。
+    """按冻结模型身份与生成参数调用聊天 API，并保留服务返回证据。"""
+
     def __init__(
         self,
         base_url,
@@ -136,6 +102,7 @@ class APIClient(StatelessPolicy):
         request_timeout_seconds=180,
         version_evidence=None,
     ):
+        """核对模型版本方式、生成选项与请求限制，固定策略身份。"""
         defaults = agent_defaults()["generation"]
         temperature = defaults["temperature"] if temperature is None else temperature
         max_tokens = (
@@ -232,6 +199,7 @@ class APIClient(StatelessPolicy):
         self.last_raw_response = None
 
     def act(self, context):
+        """发送当前消息并解析服务响应，保留原始输出用于诊断。"""
         self.last_raw_response = None
         payload, request = self._build_request(context)
         request_started_at_utc = datetime.now(timezone.utc).isoformat()
@@ -245,6 +213,7 @@ class APIClient(StatelessPolicy):
         return self._parse_response(body, payload, request_started_at_utc)
 
     def _build_request(self, context):
+        """从统一上下文生成带授权头和指定响应格式的请求。"""
         payload = {
             "model": self.wire_model,
             "messages": context["messages"],
@@ -273,8 +242,8 @@ class APIClient(StatelessPolicy):
         )
         return payload, request
 
-    # raw_response=body, usage={'input_tokens': usage.get('prompt_tokens', 0), 'ou…。
     def _parse_response(self, body, payload, request_started_at_utc):
+        """校验服务返回身份和结束原因，转换决策、用量和版本信息。"""
         usage = body.get("usage", {})
         text = body["choices"][0]["message"]["content"]
         self.last_response = {
@@ -325,37 +294,9 @@ class APIClient(StatelessPolicy):
         )
 
 
-# ── 本地模型：随机状态、生成与输出解析 ──
-class TokenLogprobs:
-    """不修改采样分数，只在下一步已知选中 token 后保留 CPU 标量。"""
-
-    def __init__(self, temperature):
-        self.temperature = temperature
-        self.pending = None
-        self.values = []
-        self.dtype = None
-
-    def _record(self, token):
-        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
-        self.pending = None
-
-    def __call__(self, input_ids, scores):
-        if self.pending is not None:
-            self._record(input_ids[0, -1])
-        # 自定义处理器在温度 warper 之前；其余采样变换已显式关闭。
-        self.pending = (scores[0] / self.temperature).detach().cpu()
-        self.dtype = self.pending.dtype
-        return scores
-
-    def finish(self, last_token):
-        self._record(last_token)
-        return self.values
-
-
 class LocalPolicy(StatelessPolicy):
-    #       max_new_tokens：当前生成调用允许的最大输出 token 数；默认 None。
-    #       temperature：生成采样温度；影响概率分布，不是上下文容量；默认 None。
-    #       enable_thinking：是否在聊天模板中启用模型 thinking 模式；默认 False。
+    """执行本地策略生成，复用精确固定前缀并记录训练所需 token 轨迹。"""
+
     def __init__(
         self,
         model,
@@ -365,9 +306,7 @@ class LocalPolicy(StatelessPolicy):
         temperature=None,
         enable_thinking=False,
     ):
-        # API-only installations do not require the local tensor backend.
-
-        self._torch = torch
+        """绑定模型、分词器、策略身份及生成预算。"""
         defaults = agent_defaults()["generation"]
         temperature = defaults["temperature"] if temperature is None else temperature
         max_new_tokens = (
@@ -387,35 +326,32 @@ class LocalPolicy(StatelessPolicy):
         self._prefix_cache = None
 
     def reset(self, task):
+        """清空前缀和调用历史，保留组内连续采样的随机状态。"""
         self._prefix_cache = None
-        self._torch.manual_seed(SEED)
         self.calls = []
         if self.model is not None and self.model.device.type == "cuda":
-            self._torch.cuda.reset_peak_memory_stats(self.model.device)
+            torch.cuda.reset_peak_memory_stats(self.model.device)
 
     def snapshot(self):
+        """保存 CPU 和 CUDA 采样状态，不将 KV 缓存写入产物。"""
         return {
-            "cpu_rng": self._torch.get_rng_state().tolist(),
+            "cpu_rng": torch.get_rng_state().tolist(),
             "cuda_rng": (
-                [s.tolist() for s in self._torch.cuda.get_rng_state_all()]
-                if self._torch.cuda.is_available()
+                [s.tolist() for s in torch.cuda.get_rng_state_all()]
+                if torch.cuda.is_available()
                 else []
             ),
         }
 
     def restore(self, state, spans):
+        """恢复采样状态和已有 token 轨迹，重新建立推理前缀缓存。"""
         if state is None:
             raise ValueError("checkpoint lacks policy sampling state")
         self._prefix_cache = None
-        self._torch.set_rng_state(
-            self._torch.tensor(state["cpu_rng"], dtype=self._torch.uint8)
-        )
+        torch.set_rng_state(torch.tensor(state["cpu_rng"], dtype=torch.uint8))
         if state["cuda_rng"]:
-            self._torch.cuda.set_rng_state_all(
-                [
-                    self._torch.tensor(s, dtype=self._torch.uint8)
-                    for s in state["cuda_rng"]
-                ]
+            torch.cuda.set_rng_state_all(
+                [torch.tensor(s, dtype=torch.uint8) for s in state["cuda_rng"]]
             )
         self.calls = [
             s["payload"]["token_trace"]
@@ -424,6 +360,7 @@ class LocalPolicy(StatelessPolicy):
         ]
 
     def act(self, context):
+        """按前缀缓存和分块预填充生成决策，返回行为概率与真实用量。"""
         prompt = self.tokenizer.apply_chat_template(
             context["messages"],
             tokenize=False,
@@ -438,17 +375,17 @@ class LocalPolicy(StatelessPolicy):
         self.model.eval()
         gpu_start = gpu_end = None
         if self.model.device.type == "cuda":
-            with self._torch.cuda.device(self.model.device):
-                gpu_start = self._torch.cuda.Event(enable_timing=True)
-                gpu_end = self._torch.cuda.Event(enable_timing=True)
+            with torch.cuda.device(self.model.device):
+                gpu_start = torch.cuda.Event(enable_timing=True)
+                gpu_end = torch.cuda.Event(enable_timing=True)
                 gpu_start.record()
-        with self._torch.no_grad():
+        with torch.no_grad():
             cache = None
             chunk_size = self.model.generation_config.prefill_chunk_size
             reused = 0
             if chunk_size and self._prefix_cache is not None:
                 prefix, frozen = self._prefix_cache
-                if prefix.size(1) < inputs.input_ids.size(1) and self._torch.equal(
+                if prefix.size(1) < inputs.input_ids.size(1) and torch.equal(
                     prefix, inputs.input_ids[:, : prefix.size(1)]
                 ):
                     cache = deepcopy(frozen)
@@ -462,7 +399,7 @@ class LocalPolicy(StatelessPolicy):
                         inputs.input_ids[:, end - chunk_size : end],
                         attention_mask=inputs.attention_mask[:, :end],
                         past_key_values=cache,
-                        cache_position=self._torch.arange(
+                        cache_position=torch.arange(
                             end - chunk_size, end, device=inputs.input_ids.device
                         ),
                         use_cache=True,
@@ -494,18 +431,18 @@ class LocalPolicy(StatelessPolicy):
             )
             prefix = inputs.input_ids.shape[1]
             tokens = generated.sequences[0, prefix:].cpu()
-            old = self._torch.tensor(logprobs.finish(tokens[-1]), dtype=logprobs.dtype)
+            old = torch.tensor(logprobs.finish(tokens[-1]), dtype=logprobs.dtype)
         gpu_usage = {}
         if gpu_start is not None:
-            with self._torch.cuda.device(self.model.device):
+            with torch.cuda.device(self.model.device):
                 gpu_end.record()
                 gpu_end.synchronize()
                 gpu_usage = {
                     "gpu_seconds": gpu_start.elapsed_time(gpu_end) / 1000,
-                    "peak_gpu_allocated_bytes": self._torch.cuda.max_memory_allocated(
+                    "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(
                         self.model.device
                     ),
-                    "peak_gpu_reserved_bytes": self._torch.cuda.max_memory_reserved(
+                    "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(
                         self.model.device
                     ),
                     "gpu_measurement_status": "CUDA event elapsed generation interval for this policy stream; allocator peaks since run reset, not device utilization",
@@ -521,7 +458,7 @@ class LocalPolicy(StatelessPolicy):
         self.calls.append(record)
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
         del generated, inputs, tokens, old, cache
-        release_gpu_cache(self._torch)
+        release_gpu_cache(torch)
         # Qwen 的 thinking 起始标记可能已在输入模板中；只有闭合后才解析最终答案。
         decision = parse_generation(
             text,
@@ -543,11 +480,11 @@ class LocalPolicy(StatelessPolicy):
         )
 
 
-# ── 本地权重和分词器装配 ──
 def load_local_policy(config):
     """只加载本地模型资源，并记录基础权重与适配器的内容身份。"""
 
-
+    # 独立运行仅在加载时设种子；RL 使用训练入口初始化的连续随机流。
+    torch.manual_seed(SEED)
     chunk_size = config.get(
         "prefill_chunk_size", agent_defaults()["generation"]["prefill_chunk_size"]
     )
@@ -556,6 +493,7 @@ def load_local_policy(config):
     base = Path(config["base_model_path"]).resolve()
 
     def fingerprint(root):
+        """计算实际本地模型资源身份并要求存在权重文件。"""
         files = sorted(
             p
             for p in root.rglob("*")
@@ -588,7 +526,6 @@ def load_local_policy(config):
     model.generation_config.prefill_chunk_size = chunk_size
     adapter_hash = None
     if config.get("adapter_path"):
-
         adapter = Path(config["adapter_path"]).resolve()
         adapter_hash = fingerprint(adapter)
         model = PeftModel.from_pretrained(
@@ -612,3 +549,71 @@ def load_local_policy(config):
         ),
     )
     return policy, tokenizer
+
+
+class TokenLogprobs:
+    """在下一生成步确认选中 token 后记录其采样对数概率。"""
+
+    def __init__(self, temperature):
+        """保存采样温度及尚未确定选中 token 的分数。"""
+        self.temperature = temperature
+        self.pending = None
+        self.values = []
+        self.dtype = None
+
+    def _record(self, token):
+        """仅将选中 token 的对数概率标量传到 CPU。"""
+        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
+        self.pending = None
+
+    def __call__(self, input_ids, scores):
+        """记录上一步采样概率，暂存本步分数并保持模型采样分数不变。"""
+        if self.pending is not None:
+            self._record(input_ids[0, -1])
+        # 自定义处理器在温度 warper 之前；其余采样变换已显式关闭。
+        self.pending = (scores[0] / self.temperature).detach()
+        self.dtype = self.pending.dtype
+        return scores
+
+    def finish(self, last_token):
+        """补记末尾 token，返回完整行为策略概率序列。"""
+        self._record(last_token)
+        return self.values
+
+
+def parse_generation(text, *, thinking=False, limit_reached=False):
+    """区分思考闭合、完整 JSON 与生成额度截断。"""
+    if thinking:
+        _, closed, answer = text.partition("</think>")
+        if not closed:
+            return {
+                "invalid_generation_response": (
+                    "thinking_limit" if limit_reached else "thinking_unclosed"
+                )
+            }
+        text = answer.strip()
+    decision = parse_decision(text)
+    if "invalid_raw_response" in decision and limit_reached:
+        # 生成上限是截断证据；完整对象即便恰好达到上限仍交给 schema 校验。
+        if isinstance(text, str) and text.lstrip().startswith("{"):
+            try:
+                json.loads(text)
+            except json.JSONDecodeError as exc:
+                if exc.pos >= len(text.rstrip()) or exc.msg.startswith("Unterminated"):
+                    return {"invalid_generation_response": "final_json_limit"}
+            # 明确位于正文中间的语法错误仍按格式错误处理，不因触及额度改称截断。
+            return decision
+        if not isinstance(text, str) or not text.strip():
+            return {"invalid_generation_response": "output_limit"}
+    return decision
+
+
+def parse_decision(text):
+    """只接受完整 JSON 对象，其余输出保留为格式错误。"""
+    try:
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            return {"invalid_raw_response": text}
+        return value
+    except (json.JSONDecodeError, TypeError):
+        return {"invalid_raw_response": text}

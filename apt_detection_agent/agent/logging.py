@@ -1,16 +1,18 @@
 """进程内调试日志配置；调查事件由独立轨迹写入器管理。"""
 
+import logging
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from queue import Queue
-import logging
 import re
 import traceback
 
 
-
 class SecretFilter(logging.Filter):
+    """对调试日志及异常堆栈统一隐藏授权和凭据字段。"""
+
     def filter(self, record):
+        """格式化并净化日志消息，避免原参数再次暴露敏感内容。"""
         message = record.getMessage()
         if record.exc_info:
             message += "\n" + "".join(traceback.format_exception(*record.exc_info))
@@ -27,6 +29,7 @@ class SecretFilter(logging.Filter):
 
 
 def configure_logging(*, console_level=logging.INFO):
+    """复用进程控制台处理器并设置日志级别。"""
     logger = logging.getLogger("apt_detection_agent")
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
@@ -75,6 +78,7 @@ def attach_file_handler(
 
 
 def detach_file_handler(handler):
+    """移除文件队列处理器，等待写入结束并关闭文件。"""
     logging.getLogger("apt_detection_agent").removeHandler(handler)
     handler._listener.stop()
     handler._sink.close()

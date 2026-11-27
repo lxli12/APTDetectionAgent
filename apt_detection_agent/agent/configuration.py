@@ -1,21 +1,26 @@
 """运行配置的分层合并、严格边界校验与最终快照。"""
 
-from pathlib import Path
 import json
 import logging
+from pathlib import Path
+
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
+
 from apt_detection_agent.agent.factory import MemorySettings
-from apt_detection_agent.utils.configuration import merge
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
+from apt_detection_agent.utils.configuration import (
+    agent_defaults,
+    load_yaml,
+    merge,
+    resolve_root_paths,
+)
 from apt_detection_agent.utils.storage import atomic_json
-from apt_detection_agent.utils.configuration import agent_defaults, load_yaml, resolve_root_paths
-
-
-
 
 
 class Artifacts(BaseModel):
+    """配置是否额外保留历史检查点。"""
+
     model_config = ConfigDict(extra="forbid")
     retain_checkpoints: bool = False
 
@@ -58,10 +63,10 @@ def load_runtime(paths, overrides=()):
 
 
 def freeze_runtime(config, output, resume=False):
+    """保存最终运行配置，恢复仅允许执行额度变化。"""
     path = Path(output) / "effective_config.json"
     value = config.model_dump(mode="json")
     if path.exists():
-
         saved = json.loads(path.read_text())
         previous = {**saved, "task": task_inputs(saved["task"])}
         current = {**value, "task": task_inputs(value["task"])}
