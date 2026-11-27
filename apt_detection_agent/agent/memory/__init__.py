@@ -1,6 +1,1 @@
-"""调查记忆的公共入口。"""
-
-
-from .controller import MemoryController
-
-__all__ = ["MemoryController"]
+"""调查记忆：记录、检索、更新与触发器。"""

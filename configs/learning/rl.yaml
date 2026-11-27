@@ -42,17 +42,8 @@ context:
   # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
   safety_margin_tokens: 256
   # 本地模型容量读取model.config，tokenizer复用训练实例，不单独加载。
-# evaluator_command：独立评估进程的命令和参数；不向策略暴露私有标签。
-evaluator_command:
-  - '@runtime.python'
-  - -I
-  - -m
-  - evaluation
-  - client
-  - --socket
-  - '@runtime.reward_socket'
-  - --evaluator-uid
-  - REPLACE_WITH_EVALUATOR_NUMERIC_UID
+# 仅训练奖励读取标签；每个 episode 的 universe 指定完整评价节点集合。
+label_metadata: "@data.metadata"
 
 # 梯度范数裁剪阈值；同时写入训练运行记录。
 # max_grad_norm：梯度全局范数裁剪阈值。

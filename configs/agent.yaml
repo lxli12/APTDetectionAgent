@@ -107,7 +107,7 @@ defaults:
     tool_call_limit: 10000
     # total_input_token_limit：整次运行累计模型输入 token 上限。
     total_input_token_limit: 50000000
-    # tool_output_byte_limit：整次运行累计工具输出字节上限，同时参与 RPC 响应大小限制。
+    # tool_output_byte_limit：整次运行累计工具输出字节上限。
     tool_output_byte_limit: 500000000
     # retrieved_node_limit：整次运行累计检索实体数量上限。
     retrieved_node_limit: 200000

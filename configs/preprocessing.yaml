@@ -1,0 +1,27 @@
+# 共享图准备的数据来源；窗口长度读取 experiment.yaml。
+public_source_manifest: '@data.public_source_manifest'
+partitions:
+  cadets_e3:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_cadets_e3
+  theia_e3:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_theia_e3
+  clearscope_e3:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_clearscope_e3
+  fivedirections_e3:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_fivedirections_e3
+  trace_e3:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_trace_e3
+  fivedirections_e5:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_fivedirections_e5
+  optc_201:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_201
+  optc_501:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_501
+  cadets_e5:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_cadets_e5
+  theia_e5:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_theia_e5
+  clearscope_e5:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_clearscope_e5
+  optc_051:
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_051

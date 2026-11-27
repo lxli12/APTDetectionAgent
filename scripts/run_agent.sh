@@ -10,16 +10,15 @@ DEFAULT_ARGS=(
     --partition theia_e3                    # 本次调查数据集分区。
     --model local                           # configs/agent.yaml 中的模型配置名。
     --detector-run REPLACE_DETECTOR_RUN      # 已准备检测器产物的运行名称。
-    --detector-config configs/detectors/registry.yaml # 必须与已准备产物一致。
+    --detector-config configs/detectors.yaml # 必须与已准备产物一致。
     --job jobs/REPLACE_JOB                   # 已准备且可访问的工具任务目录。
-    --tool-uid REPLACE_TOOL_UID              # 工具进程的真实数字 UID，不猜测或代用 root。
 )
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
 export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
 cd "$PROJECT_ROOT"
-# 帮助必须先于默认占位参数解析，否则未配置的数字 UID 会阻止 --help。
+# 帮助先于默认实验占位参数解析。
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m apt_detection_agent agent-jobs prepare "$@"
 fi

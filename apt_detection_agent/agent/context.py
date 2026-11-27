@@ -1,135 +1,23 @@
 """上下文视图：组合检索记录、保护必要依据并控制输入预算。"""
 
-
 from __future__ import annotations
-
 import copy
-from datetime import datetime, timezone
-
-
-from apt_detection_agent.agent.interfaces import Formatter
+from apt_detection_agent.agent.memory.records import model_view
+from apt_detection_agent.agent.interface import Formatter
 from apt_detection_agent.agent.memory.retrieval import Scheduler
-from apt_detection_agent.environment.schemas import model_schema
+from apt_detection_agent.environment.tools.interface import model_schema
 from apt_detection_agent.environment.tools.registry import model_tools
-from storage import agent_defaults, canonical, digest, resource_root
+from apt_detection_agent.utils.storage import canonical, digest
+from apt_detection_agent.utils.configuration import agent_defaults, resource_root
+from apt_detection_agent.agent.memory.retrieval import current_task
 
 
-def _utc_time(value):
-    seconds, nanos = divmod(value, 10**9)
-    return (
-        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        + (f".{nanos:09d}" if nanos else "")
-        + "Z"
-    )
 
 
-def model_view(value):
-    """只投影模型所需语义字段；原记录与执行审计不改写。"""
-    if isinstance(value, list):
-        return [model_view(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    hidden = {
-        "content_hash",
-        "raw_refs",
-        "source_row_key",
-        "query_id",
-        "artifact_hash",
-        "query_hash",
-        "produced_by_call_id",
-        "state_version_before",
-        "state_version_after",
-        "requested_action",
-    }
-    result = {
-        key: model_view(item)
-        for key, item in value.items()
-        if key not in hidden and item is not None
-    }
-    # 只转换有时间语义的字段；持久原文和Validator内部仍用整数纳秒。
-    time_fields = {
-        "event_ns",
-        "event_time",
-        "event_time_min",
-        "event_time_max",
-        "visible_until_exclusive",
-        "window_start",
-        "window_end",
-        "event_time_start",
-        "opened_at",
-        "last_review",
-        "updated_at",
-        "emitted_at",
-        "first_seen",
-        "last_seen",
-        "start_ns",
-        "end_ns",
-        "history_start_ns",
-        "review_at",
-        "activated_at",
-        "ended_at",
-    }
-    for key in time_fields & result.keys():
-        if type(result[key]) is int:
-            result[key] = _utc_time(result[key])
-    # 已补全的历史动作使用 time_range.start/end；不能把分页 start/end 当作时间。
-    if isinstance(result.get("time_range"), dict):
-        for key in ("start", "end"):
-            if type(result["time_range"].get(key)) is int:
-                result["time_range"][key] = _utc_time(result["time_range"][key])
-    for old, new in {
-        "event_ns": "event_time",
-        "history_start_ns": "history_start",
-        "start_ns": "start",
-        "end_ns": "end",
-    }.items():
-        if old in result:
-            result[new] = result.pop(old)
-    if "event_fields" in result:
-        result["event_fields"] = {
-            ({"edge_id": "event_id", "event_ns": "event_time"}).get(k, k): v
-            for k, v in result["event_fields"].items()
-        }
-    if "event_fields" in result and "event_time" in result["event_fields"]:
-        result["event_fields"][
-            "event_time"
-        ] = "UTC event time, up to nine fractional digits"
-    if result.get("entities"):
-        result.pop("node_uuids", None)
-    if result.get("events"):
-        result.pop("edge_ids", None)
-    # read_records 的证据包装层与 observation 重复保存同一成员目录。
-    # 模型已收到完整实体/事件行时，不再重复列出完全相同的成员 ID；
-    # 原始卡、分页、引用资格和持久化记录保持不变。
-    observation = value.get("observation")
-    if isinstance(observation, dict):
-        for ids, rows, identifier in (
-            ("node_uuids", "entities", "node_uuid"),
-            ("edge_ids", "events", "event_id"),
-        ):
-            members = value.get(ids)
-            details = observation.get(rows)
-            if (
-                isinstance(members, list)
-                and members == observation.get(ids)
-                and isinstance(details, list)
-                and set(members)
-                == {row.get(identifier) for row in details if isinstance(row, dict)}
-            ):
-                result.pop(ids, None)
-    if "page" in result:
-        result["page"] = {
-            k: v
-            for k, v in result["page"].items()
-            if k not in {"offset", "limit", "next_offset", "truncated"}
-        }
-        result["page"]["has_more"] = bool(
-            value["page"].get("next_page_token")
-            or value["page"].get("next_offset") is not None
-        )
-        if value["page"].get("truncated") and not result["page"]["has_more"]:
-            result["page"]["incomplete"] = True
-    return result
+
+
+
+
 
 
 class JSONFormatter:
@@ -221,14 +109,18 @@ def load_prompt(name):
     return (resource_root() / "prompts" / f"{name}.txt").read_text().rstrip("\n")
 
 
-def has_window_detector_result(queries: list[dict], window: dict, visible_until: int) -> bool:
+def has_window_detector_result(
+    queries: list[dict], window: dict, visible_until: int
+) -> bool:
     interval = {"start": window.get("window_start"), "end": window.get("window_end")}
     for query in reversed(queries):
         if query.get("visible_until_exclusive") != visible_until:
             continue
         if query.get("tool") != "query_detector" or query.get("status") != "ok":
             continue
-        arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
+        arguments = (query.get("resolved_action") or {}).get(
+            "arguments", query.get("arguments", {})
+        )
         if not arguments.get("page_token") and arguments.get("time_range") == interval:
             return True
     return False
@@ -369,7 +261,6 @@ class ContextBuilder:
                 )
                 if key:
                     cards[key] = copy.deepcopy(card)
-        from apt_detection_agent.agent.memory.retrieval import current_task
 
         task = current_task(memory, focus, now) if focus else None
         notes = [
@@ -548,7 +439,9 @@ class ContextBuilder:
             elif query.get("display_page"):
                 item["page"] = copy.deepcopy(query["display_page"])
             item["result_location"] = (
-                "latest observation" if index == len(memory.queries) - 1 else "saved record IDs"
+                "latest observation"
+                if index == len(memory.queries) - 1
+                else "saved record IDs"
             )
             history.append(item)
         body["investigation"]["history"] = history
@@ -656,8 +549,6 @@ class ContextBuilder:
             + canonical(compact_schema(model_schema(tools, prompt_view=True)))
         )
 
-
-
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
         pending_pages = {}
 
@@ -700,7 +591,11 @@ class ContextBuilder:
         body = copy.deepcopy(body)
         page_coverage(body)
         messages = self.formatter.format(body, tools, system)
-        actual = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        actual = (
+            self.message_counter(messages)
+            if self.message_counter
+            else self.count(canonical(messages))
+        )
         if actual > self.token_budget:
             if allow_paging and result_presenter and page_limit != 1:
                 current = page_limit or max(

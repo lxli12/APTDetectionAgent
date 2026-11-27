@@ -214,10 +214,7 @@ if __name__ == "__main__":
 
     model.eval()
     for i in valid_data:
-        try:
-            name = process_map[i]
-        except:
-            name = 'None'
+        name = process_map.get(int(i), 'None')  # JSON 键转回整数，确保训练 Q80 与在线评分使用相同的稳定性权重。
         data = torch.FloatTensor(valid_data[i])
         sample = model(data.to(device))
         loss = criterion(data.to(device),sample).item()

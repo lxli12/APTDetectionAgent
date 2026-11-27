@@ -1,13 +1,9 @@
 """按时间推进已部署检测器，发布当前可见评分。"""
 
-
 from __future__ import annotations
-
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 from apt_detection_agent.detectors.artifacts import verify_prepared_artifact
-
-from baseline.ocr_apt.subgraphs import score_window_subgraphs
-
+from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import groupby
@@ -19,62 +15,39 @@ import heapq
 import io
 import json
 import math
-import platform
 import re
-import resource
 import time
-
 from gensim.models import FastText, Word2Vec
 from pydantic import BaseModel, ConfigDict
 import numpy as np
 import torch
-
-from config import CORE, as_config
+from apt_detection_agent.detectors.configuration import CORE, as_config
 from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
-from apt_detection_agent.detectors.inference import (
-    core_score_rows,
-    score_is_anomalous,
-    load_reconstruction_model,
-    reconstruction_rows,
-    reconstruction_scores,
-)
+from apt_detection_agent.detectors.inference import core_score_rows, score_is_anomalous, load_reconstruction_model, reconstruction_rows, reconstruction_scores
 from apt_detection_agent.detectors.models.temporal import build_model
 from apt_detection_agent.detectors.native import FrozenNativeBackend
+from apt_detection_agent.detectors.interface import Detector, BatchedDetector
 from apt_detection_agent.environment.event_store import BinaryState
-from apt_detection_agent.environment.schemas import AnomalyCard
-from apt_detection_agent.preprocessing.datasets import (
-    NativeGraphBuffer,
-    Visibility,
-    get_node_map,
-    get_rel2id,
-    source_TEST as TEST,
-    source_TRAIN,
-    source_TRAIN as TRAIN,
-)
-from apt_detection_agent.preprocessing.features.ocr_apt import ocr_features
-from apt_detection_agent.preprocessing.features.pipeline import gen_relation_onehot
-from apt_detection_agent.preprocessing.features.text import (
-    cal_word_weight,
-    nodlink_features,
-    tokenize_label,
-)
-from apt_detection_agent.preprocessing.graph_data import (
-    CollatableTemporalData,
-    GraphReindexer,
-    LastNeighborLoader,
-    compute_tgn_graphs,
-    extract_msg_from_data,
-    run_reindexing_preprocessing,
-)
-from runtime_metrics import (
-    WINDOW_NS,
-    gpu_memory_usage,
-    release_gpu_cache,
-    measured,
-    profile_identity,
-    verify_timing_evidence,
-)
-from storage import digest, file_hash, load_tensor_artifact
+from apt_detection_agent.agent.memory.records import AnomalyCard
+from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
+from apt_detection_agent.environment.windows import Visibility
+from apt_detection_agent.preprocessing.graph_data import get_node_map, get_rel2id
+from apt_detection_agent.preprocessing.dataset import source_TEST as TEST, source_TRAIN, source_TRAIN as TRAIN
+from apt_detection_agent.detectors.features.ocr_apt import ocr_features
+from apt_detection_agent.detectors.features.velox import gen_relation_onehot
+from apt_detection_agent.detectors.features.velox import cal_word_weight, tokenize_label
+from apt_detection_agent.detectors.features.nodlink import nodlink_features
+from apt_detection_agent.preprocessing.graph_data import CollatableTemporalData, GraphReindexer, LastNeighborLoader, compute_tgn_graphs, extract_msg_from_data, run_reindexing_preprocessing
+from apt_detection_agent.environment.windows import verify_timing_evidence
+from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.utils.runtime import gpu_memory_usage, release_gpu_cache, measured, profile_identity
+from apt_detection_agent.utils.storage import digest, file_hash, load_tensor_artifact
+
+
+
+
+
+
 
 
 class _NeighborColumn:
@@ -186,7 +159,7 @@ class CoreNodeResolver:
 
 # ── Velox 与 ORTHRUS 流式后端 ──
 # 管理冻结核心模型、原生图状态及流式推理阶段。
-class FrozenCoreBackend:
+class FrozenCoreBackend(BatchedDetector):
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
@@ -480,7 +453,8 @@ class FrozenDetectorRegistry:
         self.profile = profile
         self.hardware_profile = deepcopy(hardware_profile or {"fixture": True})
         self.concurrency_profile = deepcopy(
-            concurrency_profile or {"workers": 1, "order": sorted(artifacts)}
+            concurrency_profile
+            or {"workers": max(1, len(artifacts)), "order": sorted(artifacts)}
         )
         self.profile_hash = profile_identity(
             self.hardware_profile, self.concurrency_profile
@@ -569,12 +543,15 @@ class FrozenDetectorRegistry:
 
     def reset(self):
         self.end = None
+        self.failed = False
         self.windows = []
         self.rows = {k: [] for k in self.artifacts}
         for backend in self.backends.values():
             backend.reset()
 
     def snapshot(self):
+        if self.failed:
+            raise RuntimeError("cannot checkpoint an uncommitted detector window")
         return {
             "registry_hash": self.hash,
             "profile_hash": self.profile_hash,
@@ -625,7 +602,13 @@ class FrozenDetectorRegistry:
             and start_ns < self.end
         ):
             raise ValueError("detector requires ordered complete UTC 900s windows")
+        if self.failed:
+            raise RuntimeError("restore or reset detector state after a failed window")
         edges = tuple(edges)
+        if any(not start_ns <= edge.event_ns < end_ns for edge in edges):
+            raise ValueError("detector input contains an event outside this window")
+        # A failure leaves backend state uncommitted; only reset/restore may resume it.
+        self.failed = True
         began = time.perf_counter_ns()
         ids = self.concurrency_profile["order"]
         if self.profile == "cold_integrated":
@@ -654,7 +637,7 @@ class FrozenDetectorRegistry:
             ]
         inputs = [e.edge_id for e in edges]
         input_ref = digest(inputs)
-        self.rows = {}
+        published = {}
         for key, (rows, _) in zip(ids, results):
             compact = []
             for original in rows:
@@ -669,8 +652,10 @@ class FrozenDetectorRegistry:
                 row.pop("required_edge_ids", None)
                 row.update(required_input_ref=input_ref, available_ns=end_ns)
                 compact.append(row)
-            self.rows[key] = compact
+            published[key] = compact
+        self.rows = published
         self.end = end_ns
+        self.failed = False
         telemetry = {
             "profile": self.profile,
             "warm_cached": self.profile == "warm_cached",
@@ -832,74 +817,9 @@ def load_public_registry(path, expected_hash):
 
 # ── 单窗口执行与原始计时 ──
 # (time.perf_counter_ns() - began) / 1000000.0, **backend.metrics})；或 (rows, telemetry)。
-def measure_window(backend, detector_id, start, end, edges):
-    if isinstance(backend, FrozenNativeBackend):
-        began = time.perf_counter_ns()
-        rows = backend.advance_window(start, end, edges)
-        return rows, {
-            "detector_id": detector_id,
-            "edge_count": len(edges),
-            "total_ms": (time.perf_counter_ns() - began) / 1e6,
-            **backend.metrics,
-        }
-    if getattr(backend, "uses_precomputed_scores", True):
-        raise ValueError("cold execution requires a native frozen inference backend")
-    if backend.update_order != "score_before_update":
-        raise ValueError("unsupported/unfrozen detector update order")
-    backend.synchronize()
-    began = time.perf_counter_ns()
-    phases = {
-        name: 0.0
-        for name in (
-            "feature_update_ms",
-            "inference_ms",
-            "state_update_ms",
-            "materialization_ms",
-        )
-    }
-    rows = []
-    # Native batches retain event/short-batch clocks inside the agent's full window.
-    # 逐个处理已完整释放的原生批次并记录各阶段耗时。
-    for batch_index, batch in enumerate(backend.native_batches(start, end, edges)):
-        results = {}
-        for key, function in (
-            ("feature_update_ms", lambda: backend.feature_update(batch)),
-            ("inference_ms", lambda: backend.infer(results["feature_update_ms"])),
-            (
-                "state_update_ms",
-                lambda: backend.update_state(
-                    results["feature_update_ms"], results["inference_ms"]
-                ),
-            ),
-            (
-                "materialization_ms",
-                lambda: backend.materialize_rows(
-                    results["feature_update_ms"], results["inference_ms"]
-                ),
-            ),
-        ):
-            backend.synchronize()
-            with measured(
-                "detector." + key, detector_id=detector_id, batch=batch_index
-            ):
-                t = time.perf_counter_ns()
-                results[key] = function()
-                backend.synchronize()
-                phases[key] += (time.perf_counter_ns() - t) / 1e6
-        rows.extend(results["materialization_ms"])
-    # 空窗口仍提交进度，不为需要非空图的模型伪造输入。
-    backend.synchronize()
-    total = (time.perf_counter_ns() - began) / 1e6
-    telemetry = {
-        "detector_id": detector_id,
-        **phases,
-        "total_ms": total,
-        "edge_count": len(edges),
-        "peak_cpu_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        * (1 if platform.system() == "Darwin" else 1024),
-        **backend.memory_usage(),
-    }
-    return rows, telemetry
+def measure_window(backend: Detector, detector_id: str, start: int, end: int, edges):
+    result = backend.advance_window(start, end, edges)
+    return result.rows, {"detector_id": detector_id, **result.metrics}
 
 
 # ── 统计流式后端 ──
@@ -911,7 +831,7 @@ _RECONSTRUCTION_RNG_LOCK = Lock()
 
 
 # ── OCR-APT 与 NODLINK 流式后端 ──
-class FrozenReconstructionBackend:
+class FrozenReconstructionBackend(BatchedDetector):
     """从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。"""
 
     uses_precomputed_scores = False
@@ -968,13 +888,9 @@ class FrozenReconstructionBackend:
         self.end = None
         if self.graph_buffer is not None:
             self.graph_buffer.reset()
-        self.cpu_rng = (
-            torch.Generator().manual_seed(SEED).get_state()
-        )
+        self.cpu_rng = torch.Generator().manual_seed(SEED).get_state()
         self.cuda_rng = (
-            torch.Generator(device=self.device)
-            .manual_seed(SEED)
-            .get_state()
+            torch.Generator(device=self.device).manual_seed(SEED).get_state()
             if str(self.device).startswith("cuda")
             else None
         )

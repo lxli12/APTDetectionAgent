@@ -1,4 +1,4 @@
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 import argparse
 import os
 import hashlib

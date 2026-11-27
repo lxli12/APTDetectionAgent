@@ -20,7 +20,7 @@ from llama_index.llms.openai import OpenAI
 from llama_index.embeddings.openai import OpenAIEmbedding
 
 from baseline.services import api_key
-from storage import atomic_json
+from apt_detection_agent.utils.storage import atomic_json
 
 All_Prompts = {
     p.stem: p.read_text() for p in (Path(__file__).parent / "prompts").glob("*.txt")

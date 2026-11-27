@@ -1,6 +1,5 @@
 """原始事件与检查点的增量持久化、完整性校验和已提交前缀恢复。"""
 
-
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,10 +13,11 @@ import os
 import shutil
 import sys
 import uuid
+from apt_detection_agent.environment.windows import task_inputs
+from apt_detection_agent.utils.runtime import measured
+from apt_detection_agent.utils.storage import atomic_json, canonical, digest, file_hash
 
-from apt_detection_agent.environment.schemas import task_inputs
-from runtime_metrics import measured
-from storage import atomic_json, canonical, digest, file_hash
+
 
 
 def hydrate(root, value):

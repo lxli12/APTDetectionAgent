@@ -1,38 +1,27 @@
 """基于调查反馈执行强化学习训练。"""
 
-
 from __future__ import annotations
-
 from pathlib import Path
 import hashlib
 import json
 import math
-import subprocess
 import time
-
 import torch
-
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
-from apt_detection_agent.agent.loop import AgentRunner
-from apt_detection_agent.environment.schemas import EpisodeTask
-from apt_detection_agent.learning.dec_grpo import advantages, trace_credit
-from apt_detection_agent.learning.training_state import (
-    archive_incomplete_group,
-    optimizer_options,
-    prepare_training,
-    publish_checkpoint,
-    run_training_cli,
-    training_identity,
-    validate_final_checkpoint,
-)
-from runtime_metrics import (
-    append_metrics,
-    finite_loss,
-    plot_metrics,
-    record_run,
-    resume_metrics,
-)
-from storage import SEED, atomic_json, file_hash, load_tensor_artifact
+from apt_detection_agent.agent.runner import AgentRunner
+from apt_detection_agent.environment.windows import EpisodeTask
+from apt_detection_agent.learning.reward import advantages, trace_credit
+from apt_detection_agent.learning.checkpoint import archive_incomplete_group, optimizer_options, prepare_training, publish_checkpoint, run_training_cli, training_identity, validate_final_checkpoint
+from apt_detection_agent.utils.runtime import append_metrics, finite_loss, plot_metrics, record_run, resume_metrics
+from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.storage import atomic_json, file_hash, load_tensor_artifact
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+from apt_detection_agent.learning.reward import score_run
+
+
+
+
 
 # 根据独立评估信号计算证据信用、组内优势和裁剪优化目标。
 
@@ -79,28 +68,6 @@ def token_logprobs(model, call):
     )
 
 
-# ── 采样任务计划 ──
-# 调用关系：供调用方预先登记允许任务的辅助入口；train 自身按 episodes/epoch/generation 执行，不调用本函数。
-def planned_worker_tasks(config, episodes):
-    """训练前展开协调器允许的完整任务集合，执行时不动态改写任务。"""
-
-    tasks = []
-    for epoch in range(config.get("epochs", 2)):
-        for index, episode in enumerate(episodes):
-            for generation in range(config.get("num_generations", 4)):
-                tasks.append(
-                    EpisodeTask.model_validate(
-                        {
-                            **episode["task"],
-                            "run_id": f"rl-e{epoch}-p{index}-g{generation}",
-
-                        }
-                    ).model_dump()
-                )
-    return tasks
-
-
-# 校验冻结训练输入后执行采样、奖励计算和策略更新。
 def _load_training_episodes(config):
     episodes = json.loads(Path(config["episode_manifest"]).read_text())
     if (
@@ -128,9 +95,7 @@ def train(config):
 
     optimization = optimizer_options(config)
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from peft import PeftModel
 
     if config["epochs"] < 1 or config["num_generations"] < 2:
         raise ValueError(
@@ -310,7 +275,6 @@ def train(config):
                     {
                         **episode["task"],
                         "run_id": f"rl-e{epoch}-p{episode_index}-g{generation}",
-
                     }
                 )
                 runtime = {
@@ -331,24 +295,11 @@ def train(config):
                 run = AgentRunner(agent=agent).run(
                     task, source_checkpoint=episode.get("source_checkpoint")
                 )
-                # 独立评价进程接收轨迹产物；训练器通过已配置的 RPC 命令
-                # 获取奖励，不导入私有标签加载器或直接读取标签文件。
-                reward_path = run_dir / "hidden_reward.json"
-                command = config["evaluator_command"]
-                if (
-                    "evaluation" not in command
-                    or "client" not in command
-                    or "--socket" not in command
-                    or "--evaluator-uid" not in command
-                ):
-                    raise ValueError(
-                        "trainer must use the isolated evaluator RPC client"
-                    )
-                subprocess.run(
-                    command + ["--run", str(run_dir), "--output", str(reward_path)],
-                    check=True,
+
+                reward = score_run(
+                    run_dir, config["label_metadata"], episode["universe"]
                 )
-                reward = json.loads(reward_path.read_text())
+                atomic_json(run_dir / "hidden_reward.json", reward)
                 if (
                     reward.get("run_id") != task.run_id
                     or reward.get("policy_hash") != policy_hash

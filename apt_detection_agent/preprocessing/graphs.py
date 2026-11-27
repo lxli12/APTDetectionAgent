@@ -1,360 +1,290 @@
-"""从审计事件构建图与节点元数据。"""
+"""按固定窗口融合事件并建立共享图存储，保留原始属性、身份与事件顺序。"""
 
-
-from __future__ import annotations
-
-from collections import defaultdict
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from itertools import groupby
-import os
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
 
 import networkx as nx
-import torch
 
-from config import get_darpa_tc_node_feats_from_cfg, get_dates_from_cfg
-from apt_detection_agent.environment.schemas import AGENT_WINDOW_NS
-from apt_detection_agent.preprocessing.datasets import (
-    datetime_to_ns_time_US,
-    fuse_window,
-    get_rel2id,
-    get_split_to_files,
-    init_database_connection,
-    ns_time_to_datetime_US,
-    stringtomd5,
-)
-from runtime_metrics import log, log_start, log_tqdm
-from storage import load_tensor_artifact
+from apt_detection_agent.environment import windows
+from apt_detection_agent.preprocessing import events
+from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.utils.runtime import Progress, log_tqdm
+from apt_detection_agent.utils.storage import atomic_json, file_hash
 
-
-@dataclass(frozen=True)
-class IndexedEvent:
-    """仅用于原生训练图；端点是原始 index_id，不是公开节点 UUID。"""
-
-    edge_id: str
-    src_index_id: str
-    dst_index_id: str
-    relation: str
-    event_ns: int
-    source_row_key: str
+TYPE_NAMES = {
+    "process": "SUBJECT_PROCESS",
+    "subject": "SUBJECT_PROCESS",
+    "file": "FILE_OBJECT_FILE",
+    "netflow": "NetFlowObject",
+    "network": "NetFlowObject",
+}
+NATIVE_TYPES = {
+    "SUBJECT_PROCESS": "subject",
+    "FILE_OBJECT_FILE": "file",
+    "NetFlowObject": "netflow",
+}
+SPLITS = {"train": 1, "validation": 2, "test": 4}
 
 
-def compute_indexid2msg(cfg):
-    """Compute mapping from node index IDs to node types and feature labels.
+class NativeGraphBuffer:
+    """固定事件时间窗口；计算批大小不参与闭图，不跨窗缓存事件。"""
 
-    Queries the Parquet dataset for all nodes (netflow, subject/process, file) and
-    extracts their attributes to create feature labels based on configuration.
+    def __init__(self, construction, dates):
+        """绑定固定窗口长度、边融合规则和公开源日期。"""
+        self.span = int(construction.time_window_size * 60_000_000_000)
+        if self.span != WINDOW_NS:
+            raise ValueError("detector graph requires fixed 900s windows")
+        self.fuse = construction.fuse_edge
+        self.days = windows.SourceCalendar.from_dates(dates)
+        self.reset()
 
-    Args:
-        cfg: Configuration with database connection and feature settings
+    def reset(self):
+        """清零已完成图窗口计数。"""
+        self.completed = 0
 
-    Returns:
-        dict: Mapping {index_id: [node_type, label_string]} where:
-            - index_id: Database node identifier
-            - node_type: One of 'netflow', 'subject', 'file'
-            - label_string: Feature label (hashed or plaintext depending on config)
-    """
-    cur, connect = init_database_connection(cfg)
-    try:
+    def advance(self, start, end, edges):
+        """验证完整窗口后产生融合边及原始边，不跨窗缓存事件。"""
+        if end - start != self.span or start % self.span:
+            raise ValueError("unaligned detector window")
+        if self.days.source_day(start, end) is None:
+            raise ValueError("detector window outside selected source dates")
+        self.completed += 1
+        if edges:
+            raw = list(edges)
+            yield fuse_window(raw, self.fuse), raw
 
-        use_hashed_label = cfg.construction.use_hashed_label
-        node_label_features = get_darpa_tc_node_feats_from_cfg(cfg)
-        indexid2msg = {}
+    def status(self):
+        """报告已完成窗口数及不存在待处理跨窗事件的状态。"""
+        return {
+            "state": "complete",
+            "pending_events": 0,
+            "completed_graphs": self.completed,
+        }
 
-        def get_label_str_from_features(attrs, node_type):
-            """Extract feature label from node attributes based on configured features.
 
-            Args:
-                attrs: Dictionary of node attributes
-                node_type: Type of node ('netflow', 'subject', 'file')
-
-            Returns:
-                str: Space-separated feature string, optionally hashed
-            """
-            label_str = " ".join(
-                [attrs[label_used] for label_used in node_label_features[node_type]]
+def build_graph_store(index_path, destination):
+    """保留 UUID、事件 ID、顺序、原始属性和窗口；不载入标签。"""
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    index = json.loads(Path(index_path).read_text())
+    with sqlite3.connect(destination) as db:
+        db.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE nodes(uuid TEXT PRIMARY KEY, type TEXT NOT NULL,
+                           attrs TEXT NOT NULL, roles INTEGER NOT NULL);
+        CREATE TABLE windows(id INTEGER PRIMARY KEY, split TEXT NOT NULL,
+                             start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL,
+                             source_path TEXT NOT NULL, source_hash TEXT NOT NULL,
+                             edge_count INTEGER NOT NULL);
+        CREATE TABLE edges(id TEXT PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
+                           relation TEXT NOT NULL, ns INTEGER NOT NULL,
+                           role INTEGER NOT NULL, window_id INTEGER NOT NULL,
+                           source_order INTEGER NOT NULL, source_row_key TEXT NOT NULL,
+                           FOREIGN KEY(src) REFERENCES nodes(uuid),
+                           FOREIGN KEY(dst) REFERENCES nodes(uuid));
+        """)
+        for number, (split, path, hash_, view) in enumerate(
+            log_tqdm(
+                iter_source_views(index_path),
+                "Building shared graph store",
+                total=sum(len(entries) for entries in index["views"].values()),
+                unit="window",
+            ),
+            1,
+        ):
+            bit = SPLITS[split]
+            ids = {n["node_uuid"] for n in view["nodes"]}
+            if len(ids) != len(view["nodes"]) or any(
+                not n.startswith("node:") for n in ids
+            ):
+                raise ValueError("Duplicate or unnamespaced public node identity")
+            db.executemany(
+                """INSERT INTO nodes VALUES(?,?,?,?) ON CONFLICT(uuid)
+                   DO UPDATE SET roles=nodes.roles | excluded.roles""",
+                [
+                    (
+                        n["node_uuid"],
+                        TYPE_NAMES.get(n["node_type"].lower(), n["node_type"]),
+                        json.dumps(n.get("attributes", {})),
+                        bit,
+                    )
+                    for n in view["nodes"]
+                ],
             )
-            if use_hashed_label:
-                label_str = stringtomd5(label_str)
-            return label_str
-
-        # netflow
-        sql = """
-            select * from netflow_node_table;
-            """
-        cur.execute(sql)
-        records = cur.fetchall()
-
-        log(f"Number of netflow nodes: {len(records)}")
-
-        for i in records:
-            attrs = {
-                "type": "netflow",
-                "local_ip": str(i[2]),
-                "local_port": str(i[3]),
-                "remote_ip": str(i[4]),
-                "remote_port": str(i[5]),
-            }
-            index_id = str(i[-1])
-            node_type = attrs["type"]
-            label_str = get_label_str_from_features(attrs, node_type)
-
-            indexid2msg[index_id] = [node_type, label_str]
-
-        # subject
-        sql = """
-        select * from subject_node_table;
-        """
-        cur.execute(sql)
-        records = cur.fetchall()
-
-        log(f"Number of process nodes: {len(records)}")
-
-        for i in records:
-            attrs = {"type": "subject", "path": str(i[2]), "cmd_line": str(i[3])}
-            index_id = str(i[-1])
-            node_type = attrs["type"]
-            label_str = get_label_str_from_features(attrs, node_type)
-
-            indexid2msg[index_id] = [node_type, label_str]
-
-        # file
-        sql = """
-        select * from file_node_table;
-        """
-        cur.execute(sql)
-        records = cur.fetchall()
-
-        log(f"Number of file nodes: {len(records)}")
-
-        for i in records:
-            attrs = {"type": "file", "path": str(i[2])}
-            index_id = str(i[-1])
-            node_type = attrs["type"]
-            label_str = get_label_str_from_features(attrs, node_type)
-
-            indexid2msg[index_id] = [node_type, label_str]
-
-        return indexid2msg  # {index_id: [node_type, msg]}
-    finally:
-        connect.close()
-
-
-def save_indexid2msg(indexid2msg, split2nodes, cfg):
-    """Save filtered node index-to-feature mapping to disk.
-
-    Filters out nodes not used in any train/val/test graphs (due to excluded edge types)
-    before saving to avoid downstream errors during featurization.
-
-    Note: Must be called after graph construction to ensure only used nodes are saved.
-
-    Args:
-        indexid2msg: Full node mapping from compute_indexid2msg()
-        split2nodes: Mapping of splits to their node sets
-        cfg: Configuration with output directory path
-    """
-    all_nodes = set().union(*(split2nodes[split] for split in ["train", "val", "test"]))
-    indexid2msg = {k: v for k, v in indexid2msg.items() if k in all_nodes}
-
-    out_dir = cfg.construction._dicts_dir
-    os.makedirs(out_dir, exist_ok=True)
-    log("Saving indexid2msg to disk...")
-    torch.save(indexid2msg, os.path.join(out_dir, "indexid2msg.pkl"))
-
-
-def compute_and_save_split2nodes(cfg):
-    """Compute and save mapping of dataset splits to their node sets.
-
-    Loads all graphs from train/val/test splits and collects unique node IDs
-    appearing in each split. Used to filter node features and track split membership.
-
-    Args:
-        cfg: Configuration with graph directory and split file paths
-
-    Returns:
-        dict: Mapping of split names to node sets:
-            {'train': {node_ids}, 'val': {node_ids}, 'test': {node_ids}}
-    """
-    split_to_files = get_split_to_files(cfg, cfg.construction._graphs_dir)
-    split2nodes = defaultdict(set)
-
-    for split, files in split_to_files.items():
-        graph_list = [load_tensor_artifact(path, weights_only=False) for path in files]
-        for G in log_tqdm(graph_list, desc=f"Check nodes in {split} set"):
-            for node in G.nodes():
-                split2nodes[split].add(node)
-    split2nodes = dict(split2nodes)
-
-    out_dir = cfg.construction._dicts_dir
-    os.makedirs(out_dir, exist_ok=True)
-    log("Saving split2nodes to disk...")
-    torch.save(split2nodes, os.path.join(out_dir, "split2nodes.pkl"))
-
-    return split2nodes
-
-
-def gen_edge_fused_tw(indexid2msg, cfg):
-    """Generate time-windowed provenance graphs from database events.
-
-    Main graph construction function that:
-    1. Queries database for events in time windows
-    2. Optionally fuses consecutive edges of same type between node pairs
-    4. Builds NetworkX MultiDiGraphs with node attributes and edge metadata
-    5. Saves graphs to disk organized by day and time window
-
-    Args:
-        indexid2msg: Node index to [type, label] mapping from compute_indexid2msg()
-        cfg: Configuration with:
-            - Database connection settings
-            - Time window parameters (size, dates)
-            - Edge type filtering (rel2id)
-            - Output directory paths
-    """
-    cur, connect = init_database_connection(cfg)
-    try:
-        rel2id = get_rel2id(cfg)
-        include_edge_type = rel2id
-
-        if cfg.construction.mimicry_edge_num:
-            raise ValueError("Mimicry is excluded from the frozen core pipeline")
-
-        # In test mode, we ensure to get 1 TW in each set
-        dates = get_dates_from_cfg(cfg)
-
-        log("Building graphs...")
-        for date in dates:
-            date_start = f"{date} 00:00:00"
-            date_stop = f"{(datetime.strptime(date, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
-
-            timestamps = [date_start, date_stop]
-
-            for i in range(0, len(timestamps) - 1):
-                start = timestamps[i]
-                stop = timestamps[i + 1]
-                start_ns_timestamp = datetime_to_ns_time_US(start)
-                end_ns_timestamp = datetime_to_ns_time_US(stop)
-
-                sql = """
-                select * from event_table
-                where
-                      timestamp_rec>'%s' and timestamp_rec<'%s'
-                       ORDER BY timestamp_rec, event_uuid, _id;
-                """ % (start_ns_timestamp, end_ns_timestamp)
-                cur.execute(sql)
-                events = cur.fetchall()
-
-                if len(events) == 0:
-                    continue
-
-                events_list = []
-                for (
-                    src_node,
-                    src_index_id,
-                    operation,
-                    dst_node,
-                    dst_index_id,
-                    event_uuid,
-                    timestamp_rec,
-                    _id,
-                ) in events:
-                    if operation in include_edge_type:
-                        event_tuple = (
-                            src_node,
-                            src_index_id,
-                            operation,
-                            dst_node,
-                            dst_index_id,
-                            event_uuid,
-                            timestamp_rec,
-                            _id,
-                        )
-                        events_list.append(event_tuple)
-
-                if not events_list:
-                    continue
-
-                for bucket, records in groupby(
-                    events_list, key=lambda row: row[-2] // AGENT_WINDOW_NS
+            db.execute(
+                "INSERT INTO windows VALUES(?,?,?,?,?,?,?)",
+                (
+                    number,
+                    split,
+                    view["start_ns"],
+                    view["end_ns"],
+                    str(path),
+                    hash_,
+                    len(view["edges"]),
+                ),
+            )
+            rows = []
+            for order, edge in enumerate(view["edges"]):
+                if not (
+                    view["start_ns"] <= edge["event_ns"] < view["end_ns"]
+                    and edge["src_uuid"] in ids
+                    and edge["dst_uuid"] in ids
                 ):
-                    raw = list(records)
-                    start_time = bucket * AGENT_WINDOW_NS
-                    stop_time = start_time + AGENT_WINDOW_NS
-                    indexed = [
-                        IndexedEvent(
-                            edge_id="edge:" + str(row[5]) + ":" + str(row[7]).zfill(20),
-                            src_index_id=str(row[1]),
-                            dst_index_id=str(row[4]),
-                            relation=row[2],
-                            event_ns=row[6],
-                            source_row_key=str(row[5]),
-                        )
-                        for row in raw
-                    ]
-                    selected = fuse_window(
-                        indexed,
-                        cfg.construction.fuse_edge,
-                        endpoints=lambda edge: (edge.src_index_id, edge.dst_index_id),
+                    raise ValueError(
+                        "Public event is outside its source window or graph"
                     )
-                    graph = nx.MultiDiGraph()
-                    for edge in indexed:
-                        for node in (edge.src_index_id, edge.dst_index_id):
-                            kind, label = indexid2msg[node]
-                            graph.add_node(node, node_type=kind, label=label)
-                    for edge in selected:
-                        graph.add_edge(
-                            edge.src_index_id,
-                            edge.dst_index_id,
-                            event_uuid=edge.source_row_key,
-                            time=edge.event_ns,
-                            label=edge.relation,
-                            y=0,
-                        )
-                    graph.graph["native"] = {
-                        "start_ns": start_time,
-                        "end_ns": stop_time,
-                        "available_ns": stop_time,
-                        "event_time_max": raw[-1][6],
-                        "required_edge_ids": [e.edge_id for e in indexed],
-                        "retained_edges": [
-                            dict(
-                                edge_id=e.edge_id,
-                                src=e.src_index_id,
-                                dst=e.dst_index_id,
-                                relation=e.relation,
-                                event_ns=e.event_ns,
-                            )
-                            for e in selected
-                        ],
-                    }
-                    date_dir = f"{cfg.construction._graphs_dir}/graph_{date}"
-                    os.makedirs(date_dir, exist_ok=True)
-                    interval = (
-                        ns_time_to_datetime_US(start_time)
-                        + "~"
-                        + ns_time_to_datetime_US(stop_time)
+                rows.append(
+                    (
+                        edge["edge_id"],
+                        edge["src_uuid"],
+                        edge["dst_uuid"],
+                        edge["relation"],
+                        edge["event_ns"],
+                        bit,
+                        number,
+                        order,
+                        edge["source_row_key"],
                     )
-                    torch.save(graph, f"{date_dir}/{interval}")
-    finally:
-        connect.close()
+                )
+            db.executemany("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?,?)", rows)
+            db.commit()
+        with Progress(
+            total=1, desc="Indexing shared graph store", unit="stage"
+        ) as progress:
+            db.executescript("""
+            CREATE INDEX edges_src ON edges(src);
+            CREATE INDEX edges_dst ON edges(dst);
+            CREATE INDEX edges_role ON edges(role);
+            CREATE INDEX edges_window ON edges(window_id,ns,source_order);
+            CREATE TABLE native_ids(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL);
+            INSERT INTO native_ids SELECT ROW_NUMBER() OVER (ORDER BY uuid)-1,uuid FROM nodes;
+            CREATE VIEW subject_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.path') AS path,
+                     JSON_EXTRACT(n.attrs,'$.cmd') AS cmd,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='SUBJECT_PROCESS';
+            CREATE VIEW file_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.path') AS path,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='FILE_OBJECT_FILE';
+            CREATE VIEW netflow_node_table AS
+              SELECT SUBSTR(n.uuid,6) AS node_uuid,SUBSTR(n.uuid,6) AS hash_id,
+                     JSON_EXTRACT(n.attrs,'$.src_addr') AS src_addr,
+                     JSON_EXTRACT(n.attrs,'$.src_port') AS src_port,
+                     JSON_EXTRACT(n.attrs,'$.dst_addr') AS dst_addr,
+                     JSON_EXTRACT(n.attrs,'$.dst_port') AS dst_port,i.id AS index_id
+              FROM nodes n JOIN native_ids i ON i.uuid=n.uuid WHERE n.type='NetFlowObject';
+            CREATE VIEW event_table AS
+              SELECT SUBSTR(e.src,6) AS src_node,s.id AS src_index_id,e.relation AS operation,
+                     SUBSTR(e.dst,6) AS dst_node,d.id AS dst_index_id,e.id AS event_uuid,
+                     e.ns AS timestamp_rec,
+                     ROW_NUMBER() OVER (ORDER BY e.ns,e.window_id,e.source_order)-1 AS _id
+              FROM edges e JOIN native_ids s ON s.uuid=e.src JOIN native_ids d ON d.uuid=e.dst;
+            """)
+            progress.update(1)
+    atomic_json(
+        destination.parent / "source.json",
+        {
+            "source_index": str(Path(index_path).resolve()),
+            "source_index_hash": file_hash(index_path),
+            "partition": index["partition"],
+            "store_hash": file_hash(destination),
+            "source_snapshot_hash": index["source_snapshot_hash"],
+            "idle_windows": index.get("idle_windows", []),
+            "native_identity": {
+                "index_id": "zero-based sorted public UUID bijection in native_ids",
+                "hash_id": "public UUID without node: prefix; not the upstream DB hash",
+                "event_table._id": "native event ordinal, not the original database row ID",
+            },
+        },
+        indent=2,
+    )
 
 
-def main(cfg):
-    """Main construction pipeline: build graphs from database and save metadata.
+def fuse_window(edges, fuse=True, *, endpoints=None):
+    """窗口内按节点对融合连续同关系边，保留稳定的图遍历顺序。
 
-    Execution flow:
-    1. Extract node features from database (compute_indexid2msg)
-    2. Build time-windowed graphs from events (gen_edge_fused_tw)
-    3. Compute dataset split node memberships (compute_and_save_split2nodes)
-    4. Save filtered node features (save_indexid2msg)
-
-    Args:
-        cfg: Configuration object with all construction parameters
+    默认使用公开 UUID；原生训练可显式提供索引键，不将索引冒充公开 UUID。
     """
-    log_start(__file__)
 
-    indexid2msg = compute_indexid2msg(cfg=cfg)
+    graph = nx.MultiDiGraph()
+    if endpoints is None:
+        endpoints = lambda edge: (edge.src_uuid, edge.dst_uuid)
+    for edge in edges:
+        source, target = endpoints(edge)
+        graph.add_node(source)
+        graph.add_node(target)
+    last = {}
+    for edge in edges:
+        pair = endpoints(edge)
+        if not fuse or last.get(pair) != edge.relation:
+            graph.add_edge(*pair, source=edge)
+        last[pair] = edge.relation
+    return [data["source"] for _, _, data in graph.edges(data=True)]
 
-    gen_edge_fused_tw(indexid2msg=indexid2msg, cfg=cfg)
 
-    split2nodes = compute_and_save_split2nodes(cfg)
-    save_indexid2msg(indexid2msg, split2nodes, cfg)
+def source_index(run_path, partition):
+    """只接收同一分区、三个 split 齐全的公开固定窗来源。"""
+    run = json.loads(Path(run_path).read_text())
+    candidates = []
+    for item in run["artifacts"].values():
+        path = Path(item["path"]) / "feature_views.json"
+        if item["kind"] != "feature_source_views" or not path.is_file():
+            continue
+        index = json.loads(path.read_text())
+        if index["partition"] != partition:
+            raise ValueError("Source graph partition differs from requested dataset")
+        if index["graph_mode"] == "fixed" and all(
+            index["views"].get(s) for s in SPLITS
+        ):
+            candidates.append(path)
+    # 相同不可变输入可被多个方法引用；不同内容不能任意挑选。
+    unique = {file_hash(p): p for p in candidates}
+    if len(unique) != 1:
+        raise ValueError(f"Expected one complete public source, got {len(unique)}")
+    return next(iter(unique.values()))
+
+
+def iter_source_views(index_path):
+    """依次读取固定窗口视图，并核对文件内容与时间顺序。"""
+    index_path = Path(index_path)
+    index = json.loads(index_path.read_text())
+    if index["window_ns"] != WINDOW_NS or index["graph_mode"] != "fixed":
+        raise ValueError("Baseline input requires fixed UTC 900s public windows")
+    for split in SPLITS:
+        previous_end = None
+        for ref in index["views"][split]:
+            path = Path(ref["path"])
+            if not path.is_absolute():
+                path = index_path.parent / path
+            if file_hash(path) != ref["hash"]:
+                raise ValueError(f"Changed source graph: {path}")
+            view = json.loads(path.read_text())
+            events.validate_view(view)
+            begin, end = view["start_ns"], view["end_ns"]
+            if (
+                view["partition"] != index["partition"]
+                or view["split"] != split
+                or view["source_snapshot_hash"] != index["source_snapshot_hash"]
+                or view.get("frozen_config_hash") != index.get("frozen_config_hash")
+                or end - begin != WINDOW_NS
+                or begin % WINDOW_NS
+                or (previous_end is not None and begin < previous_end)
+            ):
+                raise ValueError("Source partition, split or fixed window differs")
+            previous_end = end
+            yield split, path, ref["hash"], view
+
+
+@contextmanager
+def readonly_store(path):
+    """以只读模式打开共享 SQLite 图存储并自动关闭连接。"""
+    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        yield db
+    finally:
+        db.close()

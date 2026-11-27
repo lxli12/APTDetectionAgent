@@ -6,8 +6,8 @@ import re
 import sqlite3
 
 from baseline.common import NATIVE_TYPES, SPLITS, readonly_store
-from storage import atomic_json
-from runtime_metrics import log_tqdm
+from apt_detection_agent.utils.storage import atomic_json
+from apt_detection_agent.utils.runtime import log_tqdm
 
 
 def upstream_source(root):
@@ -111,8 +111,8 @@ def materialize_graphs(
     import networkx as nx
     import torch
 
-    from apt_detection_agent.environment.schemas import Edge
-    from apt_detection_agent.preprocessing.datasets import fuse_window
+    from apt_detection_agent.preprocessing.events import Edge
+    from apt_detection_agent.preprocessing.graphs import fuse_window
 
     destination = Path(destination)
     nodes = native_nodes(store)

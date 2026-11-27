@@ -1,15 +1,17 @@
 """前瞻记忆投影：稳定订阅、反向索引与新窗口单次扫描。"""
 
-
 from collections import Counter, defaultdict
 import copy
 import heapq
-
 from pydantic import BaseModel, ConfigDict, Field
-
-from apt_detection_agent.environment.schemas import Trigger
+from apt_detection_agent.agent.memory.records import Trigger
 from apt_detection_agent.environment.tools.feedback import ContractError
-from storage import agent_defaults, digest
+from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.environment.tools.feedback import utc_ns
+
+
+
 
 
 class TriggerLimits(BaseModel):
@@ -159,7 +161,6 @@ def subscriptions(alerts, tasks):
             continue
         wake = task["wake"]
         if "after" in wake:
-            from apt_detection_agent.agent.validation import utc_ns
 
             predicate = {"type": "time_deadline", "review_at": utc_ns(wake["after"])}
         else:

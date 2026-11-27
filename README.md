@@ -155,8 +155,8 @@ Dataset/result/model paths are configured in configs/paths.yaml.
 
 Evaluation reads the pinned `data/metadata/labels-manifest.json` and its
 `Ground_Truth/orthrus` CSV files. The manifest records campaign time ranges,
-UUID counts and SHA-256 checksums. Public dataset dates are stored in
-`preprocessing/metadata/dataset_public.json`. Agent training and test membership
+UUID counts. Public dataset dates are stored in
+`data/metadata/dataset_public.json`. Agent training and test membership
 is defined in `configs/experiment.yaml` and must agree with the label manifest.
 
 ## Prepare splits
@@ -164,12 +164,7 @@ is defined in `configs/experiment.yaml` and must agree with the label manifest.
 Datasets are read in place from `data/datasets/<DATASET>`; there is no import,
 restore or database step before running detectors.
 
-After placing the private metadata and labels, generate the split manifests
-with the existing `control split` command, specifying those configured paths:
-
-```bash
-python -m apt_detection_agent control split --help
-```
+Use the existing `data/metadata/dataset_public.json`, `labels-manifest.json` and label CSV files. The repository does not regenerate them.
 
 ## Prepare detectors and run the Agent
 
@@ -208,7 +203,7 @@ bash scripts/run_baseline.sh --help
 
 The four non-baseline launch scripts keep editable defaults at the top. After binding real paths and resource identities, use `bash scripts/run_agent.sh`, `bash scripts/run_detectors.sh`, `bash scripts/train_sft.sh`, or `bash scripts/train_rl.sh` without repeating arguments. Agent defaults prepare a task; they do not start an investigation. Replace the `REPLACE_*` entries before use. Detector defaults prepare the `agent_train` split. Passing options only extends the defaults (for example, `bash scripts/train_sft.sh --config /path/to/sft.yaml`); explicit Agent/detector subcommands retain the full CLI usage below. Scalar options supplied last override defaults; repeatable options such as `--set` accumulate. All four scripts resolve relative paths from the repository root. `PYTHON=/path/to/python` selects the interpreter.
 
-Configure `configs/agent.yaml`, `configs/detectors/registry.yaml` and the relevant method profiles. `configs/paths.yaml` sets the shared root used to expand `/root` paths. Replace path/snapshot placeholders with actual prepared inputs. Credentials belong in environment variables or protected server files, never committed YAML.
+Configure `configs/agent.yaml`, `configs/detectors.yaml` and the relevant method profiles. `configs/paths.yaml` sets the shared root for relative paths. Replace path/snapshot placeholders with actual prepared inputs. Credentials belong in environment variables or protected server files, never committed YAML.
 
 ## Reproducing Results
 
@@ -228,20 +223,20 @@ python -m apt_detection_agent.preprocessing.source_cli \
 Prepare one configured task:
 
 ```bash
-python -m apt_detection_agent detector prepare --config /path/to/task.yaml --split agent_train
+python -m apt_detection_agent detector train --config /path/to/task.yaml --split agent_train
 ```
 
 Run the same public command through the shell entry point:
 
 ```bash
-bash scripts/run_detectors.sh prepare --config /path/to/detector-config.yaml
+bash scripts/run_detectors.sh train --config /path/to/detector-config.yaml
 ```
 
 Select methods, datasets and `workers` in the detector YAML. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
 
 Default preparation publishes preprocessing resources, selected model weights, benign-validation calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
-For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `python -m apt_detection_agent detector prepare`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
+For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `python -m apt_detection_agent detector train`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
 
 ```bash
 python -m apt_detection_agent evaluate-detectors --base /root/APTDetectionAgent --runs /path/to/detector/run --workers 8
@@ -267,12 +262,12 @@ Prepare one run using a reusable model profile and existing detector artifacts:
 ```bash
 bash scripts/run_agent.sh prepare --partition cadets_e3 --model deepseek-v4-pro \
   --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
-  --job /path/to/job --tool-uid TOOL_UID \
+  --job /path/to/job \
   --set normal_profiles=/path/to/normal_profiles.json \
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with an explicitly configured deployment launcher; deployment helpers are local-only and are not part of the public source. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated Agent configuration embeds its environment configuration. Tools execute directly in that environment; a tool server or separate UID is not required. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -301,7 +296,7 @@ nohup bash -c '
   trap '\''status=$?; printf "%s\n" "$status" > /path/to/job/exit-status'\'' EXIT
   export PYTHON=/path/to/runtime/bin/python
   export CUDA_VISIBLE_DEVICES=0 PYTHONHASHSEED=42
-  bash scripts/run_detectors.sh prepare --config /path/to/task.yaml
+  bash scripts/run_detectors.sh train --config /path/to/task.yaml
 ' > /path/to/job/run.log 2>&1 < /dev/null &
 echo "$!" > /path/to/job/pid
 tail -f /path/to/job/run.log
@@ -319,7 +314,7 @@ The Agent configuration enables Qwen thinking through `context.tokenizer.chat_te
 ### Teacher generation, SFT and RL
 
 ```bash
-python -m apt_detection_agent.learning.trajectory_generation.generate --help
+python -m apt_detection_agent.learning.trajectories --help
 bash scripts/train_sft.sh --config configs/learning/sft.yaml
 bash scripts/train_rl.sh --config configs/learning/rl.yaml
 ```

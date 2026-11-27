@@ -1,7 +1,6 @@
 """冻结原生检测器的常驻隔离推理；不运行训练、评价或完整系统调查。"""
 
-
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 from collections import defaultdict
 from contextlib import redirect_stdout, redirect_stderr
 from copy import deepcopy
@@ -21,23 +20,40 @@ import sqlite3
 import sys
 import subprocess
 import traceback
-
+import time
+from apt_detection_agent.detectors.interface import WindowResult
 import networkx as nx
 import scipy.sparse.linalg
 import numpy as np
 import torch
 import yaml
 from gensim.models import Word2Vec
-from torch_geometric.data import TemporalData
-
-from baseline.native_runtime import native_bare_config
+import importlib.util
 from apt_detection_agent.environment.event_store import BinaryState
-from apt_detection_agent.environment.schemas import Edge
-from apt_detection_agent.preprocessing.datasets import Visibility, fuse_window
-from apt_detection_agent.preprocessing.features.text import project_event
+from apt_detection_agent.preprocessing.events import Edge
+from apt_detection_agent.environment.windows import Visibility
+from apt_detection_agent.preprocessing.graphs import fuse_window
+from apt_detection_agent.detectors.features.nodlink import project_event
 from apt_detection_agent.preprocessing.runtime import offline_nltk
-from runtime_metrics import gpu_memory_usage, release_gpu_cache
-from storage import resource_root
+from apt_detection_agent.utils.runtime import gpu_memory_usage, release_gpu_cache
+from apt_detection_agent.utils.configuration import resource_root
+from apt_detection_agent.detectors.features import orthrus as features
+from apt_detection_agent.detectors.models import orthrus as model
+from yacs.config import CfgNode
+
+
+
+
+
+
+def native_bare_config(path):
+    spec = importlib.util.spec_from_file_location("config", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["config"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 
 
 def runtime_descriptor(method, root, source, store, options):
@@ -109,7 +125,8 @@ class FrozenNativeBackend:
     def reset(self):
         self._request("reset")
 
-    def advance_window(self, start, end, edges):
+    def advance_window(self, start, end, edges) -> WindowResult:
+        began = time.perf_counter_ns()
         nodes = {
             uuid: self.dataset.node(uuid, Visibility(end)).model_dump()
             for uuid in sorted({n for e in edges for n in (e.src_uuid, e.dst_uuid)})
@@ -117,8 +134,14 @@ class FrozenNativeBackend:
         response = self._request(
             "window", (start, end, [e.model_dump() for e in edges], nodes)
         )
-        self.metrics = response["metrics"]
-        return response["rows"]
+        return WindowResult(
+            response["rows"],
+            {
+                **response["metrics"],
+                "edge_count": len(edges),
+                "total_ms": (time.perf_counter_ns() - began) / 1e6,
+            },
+        )
 
     def snapshot(self):
         return {"state": BinaryState(self._request("snapshot"))}
@@ -233,8 +256,6 @@ class NativeTemporal:
         cfg_values = yaml.safe_load((self.root / "native-config.yaml").read_text())
         self.cfg = _config_node(cfg_values)
         self.cfg._use_cpu = self.device.type == "cpu"
-        source = Path(descriptor["source_root"])
-        sys.path.insert(0, str(source / "src" if self.method == "orthrus" else source))
         self.ids = _native_ids(descriptor["graph_store"])
         self.capacity = len(self.ids)
         selected = json.loads((self.root / "training/model-selection.json").read_text())
@@ -246,18 +267,16 @@ class NativeTemporal:
             )
         ).parent
         if self.method == "orthrus":
-            native_bare_config(source / "src/config.py")
-            self.data_api = import_module("data_utils")
-            self.factory = import_module("factory")
-            self.text_api = import_module(
-                "edge_featurization.embed_edges_feature_word2vec"
-            )
+
+            self.data_api = self.text_api = features
+            self.factory = model
             self.node_kinds = self.text_api.ntype2id
             self.relations = self.text_api.rel2id
             text = self.cfg.edge_featurization.embed_nodes.feature_word2vec
             self.use_cmd, self.use_port = text.use_cmd, text.use_port
             self.decline, self.use_types = text.decline_rate, text.use_node_types
         else:
+            sys.path.insert(0, descriptor["source_root"])
             self.data_api = import_module("pidsmaker.utils.data_utils")
             self.factory = import_module("pidsmaker.factory")
             self.text_api = import_module("pidsmaker.utils.utils")
@@ -276,6 +295,10 @@ class NativeTemporal:
             if Path(r["path"]).name in {"feature_word2vec.model", "word2vec.model"}
         )
         self.text = Word2Vec.load(embedding)
+        if self.method == "orthrus":
+            self.feature_encoder = features.OrthrusFeatures(
+                self.cfg, self.ids, self.text, descriptor["fuse_edges"]
+            )
         self.vectors = {}
         self.model = None
         self.initial = None
@@ -312,14 +335,14 @@ class NativeTemporal:
             self.model = self.factory.build_model(
                 normal[0], self.device, self.cfg, self.capacity
             )
-            self.model = self.data_api.load_model(self.model, str(self.checkpoint))
+            self.model = self.factory.load_model(self.model, str(self.checkpoint))
             self.model.eval()
             full = SimpleNamespace(
                 **{k: torch.cat([getattr(g, k) for g in normal]) for k in self.history}
             )
             self.history = vars(full)
             self.history_ids = torch.arange(sum(len(graph.src) for graph in normal))
-            for graph in import_module("runtime_metrics").log_tqdm(
+            for graph in import_module("apt_detection_agent.utils.runtime").log_tqdm(
                 validation, "Initializing observed normal history"
             ):
                 self._score(graph)
@@ -335,54 +358,29 @@ class NativeTemporal:
             "FILE_OBJECT_FILE": "file",
             "NetFlowObject": "netflow",
         }.get(node["node_type"], node["node_type"])
-        if self.method == "velox":
-            fields = {
-                "type": kind,
-                "path": str(attrs.get("path")),
-                "cmd_line": str(attrs.get("cmd")),
-                "local_ip": str(attrs.get("src_addr")),
-                "local_port": str(attrs.get("src_port")),
-                "remote_ip": str(attrs.get("dst_addr")),
-                "remote_port": str(attrs.get("dst_port")),
-            }
-            label = " ".join(fields[k] for k in self.label_features[kind])
-            if self.cfg.preprocessing.build_graphs.use_hashed_label:
-                label = self.text_api.stringtomd5(label)
-        elif kind == "subject":
-            label = str(attrs.get("path")) + (
-                " " + str(attrs.get("cmd")) if self.use_cmd else ""
-            )
-        elif kind == "file":
-            label = str(attrs.get("path"))
-        else:
-            label = str(attrs.get("dst_addr")) + (
-                ":" + str(attrs.get("dst_port")) if self.use_port else ""
-            )
+        fields = {
+            "type": kind,
+            "path": str(attrs.get("path")),
+            "cmd_line": str(attrs.get("cmd")),
+            "local_ip": str(attrs.get("src_addr")),
+            "local_port": str(attrs.get("src_port")),
+            "remote_ip": str(attrs.get("dst_addr")),
+            "remote_port": str(attrs.get("dst_port")),
+        }
+        label = " ".join(fields[k] for k in self.label_features[kind])
+        if self.cfg.preprocessing.build_graphs.use_hashed_label:
+            label = self.text_api.stringtomd5(label)
         key = kind, label
         if key not in self.vectors:
-            if self.method == "orthrus":
-                tokenizer = {
-                    "subject": self.text_api.tokenize_subject,
-                    "file": self.text_api.tokenize_file,
-                    "netflow": self.text_api.tokenize_netflow,
-                }[kind]
-                tokens = tokenizer(kind + " " + label if self.use_types else label)
-                weights = (
-                    self.text_api.cal_word_weight(len(tokens), self.decline)
-                    if tokens
-                    else []
-                )
-                epsilon = 0
-            else:
-                tokens = self.text_api.tokenize_label(label, kind)
-                weights = (
-                    import_module(
-                        "pidsmaker.featurization.feat_inference_methods.feat_inference_word2vec"
-                    ).cal_word_weight(len(tokens), self.decline)
-                    if tokens
-                    else []
-                )
-                epsilon = 1e-12
+            tokens = self.text_api.tokenize_label(label, kind)
+            weights = (
+                import_module(
+                    "pidsmaker.featurization.feat_inference_methods.feat_inference_word2vec"
+                ).cal_word_weight(len(tokens), self.decline)
+                if tokens
+                else []
+            )
+            epsilon = 1e-12
             zero = np.zeros(self.text.vector_size)
             vector = (
                 np.mean(
@@ -400,6 +398,11 @@ class NativeTemporal:
         return kind, self.vectors[key]
 
     def _features(self, edges, nodes):
+        if self.method == "orthrus":
+            data, ordered = self.feature_encoder.encode(
+                [Edge.model_validate(e) for e in edges], nodes
+            )
+            return self.data_api.extract_msg_from_data([data], self.cfg)[0], ordered
         # NetworkX 的边遍历按端点插入顺序；与固定窗原生构图保持一致。
         graph = nx.MultiDiGraph()
         raw = fuse_window([Edge.model_validate(e) for e in edges], self.d["fuse_edges"])
@@ -429,12 +432,7 @@ class NativeTemporal:
                     )
                 )
             )
-        cls = (
-            TemporalData
-            if self.method == "orthrus"
-            else self.data_api.CollatableTemporalData
-        )
-        data = cls(
+        data = self.data_api.CollatableTemporalData(
             src=torch.tensor([self.ids[e.src_uuid] for e in ordered]),
             dst=torch.tensor([self.ids[e.dst_uuid] for e in ordered]),
             t=torch.tensor([e.event_ns for e in ordered]),
@@ -601,7 +599,6 @@ class _IndexedColumn:
 
 
 def _config_node(values):
-    from yacs.config import CfgNode
 
     return CfgNode(values)
 

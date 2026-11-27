@@ -1,43 +1,20 @@
 """单动作校验：仅补机械参数；证据、时间与事务分别校验。"""
 
-
 from types import SimpleNamespace
 from copy import deepcopy
-from datetime import datetime, timezone
+from apt_detection_agent.environment.tools.feedback import utc_ns
 import re
 import json
-
 import jsonschema
-
 from apt_detection_agent.detectors.inference import BASELINE_FEATURES
-from apt_detection_agent.environment.schemas import InternalDecisionEnvelope
-from apt_detection_agent.environment.tools.feedback import (
-    PublicValidationError,
-    public_validation_error,
-    generation_error,
-)
+from apt_detection_agent.agent.interface import InternalDecisionEnvelope
+from apt_detection_agent.environment.tools.feedback import PublicValidationError, public_validation_error, generation_error
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, restore_page_arguments
 
 
-def utc_ns(value):
-    """UTC字符串精确解析为纳秒；允许省略Z，不经浮点时间戳。"""
-    match = re.fullmatch(
-        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z?", value
-    )
-    if not match:
-        raise PublicValidationError(
-            "invalid_utc_time: use YYYY-MM-DDTHH:MM:SS[.fraction][Z], UTC"
-        )
-    try:
-        dt = datetime.strptime(match[1], "%Y-%m-%dT%H:%M:%S").replace(
-            tzinfo=timezone.utc
-        )
-    except ValueError as exc:
-        raise PublicValidationError("invalid_utc_time") from exc
-    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    return (delta.days * 86400 + delta.seconds) * 10**9 + int(
-        (match[2] or "0").ljust(9, "0")
-    )
+
+
+
 
 
 class ActionValidator:
@@ -256,7 +233,13 @@ class ActionValidator:
             spec = args.get("time", "current")
             start, end = window["window_start"], window["window_end"]
             if name == "read_audit_events" and args.get("event_ids"):
-                if args.keys() & {"time", "node_types", "relation_types", "dst_addr", "exclude_dst_ports"}:
+                if args.keys() & {
+                    "time",
+                    "node_types",
+                    "relation_types",
+                    "dst_addr",
+                    "exclude_dst_ports",
+                }:
                     raise PublicValidationError(
                         "exact_event_lookup: use event_ids only"
                     )

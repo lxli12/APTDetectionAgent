@@ -1,17 +1,20 @@
 """原生检测器评分、正常训练参考及取证比较。"""
 
-
 from __future__ import annotations
-
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from math import isfinite
 from pathlib import Path
 import json
 import math
-
 from apt_detection_agent.environment.tools.feedback import ContractError
-from storage import digest, load_tensor_artifact
+from apt_detection_agent.utils.storage import digest, load_tensor_artifact
+import torch
+from apt_detection_agent.detectors.models.nodlink import NODLINKModel
+from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
+
+
+
 
 
 def score_is_anomalous(row, thresholds):
@@ -294,7 +297,6 @@ def compare_reference(edges, reference, requested, coverage, *, measured=None):
 # ── 重构模型评分与权重加载 ──
 def reconstruction_scores(template, model, features):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
-    import torch
 
     with torch.no_grad():
         if template == "ocr_apt":
@@ -348,11 +350,8 @@ def reconstruction_rows(values, metadata, calibration):
 
 def load_reconstruction_model(descriptor):
     """只加载冻结资源；训练代码不属于工具进程的依赖。"""
-    import torch
 
     # 神经网络依赖只在装载模型时引入；统计工具与监督启动器不加载 PyTorch。
-    from apt_detection_agent.detectors.models.nodlink import NODLINKModel
-    from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
 
     weights = load_tensor_artifact(
         descriptor["resources"]["weights"]["path"],

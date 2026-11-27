@@ -1,6 +1,6 @@
 """原始 Sysdig NODLINK：双 FastText、稳定性、VAE 与原生图告警。"""
 
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 import ast
 import importlib
 import json
@@ -18,7 +18,7 @@ from gensim.models import FastText
 import torch
 
 from apt_detection_agent.detectors.artifacts import write_score_shards
-from runtime_metrics import embedding_progress, log, log_tqdm
+from apt_detection_agent.utils.runtime import embedding_progress, log, log_tqdm
 
 from baseline.native_io import native_nodes
 from baseline.native_runtime import (
@@ -27,7 +27,7 @@ from baseline.native_runtime import (
     native_bare_config,
 )
 from baseline.nodlink_io import coverage_dict, projected_events, training_prefix
-from storage import atomic_json
+from apt_detection_agent.utils.storage import atomic_json
 
 
 def native_script(path, arguments, *, train_only=False):
@@ -93,7 +93,7 @@ class TrainingProgress(ast.NodeTransformer):
 
 
 def run(context):
-    if context.device != "cuda" or not torch.cuda.is_available():
+    if torch.device(context.device).type != "cuda" or not torch.cuda.is_available():
         raise ValueError(
             "Original NODLINK training requires CUDA; CPU substitution is unsupported"
         )
@@ -306,23 +306,12 @@ def run(context):
         train_cutoff = cutoff
         reference = np.sort(np.asarray(result["loss_dist"]))
         validation_count = 0
-        if context.pipeline == "detector":
-            validation_scores = np.array([row["score"] for row in replay(2, cutoff)])
-            if not len(validation_scores):
-                raise ValueError(
-                    "Native NODLINK benign validation produced no process scores"
-                )
-            reference = np.sort(validation_scores)
-            validation_count = len(reference)
-            cutoff = float(
-                np.quantile(validation_scores, context.config["validation_quantile"])
-            )
         if context.stage == "prepare":
             atomic_json(
                 context.output / "scores/calibration.json",
                 {
                     "threshold": cutoff,
-                    "source": "benign_validation",
+                    "source": "benign_train",
                     "validation_score_count": validation_count,
                     "selected_epoch": selected_epoch,
                 },
@@ -342,7 +331,7 @@ def run(context):
             threshold=cutoff,
             fit_split="train",
             calibration_split=(
-                "validation" if context.pipeline == "detector" else "train"
+                "train"
             ),
             partition=context.dataset,
             seed=SEED,
@@ -414,7 +403,7 @@ def run(context):
                 "detector_calibration_unit": "observed_UUID_per_900s_window_maximum_of_native_10s_scores",
                 "test_rng": "native_post_training_state; validation replay isolated",
                 "threshold_source": (
-                    "benign_validation_Q90"
+                    "benign_train_Q80"
                     if context.pipeline == "detector"
                     else "native_train_Q80"
                 ),

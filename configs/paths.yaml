@@ -1,14 +1,11 @@
-# /root 是部署时的逻辑根目录；data_root、result_root 可独立配置，默认项目目录。
-root: /root
-project_root: /root/APTDetectionAgent
-data_root: /root/APTDetectionAgent
-result_root: /root/APTDetectionAgent
-model_root: /root
+# 路径均相对于 root；绝对路径按原值使用。
+root: .
+model_root: ..
 data:
   datasets: data/datasets
   public_source_manifest: data/public/source-manifest.json
   processed: data/processed
-  evaluation_source_metadata: data/metadata
+  metadata: data/metadata
   evaluation_universes: data/evaluation/universes
   sft_dataset: data/sft/v1/decisions.jsonl
   sft_corpus_manifest: data/sft/v1/corpus_manifest.json
@@ -23,5 +20,4 @@ result:
   rl: result/learning/rl
   jobs: result/jobs
 runtime:
-  python: /root/APTDetectionAgent/.venv/bin/python
-  reward_socket: result/learning/rl/reward.sock
+  python: .venv/bin/python

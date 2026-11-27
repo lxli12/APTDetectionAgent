@@ -2,8 +2,6 @@
 nodlink:
   # training_args：传给原生 NODLINK 训练入口的参数；--epoch 为训练轮数，--e 为嵌入维度。
   training_args: [--epoch, "50", --e, "256"]
-  # validation_quantile：正常验证分数的阈值分位数；0.9 表示第 90 百分位。
-  validation_quantile: 0.9  # Detector only; full native system retains train Q80.
   # update_interval_ns：NODLINK 图更新时间间隔，单位纳秒。
   update_interval_ns: 10000000000
   # graph_top_k：NODLINK 原生图调查保留的最高排名图数量。

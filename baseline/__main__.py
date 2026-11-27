@@ -4,8 +4,8 @@ import argparse
 from pathlib import Path
 
 
-from apt_detection_agent.preprocessing.datasets import source_TRAIN, source_TEST
-from storage import load_yaml, project_paths, resolve_root_paths
+from apt_detection_agent.preprocessing.dataset import source_TRAIN, source_TEST
+from apt_detection_agent.utils.configuration import load_yaml, project_paths, resolve_root_paths
 
 
 def main(argv=None):

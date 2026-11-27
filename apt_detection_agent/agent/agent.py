@@ -1,8 +1,6 @@
 """调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
 
-
 from __future__ import annotations
-
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,24 +9,21 @@ import copy
 import json
 import logging
 import time
-
 from apt_detection_agent.agent.context import ContextBudgetExceeded
-from apt_detection_agent.agent.interfaces import Environment, Memory, MemoryFactory, Model, StepResult
-from apt_detection_agent.agent.loop import LoopControl
-from apt_detection_agent.environment.event_store import (
-    EventRecorder,
-    durable_json,
-    sync_directory,
-    store_payload,
-)
-from apt_detection_agent.environment.schemas import TERMINAL_CASE_STATUSES, ToolCall, task_inputs
-from apt_detection_agent.environment.tools.feedback import (
-    is_contract_error,
-    public_validation_error,
-)
-from apt_detection_agent.environment.trace import load_checkpoint
-from runtime_metrics import ResourceMeter, timed
-from storage import digest
+from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
+from apt_detection_agent.agent.policy import Model
+from apt_detection_agent.agent.runner import LoopControl
+from apt_detection_agent.environment.event_store import EventRecorder, durable_json, sync_directory, store_payload
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+from apt_detection_agent.environment.tools.interface import ToolCall
+from apt_detection_agent.environment.windows import task_inputs
+from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error
+from apt_detection_agent.agent.trace import load_checkpoint
+from apt_detection_agent.utils.runtime import ResourceMeter, timed
+from apt_detection_agent.utils.storage import digest
+
+
+
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -219,7 +214,7 @@ class APTDetectionAgent:
                         c["provisional_malicious_nodes"]
                         for c in memory.cases.values()
                         if c["provisional_malicious_nodes"]
-                        and c["status"] not in TERMINAL_CASE_STATUSES
+                        and c["status"] not in CLOSED_CASE_STATUSES
                     ],
                 },
             )
@@ -502,9 +497,14 @@ class APTDetectionAgent:
             "first_decision_id": first,
             "last_decision_id": last,
         }
-        run.recorder.append("context_compaction", {
-            **provenance, "accepted": True, "response": {"summary": text},
-        })
+        run.recorder.append(
+            "context_compaction",
+            {
+                **provenance,
+                "accepted": True,
+                "response": {"summary": text},
+            },
+        )
         memory.summaries["history"] = {**provenance, "count": end, "text": text}
         return True
 

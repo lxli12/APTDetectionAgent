@@ -1,6 +1,6 @@
 """OCR-APT 完整系统：公共图 → 分类型模型 → 子图 → 调查 → 项目评价。"""
 
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 import fcntl
 import gc
 import json
@@ -18,8 +18,8 @@ from baseline.common import baseline_root, prepare_shared_store
 from baseline.ocr_apt.training import seed_all, train_models
 from baseline.ocr_apt.subgraphs import SubgraphDetector
 from baseline.evaluation import labels, evaluate
-from apt_detection_agent.evaluation.detection_metrics import node_metrics
-from storage import atomic_json
+from apt_detection_agent.evaluation.metrics import node_metrics
+from apt_detection_agent.utils.storage import atomic_json
 
 
 def completion_status(out, protocol, seed):

@@ -1,20 +1,18 @@
 """检测器评分数据合同、部署加载与结果路径。"""
 
-
 from __future__ import annotations
-
 from math import isfinite
 from pathlib import Path
 import json
+from apt_detection_agent.utils.artifacts import ResultStore
+from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.utils.storage import atomic_json, canonical, digest, file_hash, path_component
 
-from artifacts import ResultStore
-from apt_detection_agent.environment.schemas import AGENT_WINDOW_NS
-from storage import atomic_json, canonical, digest, file_hash, path_component
 
 
-def detector_result_root(
-    detector_output_root, dataset, method, experiment="default"
-):
+
+
+def detector_result_root(detector_output_root, dataset, method, experiment="default"):
     """数据盘根目录下的真实实验目录，不创建别名或软链接。"""
     return (
         Path(detector_output_root)
@@ -24,16 +22,15 @@ def detector_result_root(
     )
 
 
-# AGENT_WINDOW_NS - 1) // AGENT_WINDOW_NS * AGENT_WINDOW_NS)。
+# WINDOW_NS - 1) // WINDOW_NS * WINDOW_NS)。
 def score_release_end(row):
     """First closed Agent window in which all scorer inputs are available."""
 
     event = row.get("score_event_time", row["event_ns"])
     event_max = row.get("event_time_max", event)
     return max(
-        (event_max // AGENT_WINDOW_NS + 1) * AGENT_WINDOW_NS,
-        ((row["available_ns"] + AGENT_WINDOW_NS - 1) // AGENT_WINDOW_NS)
-        * AGENT_WINDOW_NS,
+        (event_max // WINDOW_NS + 1) * WINDOW_NS,
+        ((row["available_ns"] + WINDOW_NS - 1) // WINDOW_NS) * WINDOW_NS,
     )
 
 

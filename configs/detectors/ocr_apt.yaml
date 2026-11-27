@@ -1,0 +1,37 @@
+# ocr_apt：方法定义、原生超参数与已确认的 benign 划分适配。
+spec:
+  scoring:
+    shard_by: event_day
+    state_policy: frozen
+    max_rows: 10000
+  feature_view: source_features
+  anomaly_view: reconstruction
+  template_id: ocr_apt
+  description: Finds local subgraphs selected from type-specific relational one-class
+    node deviations. Each lead preserves actual graph members and event references.
+    Per-type benign validation thresholds select seed nodes; a subgraph has no scalar
+    probability or shared cutoff. Read saved members, then original audit events to
+    investigate.
+  output_granularity: local_subgraph
+  fit:
+    hid_dim: 32
+    num_layers: 3
+    lr: 0.005
+    epoch: 100
+    contamination: 0.001
+    dropout: 0.0
+    weight_decay: 0.0
+    beta: 0.5
+    warmup: 2
+    gpu: 0
+training: {}
+subgraphs:
+  number_of_hops: 1
+  min_nodes: 3
+  max_edges: 5000
+  top_k: 15
+  expand_2_hop: false
+  correlate_anomalous_once: true
+  remove_duplicated_subgraph: true
+  abnormality_level: Moderate
+  top_k_anomalous_subgraphs: 10

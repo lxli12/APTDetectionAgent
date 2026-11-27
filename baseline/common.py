@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import sqlite3
 
-from runtime_metrics import Progress, log_tqdm
-from storage import atomic_json, file_hash, project_paths
+from apt_detection_agent.utils.runtime import Progress, log_tqdm
+from apt_detection_agent.utils.storage import atomic_json, file_hash
+from apt_detection_agent.utils.configuration import project_paths
 
 TYPE_NAMES = {
     "process": "SUBJECT_PROCESS",

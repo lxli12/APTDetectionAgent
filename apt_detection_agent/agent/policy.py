@@ -1,19 +1,55 @@
 """模型适配：APIClient 请求与响应解析；LocalPolicy 本地生成；参数与身份校验。"""
 
-# ActionValidator。
-
 from __future__ import annotations
-
 from datetime import datetime, timezone
 from pathlib import Path
 from copy import deepcopy
 import json
 import os
 import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+from apt_detection_agent.utils.runtime import release_gpu_cache
+from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.storage import canonical, digest, file_hash
+from apt_detection_agent.utils.configuration import agent_defaults
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
 
-from apt_detection_agent.agent.interfaces import ModelResponse
-from runtime_metrics import release_gpu_cache
-from storage import SEED, agent_defaults, canonical, digest, file_hash
+# ActionValidator。
+
+
+
+
+
+@dataclass(frozen=True)
+class ModelResponse:
+    """适配器已解析的跨组件响应；业务校验由 Validator 执行。"""
+
+    decision: dict
+    raw_response: Any = None
+    usage: dict = field(default_factory=dict)
+    provider_metadata: dict = field(default_factory=dict)
+    token_trace: dict | None = None
+
+
+class Model(Protocol):
+    policy_hash: str
+
+    last_raw_response: Any
+
+    def act(self, context: dict) -> ModelResponse: ...
+
+    def reset(self, task) -> None: ...
+
+    def snapshot(self) -> dict | None: ...
+
+    def restore(self, state: dict | None, events: list[dict]) -> None: ...
+
+    def close(self) -> None: ...
+
+
 
 
 # ── 远程模型：配置、传输与响应解析 ──
@@ -73,7 +109,7 @@ class StatelessPolicy:
 
 
 class APIClient(StatelessPolicy):
-        #       temperature：生成采样温度；影响概率分布，不是上下文容量；默认 None。
+    #       temperature：生成采样温度；影响概率分布，不是上下文容量；默认 None。
     #       max_tokens：当前生成调用允许的最大输出 token 数；默认 None。
     #       response_mode：服务端结构化输出模式；默认 'json_object'。
     #       wire_model：实际发给服务端的模型名称；默认 None。
@@ -317,7 +353,7 @@ class TokenLogprobs:
 
 
 class LocalPolicy(StatelessPolicy):
-        #       max_new_tokens：当前生成调用允许的最大输出 token 数；默认 None。
+    #       max_new_tokens：当前生成调用允许的最大输出 token 数；默认 None。
     #       temperature：生成采样温度；影响概率分布，不是上下文容量；默认 None。
     #       enable_thinking：是否在聊天模板中启用模型 thinking 模式；默认 False。
     def __init__(
@@ -330,7 +366,6 @@ class LocalPolicy(StatelessPolicy):
         enable_thinking=False,
     ):
         # API-only installations do not require the local tensor backend.
-        import torch
 
         self._torch = torch
         defaults = agent_defaults()["generation"]
@@ -414,13 +449,15 @@ class LocalPolicy(StatelessPolicy):
             if chunk_size and self._prefix_cache is not None:
                 prefix, frozen = self._prefix_cache
                 if prefix.size(1) < inputs.input_ids.size(1) and self._torch.equal(
-                    prefix, inputs.input_ids[:, :prefix.size(1)]
+                    prefix, inputs.input_ids[:, : prefix.size(1)]
                 ):
                     cache = deepcopy(frozen)
                     reused = prefix.size(1)
             if chunk_size:
                 # 只提交新增 token；完整前缀掩码和绝对位置使同一份缓存增量推进。
-                for end in range(reused + chunk_size, inputs.input_ids.shape[1], chunk_size):
+                for end in range(
+                    reused + chunk_size, inputs.input_ids.shape[1], chunk_size
+                ):
                     prepared = self.model.prepare_inputs_for_generation(
                         inputs.input_ids[:, end - chunk_size : end],
                         attention_mask=inputs.attention_mask[:, :end],
@@ -434,7 +471,10 @@ class LocalPolicy(StatelessPolicy):
                     prefilled = self.model(**prepared, return_dict=True)
                     cache = prefilled.past_key_values
                     if end == chunk_size:
-                        self._prefix_cache = (inputs.input_ids[:, :end].clone(), deepcopy(cache))
+                        self._prefix_cache = (
+                            inputs.input_ids[:, :end].clone(),
+                            deepcopy(cache),
+                        )
                     del prepared, prefilled
             logprobs = TokenLogprobs(self.temperature)
             generated = self.model.generate(
@@ -506,9 +546,7 @@ class LocalPolicy(StatelessPolicy):
 # ── 本地权重和分词器装配 ──
 def load_local_policy(config):
     """只加载本地模型资源，并记录基础权重与适配器的内容身份。"""
-    import torch
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     chunk_size = config.get(
         "prefill_chunk_size", agent_defaults()["generation"]["prefill_chunk_size"]
@@ -550,7 +588,6 @@ def load_local_policy(config):
     model.generation_config.prefill_chunk_size = chunk_size
     adapter_hash = None
     if config.get("adapter_path"):
-        from peft import PeftModel
 
         adapter = Path(config["adapter_path"]).resolve()
         adapter_hash = fingerprint(adapter)

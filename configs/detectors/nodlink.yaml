@@ -1,0 +1,24 @@
+# nodlink：方法定义、原生超参数与已确认的 benign 划分适配。
+spec:
+  scoring:
+    shard_by: event_day
+    state_policy: frozen
+    max_rows: 10000
+  template_id: nodlink
+  description: Finds process behavior deviations using native Sysdig embeddings, VAE
+    reconstruction and event-time graph updates. Selected process scores meet the
+    frozen benign training Q80 using online stability weights. Native text identities
+    can map to multiple observed UUIDs; retrieve entity timelines for raw events.
+    Scores do not imply a complete attack subgraph.
+  feature_view: process_behavior
+  anomaly_view: reconstruction
+  output_granularity: node
+training:
+  training_args:
+  - --epoch
+  - '50'
+  - --e
+  - '256'
+  update_interval_ns: 10000000000
+  graph_top_k: 20
+  blas_coretype: null

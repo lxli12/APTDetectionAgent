@@ -1,11 +1,12 @@
 """合同错误的公开反馈；只传播固定原因、字段约束和已净化的 RPC 提示。"""
 
-
 import json
 import re
-
 from pydantic import ValidationError
 import jsonschema
+from datetime import datetime, timezone
+
+
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _CONTRACT_ERRORS = {
@@ -290,3 +291,25 @@ def is_contract_error(exc):
             for error in exc.errors(include_input=False, include_url=False)
         )
     return isinstance(exc, (PublicValidationError, jsonschema.ValidationError))
+
+
+
+def utc_ns(value):
+    """UTC字符串精确解析为纳秒；允许省略Z，不经浮点时间戳。"""
+    match = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z?", value
+    )
+    if not match:
+        raise PublicValidationError(
+            "invalid_utc_time: use YYYY-MM-DDTHH:MM:SS[.fraction][Z], UTC"
+        )
+    try:
+        dt = datetime.strptime(match[1], "%Y-%m-%dT%H:%M:%S").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError as exc:
+        raise PublicValidationError("invalid_utc_time") from exc
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 10**9 + int(
+        (match[2] or "0").ljust(9, "0")
+    )

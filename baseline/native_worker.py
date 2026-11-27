@@ -1,6 +1,6 @@
 """原始完整系统的隔离子进程；不接收评价标签或评价文件路径。"""
 
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 import argparse
 import datetime
 import importlib
@@ -19,7 +19,7 @@ from baseline.native_runtime import (
     seed_runtime,
     trusted_native_load,
 )
-from storage import atomic_json
+from apt_detection_agent.utils.storage import atomic_json
 
 
 def main(argv=None):
@@ -29,9 +29,6 @@ def main(argv=None):
     job = json.loads(args.job.read_text())
     if os.environ.get("PYTHONHASHSEED") != str(SEED):
         raise ValueError("Native baseline requires PYTHONHASHSEED matching the fixed seed 42")
-    # bare config 名称属于部分上游；先固定项目输入类的模块绑定。
-    importlib.import_module("env.schemas")
-    importlib.import_module("preprocessing.datasets")
     import torch
 
 

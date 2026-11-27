@@ -1,15 +1,15 @@
 """NODLINK 编码器、解码器与重构模型。"""
 
+from __future__ import annotations
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 # 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
 # 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 
-from __future__ import annotations
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 
 class NODLINKEncoder(nn.Module):

@@ -1,6 +1,6 @@
 """公开完整系统入口：固定输入 → 原生模型子进程 → 独立评价。"""
 
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 import fcntl
 import json
 import os
@@ -13,7 +13,7 @@ import yaml
 
 from baseline.common import baseline_root, prepare_shared_store
 from baseline.native_io import upstream_source
-from storage import atomic_json, file_hash
+from apt_detection_agent.utils.storage import atomic_json, file_hash
 
 
 def python_command(module):

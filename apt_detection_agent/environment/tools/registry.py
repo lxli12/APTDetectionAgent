@@ -1,22 +1,125 @@
 """工具合同与模型目录共用同一名称；执行器仅在同名入口内分派子操作。"""
 
-
 import base64
 import json
-
 from copy import deepcopy
-
 import jsonschema
-
 from apt_detection_agent.detectors.inference import BASELINE_FEATURES
-from apt_detection_agent.environment.schemas import ToolSpec, default_tool_limits
-from apt_detection_agent.environment.tools.executors import DEFAULT_EXECUTORS
+from apt_detection_agent.environment.tools.interface import ToolSpec
+from apt_detection_agent.environment.windows import default_tool_limits
+from .detector import query_detector, anomaly_view
+from .graph import search_observed_entities, query_graph
+from .reference import compare_normal_profile
+from apt_detection_agent.agent.memory.records import evidence_view
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError
-from storage import digest
+from apt_detection_agent.utils.storage import digest
+
+
+
+
+
+
+def advance_time(env, call, call_id):
+    page = {"next_page_token": None, "truncated": False}
+    env.pending_advance = True
+    return (
+        {
+            "window": env.manifest,
+            "advance_pending": True,
+            "detector_processing": (
+                env.detector_window_timings[-1].get("processing", {})
+                if env.manifest
+                else {}
+            ),
+        },
+        page,
+        [],
+        [],
+    )
+
+
+def read_records(env, call, call_id):
+    a = dict(call.arguments)
+    offset = env._page_token(a)
+    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
+    cards = []
+    more = False
+    for key in a["record_ids"]:
+        card = env.evidence.get(key) or env.anomalies.get(key)
+        if card is None:
+            raise PublicValidationError(
+                "unknown_retrieval_record: use existing record IDs and the returned page token"
+            )
+        raw = card.model_dump()
+        if raw["kind"] == "evidence" and offset:
+            observation = raw["observation"]
+            members = observation.get(
+                "neighbors",
+                observation.get("events") or observation.get("entities", []),
+            )
+            if offset >= len(members):
+                continue
+        view = (
+            anomaly_view(env, raw, offset, limit)
+            if raw["kind"] == "anomaly"
+            else evidence_view(raw, offset, limit)
+        )
+        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
+            continue
+        more |= view.get("page", {}).get("next_offset") is not None
+        cards.append(view)
+    return (
+        {"records": cards},
+        {
+            "next_page_token": env._page_token(a, offset + limit) if more else None,
+            "truncated": more,
+        },
+        [],
+        [],
+    )
+
+
+def read_memory(env, call, call_id):
+    if env.memory_reader is None:
+        raise PublicValidationError(
+            "memory_reader_unavailable: use existing record IDs and the returned page token"
+        )
+    payload = env.memory_reader(call.arguments)
+    token = payload.pop("next_page_token", None)
+    page = payload.pop("page", {})
+    return payload, {**page, "next_page_token": token, "truncated": bool(token)}, [], []
+
+
+def memory_receipt(env, call, call_id):
+    # Agent负责事务；工具进程只记录同名操作的预算和回执。
+    return (
+        {
+            "operation": call.arguments["operation"],
+            "case_id": call.arguments.get("case_id"),
+        },
+        {"next_page_token": None, "truncated": False},
+        [],
+        [],
+    )
+
+
+DEFAULT_EXECUTORS = {
+    "advance_time": advance_time,
+    "query_detector": query_detector,
+    "read_records": read_records,
+    "read_memory": read_memory,
+    "compare_normal_profile": compare_normal_profile,
+    "search_observed_entities": search_observed_entities,
+    "read_audit_events": query_graph,
+    "query_entity_events": query_graph,
+    "manage_case": memory_receipt,
+    "update_investigation": memory_receipt,
+    "manage_alert": memory_receipt,
+}
 
 
 def configure_investigation(environment, ablations, memory_reader=None):
-    """本地环境与远程代理复用同一工具可见性和调查状态绑定。"""
+    """按消融配置绑定工具可见性和记忆读取接口。"""
     environment.ablations = dict(ablations)
     environment.registry = environment.registry.for_investigation(ablations)
     environment.memory_reader = memory_reader

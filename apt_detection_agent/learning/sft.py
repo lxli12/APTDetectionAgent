@@ -1,35 +1,25 @@
 """监督微调的数据加载、训练和模型保存。"""
 
-
 from __future__ import annotations
-
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 from collections import defaultdict
 from pathlib import Path
 import json
 import math
 import random
 import time
+from apt_detection_agent.learning.dataset import tokenize_target
+from apt_detection_agent.learning.checkpoint import optimizer_options, prepare_training, publish_checkpoint, run_training_cli, training_identity, validate_final_checkpoint
+from apt_detection_agent.learning.dataset import verify_corpus_review
+from apt_detection_agent.utils.runtime import append_metrics, finite_loss, plot_metrics, record_run, resume_metrics
+from apt_detection_agent.utils.storage import atomic_json, file_hash, load_tensor_artifact
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
+from peft import LoraConfig, get_peft_model, PeftModel
 
 
-from apt_detection_agent.learning.sft_dataset import tokenize_target
-from apt_detection_agent.learning.training_state import (
-    optimizer_options,
-    prepare_training,
-    publish_checkpoint,
-    run_training_cli,
-    training_identity,
-    validate_final_checkpoint,
-)
-from apt_detection_agent.learning.trajectory_generation.filter import verify_corpus_review
-from runtime_metrics import (
-    append_metrics,
-    finite_loss,
-    plot_metrics,
-    record_run,
-    resume_metrics,
-)
-from storage import atomic_json, file_hash, load_tensor_artifact
+
+
 
 # 以原子代际检查点保存模型、优化器状态和固定训练身份。
 
@@ -89,15 +79,8 @@ def train(config):
 
     optimization = optimizer_options(config)
 
-    import torch
 
-    from transformers import (
-        AutoModelForCausalLM,
-        AutoTokenizer,
-        get_linear_schedule_with_warmup,
-    )
 
-    from peft import LoraConfig, get_peft_model, PeftModel
 
     if config["epochs"] < 1 or config["learning_rate"] <= 0:
         raise ValueError("epochs and learning_rate must be positive")

@@ -1,47 +1,24 @@
-"""运行时图数据、批处理、重索引和增量邻居。"""
-
+"""定义时序图张量、节点重索引和增量邻居状态，供检测器特征与窗口评分共用。"""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from functools import cached_property
-from typing import Tuple
 import copy
-import math
-import os
+from functools import cached_property
 
 from torch import Tensor
-from torch_geometric.data import Data, TemporalData
-from torch_geometric.data.collate import collate
-from torch_geometric.data.data import size_repr
-from torch_geometric.data.temporal import prepare_idx
-from torch_geometric.loader import TemporalDataLoader
-from torch_scatter import scatter
 import torch
 import torch.nn.functional as F
+from torch_geometric.data import TemporalData
+from torch_geometric.data.data import size_repr
+from torch_geometric.data.temporal import prepare_idx
+from torch_scatter import scatter
 
-from config import update_cfg_for_multi_dataset
-from apt_detection_agent.preprocessing.datasets import (
-    get_multi_datasets,
-    get_node_map,
-    get_num_edge_type,
-    get_rel2id,
-    possible_events_darpa_tc,
-)
-from apt_detection_agent.preprocessing.runtime import get_device, set_seed
-from runtime_metrics import log, log_start, log_tqdm
-from storage import load_tensor_artifact
-
-# 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
-# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
+from apt_detection_agent.preprocessing import events
+from apt_detection_agent.utils.runtime import log, log_tqdm
 
 
 class CollatableTemporalData(TemporalData):
-    """
-    We use this class instead of TemporalData in order to easily concatenate data
-    objects together without any batching behavior.
-    Normal TemporalData doesn't support edge_index so we define it here.
-    """
+    """扩展时序图的索引与拼接规则，同时保留原始节点和边标识。"""
 
     def __init__(
         self,
@@ -51,13 +28,13 @@ class CollatableTemporalData(TemporalData):
         msg=None,
         **kwargs,
     ):
+        """创建时序图属性，初始关闭邻居扩展模式。"""
         super().__init__(src=src, dst=dst, t=t, msg=msg, **kwargs)
         self.tgn_mode = False
 
     def __inc__(self, key: str, value, *args, **kwargs):
-        if (
-            key == "original_edge_index"
-        ):  # used to retrieve original node IDs during evaluation
+        """指定拼接时各索引的偏移，原始边标识保持不变。"""
+        if key == "original_edge_index":
             return 0
         if "edge_index" in key or key in ["src", "dst", "reindexed_original_n_id_tgn"]:
             if self.tgn_mode:
@@ -66,132 +43,298 @@ class CollatableTemporalData(TemporalData):
         return 0
 
     def __cat_dim__(self, key: str, value, *args, **kwargs):
+        """边索引沿列拼接，其余属性沿行拼接。"""
         return 1 if "edge_index" in key else 0
 
-    # 返回类型：str：f'{cls}({info})'。
     def __repr__(self) -> str:
+        """显示已存储属性与边索引的张量形状。"""
         cls = self.__class__.__name__
         info = ", ".join([size_repr(k, v) for k, v in self._store.items()])
         info += ", " + size_repr("edge_index", self.edge_index)
         return f"{cls}({info})"
 
     def index_select(self, idx):
-        """ "Indexing to handle (2, E) index attributes"""
+        """同时裁剪事件行和二维边索引列。"""
         idx = prepare_idx(idx)
         data = copy.copy(self)
         for key, value in data._store.items():
             if not isinstance(value, torch.Tensor):
                 continue
-            if value.size(0) == self.num_events:
-                data[key] = value[idx]
-            elif (
-                value.ndim == 2 and value.size(1) == self.num_events and "index" in key
-            ):
+            if value.ndim == 2 and value.size(1) == self.num_events and "index" in key:
+                # 两条边时索引矩阵也是两行，必须先按列裁剪，不能误判为事件属性。
                 data[key] = value[:, idx]
+            elif value.ndim > 0 and value.size(0) == self.num_events:
+                data[key] = value[idx]
         return data
 
     @property
     def num_nodes(self):
+        """按原始节点标识或当前边索引统计节点数。"""
         if "original_n_id" in self:
             return self.original_n_id.numel()
         return self.edge_index.unique().numel()
 
     @cached_property
     def node_type_argmax(self):
+        """缓存节点独热类型对应的类别索引。"""
         return self.node_type.max(dim=1).indices
 
     @cached_property
     def node_type_src_argmax(self):
+        """缓存源节点独热类型对应的类别索引。"""
         return self.node_type_src.max(dim=1).indices
 
     @cached_property
     def edge_type_argmax(self):
+        """缓存边独热类型对应的类别索引。"""
         return self.edge_type.max(dim=1).indices
 
     @cached_property
     def node_type_dst_argmax(self):
+        """缓存目标节点独热类型对应的类别索引。"""
         return self.node_type_dst.max(dim=1).indices
 
 
-def load_all_datasets(cfg, device, only_keep=None):
-    multi_dataset = cfg.batching.multi_dataset_training
-    train_data = load_data_set(cfg, split="train", multi_dataset=multi_dataset)
-    val_data = load_data_set(cfg, split="val", multi_dataset=multi_dataset)
-    test_data = load_data_set(cfg, split="test", multi_dataset=False)
+class _Cache:
+    """保存可复用的节点特征聚合张量。"""
 
-    if only_keep is not None:
-        train_data = train_data[:only_keep]
-        val_data = val_data[:only_keep]
-        test_data = test_data[:only_keep]
+    def __init__(self, shape, device):
+        """按形状和设备分配零值缓存。"""
+        self._cache = torch.zeros(shape, device=device)
 
-    full_data = get_full_data([train_data, val_data, test_data])
+    @property
+    def cache(self):
+        """返回当前聚合张量。"""
+        return self._cache
 
-    max_node = torch.cat([full_data.src, full_data.dst]).max().item() + 1
-    print(f"Max node in {cfg.dataset.name}: {max_node}")
+    def detach(self):
+        """切断上一批次计算图，避免跨批次保留梯度历史。"""
+        self._cache = self._cache.detach()
 
-    graph_reindexer = GraphReindexer(
-        device=device,
-        num_nodes=max_node,
-        fix_buggy_graph_reindexer=cfg.batching.fix_buggy_graph_reindexer,
-    )
-
-    # Global batching (unique edge type batches, fixed-size edge length)
-    datasets = run_global_batching(train_data, val_data, test_data, cfg, device)
-
-    # Intra graph batching (TGN 1024 batches, last neighbor loader)
-    datasets = run_intra_graph_batching(
-        datasets, full_data, device, max_node, cfg, graph_reindexer
-    )
-
-    # Reindexing stuff (create node-level attributes)
-    datasets = run_reindexing_preprocessing(datasets, graph_reindexer, device, cfg)
-
-    # Inter graph batching (actual mini-batching of very small graphs)
-    datasets = run_inter_graph_batching(datasets, cfg)
-
-    train_data, val_data, test_data = datasets
-    return train_data, val_data, test_data, max_node
+    def to(self, device):
+        """将缓存迁移至目标设备。"""
+        self._cache = self._cache.to(device)
+        return self
 
 
-def load_data_list(path, split, cfg):
-    data_list = []
-    for f in sorted(os.listdir(os.path.join(path, split))):
-        filepath = os.path.join(path, split, f)
-        data = load_tensor_artifact(filepath, weights_only=False).to("cpu")
-        data_list.append(data)
+class GraphReindexer:
+    """将原始节点编号映射为批内连续编号，并聚合端点特征。"""
 
-    data_list = extract_msg_from_data(data_list, cfg)
-    return data_list
+    def __init__(self, device, num_nodes=None, fix_buggy_graph_reindexer=True):
+        """记录节点容量、设备及原方法的特征聚合口径。"""
+        self.num_nodes = num_nodes
+        self.device = device
+        self.fix_buggy_graph_reindexer = fix_buggy_graph_reindexer
+
+        self.assoc = None
+        self.cache = {}
+        self.is_warning = False
+
+    def reindex_graph(self, data, x_is_tuple=False, use_tgn=False):
+        """重编号当前图并生成节点特征，同时保留原始节点和边索引。"""
+        data.original_edge_index = data.edge_index
+        x, edge_index, n_id = self._reindex_graph(
+            data.edge_index, data.x_src, data.x_dst, x_is_tuple=x_is_tuple
+        )
+        data.original_n_id = n_id
+        data.x = x
+
+        if not use_tgn:
+            data.src, data.dst = edge_index[0], edge_index[1]
+
+        data.node_type, *_ = self._reindex_graph(
+            data.edge_index, data.node_type_src, data.node_type_dst, x_is_tuple=False
+        )
+
+        return data
+
+    def to(self, device):
+        """迁移编号映射和特征缓存到目标设备。"""
+        self.device = device
+        if self.assoc is not None:
+            self.assoc = self.assoc.to(device)
+
+        for k, v in self.cache.items():
+            self.cache[k] = v.to(device)
+        return self
+
+    def _reindex_graph(
+        self, edge_index, x_src=None, x_dst=None, x_is_tuple=False, max_num_node=None
+    ):
+        """建立原始编号到连续编号的映射，再按需聚合端点特征。"""
+        if self.num_nodes is None:
+            raise ValueError("Graph reindexing requires `num_nodes`.")
+
+        if self.assoc is None:
+            self.assoc = torch.empty(
+                (self.num_nodes,), dtype=torch.long, device=self.device
+            )
+
+        n_id = edge_index.unique()
+        self.assoc[n_id] = torch.arange(n_id.size(0), device=self.assoc.device)
+        edge_index = self.assoc[edge_index]
+
+        if None not in [x_src, x_dst]:
+            x = self.node_features_reshape(
+                edge_index,
+                x_src,
+                x_dst,
+                x_is_tuple=x_is_tuple,
+                max_num_node=max_num_node,
+            )
+        else:
+            x = None
+
+        return x, edge_index, n_id
+
+    def node_features_reshape(
+        self, edge_index, x_src, x_dst, max_num_node=None, x_is_tuple=False
+    ):
+        """将边端点特征聚合为节点矩阵，保留配置指定的聚合顺序。"""
+        if edge_index.min() != 0 and not self.is_warning:
+            print(
+                "Warning: reshaping features with non-reindexed edge index leads to large cache stored in GPU memory."
+            )
+            self.is_warning = True
+
+        max_num_node = max_num_node + 1 if max_num_node else edge_index.max() + 1
+        feature_dim = x_src.size(1)
+
+        if (
+            feature_dim not in self.cache
+            or self.cache[feature_dim].cache.shape[0] <= max_num_node
+        ):
+            self.cache[feature_dim] = _Cache((max_num_node, feature_dim), self.device)
+        # 写入新特征前断开旧计算图，保留当前批次的梯度。
+        self.cache[feature_dim].detach()
+
+        output = self.cache[feature_dim].cache
+        output.detach()
+        output.zero_()
+
+        if x_is_tuple:
+            scatter(x_src, edge_index[0], out=output, dim=0, reduce="mean")
+            x_src_result = output.clone()
+            output.zero_()
+
+            scatter(x_dst, edge_index[1], out=output, dim=0, reduce="mean")
+            x_dst_result = output.clone()
+            return (x_src_result[:max_num_node], x_dst_result[:max_num_node])
+        else:
+            if self.fix_buggy_graph_reindexer:
+                output = output.clone()
+                scatter(
+                    torch.cat([x_src, x_dst]),
+                    torch.cat([edge_index[0], edge_index[1]]),
+                    out=output,
+                    dim=0,
+                    reduce="mean",
+                )
+            else:
+                scatter(x_src, edge_index[0], out=output, dim=0, reduce="mean")
+                scatter(x_dst, edge_index[1], out=output, dim=0, reduce="mean")
+
+            return output[:max_num_node]
 
 
-# 返回类型：list[CollatableTemporalData]：all_data_lists；或 [load_data_list(path, split,
-# cfg)]。
-def load_data_set(cfg, split: str, multi_dataset=False) -> list[CollatableTemporalData]:
-    """
-    Returns a list of time window graphs for a given `split` (train/val/test set).
-    """
-    if multi_dataset:
-        multi_datasets = get_multi_datasets(cfg)
-        all_data_lists = []
-        for dataset in multi_datasets:
-            updated_cfg, _ = update_cfg_for_multi_dataset(cfg, dataset)
-            path = updated_cfg.feat_inference._edge_embeds_dir
-            all_data_lists.append(load_data_list(path, split, cfg))
-        return all_data_lists
+class LastNeighborLoader:
+    """为每个节点保存最近发生的固定数量邻居事件。"""
 
-    else:
-        path = cfg.feat_inference._edge_embeds_dir
-        return [load_data_list(path, split, cfg)]
+    def __init__(self, num_nodes: int, size: int, directed=False, device=None):
+        """分配邻居、事件编号和局部索引映射。"""
+        self.size = size
+        self.directed = directed
+
+        self.neighbors = torch.empty((num_nodes, size), dtype=torch.long, device=device)
+        self.e_id = torch.empty((num_nodes, size), dtype=torch.long, device=device)
+        self._assoc = torch.empty(num_nodes, dtype=torch.long, device=device)
+
+        self.reset_state()
+
+    def to(self, device):
+        """迁移邻居状态和索引缓存到目标设备。"""
+        self.neighbors = self.neighbors.to(device)
+        self.e_id = self.e_id.to(device)
+        self._assoc = self._assoc.to(device)
+        return self
+
+    def __call__(self, n_id: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """过滤无效邻居并返回局部节点、边索引和原始事件编号。"""
+        neighbors = self.neighbors[n_id]
+        nodes = n_id.view(-1, 1).repeat(1, self.size)
+        e_id = self.e_id[n_id]
+
+        mask = e_id >= 0
+        neighbors, nodes, e_id = neighbors[mask], nodes[mask], e_id[mask]
+
+        n_id = torch.cat([n_id, neighbors]).unique()
+        self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
+        neighbors, nodes = self._assoc[neighbors], self._assoc[nodes]
+
+        return n_id, torch.stack([neighbors, nodes]), e_id
+
+    def insert(self, src: Tensor, dst: Tensor):
+        """合并新旧邻居，按事件编号保留每个节点最近的记录。"""
+        if self.directed:
+            nodes = dst
+            neighbors = src
+            e_id = torch.arange(
+                self.cur_e_id, self.cur_e_id + src.size(0), device=src.device
+            )
+        else:
+            neighbors = torch.cat([src, dst], dim=0)
+            nodes = torch.cat([dst, src], dim=0)
+            e_id = torch.arange(
+                self.cur_e_id, self.cur_e_id + src.size(0), device=src.device
+            ).repeat(2)
+
+        self.cur_e_id += src.numel()
+
+        nodes, perm = nodes.sort()
+        neighbors, e_id = neighbors[perm], e_id[perm]
+
+        n_id = nodes.unique()
+        self._assoc[n_id] = torch.arange(n_id.numel(), device=n_id.device)
+
+        edge_counts = torch.bincount(self._assoc[nodes], minlength=n_id.numel())
+        temp_size = edge_counts.max().item() if edge_counts.numel() > 0 else 1
+
+        cum_edge_counts = torch.cat(
+            [torch.tensor([0], device=nodes.device), edge_counts.cumsum(0)]
+        )
+        local_slots = (
+            torch.arange(nodes.size(0), device=nodes.device)
+            - cum_edge_counts[self._assoc[nodes]]
+        )
+        dense_id = local_slots + (self._assoc[nodes] * temp_size)
+
+        dense_e_id = e_id.new_full((n_id.numel() * temp_size,), -1)
+        dense_e_id[dense_id] = e_id
+        dense_e_id = dense_e_id.view(-1, temp_size)
+
+        dense_neighbors = e_id.new_full((n_id.numel() * temp_size,), -1)
+        dense_neighbors[dense_id] = neighbors
+        dense_neighbors = dense_neighbors.view(-1, temp_size)
+
+        e_id = torch.cat([self.e_id[n_id, : self.size], dense_e_id], dim=-1)
+        neighbors = torch.cat(
+            [self.neighbors[n_id, : self.size], dense_neighbors], dim=-1
+        )
+
+        e_id, perm = e_id.topk(self.size, dim=-1)
+        self.e_id[n_id] = e_id
+        self.neighbors[n_id] = torch.gather(neighbors, 1, perm)
+
+    def reset_state(self):
+        """清空邻居有效标记并重置事件编号。"""
+        self.cur_e_id = 0
+        self.e_id.fill_(-1)
 
 
-# 返回类型：list[CollatableTemporalData]：data_set。
 def extract_msg_from_data(
     data_set: list[CollatableTemporalData], cfg
 ) -> list[CollatableTemporalData]:
-    """
-    Initializes the attributes of a `Data` object based on the `msg`
-    computed in previous tasks.
-    """
+    """拆分边消息中的节点类型、词向量和关系，构造模型所选特征。"""
     emb_dim = cfg.featurization.emb_dim
     only_type = cfg.featurization.used_method.strip() == "only_type"
     only_ones = cfg.featurization.used_method.strip() == "only_ones"
@@ -245,7 +388,6 @@ def extract_msg_from_data(
             fields[field] = g.msg[:, idx : idx + size]
             idx += size
 
-        # Selects only the node features we want
         x_src, x_dst = [], []
         for feat in selected_node_feats:
             if feat == "node_emb":
@@ -256,7 +398,7 @@ def extract_msg_from_data(
                 x_src.append(fields["src_type"])
                 x_dst.append(fields["dst_type"])
 
-            elif feat == "edges_distribution":  # as in ThreaTrace
+            elif feat == "edges_distribution":
                 x_distrib.scatter_add_(
                     0, g.src.unsqueeze(1).expand(-1, edge_type_dim), fields["edge_type"]
                 )
@@ -264,7 +406,6 @@ def extract_msg_from_data(
                     0, g.dst.unsqueeze(1).expand(-1, edge_type_dim), fields["edge_type"]
                 )
 
-                # In ThreaTrace they don't standardize, here we do standardize by max value in TW
                 x_distrib = x_distrib / (x_distrib.max() + 1e-12)
 
                 x_src.append(x_distrib[g.src])
@@ -282,7 +423,6 @@ def extract_msg_from_data(
         x_src = torch.cat(x_src, dim=-1)
         x_dst = torch.cat(x_dst, dim=-1)
 
-        # If we want to predict the edge type, we remove the edge type from the message
         if "predict_edge_type" in cfg.training.decoder.used_methods:
             msg = torch.cat([x_src, x_dst], dim=-1)
         else:
@@ -318,257 +458,17 @@ def extract_msg_from_data(
         ):
             g.msg = msg
 
-        # NOTE: do not add edge_index as it is already within `CollatableTemporalData`
-        # g.edge_index = ...
-
     return data_set
 
 
-def get_possible_triplets(cfg):
-    entity_map = get_node_map(from_zero=True)
-    event_map = get_rel2id(cfg, from_zero=True)
-
-    possible_triplets = [
-        [entity_map[src_type], entity_map[dst_type], event_map[event]]
-        for (src_type, dst_type), events in possible_events_darpa_tc.items()
-        for event in events
-    ]
-    return torch.tensor(possible_triplets, dtype=torch.long)
-
-
-# num_classes=num_edge_types).to(torch.float)。
-def get_triplet_edge_types(
-    src_type, dst_type, edge_type, possible_triplets, num_edge_types
-):
-    triplets = torch.stack(
-        (
-            src_type.max(dim=1).indices,
-            dst_type.max(dim=1).indices,
-            edge_type.max(dim=1).indices,
-        ),
-        dim=1,
-    )
-    matches = (triplets.unsqueeze(1) == possible_triplets.unsqueeze(0)).all(dim=2)
-    return F.one_hot(matches.long().argmax(dim=1), num_classes=num_edge_types).to(
-        torch.float
-    )
-
-
-def build_edge_feats(fields, msg, edge_features, possible_triplets, num_edge_types):
-    edge_feats = []
-    if "edge_type" in edge_features:
-        edge_feats.append(fields["edge_type"])
-    if "edge_type_triplet" in edge_features:
-        triplets = get_triplet_edge_types(
-            fields["src_type"],
-            fields["dst_type"],
-            fields["edge_type"],
-            possible_triplets,
-            num_edge_types,
-        )
-        edge_feats.append(triplets)
-    if "msg" in edge_features:
-        edge_feats.append(msg)
-    edge_feats = torch.cat(edge_feats, dim=-1) if len(edge_feats) > 0 else None
-    return edge_feats
-
-
-def get_full_data(datasets):
-    all_data = {
-        k: []
-        for k in [
-            "msg",
-            "t",
-            "edge_type",
-            "node_type_src",
-            "node_type_dst",
-            "src",
-            "dst",
-        ]
-    }
-    for dataset_group in datasets:
-        for dataset in dataset_group:
-            for data in dataset:
-                for k in all_data:
-                    all_data[k].append(getattr(data, k))
-
-    full_data = Data(**{k: torch.cat(v) for k, v in all_data.items()})
-    return full_data
-
-
-def custom_temporal_data_loader(
-    data: CollatableTemporalData, batch_size: int, *args, **kwargs
-):
-    """
-    A simple `TemporalDataLoader` which also update the edge_index with the
-    sampled edges of size `batch_size`. By default, only attributes of shape (E, d)
-    are updated, `edge_index` is thus not updated automatically.
-    """
-    loader = TemporalDataLoader(data, batch_size=batch_size, *args, **kwargs)
-    for batch in loader:
-        yield batch
-
-
-# 返回类型：CollatableTemporalData：data。
-def collate_temporal_data(
-    data_list: list[CollatableTemporalData],
-) -> CollatableTemporalData:
-    """
-    Concatenates attributes from data ojects into a single data object.
-    Do not use with `Data` directly because it will use batching when collating.
-    """
-    assert all(
-        [not isinstance(data, Data) for data in data_list]
-    ), "Concatenating Data objects result in batching."
-
-    data = collate(CollatableTemporalData, data_list, increment=False)[0]
-    del data.ptr
-    del data.batch
-
-    return data
-
-
-# 返回类型：list[CollatableTemporalData]：data_list；或 windows；或 partitions。
-def batch_temporal_data(
-    data: CollatableTemporalData, batch_size: int, batch_mode: str, cfg, device
-) -> list[CollatableTemporalData]:
-    if batch_mode == "edges":
-        num_batches = math.ceil(
-            len(data.src) / batch_size
-        )  # NOTE: the last batch won't have the same number of edges as the batch
-
-        data_list = [
-            data[int(i * batch_size) : int((i + 1) * batch_size)]
-            for i in range(num_batches)
-        ]
-        return data_list
-
-    elif batch_mode == "minutes":
-        window_length_ns = int(cfg.construction.time_window_size * 60_000_000_000)
-        sliding_ns = int(batch_size * 60_000_000_000)  # min to ns
-
-        t = data.t
-        t0 = t.min()
-        t0_aligned = (t0 // sliding_ns) * sliding_ns
-
-        # Compute window indices for all data points
-        relative_t = t - t0_aligned
-        window_indices = relative_t // sliding_ns
-
-        # Since data.t is sorted, find boundaries of unique window indices
-        unique_windows, counts = torch.unique(window_indices, return_counts=True)
-        cum_counts = torch.cumsum(counts, dim=0)
-        start_indices = torch.cat(
-            [torch.tensor([0], device=cum_counts.device), cum_counts[:-1]]
-        )
-        end_indices = cum_counts
-
-        # Create windows by slicing data
-        windows = []
-        for start, end, window_idx in zip(start_indices, end_indices, unique_windows):
-            if end <= start:  # Skip empty windows
-                continue
-
-            # Get indices for the current window
-            indices = torch.arange(start, end, device=t.device)
-
-            # Filter points within exact window time range
-            window_start = t0_aligned + window_idx * sliding_ns
-            window_end = window_start + window_length_ns
-            mask = (t[indices] >= window_start) & (t[indices] < window_end)
-            window_indices_final = indices[mask]
-
-            if len(window_indices_final) == 0:
-                continue
-
-            # Slice the original data using the filtered indices
-            window_data = data[window_indices_final]
-            windows.append(window_data)
-
-        return windows
-
-    elif batch_mode == "unique_edge_types":
-        partitions = []
-        seen_edges = defaultdict(set)
-        data.to(device)
-
-        partitions = []
-        src_list = data.src.tolist()
-        dst_list = data.dst.tolist()
-        type_list = data.edge_type.max(dim=1).indices.tolist()
-        start, end = 0, 0
-
-        for i, (src, dst, edge_type) in log_tqdm(
-            enumerate(zip(src_list, dst_list, type_list)),
-            desc="Generating unique edge type batches",
-        ):
-            if (src, dst) in seen_edges:
-                # Conflict: (src, dst) already exists with a different edge_type
-                partitions.append(data[start:end])
-                start = end
-                end += 1
-                seen_edges = defaultdict(set)
-            else:
-                end += 1
-
-            seen_edges[(src, dst)].add(edge_type)
-
-        # Add the last partition if not empty
-        if end > start:
-            partitions.append(data[start:end])
-
-        data.to("cpu")
-        return partitions
-
-    raise ValueError(f"Invalid or missing batch mode {batch_mode}")
-
-
-def run_global_batching(train_data, val_data, test_data, cfg, device):
-    # Concatenates all data into a single data so that iterating over batches
-    # of edges is more consistent with TGN
-    global_batching_cfg = cfg.batching.global_batching
-    batch_mode = global_batching_cfg.used_method
-    bs = global_batching_cfg.global_batching_batch_size
-    bs_inference = global_batching_cfg.global_batching_batch_size_inference
-    if batch_mode != "none":
-        if (bs not in [None, 0]) or batch_mode == "unique_edge_types":
-            train_data = [
-                batch_temporal_data(
-                    collate_temporal_data(graphs), bs, batch_mode, cfg, device
-                )
-                for graphs in train_data
-            ]
-            val_data = [
-                batch_temporal_data(
-                    collate_temporal_data(graphs), bs, batch_mode, cfg, device
-                )
-                for graphs in val_data
-            ]
-            test_data = [
-                batch_temporal_data(
-                    collate_temporal_data(graphs), bs, batch_mode, cfg, device
-                )
-                for graphs in test_data
-            ]
-
-        elif bs_inference not in [None, 0]:
-            test_data = [
-                batch_temporal_data(
-                    collate_temporal_data(graphs), bs_inference, batch_mode, cfg, device
-                )
-                for graphs in test_data
-            ]
-
-    return train_data, val_data, test_data
-
-
 def run_reindexing_preprocessing(datasets, graph_reindexer, device, cfg):
+    """按方法配置将各批次的边级端点特征转换为节点级特征。"""
     use_unique_edge_types = (
         "unique_edge_types" in cfg.batching.global_batching.used_method
     )
     if not use_unique_edge_types:
         log_dataset_stats(datasets)
-        # By default we only have x_src and x_dst of shape (E, d), here we create x of shape (N, d)
+
         use_tgn = "tgn" in cfg.training.encoder.used_methods
         reindex_graphs(
             datasets,
@@ -577,66 +477,6 @@ def run_reindexing_preprocessing(datasets, graph_reindexer, device, cfg):
             use_tgn,
             x_is_tuple=cfg.training.encoder.x_is_tuple,
         )
-
-    return datasets
-
-
-def run_intra_graph_batching(
-    datasets, full_data, device, max_node, cfg, graph_reindexer
-):
-    def standard_intra_batching(dataset, method):
-        result = []
-        for data_list in dataset:
-            result.append([])
-            for batch in log_tqdm(data_list, desc="Creating TGN batches"):
-                # Use temporal batch loader used in TGN
-                if method == "edges":
-                    batch_size = (
-                        cfg.batching.intra_graph_batching.edges.intra_graph_batch_size
-                    )
-                    batch_loader = custom_temporal_data_loader(
-                        batch, batch_size=batch_size
-                    )
-                elif method == "neighbor_sampling":
-                    raise ValueError(
-                        "neighbor_sampling is outside the frozen core profiles"
-                    )
-                else:
-                    raise ValueError(f"Invalid sampling method {method}")
-
-                for small_batch in batch_loader:
-                    result[-1].append(small_batch)
-        return result
-
-    methods = map(
-        lambda x: x.strip(),
-        cfg.batching.intra_graph_batching.used_methods.split(","),
-    )
-    for method in methods:
-        if method == "none":
-            continue
-
-        elif method in ["edges", "neighbor_sampling"]:
-            datasets = [
-                standard_intra_batching(dataset, method) for dataset in datasets
-            ]
-
-        elif method == "tgn_last_neighbor":
-            tgn_loader_cfg = cfg.batching.intra_graph_batching.tgn_last_neighbor
-            sample = datasets[0][0][0]
-            datasets = compute_tgn_graphs(
-                datasets=datasets,
-                full_data=full_data,
-                graph_reindexer=graph_reindexer,
-                device=device,
-                max_node=max_node,
-                tgn_loader_cfg=tgn_loader_cfg,
-                node_feat_dim=sample.x_src.shape[1],
-                node_type_dim=sample.node_type_src.shape[1],
-            )
-
-        else:
-            raise ValueError(f"Invalid sampling method {method}")
 
     return datasets
 
@@ -652,8 +492,7 @@ def compute_tgn_graphs(
     node_type_dim,
     state=None,
 ):
-    # Online adapter may retain the same native loader/cache across completed
-    # batches. Offline callers keep the original fresh, whole-dataset behavior.
+    """顺序更新邻居与特征缓存，构造当前批次可用的时序邻居图。"""
     tgn_neighbor_n_hop = tgn_loader_cfg.tgn_neighbor_n_hop
     fix_tgn_neighbor_loader = tgn_loader_cfg.fix_tgn_neighbor_loader
     fix_buggy_orthrus_TGN = tgn_loader_cfg.fix_buggy_orthrus_TGN
@@ -692,9 +531,6 @@ def compute_tgn_graphs(
                     n_id, edge_index, e_id = neighbor_loader(n_id)
 
                 if fix_tgn_neighbor_loader:
-                    # NOTE: TGN's loader wrongly index edges (less than 1% in the returned e_id and edge_index)
-                    # https://github.com/pyg-team/pytorch_geometric/issues/10100
-                    # Should be replaced by an actual fix when available
                     real_src = full_data.src[e_id.cpu()].to(device)
                     real_dst = full_data.dst[e_id.cpu()].to(device)
 
@@ -708,9 +544,7 @@ def compute_tgn_graphs(
                     edge_index = edge_index[:, valid_edges]
                     e_id = e_id[valid_edges]
 
-                num_nodes = n_id.size(
-                    0
-                )  # Important, this one is used as __inc__ when batching graphs
+                num_nodes = n_id.size(0)
                 assoc[n_id] = torch.arange(num_nodes, device=device)
                 node_feat_cache[torch.cat([src, dst])] = torch.cat(
                     [batch.x_src, batch.x_dst]
@@ -726,9 +560,9 @@ def compute_tgn_graphs(
                     x_src[src_id] = node_feat_cache[n_id[src_id]]
                     x_dst[dst_id] = node_feat_cache[n_id[dst_id]]
                     new_x = node_feat_cache[n_id]
-                    batch.x_from_tgn = x_src  # (N, d)
-                    batch.x_to_tgn = x_dst  # (N, d)
-                    batch.x_tgn = new_x  # (N, d)
+                    batch.x_from_tgn = x_src
+                    batch.x_to_tgn = x_dst
+                    batch.x_tgn = new_x
 
                 else:
                     (x_src, x_dst), *_ = graph_reindexer._reindex_graph(
@@ -762,188 +596,102 @@ def compute_tgn_graphs(
     return datasets
 
 
-def run_inter_graph_batching(datasets, cfg):
-    def inter_batching(dataset, method):
-        if method == "none":
-            return dataset
-
-        elif method == "graph_batching":
-            bs = cfg.batching.inter_graph_batching.inter_graph_batch_size
-            result = []
-            for data_list in dataset:
-                result.append([])
-                for i in log_tqdm(
-                    range(0, len(data_list), bs),
-                    total=math.ceil(len(data_list) / bs),
-                    desc="Mini-batching",
-                ):
-                    batch = data_list[i : i + bs]
-                    data = collate(CollatableTemporalData, data_list=batch)[0]
-
-                    result[-1].append(data)
-            return result
-
-        raise ValueError(f"Invalid inter-graph batching method {method}")
-
-    method = cfg.batching.inter_graph_batching.used_method
-    datasets = [inter_batching(dataset, method) for dataset in datasets]
-    return datasets
+def get_node_map(from_zero=False):
+    """返回原方法的双向节点类型编号。"""
+    if from_zero:
+        return decrement_dict(events.ntype2id)
+    return events.ntype2id
 
 
-class _Cache:
-    def __init__(self, shape, device):
-        self._cache = torch.zeros(shape, device=device)
+def get_rel2id(cfg, from_zero=False):
+    """按分区类别选择原方法关系编号，可转换为从零开始的类别索引。"""
+    dataset_name = cfg.dataset.name.lower()
 
-    @property
-    def cache(self):
-        return self._cache
-
-    def detach(self):
-        self._cache = self._cache.detach()
-
-    def to(self, device):
-        self._cache = self._cache.to(device)
-        return self
-
-
-class GraphReindexer:
-    """
-    Simply transforms an edge_index and its src/dst node features of shape (E, d)
-    to a reindexed edge_index with node IDs starting from 0 and src/dst node features of shape
-    (max_num_node + 1, d).
-    This reindexing is essential for the graph to be computed by a standard GNN model with PyG.
-    """
-
-    def __init__(self, device, num_nodes=None, fix_buggy_graph_reindexer=True):
-        self.num_nodes = num_nodes
-        self.device = device
-        self.fix_buggy_graph_reindexer = fix_buggy_graph_reindexer
-
-        self.assoc = None
-        self.cache = {}
-        self.is_warning = False
-
-    # output[:max_num_node]。
-    def node_features_reshape(
-        self, edge_index, x_src, x_dst, max_num_node=None, x_is_tuple=False
-    ):
-        """
-        Converts node features in shape (E, d) to a shape (N, d).
-        Returns x as a tuple (x_src, x_dst).
-        """
-        if edge_index.min() != 0 and not self.is_warning:
-            print(
-                "Warning: reshaping features with non-reindexed edge index leads to large cache stored in GPU memory."
-            )
-            self.is_warning = True
-
-        max_num_node = max_num_node + 1 if max_num_node else edge_index.max() + 1
-        feature_dim = x_src.size(1)
-
-        if (
-            feature_dim not in self.cache
-            or self.cache[feature_dim].cache.shape[0] <= max_num_node
-        ):
-            self.cache[feature_dim] = _Cache((max_num_node, feature_dim), self.device)
-        self.cache[feature_dim].detach()
-
-        # To avoid storing gradients from all nodes, we detach() BEFORE caching. If we detach()
-        # after storing, we loose the gradient for all operations happening before the reindexing.
-        output = self.cache[feature_dim].cache
-        output.detach()
-        output.zero_()
-
-        if x_is_tuple:
-            scatter(x_src, edge_index[0], out=output, dim=0, reduce="mean")
-            x_src_result = output.clone()
-            output.zero_()
-
-            scatter(x_dst, edge_index[1], out=output, dim=0, reduce="mean")
-            x_dst_result = output.clone()
-            return (x_src_result[:max_num_node], x_dst_result[:max_num_node])
-        else:
-            if self.fix_buggy_graph_reindexer:
-                output = output.clone()
-                scatter(
-                    torch.cat([x_src, x_dst]),
-                    torch.cat([edge_index[0], edge_index[1]]),
-                    out=output,
-                    dim=0,
-                    reduce="mean",
-                )
-            else:
-                # NOTE: this one, used in orthrus and velox is buggy because it does the mean twice, which can double
-                # the value of features if duplicates exist
-                scatter(x_src, edge_index[0], out=output, dim=0, reduce="mean")
-                scatter(x_dst, edge_index[1], out=output, dim=0, reduce="mean")
-
-            return output[:max_num_node]
-
-    def reindex_graph(self, data, x_is_tuple=False, use_tgn=False):
-        """
-        Reindexes edge_index from 0 + reshapes node features.
-        The original edge_index and node IDs are also kept.
-        """
-        data.original_edge_index = data.edge_index
-        x, edge_index, n_id = self._reindex_graph(
-            data.edge_index, data.x_src, data.x_dst, x_is_tuple=x_is_tuple
-        )
-        data.original_n_id = n_id
-        data.x = x
-
-        if not use_tgn:
-            data.src, data.dst = edge_index[0], edge_index[1]
-
-        data.node_type, *_ = self._reindex_graph(
-            data.edge_index, data.node_type_src, data.node_type_dst, x_is_tuple=False
+    if dataset_name.startswith("optc_"):
+        return decrement_dict(events.rel2id_optc) if from_zero else events.rel2id_optc
+    else:
+        return (
+            decrement_dict(events.rel2id_darpa_tc)
+            if from_zero
+            else events.rel2id_darpa_tc
         )
 
-        return data
 
-    def _reindex_graph(
-        self, edge_index, x_src=None, x_dst=None, x_is_tuple=False, max_num_node=None
-    ):
-        """
-        Reindexes edge_index with indices starting from 0.
-        Also reshapes the node features.
-        """
-        if self.num_nodes is None:
-            raise ValueError("Graph reindexing requires `num_nodes`.")
+def get_num_edge_type(cfg):
+    """返回普通关系或节点类型三元组对应的类别总数。"""
+    if "edge_type_triplet" in cfg.batching.edge_features:
+        return sum(len(events) for events in get_possible_events(cfg).values())
+    return cfg.dataset.num_edge_types
 
-        if self.assoc is None:
-            self.assoc = torch.empty(
-                (self.num_nodes,), dtype=torch.long, device=self.device
-            )
 
-        n_id = edge_index.unique()
-        self.assoc[n_id] = torch.arange(n_id.size(0), device=self.assoc.device)
-        edge_index = self.assoc[edge_index]
+def get_possible_events(cfg):
+    """按数据集类别取得节点类型对允许的关系编码。"""
+    if cfg.dataset.name.lower().startswith("optc_"):
+        return events.possible_events_optc
+    return events.possible_events_darpa_tc
 
-        if None not in [x_src, x_dst]:
-            # Associates each feature vector to each reindexed node ID
-            x = self.node_features_reshape(
-                edge_index,
-                x_src,
-                x_dst,
-                x_is_tuple=x_is_tuple,
-                max_num_node=max_num_node,
-            )
-        else:
-            x = None
 
-        return x, edge_index, n_id
+def decrement_dict(d):
+    """将双向类型字典中的整数编号统一改为从零开始。"""
+    return {
+        k - 1 if isinstance(k, int) else k: v - 1 if isinstance(v, int) else v
+        for k, v in d.items()
+    }
 
-    def to(self, device):
-        self.device = device
-        if self.assoc is not None:
-            self.assoc = self.assoc.to(device)
 
-        for k, v in self.cache.items():
-            self.cache[k] = v.to(device)
-        return self
+def get_possible_triplets(cfg):
+    """按固定词表枚举源类型、目标类型和关系的合法三元组。"""
+    entity_map = get_node_map(from_zero=True)
+    event_map = get_rel2id(cfg, from_zero=True)
+
+    possible_triplets = [
+        [entity_map[src_type], entity_map[dst_type], event_map[event]]
+        for (src_type, dst_type), events in get_possible_events(cfg).items()
+        for event in events
+    ]
+    return torch.tensor(possible_triplets, dtype=torch.long)
+
+
+def get_triplet_edge_types(
+    src_type, dst_type, edge_type, possible_triplets, num_edge_types
+):
+    """将节点类型与关系组合映射为三元组独热编码。"""
+    triplets = torch.stack(
+        (
+            src_type.max(dim=1).indices,
+            dst_type.max(dim=1).indices,
+            edge_type.max(dim=1).indices,
+        ),
+        dim=1,
+    )
+    matches = (triplets.unsqueeze(1) == possible_triplets.unsqueeze(0)).all(dim=2)
+    return F.one_hot(matches.long().argmax(dim=1), num_classes=num_edge_types).to(
+        torch.float
+    )
+
+
+def build_edge_feats(fields, msg, edge_features, possible_triplets, num_edge_types):
+    """按方法配置组合关系、三元组或完整消息作为边特征。"""
+    edge_feats = []
+    if "edge_type" in edge_features:
+        edge_feats.append(fields["edge_type"])
+    if "edge_type_triplet" in edge_features:
+        triplets = get_triplet_edge_types(
+            fields["src_type"],
+            fields["dst_type"],
+            fields["edge_type"],
+            possible_triplets,
+            num_edge_types,
+        )
+        edge_feats.append(triplets)
+    if "msg" in edge_features:
+        edge_feats.append(msg)
+    edge_feats = torch.cat(edge_feats, dim=-1) if len(edge_feats) > 0 else None
+    return edge_feats
 
 
 def reindex_graphs(datasets, graph_reindexer, device, use_tgn, x_is_tuple=False):
+    """逐批重编号并在处理后将图移回 CPU。"""
     for dataset in datasets:
         for data_list in dataset:
             for batch in log_tqdm(data_list, desc="Reindexing graphs"):
@@ -954,111 +702,11 @@ def reindex_graphs(datasets, graph_reindexer, device, use_tgn, x_is_tuple=False)
                 batch.to("cpu")
 
 
-class LastNeighborLoader:
-    def __init__(self, num_nodes: int, size: int, directed=False, device=None):
-        self.size = size
-        self.directed = directed
-
-        self.neighbors = torch.empty((num_nodes, size), dtype=torch.long, device=device)
-        self.e_id = torch.empty((num_nodes, size), dtype=torch.long, device=device)
-        self._assoc = torch.empty(num_nodes, dtype=torch.long, device=device)
-
-        self.reset_state()
-
-    def to(self, device):
-        self.neighbors = self.neighbors.to(device)
-        self.e_id = self.e_id.to(device)
-        self._assoc = self._assoc.to(device)
-        return self
-
-    # 返回类型：Tuple[Tensor, Tensor, Tensor]：(n_id, torch.stack([neighbors, nodes]),
-    # e_id)。
-    def __call__(self, n_id: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-        neighbors = self.neighbors[n_id]
-        nodes = n_id.view(-1, 1).repeat(1, self.size)
-        e_id = self.e_id[n_id]
-
-        # Filter invalid neighbors (identified by `e_id < 0`).
-        mask = e_id >= 0
-        neighbors, nodes, e_id = neighbors[mask], nodes[mask], e_id[mask]
-
-        # Relabel node indices.
-        n_id = torch.cat([n_id, neighbors]).unique()
-        self._assoc[n_id] = torch.arange(n_id.size(0), device=n_id.device)
-        neighbors, nodes = self._assoc[neighbors], self._assoc[nodes]
-
-        return n_id, torch.stack([neighbors, nodes]), e_id
-
-    def insert(self, src: Tensor, dst: Tensor):
-        # Inserts newly encountered interactions into an ever-growing temporal graph.
-
-        # Collect central nodes, their neighbors and the current event ids.
-        if self.directed:
-            # New version: the graph is directed
-            nodes = dst
-            neighbors = src
-            e_id = torch.arange(
-                self.cur_e_id, self.cur_e_id + src.size(0), device=src.device
-            )
-        else:
-            # Default version: the graph is undirected
-            neighbors = torch.cat([src, dst], dim=0)
-            nodes = torch.cat([dst, src], dim=0)
-            e_id = torch.arange(
-                self.cur_e_id, self.cur_e_id + src.size(0), device=src.device
-            ).repeat(2)
-
-        self.cur_e_id += src.numel()
-
-        # Convert newly encountered interaction ids so that they point to
-        # locations of a "dense" format of shape [num_nodes, size].
-        nodes, perm = nodes.sort()
-        neighbors, e_id = neighbors[perm], e_id[perm]
-
-        n_id = nodes.unique()
-        self._assoc[n_id] = torch.arange(n_id.numel(), device=n_id.device)
-
-        edge_counts = torch.bincount(self._assoc[nodes], minlength=n_id.numel())
-        temp_size = edge_counts.max().item() if edge_counts.numel() > 0 else 1
-
-        # Compute cumulative start indices
-        cum_edge_counts = torch.cat(
-            [torch.tensor([0], device=nodes.device), edge_counts.cumsum(0)]
-        )
-        local_slots = (
-            torch.arange(nodes.size(0), device=nodes.device)
-            - cum_edge_counts[self._assoc[nodes]]
-        )
-        dense_id = local_slots + (self._assoc[nodes] * temp_size)
-
-        # Initialize dense tensors with temporary size
-        dense_e_id = e_id.new_full((n_id.numel() * temp_size,), -1)
-        dense_e_id[dense_id] = e_id
-        dense_e_id = dense_e_id.view(-1, temp_size)
-
-        dense_neighbors = e_id.new_full((n_id.numel() * temp_size,), -1)
-        dense_neighbors[dense_id] = neighbors
-        dense_neighbors = dense_neighbors.view(-1, temp_size)
-
-        # Collect new and old interactions...
-        e_id = torch.cat([self.e_id[n_id, : self.size], dense_e_id], dim=-1)
-        neighbors = torch.cat(
-            [self.neighbors[n_id, : self.size], dense_neighbors], dim=-1
-        )
-
-        # And sort them based on `e_id`.
-        e_id, perm = e_id.topk(self.size, dim=-1)
-        self.e_id[n_id] = e_id
-        self.neighbors[n_id] = torch.gather(neighbors, 1, perm)
-
-    def reset_state(self):
-        self.cur_e_id = 0
-        self.e_id.fill_(-1)
-
-
 def log_dataset_stats(datasets):
+    """分别汇总各划分图的节点数和边数。"""
 
     def log_helper(label, dataset):
+        """输出一组图的规模分布。"""
         edges = torch.tensor([d.src.shape[0] for d in dataset])
         nodes = torch.tensor([torch.unique(d.edge_index).shape[0] for d in dataset])
 
@@ -1081,40 +729,3 @@ def log_dataset_stats(datasets):
     for test_graphs in test_data:
         for label, dataset in [("Test", test_graphs)]:
             log_helper(label, dataset)
-
-
-def get_preprocessed_graphs(cfg):
-
-    if cfg.batching.save_on_disk:
-        log("Loading preprocessed graphs...")
-        out_dir = cfg.batching._preprocessed_graphs_dir
-        out_file = os.path.join(out_dir, "torch_graphs.pkl")
-        train_data, val_data, test_data, max_node_num = load_tensor_artifact(
-            out_file, weights_only=False
-        )
-
-    else:
-        log("Computing graphs...")
-        device = get_device(cfg)
-        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
-
-    return train_data, val_data, test_data, max_node_num
-
-
-def batch_graphs(cfg):
-
-    set_seed(cfg)
-    log_start(__file__)
-
-    if cfg.batching.save_on_disk:
-        device = get_device(cfg)
-        train_data, val_data, test_data, max_node_num = load_all_datasets(cfg, device)
-
-        out_dir = cfg.batching._preprocessed_graphs_dir
-        out_file = os.path.join(out_dir, "torch_graphs.pkl")
-        os.makedirs(out_dir, exist_ok=True)
-        log(f"Saving preprocessed graphs to {out_file}...")
-        torch.save((train_data, val_data, test_data, max_node_num), out_file)
-
-    else:
-        log("Not saving to disk, skipping this task.")

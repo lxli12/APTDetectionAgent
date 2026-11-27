@@ -1,24 +1,26 @@
 """组件装配入口：配置选择实现，Runner 不参与模型和存储初始化。"""
 
-
 from contextlib import ExitStack
 from collections.abc import Mapping
 import json
 import os
 import urllib.request
-
 from pydantic import BaseModel, ConfigDict, Field
-
 from apt_detection_agent.agent.agent import APTDetectionAgent
 from apt_detection_agent.agent.context import ContextBuilder, JSONFormatter
-from apt_detection_agent.agent.memory import MemoryController
-from apt_detection_agent.agent.memory.controller import RetrievalConfig
+from apt_detection_agent.agent.memory.memory import MemoryController
+from apt_detection_agent.agent.memory.memory import RetrievalConfig
 from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.memory.retrieval import Scheduler
 from apt_detection_agent.agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_detection_agent.agent.validation import ActionValidator
-from apt_detection_agent.environment.environment import create_environment
-from storage import agent_defaults
+from apt_detection_agent.environment.apt_env import create_environment
+from apt_detection_agent.utils.configuration import agent_defaults
+from transformers import AutoTokenizer
+import tiktoken
+
+
+
 
 
 class MemorySettings(BaseModel):
@@ -44,7 +46,6 @@ def _local_model(config, context_components, resources=None):
                 model,
                 tokenizer,
                 policy_hash,
-
                 temperature=options.get(
                     "temperature", agent_defaults()["generation"]["temperature"]
                 ),
@@ -68,7 +69,6 @@ def _local_model(config, context_components, resources=None):
             policy.model,
             tokenizer,
             policy.policy_hash,
-
             temperature=policy.temperature,
             max_new_tokens=output_limit,
             enable_thinking=builder.model_context["chat_template_kwargs"][
@@ -277,7 +277,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         raise ValueError("local context must use the actual policy/training tokenizer")
     if backend == "huggingface":
         if tokenizer is None or (model is None and token_options.get("name")):
-            from transformers import AutoTokenizer
 
             name = token_options.get("name") or policy_config.get("model_path")
             if not name:
@@ -327,7 +326,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
             method = "huggingface_content_estimate"
     elif backend == "tiktoken":
-        import tiktoken
 
         name = token_options.get("name")
         if not name:

@@ -1,27 +1,17 @@
 """环境准备命令。"""
 
-
 from __future__ import annotations
-
 from pathlib import Path
 import argparse
 import json
-
-from apt_detection_agent.environment.environment import (
-    build_environment as control_build_environment,
-    data_preflight,
-)
+from apt_detection_agent.environment.apt_env import build_environment as control_build_environment, data_preflight
 from apt_detection_agent.environment.tools.registry import default_registry
-from apt_detection_agent.preprocessing.datasets import build_split_manifest, public_partition
-from storage import (
-    atomic_json,
-    digest,
-    read_json,
-    require_test_inputs,
-    resolve_root_paths,
-    resource_inventory,
-    verify_input_manifest,
-)
+from apt_detection_agent.utils.storage import atomic_json, digest, read_json, require_test_inputs, resource_inventory, verify_input_manifest
+from apt_detection_agent.utils.configuration import resolve_root_paths
+from apt_detection_agent.detectors.training import prepare_normal_reference
+
+
+
 
 
 def control_main(argv=None):
@@ -29,14 +19,6 @@ def control_main(argv=None):
         description="APT investigation and detector commands"
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    split = sub.add_parser(
-        "split", help="evaluator/preparation-only: fixed source split metadata"
-    )
-    split.add_argument("--upstream", type=Path, required=True)
-    split.add_argument(
-        "--output", type=Path, required=True, help="private evaluator manifest"
-    )
-    split.add_argument("--public-output", type=Path, required=True)
     command = sub.add_parser("preflight")
     command.add_argument("--config", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
@@ -64,22 +46,10 @@ def control_main(argv=None):
     schemas.add_argument("--output", type=Path, required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     # 分派公开数据准备、预检和输入管理命令。
-    if args.command == "split":
-
-        manifest = build_split_manifest(args.upstream)
-        atomic_json(args.output, manifest)
-        args.output.chmod(0o600)
-        atomic_json(
-            args.public_output,
-            {
-                "partitions": [
-                    public_partition(partition) for partition in manifest["partitions"]
-                ],
-            },
+    if args.command == "preflight":
+        env, task = control_build_environment(
+            resolve_root_paths(read_json(args.config))
         )
-        print("Wrote separate private and public source manifests.")
-    elif args.command == "preflight":
-        env, task = control_build_environment(resolve_root_paths(read_json(args.config)))
         try:
             result = data_preflight(env, task, args.universe_output)
             atomic_json(args.output, result)
@@ -110,9 +80,12 @@ def control_main(argv=None):
 
         print(require_test_inputs(args.inventory))
     elif args.command == "prepare-reference":
-        from apt_detection_agent.detectors.preparation import prepare_normal_reference
 
-        print(prepare_normal_reference(resolve_root_paths(read_json(args.config)), args.output))
+        print(
+            prepare_normal_reference(
+                resolve_root_paths(read_json(args.config)), args.output
+            )
+        )
     elif args.command == "tool-registry":
 
         registry = default_registry()

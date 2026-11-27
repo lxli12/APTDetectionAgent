@@ -1,12 +1,12 @@
 """进程内调试日志配置；调查事件由独立轨迹写入器管理。"""
 
-
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from queue import Queue
 import logging
 import re
 import traceback
+
 
 
 class SecretFilter(logging.Filter):

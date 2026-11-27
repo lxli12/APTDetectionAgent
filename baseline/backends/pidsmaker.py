@@ -1,11 +1,11 @@
 """作者 VELOX 1.0.0：原始训练/验证时序与评分，独立导出末轮模型。"""
 
-from storage import SEED
+from apt_detection_agent.utils.configuration import SEED
 from apt_detection_agent.detectors.training import fit_native_velox
-from runtime_metrics import embedding_progress, log_tqdm, log
+from apt_detection_agent.utils.runtime import embedding_progress, log_tqdm, log
 
 from pathlib import Path
-from storage import atomic_json
+from apt_detection_agent.utils.storage import atomic_json
 import sys
 
 from baseline.native_io import install_database_bridge, materialize_graphs
@@ -41,6 +41,9 @@ def run(context):
     if unknown:
         raise ValueError(f"Unknown VELOX arguments: {unknown}")
     cfg = pipeline.get_yml_cfg(args)
+    from yacs.config import CfgNode
+    from apt_detection_agent.utils.configuration import load_yaml, resource_root
+    cfg.merge_from_other_cfg(CfgNode(load_yaml(resource_root() / "configs/detectors/velox.yaml")["algorithm"]))
 
     # 上游模块在路径和随机设置完成后导入，不能提前绑定其他版本。
     from pidsmaker.preprocessing.build_graph_methods import build_default_graphs

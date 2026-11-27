@@ -13,12 +13,12 @@ import torch
 from sklearn.model_selection import train_test_split
 from torch_geometric.data import Data
 
-from apt_detection_agent.preprocessing.features.ocr_apt import (
+from apt_detection_agent.detectors.features.ocr_apt import (
     ocr_feature_engineering,
     typed_relation_vocabulary,
     NODE_TYPES,
 )
-from apt_detection_agent.preprocessing.datasets import public_dataset
+from apt_detection_agent.preprocessing.dataset import public_dataset
 from baseline.common import (
     TYPE_NAMES as TYPE_NAMES,
     NATIVE_TYPES,

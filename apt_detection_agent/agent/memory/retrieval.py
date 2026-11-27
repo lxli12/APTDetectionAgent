@@ -1,7 +1,18 @@
 """维护 Agent 已选择的调查焦点；新唤醒任务由目录交付。"""
 
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+import copy
+import math
+import re
+from collections import Counter
+from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.environment.tools.feedback import PublicValidationError
+import base64
+import json
+from apt_detection_agent.agent.memory.records import model_view
+from apt_detection_agent.environment.tools.registry import restore_page_arguments
 
-from apt_detection_agent.environment.schemas import TERMINAL_CASE_STATUSES
 
 
 def task_ready(task, now):
@@ -19,9 +30,7 @@ def current_task(memory, cid, now):
 class Scheduler:
     def select(self, memory, now):
         cases = [
-            c
-            for c in memory.cases.values()
-            if c["status"] not in TERMINAL_CASE_STATUSES
+            c for c in memory.cases.values() if c["status"] not in CLOSED_CASE_STATUSES
         ]
         cases = [
             c
@@ -35,3 +44,221 @@ class Scheduler:
         if memory.focus in {c["case_id"] for c in cases}:
             return memory.focus
         return None  # 其他 ready 任务通过目录交付，由 Agent 明确选择。
+
+
+def read_memory(self, arguments, size=None):
+
+
+    size = (
+        agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"]
+        if size is None
+        else size
+    )
+    arguments = restore_page_arguments(arguments)
+    identity = digest(
+        {
+            "run": self.run_id,
+            "state": digest(
+                [
+                    self.cases,
+                    self.notes,
+                    self.tasks,
+                    self.alerts,
+                    sorted(self.evidence),
+                    sorted(self.anomalies),
+                ]
+            ),
+            "args": {k: v for k, v in arguments.items() if k != "page_token"},
+            "retrieval": self.retrieval,
+        }
+    )
+    offset = 0
+    if arguments.get("page_token"):
+        try:
+            token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
+            saved = self.query_pages[token["identity"]]
+            if (
+                saved["arguments"]
+                != {k: v for k, v in arguments.items() if k != "page_token"}
+                or type(token["offset"]) is not int
+                or token["offset"] not in saved.get("issued_offsets", [])
+            ):
+                raise ValueError()
+            offset = token["offset"]
+            identity = token["identity"]
+            return memory_page(self, identity, offset, size)
+        except (ValueError, KeyError, TypeError):
+            raise PublicValidationError(
+                "invalid_memory_page_token: use next_page_token from the previous result"
+            ) from None
+    if arguments["operation"] == "cases":
+        rows = [
+            copy.deepcopy(c)
+            for c in self.cases.values()
+            if not c["status"].startswith("closed_")
+        ]
+        result = {}
+    elif arguments["operation"] == "tasks":
+        rows = [
+            copy.deepcopy(t)
+            for t in self.tasks.values()
+            if t["state"] not in {"done", "cancelled"}
+        ]
+        result = {}
+    elif arguments["operation"] == "task":
+        rows = self.task_records(arguments["task_id"])
+        result = {"case_id": self.tasks[arguments["task_id"]]["case_id"]}
+    elif arguments["operation"] == "case":
+        cid = arguments["case_id"]
+        case = self._case(cid)
+        rows = (
+            [{"kind": "note", **n} for n in self.notes.values() if n["case_id"] == cid]
+            + [
+                {"kind": "task", **t}
+                for t in self.tasks.values()
+                if t["case_id"] == cid
+            ]
+            + [{"kind": "link", **x} for x in case.get("links", [])]
+            + [
+                {"kind": "alert", **x}
+                for x in self.alerts.values()
+                if x["case_id"] == cid
+            ]
+        )
+        result = {
+            "case_id": cid,
+            "question": case["question"],
+            "state": case["status"],
+        }
+    else:
+        query = arguments["query"].casefold()
+
+        def terms(text):
+            return re.findall(r"[a-z0-9_./:@-]+|[\u4e00-\u9fff]", text.casefold())
+
+        documents = []
+        for kind in ("cases", "notes", "tasks", "alerts", "evidence", "anomalies"):
+            for key, value in getattr(self, kind).items():
+                if (
+                    arguments.get("case_id")
+                    and value.get("case_id") != arguments["case_id"]
+                    and key not in self.case_record_ids(arguments["case_id"])
+                ):
+                    continue
+                tr = arguments.get("time_range")
+                timestamp = value.get(
+                    "event_time_max",
+                    value.get("updated_at", value.get("last_review")),
+                )
+                if tr and (
+                    timestamp is None or not tr["start"] <= timestamp < tr["end"]
+                ):
+                    continue
+                # 排序和片段都使用模型可见字段；原记录及其哈希仍用于身份和版本核验。
+                text = json.dumps(model_view(value), ensure_ascii=False, sort_keys=True)
+                documents.append((key, kind, value, text, Counter(terms(text))))
+        frequencies = Counter(token for *_, counts in documents for token in counts)
+        average = sum(sum(d[-1].values()) for d in documents) / max(1, len(documents))
+        k1, b = self.retrieval["bm25_k1"], self.retrieval["bm25_b"]
+        ranked = []
+        for key, kind, value, text, counts in documents:
+            score = 0.0
+            for token in set(terms(query)):
+                frequency = counts[token]
+                if frequency:
+                    idf = math.log(
+                        1
+                        + (len(documents) - frequencies[token] + 0.5)
+                        / (frequencies[token] + 0.5)
+                    )
+                    score += (
+                        idf
+                        * frequency
+                        * (k1 + 1)
+                        / (
+                            frequency
+                            + k1 * (1 - b + b * sum(counts.values()) / max(average, 1))
+                        )
+                    )
+            exact = query == key.casefold() or query in text.casefold()
+            if exact or score > 0:
+                pos = text.casefold().find(query)
+                if pos < 0:
+                    pos = next(
+                        (
+                            text.casefold().find(t)
+                            for t in terms(query)
+                            if t in text.casefold()
+                        ),
+                        0,
+                    )
+                ranked.append(
+                    (
+                        not exact,
+                        -score,
+                        key,
+                        {
+                            "record_id": key,
+                            "content_hash": digest(value),
+                            "kind": kind,
+                            "snippet": text[
+                                max(
+                                    0, pos - self.retrieval["snippet_before_chars"]
+                                ) : pos
+                                + self.retrieval["snippet_after_chars"]
+                            ],
+                            **{
+                                k: value[k]
+                                for k in (
+                                    "case_id",
+                                    "question",
+                                    "source",
+                                    "event_time_min",
+                                    "event_time_max",
+                                )
+                                if k in value
+                            },
+                        },
+                    )
+                )
+        rows = [row[-1] for row in sorted(ranked, key=lambda row: row[:3])]
+        result = {}
+    self.query_pages.setdefault(
+        identity,
+        {
+            "arguments": {k: v for k, v in arguments.items() if k != "page_token"},
+            "rows": copy.deepcopy(rows),
+            "result": copy.deepcopy(result),
+        },
+    )
+    return memory_page(self, identity, offset, size)
+
+
+def memory_page(self, identity, offset, size):
+
+    saved = self.query_pages[identity]
+    rows = saved["rows"]
+    result = {
+        **copy.deepcopy(saved["result"]),
+        "records": copy.deepcopy(rows[offset : offset + size]),
+        "page": {
+            "query_id": identity,
+            "unit": "memory_records",
+            "total": len(rows),
+            "start": offset + 1 if rows[offset : offset + size] else 0,
+            "end": min(offset + size, len(rows)),
+        },
+    }
+    if offset + size < len(rows):
+        if offset + size not in saved.setdefault("issued_offsets", []):
+            saved["issued_offsets"].append(offset + size)
+        result["next_page_token"] = base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "identity": identity,
+                    "offset": offset + size,
+                    "arguments": saved["arguments"],
+                }
+            ).encode()
+        ).decode()
+    return result

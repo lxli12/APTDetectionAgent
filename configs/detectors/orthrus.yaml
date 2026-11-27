@@ -1,0 +1,68 @@
+# orthrus：方法定义、原生超参数与已确认的 benign 划分适配。
+spec:
+  scoring:
+    shard_by: event_day
+    state_policy: frozen
+    max_rows: 10000
+  template_id: orthrus
+  description: Finds entity deviations from native temporal-neighborhood edge losses,
+    taking the highest incident edge score per entity in a window. Selected entities
+    exceed the frozen benign validation maximum. Supporting event references are observed
+    interactions, not complete attack paths.
+  feature_view: temporal_neighborhood
+  anomaly_view: temporal_neighborhood
+  output_granularity: node
+training:
+  fuse_edges: true
+  native_args: []
+algorithm:
+  edge_featurization:
+    embed_nodes:
+      emb_dim: 128
+      used_method: feature_word2vec
+      feature_word2vec:
+        show_epoch_loss: true
+        window_size: 5
+        min_count: 1
+        use_skip_gram: true
+        num_workers: 1
+        epochs: 50
+        compute_loss: true
+        negative: 5
+        use_node_types: false
+        use_cmd: true
+        use_port: false
+        decline_rate: 30
+    embed_edges:
+      to_remove: true
+  detection:
+    gnn_training:
+      used_method: orthrus
+      num_epochs: 6
+      lr: 1.0e-05
+      weight_decay: 1.0e-05
+      node_hid_dim: 128
+      node_out_dim: 64
+      encoder:
+        use_node_type_in_node_feats: true
+        neighbor_sampling: []
+        edge_features: edge_type
+        use_node_feats_in_gnn: true
+        neighbor_size: 20
+        temporal_dim: 100
+        batch_size: 1024
+        graph_attention:
+          dropout: 0.5
+          activation: relu
+          num_heads: 8
+      decoder:
+        used_methods: predict_edge_type
+        predict_edge_type:
+          used_method: custom
+          custom:
+            dropout: 0.0
+            num_layers: 2
+            activation: relu
+    evaluation:
+      node_evaluation:
+        threshold_method: max_val_loss

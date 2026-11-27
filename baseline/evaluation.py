@@ -6,14 +6,15 @@ import json
 import math
 from pathlib import Path
 
-from apt_detection_agent.evaluation.ground_truth import load_ground_truth
-from apt_detection_agent.evaluation.detection_metrics import node_metrics
-from storage import atomic_json, file_hash, project_paths
+from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.metrics import node_metrics
+from apt_detection_agent.utils.storage import atomic_json, file_hash
+from apt_detection_agent.utils.configuration import project_paths
 
 
 def labels(base, dataset):
     configured = project_paths(data_root=base)["data"]
-    source = configured["evaluation_source_metadata"]
+    source = configured["metadata"]
     attacks, _ = load_ground_truth(
         source, dataset, json.loads((source / "source_manifest.json").read_text())
     )
