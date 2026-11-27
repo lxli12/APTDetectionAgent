@@ -1,142 +1,28 @@
-"""节点文本分词、嵌入训练及特征表示。"""
+"""NODLINK 可见事件投影、正常行为语料和冻结双 FastText 特征。
 
-from __future__ import annotations
-from apt_detection_agent.detectors.features.velox import tokenize_label
-from apt_detection_agent.utils.configuration import SEED
+来源：httpsperanza/NODLINK 434dbe2d0be88bd034c4af0c819aed641d2b3758。
+Copyright (c) 2024 PKU-OSLAB；Research-Only MIT，见 licenses/NODLINK-Research-Only-MIT.txt。
+"""
+
+from collections import defaultdict
+from hashlib import md5
+import json
+import math
 from pathlib import Path
-import os
 import re
-from gensim.models import FastText, Word2Vec
-from gensim.models.callbacks import CallbackAny2Vec
-from gensim.models.doc2vec import TaggedDocument
-from nltk.tokenize import word_tokenize
-from torch_geometric.data import Data
+import string
+
+from gensim.models import FastText
+import networkx as nx
+from nostril import nonsense
 import numpy as np
-import torch
-from apt_detection_agent.preprocessing.events import validate_view, view_manifest
-from apt_detection_agent.utils.runtime import log, log_start, log_tqdm
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
+from sklearn.cluster import DBSCAN
+from sklearn.metrics.pairwise import cosine_similarity
 
+from apt_detection_agent.preprocessing.graphs import NATIVE_TYPES, readonly_store
+from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.storage import atomic_json
 
-
-
-
-
-# 上游来源、固定版本与实现范围见 THIRD_PARTY_NOTICES.md。
-# 授权及修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
-
-
-# ' '.join((str(attrs.get(k, attrs.get(fallback, ''))) for (k, fallback) in
-# (('remote_ip', 'dst_addr'), ('remote_port', 'dst_port'))))。
-def nodlink_label(node):
-    attrs = node.attributes
-    if node.node_type == "subject":
-        return str(attrs.get("cmd_line", attrs.get("cmd", "")))
-    if node.node_type == "file":
-        return str(attrs.get("path", ""))
-    return " ".join(
-        str(attrs.get(k, attrs.get(fallback, "")))
-        for k, fallback in (("remote_ip", "dst_addr"), ("remote_port", "dst_port"))
-    )
-
-
-def fit_nodlink_text(views, output, embedding_epochs=100, workers=1):
-    """只使用正常训练节点的去重标签拟合 PIDSMaker FastText。"""
-
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    labels, corpus = set(), []
-    for view in views:
-        if view["split"] != "train":
-            raise ValueError("NODLINK text reference must use normal train only")
-        nodes, _ = validate_view(view)
-        for node in nodes:
-            label = nodlink_label(node)
-            if label not in labels:
-                labels.add(label)
-                corpus.append(tokenize_label(label, node.node_type))
-    model = FastText(
-        min_count=2,
-        vector_size=256,
-        workers=workers,
-        alpha=0.01,
-        window=3,
-        negative=3,
-        seed=SEED,
-    )
-    model.build_vocab(corpus)
-    if not len(model.wv):
-        raise ValueError("normal text has no tokens meeting min_count=2")
-
-    class EpochProgress(CallbackAny2Vec):
-        def on_epoch_end(self, model):
-            progress.update(1)
-
-    with log_tqdm(range(embedding_epochs), "FastText epoch") as progress:
-        model.train(
-            corpus,
-            epochs=embedding_epochs,
-            total_examples=len(corpus),
-            callbacks=[EpochProgress()],
-        )
-    model.save(str(output / "fasttext.pkl"))
-    atomic_json(
-        output / "text.json",
-        {
-            "fit_split": "train",
-            "epochs": embedding_epochs,
-            "workers": workers,
-            "source_views": [digest(v) for v in views],
-        },
-    )
-    return {"model": model, "manifest_hash": file_hash(output / "text.json")}
-
-
-def nodlink_features(view, text_reference):
-    """与 PIDSMaker 相同的标签均值/L2向量及补反向边规则；不在线拟合。"""
-
-    nodes, edges = validate_view(view)
-    nodes = sorted(nodes, key=lambda node: node.node_uuid)
-    vectors = []
-    for node in nodes:
-        tokens = tokenize_label(nodlink_label(node), node.node_type)
-        vector = np.mean([text_reference["model"].wv[word] for word in tokens], axis=0)
-        vector = vector / (np.linalg.norm(vector) + 1e-12)
-        if not np.isfinite(vector).all():
-            raise ValueError("nonfinite PIDSMaker node embedding")
-        vectors.append(vector)
-    ids = [n.node_uuid for n in nodes]
-    positions = {node: i for i, node in enumerate(ids)}
-    pairs = [(positions[e.src_uuid], positions[e.dst_uuid]) for e in edges]
-    # 与 transformation_undirected.main 一致：只对原图不存在反向边的边补边。
-    present = set(pairs)
-    pairs += [(v, u) for u, v in list(pairs) if (v, u) not in present]
-    data = Data(
-        x=torch.tensor(np.asarray(vectors), dtype=torch.float32),
-        edge_index=torch.tensor(pairs, dtype=torch.long).t().contiguous(),
-    )
-    return data, view_manifest(view, ids, text_reference["manifest_hash"])
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# 原生 Sysdig 输入投影：只使用真实已观察属性。
 FILE_OPERATIONS = {
     "read",
     "readv",
@@ -151,33 +37,128 @@ PROCESS_OPERATIONS = {"clone", "pipe", "fork", "execve"}
 NETWORK_OPERATIONS = {"sendmsg", "recvmsg", "recvfrom", "send", "sendto"}
 
 
-def observed_text(value):
-    if value is None or str(value).strip() in {"", "None", "NA", "null"}:
-        return None
-    return str(value)
+class NodlinkFeatures:
+    """仅以正常训练交互拟合词向量、对象权重和进程稳定性。"""
 
+    def __init__(self, config):
+        """绑定方法自身的文本与稳定性参数。"""
+        self.config = config
 
-# observed_text(attributes.get('path'))；或 '->'.join(endpoints) or None。
-def label(node):
-    attributes = node["attributes"]
-    if node["type"] == "subject":
-        return observed_text(attributes.get("cmd")) or observed_text(
-            attributes.get("path")
+    def fit(self, store, output, workers):
+        """依次准备行为语料、拟合两套词向量，再计算权重和进程训练向量。"""
+        output = Path(output)
+        output.mkdir(parents=True, exist_ok=True)
+        records = training_behaviors(store)
+        if not records:
+            raise ValueError("NODLINK requires representable normal process behavior")
+        commands, objects = [], []
+        for record in records:
+            nonempty = [line for line in record if sanitize_string(line)]
+            if nonempty:
+                commands.append(nonempty[0])
+                objects.extend(nonempty[1:])
+        self.words = self._fit_text(
+            objects, output / "filepath-embedding.model", workers
         )
-    if node["type"] == "file":
-        return observed_text(attributes.get("path"))
-    endpoints = []
-    for side in ("src", "dst"):
-        address = observed_text(attributes.get(side + "_addr"))
-        port = observed_text(attributes.get(side + "_port"))
-        if address:
-            endpoints.append(address + (":" + port if port else ""))
-    return "->".join(endpoints) or None
+        self.commands = self._fit_text(
+            commands, output / "cmdline-embedding.model", workers
+        )
+        self.weights = self._object_weights(records)
+        vectors, names, stability_vectors = self._process_vectors(records)
+        grouped = defaultdict(list)
+        for name, vector in zip(names, stability_vectors, strict=True):
+            grouped[name].append(vector)
+        stability = {}
+        for name, values in grouped.items():
+            if len(values) > self.config["stability"]["max_samples"]:
+                values = np.asarray(values)[
+                    np.random.choice(
+                        range(len(values)), self.config["stability"]["max_samples"]
+                    )
+                ]
+            clustering = DBSCAN(
+                eps=self.config["stability"]["eps"],
+                metric="cosine",
+                min_samples=self.config["stability"]["min_samples"],
+            ).fit(values)
+            stability[name] = len(set(clustering.labels_.tolist()))
+        atomic_json(output / "tfidf.json", self.weights)
+        atomic_json(output / "stability-embedding.json", stability)
+        return np.asarray(vectors, dtype=np.float32), names, stability
+
+    def _fit_text(self, lines, path, workers):
+        """按原方法保留重复语料，分别拟合文件和命令的 FastText。"""
+        corpus = [sanitize_string(line) for line in lines]
+        settings = self.config["text"]
+        model = FastText(
+            vector_size=settings["dimensions"],
+            min_count=settings["min_count"],
+            workers=workers,
+            alpha=settings["alpha"],
+            window=settings["window"],
+            negative=settings["negative"],
+            seed=SEED,
+        )
+        model.build_vocab(corpus)
+        model.train(
+            corpus, epochs=settings["epochs"], total_examples=model.corpus_count
+        )
+        model.save(str(path))
+        return model
+
+    def _object_weights(self, records):
+        """按原码的全部行为行统计近义词对象出现的进程集合，并计算逆频率。"""
+        names, vectors, frequency = [], [], defaultdict(set)
+        for index, record in enumerate(records):
+            for line in record:
+                tokens = sanitize_string(line)
+                if not tokens:
+                    continue
+                name = "/".join(tokens)
+                if name not in frequency:
+                    names.append(name)
+                    vectors.append(
+                        np.mean(
+                            [self.words.wv[token] for token in tokens], axis=0
+                        ).tolist()
+                    )
+                frequency[name].add(index)
+        similarities = cosine_similarity(np.asarray(vectors))
+        weights = {}
+        for index, name in enumerate(names):
+            present = set(frequency[name])
+            for neighbor in np.where(
+                similarities[index] > self.config["stability"]["similarity"]
+            )[0]:
+                present.update(frequency[names[neighbor]])
+            weights[name] = math.log(len(records) / len(present), 2)
+        return weights
+
+    def _process_vectors(self, records):
+        """按原码先编码命令，再聚合相邻对象的加权向量，保留记录次序。"""
+        mean_weight = np.mean(list(self.weights.values()))
+        vectors, names, stability_vectors = [], [], []
+        for record in records:
+            tokens = [value for line in record if (value := sanitize_string(line))]
+            if not tokens:
+                raise ValueError("NODLINK normal behavior has no usable tokens")
+            names.append("/".join(tokens[0]))
+            current = [
+                np.mean([self.commands.wv[token] for token in tokens[0]], axis=0)
+                * mean_weight
+            ]
+            for words in tokens[1:]:
+                value = np.mean([self.words.wv[token] for token in words], axis=0)
+                current.append(value * self.weights.get("/".join(words), mean_weight))
+            vectors.append(np.mean(current, axis=0).tolist())
+            stability_vectors.append(
+                np.mean([value.tolist() for value in current], axis=0).tolist()
+            )
+        return vectors, names, stability_vectors
 
 
-# 'unsupported_endpoint_types')；或 (None, 'unsupported_native_operation')；或 其他分支见函数内
-# return。
 def project_event(source, target, relation):
+    """将支持的实际交互投影为 Sysdig 字段，同时保留文本身份到公开 UUID 的关联。"""
     operation = relation.removeprefix("EVENT_").lower()
     if operation == "execute":
         operation = "execve"
@@ -209,3 +190,124 @@ def project_event(source, target, relation):
         "fd.name": None if key == "PROCESS" else second,
     }
     return (key, row, ((left["id"], first), (right["id"], second))), None
+
+
+def training_behaviors(store):
+    """按原方法的文件、进程、网络顺序构建正常图，再读取每个进程的邻接行为。"""
+    with readonly_store(store) as db:
+        nodes = {
+            uuid: {
+                "id": uuid,
+                "type": NATIVE_TYPES.get(kind, kind),
+                "attributes": json.loads(attrs),
+            }
+            for uuid, kind, attrs in db.execute("SELECT uuid,type,attrs FROM nodes")
+        }
+        groups = {key: [] for key in ("FILE", "PROCESS", "NET")}
+        for source, target, relation in db.execute(
+            "SELECT src,dst,relation FROM edges WHERE role=1 ORDER BY ns,window_id,source_order"
+        ):
+            projected, reason = project_event(nodes[source], nodes[target], relation)
+            if reason is None:
+                key, row, _ = projected
+                groups[key].append(row)
+    graph, attributes = nx.DiGraph(), {}
+    for key, rows in groups.items():
+        node_ids, edges = set(), set()
+        for row in rows:
+            source = row["proc.pcmdline"] if key == "PROCESS" else row["proc.cmdline"]
+            target = row["proc.cmdline"] if key == "PROCESS" else row["fd.name"]
+            left, right = text_id(source), text_id(target)
+            attributes.setdefault(left, {"label": source, "type": 0})
+            attributes.setdefault(
+                right,
+                {
+                    "label": target,
+                    "type": 0 if key == "PROCESS" else 1 if key == "FILE" else 2,
+                },
+            )
+            node_ids.update((left, right))
+            edges.add((left, right))
+        graph.add_nodes_from((node, attributes[node]) for node in sorted(node_ids))
+        graph.add_edges_from(sorted(edges))
+    records = []
+    for node in graph:
+        if graph.nodes[node]["type"] != 0 or not graph.nodes[node]["label"]:
+            continue
+        lines = [graph.nodes[node]["label"].strip().lower()]
+        for neighbor in [*graph.successors(node), *graph.predecessors(node)]:
+            attributes = graph.nodes[neighbor]
+            if attributes["type"] != 0 and attributes["label"] not in ("unknown", ""):
+                lines.append(attributes["label"].strip().lower())
+        records.append(lines)
+    return records
+
+
+def label(node):
+    """按真实节点类型提取命令、路径或网络端点，不将 UUID 当作模型特征。"""
+    attributes = node["attributes"]
+    if node["type"] == "subject":
+        return observed_text(attributes.get("cmd")) or observed_text(
+            attributes.get("path")
+        )
+    if node["type"] == "file":
+        return observed_text(attributes.get("path"))
+    endpoints = []
+    for side in ("src", "dst"):
+        address = observed_text(attributes.get(side + "_addr"))
+        port = observed_text(attributes.get(side + "_port"))
+        if address:
+            endpoints.append(address + (":" + port if port else ""))
+    return "->".join(endpoints) or None
+
+
+def observed_text(value):
+    """读取实际观察到的文本属性，将缺失值和空占位符视为不可用。"""
+    if value is None or str(value).strip() in {"", "None", "NA", "null"}:
+        return None
+    return str(value)
+
+
+def text_id(text):
+    """按原方法的文本身份合并节点；公开 UUID 单独保留用于证据回溯。"""
+    return md5(text.encode("utf8")).hexdigest()
+
+
+def sanitize_string(s):
+    """按原 Sysdig 方法处理网络地址、标点和疑似随机字符串。"""
+    s = s.strip().encode("ascii", errors="ignore").decode()
+    if re.search("([0-9\\.]*):([0-9]*)->([0-9\\.]*):([0-9]*)", s):
+        split_path = re.split("/|\\.|,|:|-|>", s)
+        split_path = [item for item in filter(lambda x: x != "", split_path)]
+        split_path.pop(4)
+        split_path.pop(8)
+        return split_path
+    for i in s:
+        if i in string.punctuation:
+            s = s.replace(i, " ")
+    split_path = s.lower().split()
+    newline = []
+    for item in split_path:
+        if len(item) < 2 or item.isdigit():
+            continue
+        if len(item) <= 5 and len(item) >= 2:
+            newline.append(item)
+        else:
+            try:
+                if not nonsense(item):
+                    newline.append(item)
+                else:
+                    newline.append("hash")
+            except Exception:
+                print(s)
+    split_path = [item for item in filter(lambda x: x != "", newline)]
+    return split_path
+
+
+def project_node(node):
+    """将公开节点属性一次转换为原始 Sysdig 投影所需的类型和身份。"""
+    return {
+        "id": node["node_uuid"],
+        "type": NATIVE_TYPES.get(node["node_type"], node["node_type"]),
+        "attributes": node["attributes"],
+    }

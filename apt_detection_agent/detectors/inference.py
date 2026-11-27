@@ -11,7 +11,6 @@ from pathlib import Path
 
 import torch
 
-from apt_detection_agent.detectors.models.nodlink import NODLINKModel
 from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
 from apt_detection_agent.environment.tools.feedback import ContractError
 from apt_detection_agent.utils.storage import digest, load_tensor_artifact
@@ -264,32 +263,14 @@ def compare_reference(edges, reference, requested, coverage, *, measured=None):
 
 
 # ── 重构模型评分与权重加载 ──
-def reconstruction_scores(template, model, features):
+def ocr_scores(model, features):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
-
     with torch.no_grad():
-        if template == "ocr_apt":
-            values = model.decision_function(features)
-        elif template == "nodlink":
-            model.eval()
-            device = next(model.parameters()).device
-            graphs = (
-                features.to_data_list()
-                if hasattr(features, "to_data_list")
-                else [features]
-            )
-            values = torch.cat(
-                [
-                    ((graph.to(device).x - model(graph)) ** 2).sum(dim=1)
-                    for graph in graphs
-                ]
-            )
-        else:
-            raise ValueError("unknown reconstruction model")
+        values = model.decision_function(features)
     return values.detach().cpu().tolist()
 
 
-def reconstruction_rows(values, metadata, calibration):
+def ocr_score_rows(values, metadata, calibration):
     """图窗口完成时发布节点分数，证据与全部依赖事件分别保存。"""
     if len(values) != len(metadata["node_uuids"]) or not all(
         isfinite(v) for v in values
@@ -317,23 +298,14 @@ def reconstruction_rows(values, metadata, calibration):
     return rows
 
 
-def load_reconstruction_model(descriptor):
+def load_ocr_model(descriptor):
     """只加载冻结资源；训练代码不属于工具进程的依赖。"""
-
-    # 神经网络依赖只在装载模型时引入；统计工具与监督启动器不加载 PyTorch。
-
     weights = load_tensor_artifact(
         descriptor["resources"]["weights"]["path"],
         map_location="cpu",
         weights_only=False,
     )
     profile = descriptor["profile"]
-    if descriptor["template_id"] == "ocr_apt":
-        model = TypedOCRAPTModel(**profile)
-        model.restore(weights)
-    else:
-        device = profile.get("device", "cuda" if torch.cuda.is_available() else "cpu")
-        model = NODLINKModel(device=device).to(device)
-        model.load_state_dict(weights["state_dict"])
-        model.eval()
+    model = TypedOCRAPTModel(**profile)
+    model.restore(weights)
     return model

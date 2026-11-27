@@ -4,14 +4,14 @@ from __future__ import annotations
 from pathlib import Path
 import argparse
 import json
-from apt_detection_agent.detectors.configuration import DetectorConfig, load_config as detectorctl_load_config
+from apt_detection_agent.detectors.configuration import (
+    DetectorConfig,
+    load_config as detectorctl_load_config,
+)
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import resolve_root_paths
 from apt_detection_agent.detectors.training import execute
 from apt_detection_agent.detectors.training import train
-
-
-
 
 
 def detectorctl_main(argv=None):

@@ -16,10 +16,6 @@ import torch
 from apt_detection_agent.preprocessing.events import validate_view, view_manifest
 from apt_detection_agent.utils.storage import digest, file_hash
 
-
-
-
-
 TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
 NODE_TYPES = ("file", "netflow", "subject")
 

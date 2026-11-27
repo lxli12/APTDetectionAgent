@@ -5,8 +5,6 @@ from collections import defaultdict
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
-from importlib import import_module
-import importlib.util
 from io import BytesIO
 import json
 from multiprocessing import Pipe
@@ -24,16 +22,19 @@ from types import SimpleNamespace
 
 from gensim.models import Word2Vec
 import numpy as np
-import scipy.sparse.linalg
 import torch
 from yacs.config import CfgNode
 import yaml
 
 from apt_detection_agent.detectors.features import orthrus as features
-from apt_detection_agent.detectors.features.nodlink import project_event
+from apt_detection_agent.detectors.features.nodlink import project_event, project_node
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
 from apt_detection_agent.detectors.interface import WindowResult
 from apt_detection_agent.detectors.models import orthrus as model
+from apt_detection_agent.detectors.models.nodlink import (
+    NodlinkGraph,
+    VariationalAutoencoder,
+)
 from apt_detection_agent.detectors.models.velox import VeloxModel
 from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.environment.windows import Visibility
@@ -47,23 +48,13 @@ from apt_detection_agent.utils.runtime import (
 )
 
 
-def native_bare_config(path):
-    """加载尚未迁出的 NODLINK 原始配置模块。"""
-    spec = importlib.util.spec_from_file_location("config", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["config"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def runtime_descriptor(method, root, source, store, options):
+def runtime_descriptor(method, root, store, options):
     """推理资源来自已训练目录，设备和等待预算由配置给出。"""
     options = {**options, "python": options.get("python") or sys.executable}
     return {
         "kind": "native",
         "method": method,
         "training_root": str(root),
-        "source_root": str(source),
         "graph_store": str(store),
         **options,
     }
@@ -84,6 +75,7 @@ class FrozenNativeBackend:
         environment = {
             **os.environ,
             "PYTHONPATH": str(root),
+            "PYTHONHASHSEED": str(SEED),
         }
         if descriptor.get("blas_coretype"):
             environment["OPENBLAS_CORETYPE"] = descriptor["blas_coretype"]
@@ -170,8 +162,7 @@ class FrozenNativeBackend:
         self.connection.close()
 
 
-# torch.cuda.get_rng_state_all())。
-def _rng():
+def capture_rng():
     """记录 Python、NumPy 和 PyTorch 的随机状态。"""
     return (
         random.getstate(),
@@ -181,7 +172,7 @@ def _rng():
     )
 
 
-def _set_rng(state):
+def restore_rng(state):
     """恢复随机状态，使随机推理在恢复后沿同一路径继续。"""
     random.setstate(state[0])
     np.random.set_state(state[1])
@@ -207,17 +198,8 @@ def _worker(connection, descriptor):
             torch.manual_seed(SEED)
             if descriptor["device"].startswith("cuda"):
                 torch.cuda.set_device(torch.device(descriptor["device"]))
-            original_load = torch.load
-
-            def load(path, *args, **kwargs):
-                """为尚未迁出的原始 NODLINK 对象装载显式设置设备和反序列化策略。"""
-                kwargs.setdefault("weights_only", False)
-                kwargs.setdefault("map_location", descriptor["device"])
-                return original_load(path, *args, **kwargs)
-
-            torch.load = load
             model = {
-                "nodlink": NativeNodlink,
+                "nodlink": NodlinkRuntime,
                 "orthrus": OrthrusRuntime,
                 "velox": VeloxRuntime,
             }[descriptor["method"]](descriptor)
@@ -471,7 +453,7 @@ class OrthrusRuntime:
 
     def snapshot(self):
         """保存有效邻居、引用历史特征、节点缓存和窗口位置。"""
-        saved = {"end": self.end, "rng": _rng()}
+        saved = {"end": self.end, "rng": capture_rng()}
         loader = self.model.encoder.neighbor_loader
         active = (loader.e_id >= 0).any(dim=1).nonzero(as_tuple=True)[0]
         cache = self.model.graph_reindexer
@@ -499,7 +481,7 @@ class OrthrusRuntime:
         """恢复邻居索引及对应特征，避免将后续窗口状态带入重放。"""
         saved = _deserialize(payload)
         self.end = saved["end"]
-        _set_rng(saved["rng"])
+        restore_rng(saved["rng"])
         self.history, self.history_ids = (saved["history"], saved["history_ids"])
         loader = self.model.encoder.neighbor_loader
         loader.reset_state()
@@ -548,47 +530,52 @@ def _deserialize(value):
     return torch.load(BytesIO(value), weights_only=False, map_location="cpu")
 
 
-class NativeNodlink:
+class NodlinkRuntime:
     """保留 Sysdig 原生 VAE、10 秒更新、Taylor 和缓存图状态。"""
 
     def __init__(self, descriptor):
+        """装载原始 Sysdig 方法的冻结权重、双文本资源和训练结束随机状态。"""
         self.d = descriptor
-        source = Path(descriptor["source_root"]) / "src/Sysdig"
-        sys.path.insert(0, str(source))
-        native_bare_config(source / "config.py")
-        # 固定上游保留的未使用 SciPy 旧导入只需要兼容模块路径。
-        sys.modules["scipy.sparse.linalg.eigen.arpack"] = scipy.sparse.linalg
-        sys.path.insert(0, str(source / "real-time"))
-        self.module = import_module("ProvGraph")
-        original = self.module.RandomBinaryProjections
-        self.module.RandomBinaryProjections = lambda name, count: original(
-            name, count, rand_seed=SEED
+        root = Path(descriptor["training_root"])
+        self.resources = root / "training"
+        cfg = yaml.safe_load((root / "native-config.yaml").read_text())
+        device = torch.device(descriptor["device"])
+        self.model = VariationalAutoencoder(cfg["model"]["latent_dim"], device).to(
+            device
         )
-        os.chdir(Path(descriptor["training_root"]) / "native/Sysdig/real-time")
-        self.initial = None
-        _set_rng(
+        self.model.load_state_dict(
             torch.load(
-                Path(descriptor["training_root"]) / "training/inference-rng.pt",
-                weights_only=False,
+                self.resources / "weights.pt", map_location=device, weights_only=True
             )
         )
+        self.model.eval()
+        self.stability = json.loads(
+            (self.resources / "stability-embedding.json").read_text()
+        )
+        restore_rng(
+            torch.load(
+                self.resources / "inference-rng.pt",
+                weights_only=False,
+                map_location="cpu",
+            )
+        )
+        self.initial = None
         self.reset()
 
     def reset(self):
+        """恢复空观察图及冻结训练资源对应的随机推理起点。"""
         if self.initial is not None:
             self.restore(self.initial)
             return
-        graph_class = self.module.ProvGraph
-        self.graph = graph_class.__new__(graph_class)
-        self.graph.attack_process = set()
-        graph_class.__init__(self.graph, self.d["partition"])
-        self.graph.attack_node = lambda nodes: []
-        self.infer = self.graph.AS.VAEInfer
+        self.graph = NodlinkGraph(self.resources, self.model, self.stability)
+        self.infer = self.graph.AS.score
         self.initial = self.snapshot()
 
     @torch.no_grad()
     def advance_window(self, start, end, edges, nodes):
+        """在环境窗口内按原短时间片更新模型，并发布每个可见 UUID 的最大加权偏离。"""
         measured = {}
+        nodes = {uuid: project_node(node) for uuid, node in nodes.items()}
         aliases = defaultdict(set)
         coverage = defaultdict(int)
         self.coverage = coverage
@@ -596,36 +583,24 @@ class NativeNodlink:
         included_times = []
 
         def observe(*args, **kwargs):
+            """记录本窗口每个文本身份的最高评分，同时保留原图更新所用分数。"""
             values = self.infer(*args, **kwargs)
             for key, value in values.items():
                 measured[key] = max(measured.get(key, float(value)), float(value))
             return values
 
-        self.graph.AS.VAEInfer = observe
+        self.graph.AS.score = observe
         bucket = None
 
         def update():
-            self.graph.thread_lock.acquire()
+            """将当前短时间片的累积事件交给原图评分和缓存更新流程。"""
             self.graph.update(self.d["threshold"], topK=self.d["graph_top_k"])
 
         try:
             for edge in edges:
                 source, target = [nodes[edge[k]] for k in ("src_uuid", "dst_uuid")]
 
-                def native(node):
-                    return {
-                        "id": node["node_uuid"],
-                        "type": {
-                            "SUBJECT_PROCESS": "subject",
-                            "FILE_OBJECT_FILE": "file",
-                            "NetFlowObject": "netflow",
-                        }.get(node["node_type"], node["node_type"]),
-                        "attributes": node["attributes"],
-                    }
-
-                projection, reason = project_event(
-                    native(source), native(target), edge["relation"]
-                )
+                projection, reason = project_event(source, target, edge["relation"])
                 coverage[reason or "included"] += 1
                 if reason:
                     continue
@@ -636,12 +611,12 @@ class NativeNodlink:
                 included_times.append(edge["event_ns"])
                 for uuid, label in pairs:
                     aliases[hashlib.md5(label.encode()).hexdigest()].add(uuid)
-                self.graph.graph_add_node_mgr(row, key, row["evt.type"])
+                self.graph.add_event(row, key, row["evt.type"])
                 bucket = current
             if bucket is not None:
                 update()
         finally:
-            self.graph.AS.VAEInfer = self.infer
+            self.graph.AS.score = self.infer
         return [
             {
                 "node_uuids": [uuid],
@@ -660,29 +635,27 @@ class NativeNodlink:
             for uuid in sorted(aliases[key])
         ]
 
-    # in fixed}, 'rng': _rng()})。
     def snapshot(self):
+        """保存动态图、别名、缓存和随机状态；冻结模型与词表不重复写入快照。"""
         fixed = {
-            "lock",
-            "thread_lock",
             "AS",
             "w2v",
             "c2v",
             "tfidf",
             "mean_tfidf",
-            "attack_node",
         }
         return _serialize(
             {
                 "graph": {k: v for k, v in vars(self.graph).items() if k not in fixed},
-                "rng": _rng(),
+                "rng": capture_rng(),
             }
         )
 
     def restore(self, payload):
+        """恢复动态观察图与随机采样位置，继续处理后续环境窗口。"""
         saved = _deserialize(payload)
         vars(self.graph).update(saved["graph"])
-        _set_rng(saved["rng"])
+        restore_rng(saved["rng"])
 
 
 if __name__ == "__main__":

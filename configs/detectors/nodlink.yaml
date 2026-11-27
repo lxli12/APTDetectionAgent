@@ -1,4 +1,4 @@
-# 方法定义、原生超参数与已确认的 benign 划分适配。
+# 原始 Sysdig NODLINK 参数；仅用正常训练行为拟合并计算加权 Q80。
 spec:
   scoring:
     shard_by: event_day
@@ -13,12 +13,29 @@ spec:
   feature_view: process_behavior
   anomaly_view: reconstruction
   output_granularity: node
-training:
-  training_args:
-  - --epoch
-  - '50'
-  - --e
-  - '256'
-  update_interval_ns: 10000000000
-  graph_top_k: 20
-  blas_coretype: null
+training: {}
+algorithm:
+  text:
+    dimensions: 256
+    epochs: 100
+    min_count: 2
+    alpha: 0.01
+    window: 3
+    negative: 3
+  stability:
+    similarity: 0.9
+    max_samples: 20000
+    eps: 0.1
+    min_samples: 1
+  model:
+    latent_dim: 32
+  optimization:
+    epochs: 50
+    batch_size: 128
+    learning_rate: 0.001
+    weight_decay: 1.0e-05
+  calibration:
+    percentile: 80
+  stream:
+    update_interval_ns: 10000000000
+    graph_top_k: 20

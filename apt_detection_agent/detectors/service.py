@@ -16,15 +16,14 @@ import json
 import math
 import re
 import time
-from gensim.models import FastText
 from pydantic import BaseModel, ConfigDict
 import torch
 from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
 from apt_detection_agent.detectors.inference import (
     score_is_anomalous,
-    load_reconstruction_model,
-    reconstruction_rows,
-    reconstruction_scores,
+    load_ocr_model,
+    ocr_score_rows,
+    ocr_scores,
 )
 from apt_detection_agent.detectors.native import FrozenNativeBackend
 from apt_detection_agent.detectors.interface import Detector, BatchedDetector
@@ -37,7 +36,6 @@ from apt_detection_agent.preprocessing.dataset import (
     source_TRAIN as TRAIN,
 )
 from apt_detection_agent.detectors.features.ocr_apt import ocr_features
-from apt_detection_agent.detectors.features.nodlink import nodlink_features
 from apt_detection_agent.environment.windows import verify_timing_evidence
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.runtime import (
@@ -475,14 +473,13 @@ _RECONSTRUCTION_RNG_LOCK = Lock()
 
 
 # ── OCR-APT 与 NODLINK 流式后端 ──
-class FrozenReconstructionBackend(BatchedDetector):
+class FrozenOCRBackend(BatchedDetector):
     """从已释放事件构图、生成特征并执行冻结 OCR-APT/NODLINK 模型。"""
 
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
     def __init__(self, descriptor, dataset):
-
         self.descriptor = deepcopy(descriptor)
         self.identity = digest(descriptor)
         self.dataset = dataset
@@ -499,36 +496,22 @@ class FrozenReconstructionBackend(BatchedDetector):
         )
         self.calibration = calibration["sorted_benign_scores"]
         self.threshold = calibration["threshold"]
-        # 构造模型也会消耗随机数；不污染其他检测器的随机流。
         with _RECONSTRUCTION_RNG_LOCK, torch.random.fork_rng():
             torch.manual_seed(SEED)
-            self.model = load_reconstruction_model(descriptor)
-        self.device = (
-            self.model.device
-            if descriptor["template_id"] == "ocr_apt"
-            else next(self.model.parameters()).device
-        )
+            self.model = load_ocr_model(descriptor)
+        self.device = self.model.device
         self.reference = None
-        if descriptor["template_id"] == "nodlink":
-
-            root = Path(descriptor["resources"]["text"]["path"])
-            self.reference = {
-                "model": FastText.load(str(root / "fasttext.pkl")),
-                "manifest_hash": file_hash(root / "text.json"),
-            }
         self.graph_buffer = None
         if descriptor.get("graph_mode") == "pidsmaker":
-
             self.graph_buffer = NativeGraphBuffer(
                 SimpleNamespace(
-                    time_window_size=self.interval / 60_000_000_000, fuse_edge=True
+                    time_window_size=self.interval / 60000000000, fuse_edge=True
                 ),
                 descriptor["test_dates"],
             )
         self.reset()
 
     def reset(self):
-
         self.end = None
         if self.graph_buffer is not None:
             self.graph_buffer.reset()
@@ -551,7 +534,6 @@ class FrozenReconstructionBackend(BatchedDetector):
         }
 
     def restore(self, state):
-
         if state["identity"] != self.identity:
             raise ValueError("reconstruction snapshot identity differs")
         self.end = state["end"]
@@ -566,14 +548,11 @@ class FrozenReconstructionBackend(BatchedDetector):
 
     def synchronize(self):
         if str(self.device).startswith("cuda"):
-
             torch.cuda.synchronize(self.device)
 
     def memory_usage(self):
         return gpu_memory_usage(self.device)
 
-    # self.interval, (bucket + 1) * self.interval, rows, (bucket + 1) * self.interval,
-    # [e.edge_id for e in rows])。
     def native_batches(self, start, end, edges):
         if (
             start % self.interval
@@ -583,7 +562,7 @@ class FrozenReconstructionBackend(BatchedDetector):
         ):
             raise ValueError("ordered complete feature windows required")
         edges = tuple(edges)
-        if any(not start <= e.event_ns < end for e in edges):
+        if any((not start <= e.event_ns < end for e in edges)):
             raise ValueError("future/outside-window event")
         if list(edges) != sorted(edges, key=lambda e: (e.event_ns, e.edge_id)):
             raise ValueError("unordered reconstruction input")
@@ -591,15 +570,8 @@ class FrozenReconstructionBackend(BatchedDetector):
             raise ValueError("duplicate reconstruction input")
         if self.graph_buffer is not None:
             for selected, raw in self.graph_buffer.advance(start, end, edges):
-                yield (
-                    start,
-                    end,
-                    tuple(selected),
-                    end,
-                    [e.edge_id for e in raw],
-                )
+                yield (start, end, tuple(selected), end, [e.edge_id for e in raw])
         else:
-
             for bucket, rows in groupby(
                 edges, key=lambda e: e.event_ns // self.interval
             ):
@@ -614,7 +586,6 @@ class FrozenReconstructionBackend(BatchedDetector):
         self.end = end
 
     def feature_update(self, batch):
-
         start, end, edges, release_end, required = batch
         nodes = [
             self.dataset.node(uuid, Visibility(release_end)).model_dump()
@@ -633,45 +604,35 @@ class FrozenReconstructionBackend(BatchedDetector):
             "nodes": nodes,
             "edges": [e.model_dump() for e in edges],
         }
-        if self.reference is None:
-            data, metadata = ocr_features(view, self.descriptor["time_bounds"])
-            return data, metadata, view["edges"]
-        return nodlink_features(view, self.reference)
+        data, metadata = ocr_features(view, self.descriptor["time_bounds"])
+        return (data, metadata, view["edges"])
 
     def infer(self, features):
-
         devices = [torch.device(self.device)] if self.cuda_rng is not None else []
         with _RECONSTRUCTION_RNG_LOCK, torch.random.fork_rng(devices=devices):
             torch.set_rng_state(self.cpu_rng)
             if self.cuda_rng is not None:
                 torch.cuda.set_rng_state(self.cuda_rng, self.device)
-            scores = reconstruction_scores(
-                self.descriptor["template_id"], self.model, features[0]
-            )
+            scores = ocr_scores(self.model, features[0])
             self.cpu_rng = torch.get_rng_state()
             if self.cuda_rng is not None:
                 self.cuda_rng = torch.cuda.get_rng_state(self.device)
         return scores
 
     def update_state(self, features, scores):
-        # 本方法每个完整窗口独立构图；不在测试流上拟合或改变冻结模型。
         pass
 
-    # self.descriptor['subgraphs'], self.descriptor['seed'], self.threshold,
-    # self.calibration)；或 rows。
     def materialize_rows(self, features, scores):
-
-        rows = reconstruction_rows(scores, features[1], self.calibration)
-        if self.descriptor["template_id"] == "ocr_apt":
-            return score_window_subgraphs(
-                rows,
-                features[1],
-                features[2],
-                self.descriptor["subgraphs"],
-                SEED,
-                self.threshold,
-                self.calibration,
-            )
+        rows = ocr_score_rows(scores, features[1], self.calibration)
+        return score_window_subgraphs(
+            rows,
+            features[1],
+            features[2],
+            self.descriptor["subgraphs"],
+            SEED,
+            self.threshold,
+            self.calibration,
+        )
         return rows
 
 
@@ -689,7 +650,7 @@ def load_backends(descriptors, dataset):
         if descriptor.get("update_order") != "score_before_update":
             raise ValueError("frozen score-before-update descriptor required")
         if descriptor["kind"] == "reconstruction":
-            backend = FrozenReconstructionBackend(descriptor, dataset)
+            backend = FrozenOCRBackend(descriptor, dataset)
         else:
             raise ValueError(
                 "native cold backend is not implemented/admitted for this descriptor"
