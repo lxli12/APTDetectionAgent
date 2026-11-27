@@ -121,7 +121,7 @@ def store_file(file_path, cur, connect, index_id, filelist):
             file_uuid2hash[i] = stringtomd5(i)
             index_id += 1
 
-    sql = '''insert into file_node_table 
+    sql = '''insert into file_node_table
                         values %s
                 '''
     ex.execute_values(cur, sql, datalist, page_size=10000)

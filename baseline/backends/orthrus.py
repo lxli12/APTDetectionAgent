@@ -1,6 +1,8 @@
 """原始 ORTHRUS 的训练、校准、KMeans 与 DEPIMPACT。"""
 
+from storage import SEED
 import json
+from storage import atomic_json
 from functools import partial
 from pathlib import Path
 import sys
@@ -60,7 +62,7 @@ def frozen_word_vectors(
     return output
 
 
-def score_detector(cfg, native, evaluation, checkpoint):
+def score_detector(cfg, native, evaluation, checkpoint, *, score_test=True):
     """冻结权重后先验证校准，再进行唯一一次测试评分。"""
     _, validation, testing, full_data, capacity = native.load_all_datasets(cfg)
     device = native.get_device(cfg)
@@ -88,7 +90,8 @@ def score_detector(cfg, native, evaluation, checkpoint):
         str(directory), cfg.detection.evaluation.node_evaluation.threshold_method
     )
     log(f"Frozen benign validation threshold: {cutoff}")
-    score(testing, "test")
+    if score_test:
+        score(testing, "test")
     return cutoff
 
 
@@ -99,7 +102,7 @@ def run(context):
     import provnet_utils
 
     provnet_utils.log = log
-    arguments = [context.dataset, "--seed", str(context.seed)]
+    arguments = [context.dataset]
     if context.device == "cpu":
         arguments.append("--cpu")
     arguments.extend(context.config.get("native_args", []))
@@ -107,7 +110,7 @@ def run(context):
     if unknown:
         raise ValueError(f"Unknown native ORTHRUS arguments: {unknown}")
     cfg = config.get_yml_cfg(args)
-    if cfg._from_weights or cfg._seed != context.seed:
+    if cfg._from_weights or cfg._seed != SEED:
         raise ValueError(
             "Native ORTHRUS requires fresh training with the requested seed"
         )
@@ -136,7 +139,7 @@ def run(context):
     labelling.get_ground_truth = deny_ground_truth
     # 原函数同时附加 y_true；这里只取不依赖标签的预测，并立即移除该注释字段。
     node_evaluation.get_ground_truth_nids = lambda cfg: (set(), {})
-    seeded_kmeans(evaluation_utils, context.seed)
+    seeded_kmeans(evaluation_utils)
     log("Reading observed node metadata")
     connection = SnapshotConnection(context.store)
     try:
@@ -211,7 +214,23 @@ def run(context):
         link.symlink_to(checkpoint.resolve(), target_is_directory=True)
     cfg.detection.gnn_training._trained_models_dir = str(selected)
     if context.pipeline == "detector":
-        score_detector(cfg, orthrus_gnn_testing, evaluation_utils, checkpoint)
+        cutoff = score_detector(
+            cfg,
+            orthrus_gnn_testing,
+            evaluation_utils,
+            checkpoint,
+            score_test=context.stage != "prepare",
+        )
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": float(cutoff),
+                    "source": "benign_validation",
+                    "selected_epoch": epoch,
+                },
+            )
+            return
     else:
         orthrus_gnn_testing.main(cfg)
     base = Path(cfg.detection.gnn_testing._edge_losses_dir)
@@ -274,7 +293,6 @@ def run(context):
                 if use_kmeans
                 else None
             ),
-            "seed": context.seed,
             "test_metrics_used_for_selection": False,
         },
     )

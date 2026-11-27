@@ -1,5 +1,6 @@
 """公开完整系统入口：固定输入 → 原生模型子进程 → 独立评价。"""
 
+from storage import SEED
 import fcntl
 import json
 import os
@@ -11,7 +12,7 @@ import time
 import yaml
 
 from baseline.common import baseline_root, prepare_shared_store
-from baseline.native_io import verify_upstream
+from baseline.native_io import upstream_source
 from storage import atomic_json, file_hash
 
 
@@ -28,19 +29,18 @@ def run(args, config):
             "Native full systems currently run all stages; select --stage all"
         )
     root = baseline_root(args, config)
-    out = root / f"seed-{args.seed}" / args.protocol
+    out = root / args.protocol
     out.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parent / config.get(
         "source_directory", args.system
     )
-    identity = verify_upstream(source, config["source_revision"])
+    identity = upstream_source(source)
     with (out / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         store = prepare_shared_store(args.source_run, args.dataset, root.parent)
         snapshot = {
             "dataset": args.dataset,
             "system": args.system,
-            "seed": args.seed,
             "protocol": args.protocol,
             "stage": args.stage,
             "configuration": config,
@@ -104,8 +104,7 @@ def run(args, config):
         )
         environment = dict(
             os.environ,
-            PYTHONHASHSEED=str(args.seed),
-            WANDB_MODE="disabled",
+            PYTHONHASHSEED=str(SEED),
             OMP_NUM_THREADS=str(snapshot["cpu_threads"]),
         )
         if config.get("blas_coretype"):
@@ -113,7 +112,7 @@ def run(args, config):
         started = time.perf_counter()
         try:
             atomic_json(
-                status, {"status": "native_model_running", "seed": args.seed}, indent=2
+                status, {"status": "native_model_running"}, indent=2
             )
             subprocess.run(
                 [*python_command("baseline.native_worker"), "--job", str(job)],
@@ -122,7 +121,7 @@ def run(args, config):
             )
             atomic_json(
                 status,
-                {"status": "independent_evaluation", "seed": args.seed},
+                {"status": "independent_evaluation"},
                 indent=2,
             )
             subprocess.run(
@@ -144,9 +143,7 @@ def run(args, config):
                 status,
                 {
                     "status": "complete",
-                    "seed": args.seed,
                     "protocol": args.protocol,
-                    "source_revision": identity["revision"],
                     "wall_seconds": time.perf_counter() - started,
                     "test_metrics_used_for_selection": False,
                 },
@@ -159,7 +156,6 @@ def run(args, config):
                     "status": "failed",
                     "error_type": type(error).__name__,
                     "message": str(error),
-                    "seed": args.seed,
                 },
                 indent=2,
             )

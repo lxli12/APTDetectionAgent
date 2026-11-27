@@ -4,7 +4,7 @@ from config import *
 from hashlib import md5
 import csv
 from nostril import nonsense
-import string 
+import string
 import re
 import json
 
@@ -261,7 +261,7 @@ def get_filepath(file_logs, process_logs, net_logs):
         node_set[t_node] = x
         p_node = get_md5(row['process_cmd_line'])
         node_set[p_node] = row['process_cmd_line']
-    
+
     return node_set.values()
 
 # _delete_nonalpha = str.maketrans('', '', _nonalpha)

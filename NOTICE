@@ -17,7 +17,8 @@ Bilot et al. Sometimes Simpler is Better: A Comprehensive Analysis of
 State-of-the-Art Provenance-Based Intrusion Detection Systems.
 USENIX Security Symposium, 2025.
 
-This project makes use of ATT&CK®.
+Earlier versions of this project made use of ATT&CK®.
 © 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation.
-The unmodified ATT&CK data and license are in resources/attack/v19.2/.
+The former ATT&CK data, license and source hashes remain in the project Git history.
+The current runtime no longer distributes or uses that knowledge resource.
 Project-authored observable mappings are not official MITRE findings.

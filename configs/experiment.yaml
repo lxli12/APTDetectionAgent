@@ -1,0 +1,3 @@
+# Agent 数据分区；检测器内部训练/验证/测试日期仍来自各数据集元数据。
+train_partitions: [cadets_e3, theia_e3, clearscope_e3, fivedirections_e3, trace_e3, fivedirections_e5, optc_201, optc_501]
+test_partitions: [cadets_e5, theia_e5, clearscope_e5, optc_051]

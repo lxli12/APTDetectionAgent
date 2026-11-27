@@ -45,7 +45,7 @@ def test(
             edge_index = batch.original_edge_index
         else:
             edge_index = batch.edge_index
-        
+
         num_events = each_edge_loss.shape[0]
         edge_types = torch.argmax(batch.edge_type, dim=1) + 1
         for i in range(num_events):
@@ -107,7 +107,7 @@ def main(cfg):
         torch.cuda.empty_cache()
         model = build_model(data_sample=test_data[0], device=device, cfg=cfg, max_node_num=max_node_num)
         model = load_model(model, os.path.join(gnn_models_dir, trained_model))
-        
+
         if cfg._from_weights:
             model.load_state_dict(torch.load(os.path.join(cfg._from_weights_path, f"{cfg.dataset.name}.pkl")))
 

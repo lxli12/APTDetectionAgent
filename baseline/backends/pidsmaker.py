@@ -1,9 +1,11 @@
 """作者 VELOX 1.0.0：原始训练/验证时序与评分，独立导出末轮模型。"""
 
+from storage import SEED
 from detectors.training import fit_native_velox
 from runtime_metrics import embedding_progress, log_tqdm, log
 
 from pathlib import Path
+from storage import atomic_json
 import sys
 
 from baseline.native_io import install_database_bridge, materialize_graphs
@@ -23,7 +25,7 @@ def run(context):
     from pidsmaker.utils import utils, labelling
 
     # 作者版本将 seed 硬编码为0；实验种子显式覆盖，调用位置保持不变。
-    utils.set_seed = lambda cfg: seed_runtime(context.seed, context.cpu_threads)
+    utils.set_seed = lambda cfg: seed_runtime(context.cpu_threads)
     utils.log_tqdm, utils.log = log_tqdm, log
     labelling.get_ground_truth = deny_ground_truth
     arguments = [
@@ -63,7 +65,7 @@ def run(context):
     original_word2vec = feat_training_word2vec.Word2Vec
 
     def seeded_word2vec(*args, **kwargs):
-        kwargs["seed"] = context.seed
+        kwargs["seed"] = SEED
         return original_word2vec(*args, **kwargs)
 
     feat_training_word2vec.Word2Vec = seeded_word2vec
@@ -133,6 +135,16 @@ def run(context):
             cfg.detection.evaluation.node_evaluation.threshold_method,
         )
         log(f"Frozen benign validation threshold: {cutoff}")
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": float(cutoff),
+                    "source": "benign_validation",
+                    "selected_epoch": final_epoch,
+                },
+            )
+            return
         original_inference(
             cfg, model, validation_graphs, test_graphs, final_epoch, "test"
         )
@@ -159,7 +171,6 @@ def run(context):
         calibration={
             "source": "author_velox_1.0.0",
             "pipeline": context.pipeline,
-            "seed": context.seed,
             "threshold": float(threshold),
             "threshold_source": "benign_validation_maximum",
             "selected_epoch": final_epoch,

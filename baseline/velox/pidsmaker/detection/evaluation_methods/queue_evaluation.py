@@ -6,7 +6,7 @@ from collections import defaultdict
 
 import torch
 import tqdm
-import wandb
+
 from sklearn.neighbors import LocalOutlierFactor
 
 from pidsmaker.detection.evaluation_methods.evaluation_utils import (
@@ -546,7 +546,7 @@ def predict_queues(cfg):
 
         stats = classifier_evaluation(labels, pred_label, pred_label)
         stats["epoch"] = int(re.findall(r"[+-]?\d*\.?\d+", model_epoch_dir)[0])
-        wandb.log(stats)
+        pass
 
         if stats["precision"] > best_precision:
             best_precision = stats["precision"]
@@ -555,7 +555,7 @@ def predict_queues(cfg):
             best_precision = 0
             best_stats = stats
 
-    wandb.log(best_stats)
+    pass
 
 
 def main(cfg):

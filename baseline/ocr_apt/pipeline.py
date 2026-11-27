@@ -1,5 +1,6 @@
 """OCR-APT 完整系统：公共图 → 分类型模型 → 子图 → 调查 → 项目评价。"""
 
+from storage import SEED
 import fcntl
 import gc
 import json
@@ -34,23 +35,21 @@ def completion_status(out, protocol, seed):
         "status": "complete" if investigated else "detection_complete",
         "investigation": report.get("status", "unknown"),
         "protocol": protocol,
-        "seed": seed,
         "realtime": "not_measured",
     }
 
 
 def run(args, config):
-    seed_all(args.seed)
+    seed_all(SEED)
     torch.set_num_threads(config.get("cpu_threads", 8))
     root = baseline_root(args, config)
-    out = root / f"seed-{args.seed}" / args.protocol
+    out = root / args.protocol
     out.mkdir(parents=True, exist_ok=True)
     with (out / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         start = time.perf_counter()
         snapshot = {
             **config,
-            "seed": args.seed,
             "protocol": args.protocol,
             "dataset": args.dataset,
             "output_root": str(root.parent.parent),
@@ -114,7 +113,7 @@ def _run(args, config, root, out):
                 graph.train_mask, graph.val_mask, graph.test_mask = masks(
                     nodes,
                     "official",
-                    args.seed,
+                    SEED,
                     truth,
                     config["protocols"]["official"]["validation_fraction"],
                 )
@@ -123,7 +122,7 @@ def _run(args, config, root, out):
                     out / "validation-nodes.json",
                     nodes.loc[graph.val_mask.numpy(), "uuid"].tolist(),
                 )
-                train_models(graph, nodes, relations, config, args.seed, out)
+                train_models(graph, nodes, relations, config, SEED, out)
                 del graph, nodes
             else:
                 # 正常验证协议在拟合阶段不读取任何评价标签，也不包含测试边。
@@ -131,7 +130,7 @@ def _run(args, config, root, out):
                     store, [1], config["features"], partition=args.dataset
                 )
                 graph.train_mask, graph.val_mask, graph.test_mask = masks(
-                    nodes, "normal_validation", args.seed
+                    nodes, "normal_validation", SEED
                 )
                 validation_graph, validation_nodes, _, _ = read_graph(
                     store, [2], config["features"], columns, partition=args.dataset
@@ -148,7 +147,7 @@ def _run(args, config, root, out):
                     nodes,
                     relations,
                     config,
-                    args.seed,
+                    SEED,
                     out,
                     testing,
                     test_nodes,
@@ -171,7 +170,7 @@ def _run(args, config, root, out):
             )
         scores = pd.read_csv(out / "scores/nodes.csv")
         atomic_json(out / "status.json", {"status": "subgraph_detection"}, indent=2)
-        detector = SubgraphDetector(store, scores, config["subgraphs"], args.seed)
+        detector = SubgraphDetector(store, scores, config["subgraphs"], SEED)
         graphs, statistics, selected = detector.detect()
         folder = out / "subgraphs"
         folder.mkdir(exist_ok=True)
@@ -225,7 +224,7 @@ def _run(args, config, root, out):
         scores = pd.read_csv(out / "scores/nodes.csv")
         investigator = Investigator(
             config["investigation"],
-            args.seed,
+            SEED,
             store,
             scores.loc[scores.prediction == 1, "node_uuid"],
             out / "reports",
@@ -233,7 +232,7 @@ def _run(args, config, root, out):
         investigator.run(graphs)
         atomic_json(
             out / "status.json",
-            completion_status(out, args.protocol, args.seed),
+            completion_status(out, args.protocol, SEED),
             indent=2,
         )
     else:

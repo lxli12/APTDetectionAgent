@@ -82,7 +82,7 @@ def extract_process_feature(file_path,tfidf, stability, w2v, c2v):
                 tmp += [c2v.wv[i]]
             r = np.mean(tmp,axis=0)
             r = r * mean_s
-            
+
         else:
             tmp = []
             for l,i in enumerate(split_path):
@@ -137,7 +137,7 @@ if __name__ == "__main__":
     random.shuffle(keys)
 
     train_data = process_vec
-        
+
     print('train:',len(list(train_data.keys())))
     out_embedd1 = 'process_embedding_train.json'
     out1 = open(out_embedd1,'w')
@@ -216,7 +216,7 @@ if __name__ == "__main__":
 
 
 ##### get the threshold #####
-    
+
     valid_data = json.load(open('process_embedding_train.json'))
 
     label = []
@@ -228,7 +228,7 @@ if __name__ == "__main__":
         try:
             name = process_map[i]
         except:
-            name = 'None' 
+            name = 'None'
         data = torch.FloatTensor(valid_data[i])
         sample = model(data.to(device))
         loss = criterion(data.to(device),sample).item()
@@ -246,7 +246,7 @@ if __name__ == "__main__":
 
 
 
-    
+
     print(np.percentile(np.array(loss_dist),50))
     print(np.percentile(np.array(loss_dist),60))
     print(np.percentile(np.array(loss_dist),70))
@@ -272,7 +272,7 @@ if __name__ == "__main__":
             try:
                 name = process_map[i]
             except:
-                name = 'None' 
+                name = 'None'
             sample = model(data.to(device))
             loss = criterion(data.to(device), sample).item()
             if name in stability:
@@ -281,7 +281,7 @@ if __name__ == "__main__":
         except:
             continue
 
-############# 
+#############
     # attack_process = [] #need to fill the id according to the ground truth
 #############
     print('all the process: ', len(label))
@@ -306,7 +306,7 @@ if __name__ == "__main__":
     idx = np.array(idx)
     scatter_x = SX[idx]
     scatter_y = SY[idx]
-    
+
     plt.scatter(scatter_x,scatter_y,s=32,c='r')
 
     plt.savefig(dataset + '/loss distribution.png')

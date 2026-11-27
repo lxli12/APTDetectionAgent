@@ -75,7 +75,7 @@ if __name__ == "__main__":
     cnt = 0
     hit = set()
 
-    
+
 
     for node in G:
         if G.nodes[node]['type'] == NODE_TYPE.PROCESS:
@@ -83,7 +83,7 @@ if __name__ == "__main__":
                 continue
             if G.nodes[node]['is_warn']:
                 hit.add(node)
-                
+
             if G.nodes[node]['cmd'] != '':
                 data.write(G.nodes[node]['cmd'] + '$$$' + str(G.nodes[node]['label']) + '$$$' + str(G.nodes[node]['is_warn']) +'\n')
 
@@ -91,7 +91,7 @@ if __name__ == "__main__":
                 # if G.nodes[node]['label'] == 'exploer':
                 # print(G.nodes[node]['label'])
                 data.write(G.nodes[node]['label'] + '$$$'+ str(G.nodes[node]['label']) + '$$$' + str(G.nodes[node]['is_warn']) +'\n')
-                
+
             for i in G.successors(node):
                 if G.nodes[i]['label'] != '' and G.nodes[i]['type'] != NODE_TYPE.PROCESS:
                     data.write(G.nodes[i]['label'] + '\n')
@@ -116,5 +116,5 @@ if __name__ == "__main__":
     #         print(x)
     # if 'benign' in event_file:
     #     split_cmd_and_filename(event_file,dataset)
-            
+
 

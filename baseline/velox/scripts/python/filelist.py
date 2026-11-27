@@ -540,11 +540,11 @@ theia_e3_list = [
 
 
 def get_filelist(dataset_name):
-    if dataset_name == "THEIA_E5":
+    if dataset_name == "theia_e5":
         return theia_e5_list
-    elif dataset_name == "CADETS_E5":
+    elif dataset_name == "cadets_e5":
         return cadets_e5_list
-    elif dataset_name == "CADETS_E3":
+    elif dataset_name == "cadets_e3":
         return cadets_e3_list
-    elif dataset_name == "THEIA_E3":
+    elif dataset_name == "theia_e3":
         return theia_e3_list

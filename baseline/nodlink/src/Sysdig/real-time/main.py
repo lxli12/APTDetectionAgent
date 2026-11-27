@@ -140,7 +140,7 @@ def log_parser(q,dataset,anomaly_cutoff):
                 for n in x:
                     if n in proGraph.attack_process:
                         flag = True
-                        tmp_hit.add(n)   
+                        tmp_hit.add(n)
 
 
         # removelist = []
@@ -159,7 +159,7 @@ def log_parser(q,dataset,anomaly_cutoff):
         if not flag:
             # sort(key = lambda x: x.graph['score'],reverse = True)
             print(g.GetGraphScore(),'benign',len(g.graph.nodes()))
-        
+
         result_graph = ''
         max_len = 0
         for x in nx.weakly_connected_components(g.graph):
@@ -169,7 +169,7 @@ def log_parser(q,dataset,anomaly_cutoff):
 
         for k in result_graph.nodes():
             result_graph.nodes[k]['label'] = result_graph.nodes[k]['label'].replace(':','')
-            
+
         nx.drawing.nx_pydot.write_dot(result_graph, '../' + dataset + '/dot/' + str(cnt) + '.dot')
         cnt += 1
     print("recall: ",len(proGraph.hit)/len(proGraph.attack_process))
@@ -185,8 +185,8 @@ def log_parser(q,dataset,anomaly_cutoff):
         else:
             out_process.write(i + ',0,' + proGraph.GetNodeName(i) + '\n')
     out_process.close()
-        
-    
+
+
 def proc_send(q,event_file):
     for line in open(event_file):
         q.send(line)
@@ -209,15 +209,15 @@ if __name__ == "__main__":
     t1 = multiprocessing.Process(target=proc_send, args=(pipe[0], stream_file,))
     t2 = multiprocessing.Process(target=log_parser, args=(pipe[1], dataset, anomaly_cutoff,))
     start_time = time.time()
-    
+
     t1.start()
     t2.start()
 
-    
+
     t1.join()
     t2.join()
-    
-    
+
+
     end_time = time.time()
     print(end_time-start_time)
 

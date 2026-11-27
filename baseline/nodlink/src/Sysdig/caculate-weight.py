@@ -41,7 +41,7 @@ def extract_process_feature(file_path,w2v):
     file_freq = defaultdict(set)
     file_vec = []
     fileid2name = []
-    
+
     while True:
         line = f.readline()
         if line == '\n':
@@ -146,7 +146,7 @@ def extract_process_vec(file_path,tfidf, w2v, c2v):
             r = np.mean(tmp,axis=0)
             # if not (process_map[id] in stability):
             r = r * mean_s
-            
+
         else:
             tmp = []
             for l,i in enumerate(split_path):
@@ -192,10 +192,10 @@ if __name__ == "__main__":
         tfidf_dic[fileid2name[i]] = math.log(process_num / len(process_set),2)
 
     json.dump(tfidf_dic, open(dataset + '/tfidf.json','w'))
-    
+
 
     process_vec, process_map,ground_truth = extract_process_vec(inputfile,tfidf_dic,w2v,c2v)
-    
+
     # stability = {}
     # keys = list(process_vec.keys())
     # for key in keys:
@@ -261,4 +261,4 @@ if __name__ == "__main__":
     json.dump(stability,f)
 
     f.close()
-    
+

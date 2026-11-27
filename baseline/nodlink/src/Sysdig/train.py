@@ -60,7 +60,7 @@ def extract_process_feature(file_path,tfidf, w2v, c2v):
             ground_truth[id] = filepath
         else:
             filepath = filepath.replace('$$$false','')
-        
+
         split_path = sanitize_string(filepath)
         if len(split_path) == 0:
             continue
@@ -114,7 +114,7 @@ if __name__ == "__main__":
 
     process_vec,process_map, x = extract_process_feature(benign_data_file, tfidf_dic, w2v,c2v)
 
-    
+
     #### split the benign data into train data and valid data
     data_len = len(list(process_vec.keys()))
     print(data_len)
@@ -125,7 +125,7 @@ if __name__ == "__main__":
     keys = list(process_vec.keys())
     random.shuffle(keys)
 
-    
+
     train_data = process_vec
     print('train:',len(list(train_data.keys())))
     out_embedd1 = 'process_embedding_train.json'
@@ -205,7 +205,7 @@ if __name__ == "__main__":
 
 
 ##### get the threshold #####
-    
+
     valid_data = json.load(open('process_embedding_train.json'))
 
     label = []
@@ -217,7 +217,7 @@ if __name__ == "__main__":
         try:
             name = process_map[i]
         except:
-            name = 'None' 
+            name = 'None'
         data = torch.FloatTensor(valid_data[i])
         sample = model(data.to(device))
         loss = criterion(data.to(device),sample).item()
@@ -252,7 +252,7 @@ if __name__ == "__main__":
             try:
                 name = process_map[i]
             except:
-                name = 'None' 
+                name = 'None'
             sample = model(data.to(device))
             loss = criterion(data.to(device), sample).item()
             if name in stability:
@@ -261,7 +261,7 @@ if __name__ == "__main__":
         except:
             continue
 
-############# 
+#############
     # attack_process = [] #need to fill the id according to the ground truth
 #############
     print('all the process: ', len(label))
@@ -286,7 +286,7 @@ if __name__ == "__main__":
     idx = np.array(idx)
     scatter_x = SX[idx]
     scatter_y = SY[idx]
-    
+
     plt.scatter(scatter_x,scatter_y,s=32,c='r')
 
     plt.savefig(dataset + '/loss distribution.png')

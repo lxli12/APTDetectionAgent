@@ -35,7 +35,6 @@ htmlcov/
 .cache/
 .venv/
 venv/
-/env/
 *.egg-info/
 build/
 dist/
@@ -45,6 +44,9 @@ dist/
 !/checkpoints/README.md
 /experiments/runs/
 /runs/
+/result/
+/jobs/
+/evaluation-output/
 /outputs/
 /logs/
 /wandb/
@@ -53,8 +55,10 @@ dist/
 /experiments-result/
 /sft-checkpoints/
 
-# Data, databases, caches, and model weights belong on /root/autodl-tmp
-/data/
+# Large files belong on the configured data disk; metadata under data/ is tracked
+/data/datasets/
+# Upstream config copy kept locally for reference only
+/data/metadata/pidsmaker/
 /datasets/
 /raw-datasets/
 /sft-data/
@@ -96,8 +100,22 @@ dist/
 /apt-agent/episodes/
 /apt-agent/manifests/
 
+# Project checks are local-only; they are not part of the public source.
 # Private stage verification and monitoring, excluded from public releases
 /tests/
 
 # Private design documents are local only.
 /docs/
+
+# Unified per-project runtime state and private checks
+/.runtime/
+/checks/
+
+# Machine-specific deployment helpers stay local.
+/ops/
+
+# Superseded environment files and helpers remain local if recreated.
+/constraints.txt
+/requirements.lock.txt
+/scripts/activate_env.sh
+/scripts/_runtime.sh

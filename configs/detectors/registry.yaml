@@ -1,201 +1,221 @@
 # 离线 detector 准备模板：detectors 定义方法；partitions 绑定真实数据快照。
 # YAML &name 定义共享配置，*name 引用，<< 合并；同级显式字段可覆盖共享值。
-# 替换所有路径、snapshot 和全零 hash 后才能准备真实产物。
+# 路径复用 configs/paths.yaml；准备真实产物时需填写数据库快照标识。
 # --split 选择 8 个 Agent-Train / 4 个 Agent-Test；后者还需要测试输入文件校验。
 # supported_partitions 是待验证范围，不代表已经通过真实平台资格测试。
-data_root: /root/autodl-tmp
+# experiment：实验名称，用于隔离输出。
 experiment: fixed-window-native-thresholds
-artifact_store: /root/autodl-tmp/data/processed
-output_root: /root/autodl-tmp/result/detectors
+# offline_scoring：是否额外生成全量测试评分；默认关闭，开发验证需独立实验目录。
+offline_scoring: false
+# workers：任务执行并发工作进程数。
 workers: 1
+# executor：任务执行器类型，例如 process 使用进程隔离。
 executor: process
 
 detectors:
   - <<: &detector_defaults
+      # supported_partitions：允许选择的数据分区列表；不代表均已验证通过。
       supported_partitions:
-        [CADETS_E3, THEIA_E3, CLEARSCOPE_E3, FIVEDIRECTIONS_E3, TRACE_E3,
-         FIVEDIRECTIONS_E5, optc_h201, optc_h501, CADETS_E5, THEIA_E5, CLEARSCOPE_E5, optc_h051]
-      seeds: [12, 42, 3407, 2026, 2027]
+        [cadets_e3, theia_e3, clearscope_e3, fivedirections_e3, trace_e3,
+         fivedirections_e5, optc_201, optc_501, cadets_e5, theia_e5, clearscope_e5, optc_051]
+      # shard_by：离线评分结果的分片依据。
+      # state_policy：评分阶段模型状态策略；frozen 使用冻结模型。
+      # max_rows：离线评分单批最多读取的行数。
       scoring: {shard_by: event_day, state_policy: frozen, max_rows: 10000}
+    # adapter：检测器准备适配器的模块与入口。
     adapter: detectors.preparation:ReconstructionPreparation
+    # feature_view：检测器输入特征视图名称。
     feature_view: source_features
+    # anomaly_view：检测器输出评分视图名称。
     anomaly_view: reconstruction
-    template_id: ocrapt_local_subgraph
+    # template_id：检测器模板唯一标识。
+    template_id: ocr_apt
+    # description：给使用者的检测器功能说明。
     description: "Finds local subgraphs selected from type-specific relational one-class node deviations. Each lead preserves actual graph members and event references. Per-type benign validation thresholds select seed nodes; a subgraph has no scalar probability or shared cutoff. Read saved members, then original audit events to investigate."
+    # output_granularity：异常输出粒度：边、节点或局部子图。
     output_granularity: local_subgraph
     # OCR-APT train_gnn_models.py 的训练入口默认值，而不是 OCRGCN 类默认值。
     # 正常验证集无攻击标签：使用论文规定的最小 contamination=0.001。
     # 按节点类型使用正常验证 TNR 早停；阈值来自 benign val Q99.9。
     fit:
+      # hid_dim：图模型隐藏表示维度。
       hid_dim: 32
+      # num_layers：网络层数。
       num_layers: 3
+      # lr：模型学习率。
       lr: 0.005
+      # epoch：最大训练轮数。
       epoch: 100
+      # contamination：检测器假定的异常比例；用于分数阈值选取。
       contamination: 0.001
+      # dropout：训练时随机丢弃单元的概率，范围 0～1。
       dropout: 0.0
+      # weight_decay：优化器权重衰减系数。
       weight_decay: 0.0
+      # beta：OCR 单类目标的松弛惩罚与半径分位系数。
       beta: 0.5
+      # warmup：OCR 模型更新半径前的预热训练轮数。
       warmup: 2
+      # gpu：可见 CUDA 设备编号；-1 表示 CPU。
       gpu: 0
+      # patience：早停容忍的连续未改进轮数。
+      # evaluation_interval：每隔多少训练轮执行一次早停验证。
+      # max_delta：OCR 验证指标相对历史最佳值允许的下降幅度。
       early_stopping: {patience: 5, evaluation_interval: 1, max_delta: 0.2}
     parameters:
-      implementation_root: /root/APTDetectionAgent/src
+      # cpu_threads：检测器 CPU 运算线程数。
       cpu_threads: 8
     # 两个候选共享相同源视图；算法特征和 fit 仍各自独立。
     # 也可将某分区的 source_export 替换为 source_index + source_index_hash。
     partition_parameters: &feature_sources
-      CADETS_E3:
+      cadets_e3:
         source_export:
           <<: &export_defaults
-            public_source_manifest: /CONFIRMED_DATA_DISK/apt/public/source-manifest.json
-            public_source_manifest_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+            # public_source_manifest：公开源数据清单路径。
+            public_source_manifest: '@data.public_source_manifest'
+            # window_ns：公开数据导出窗口长度，单位纳秒；900000000000 为 15 分钟。
             window_ns: 900000000000
-          database:
-            <<: {dsn_env: APT_DSN_CADETS_E3}
-            relations: &darpa_relations
-              [EVENT_CLONE, EVENT_CONNECT, EVENT_EXECUTE, EVENT_OPEN, EVENT_READ,
-               EVENT_RECVFROM, EVENT_RECVMSG, EVENT_SENDMSG, EVENT_SENDTO, EVENT_WRITE]
-      THEIA_E3:
+      theia_e3:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_THEIA_E3}, relations: *darpa_relations}
-      CLEARSCOPE_E3:
+      clearscope_e3:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_CLEARSCOPE_E3}, relations: *darpa_relations}
-      FIVEDIRECTIONS_E3:
+      fivedirections_e3:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_FIVEDIRECTIONS_E3}, relations: *darpa_relations}
-      TRACE_E3:
+      trace_e3:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_TRACE_E3}, relations: *darpa_relations}
-      FIVEDIRECTIONS_E5:
+      fivedirections_e5:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_FIVEDIRECTIONS_E5}, relations: *darpa_relations}
-      optc_h201:
+      optc_201:
         source_export:
           <<: *export_defaults
-          database:
-            <<: {dsn_env: APT_DSN_OPTC_H201}
-            relations: &optc_relations
-              [CREATE, DELETE, MESSAGE, MODIFY, OPEN, READ, RENAME, START, TERMINATE, WRITE]
-      optc_h501:
+      optc_501:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_OPTC_H501}, relations: *optc_relations}
-      CADETS_E5:
+      cadets_e5:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_CADETS_E5}, relations: *darpa_relations}
-      THEIA_E5:
+      theia_e5:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_THEIA_E5}, relations: *darpa_relations}
-      CLEARSCOPE_E5:
+      clearscope_e5:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_CLEARSCOPE_E5}, relations: *darpa_relations}
-      optc_h051:
+      optc_051:
         source_export:
           <<: *export_defaults
-          database: {<<: {dsn_env: APT_DSN_OPTC_H051}, relations: *optc_relations}
 
   # 原始训练核心与完整系统共用 configs/baselines.yaml，pipeline 只决定可见性和后处理。
   - <<: *detector_defaults
-    template_id: velox_edge_semantic
+    # template_id：检测器模板唯一标识。
+    template_id: velox
+    # description：给使用者的检测器功能说明。
     description: "Ranks observed interactions by native semantic prediction loss. Selected edges exceed the frozen benign validation maximum. Leads identify the actual source, destination, relation and event reference; high loss is not a maliciousness verdict."
+    # adapter：检测器准备适配器的模块与入口。
     adapter: &native_adapter detectors.preparation:CoreAdapter
+    # feature_view：检测器输入特征视图名称。
     feature_view: semantic
+    # anomaly_view：检测器输出评分视图名称。
     anomaly_view: semantic
+    # output_granularity：异常输出粒度：边、节点或局部子图。
     output_granularity: edge
     parameters: &native_parameters
+      # method_config：共享原生系统参数配置文件路径。
       method_config: configs/baselines.yaml
       runtime:
+        # python：检测器工作进程解释器路径；null 使用准备模型时的解释器。
         python: null  # Defaults to the interpreter that prepared the model.
+        # device：执行设备，例如 cuda、cuda:0 或 cpu。
         device: cuda:0
+        # cpu_threads：检测器 CPU 运算线程数。
         cpu_threads: 8
+        # startup_timeout_seconds：等待检测器工作进程初始化的最长时间，单位秒。
         startup_timeout_seconds: 1800
+        # request_timeout_seconds：单次请求允许的最长等待时间，单位秒。
         request_timeout_seconds: 3600
+        # shutdown_timeout_seconds：等待工作进程退出的最长时间，单位秒。
         shutdown_timeout_seconds: 10
     partition_parameters: *feature_sources
 
   - <<: *detector_defaults
-    template_id: orthrus_ano_temporal_node
+    # template_id：检测器模板唯一标识。
+    template_id: orthrus
+    # description：给使用者的检测器功能说明。
     description: "Finds entity deviations from native temporal-neighborhood edge losses, taking the highest incident edge score per entity in a window. Selected entities exceed the frozen benign validation maximum. Supporting event references are observed interactions, not complete attack paths."
+    # adapter：检测器准备适配器的模块与入口。
     adapter: *native_adapter
+    # feature_view：检测器输入特征视图名称。
     feature_view: temporal_neighborhood
+    # anomaly_view：检测器输出评分视图名称。
     anomaly_view: temporal_neighborhood
+    # output_granularity：异常输出粒度：边、节点或局部子图。
     output_granularity: node
     parameters: *native_parameters
     partition_parameters: *feature_sources
 
   - <<: *detector_defaults
-    template_id: nodlink_process_reconstruction
+    # template_id：检测器模板唯一标识。
+    template_id: nodlink
+    # description：给使用者的检测器功能说明。
     description: "Finds process behavior deviations using native Sysdig embeddings, VAE reconstruction and event-time graph updates. Selected process scores meet the frozen benign validation Q90. Native text identities can map to multiple observed UUIDs; retrieve entity timelines for raw events. Scores do not imply a complete attack subgraph."
+    # adapter：检测器准备适配器的模块与入口。
     adapter: *native_adapter
+    # feature_view：检测器输入特征视图名称。
     feature_view: process_behavior
+    # anomaly_view：检测器输出评分视图名称。
     anomaly_view: reconstruction
+    # output_granularity：异常输出粒度：边、节点或局部子图。
     output_granularity: node
     # 原始 Sysdig VAE/10秒图更新；detector 正常 val Q90，baseline 原生 train Q80。
     parameters: *native_parameters
     partition_parameters: *feature_sources
 
 
-# 官方 source_config_hash 相同；实际 snapshot_id/dump_hash 各分区独立，不能混用。
 partitions:
-  CADETS_E3:
-    <<: &source_defaults
-      source_config_hash: sha256:ac110ed9157ea094d6fd1e17a1375a0bee503b80198555953f69158d89033df8
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CADETS_E3
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  THEIA_E3:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_THEIA_E3
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  CLEARSCOPE_E3:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CLEARSCOPE_E3
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  FIVEDIRECTIONS_E3:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_FIVEDIRECTIONS_E3
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  TRACE_E3:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_TRACE_E3
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  FIVEDIRECTIONS_E5:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_FIVEDIRECTIONS_E5
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  optc_h201:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h201
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  optc_h501:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h501
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  CADETS_E5:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CADETS_E5
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  THEIA_E5:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_THEIA_E5
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  CLEARSCOPE_E5:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_CLEARSCOPE_E5
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  optc_h051:
-    <<: *source_defaults
-    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_h051
-    dump_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  cadets_e3:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_cadets_e3
+  theia_e3:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_theia_e3
+  clearscope_e3:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_clearscope_e3
+  fivedirections_e3:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_fivedirections_e3
+  trace_e3:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_trace_e3
+  fivedirections_e5:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_fivedirections_e5
+  optc_201:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_201
+  optc_501:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_501
+  cadets_e5:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_cadets_e5
+  theia_e5:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_theia_e5
+  clearscope_e5:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_clearscope_e5
+  optc_051:
+    # snapshot_id：不可变数据库快照标识。
+    snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_optc_051
 
+# frozen_inventory：冻结资源清单路径；null 表示尚未冻结。
 frozen_inventory: null
+# frozen_config_hash：冻结配置哈希；null 表示尚未冻结。
 frozen_config_hash: null
+# qualification：评估侧私有资格协议；不进入 Agent 公开输入。
 qualification: null  # evaluator 私有资格协议，不进入 Agent 公开配置。

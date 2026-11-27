@@ -10,5 +10,5 @@ class CacheGraph(object):
 
     def GetGraphTS(self):
         return self.timestamp
-        
-        
+
+

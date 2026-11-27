@@ -1,6 +1,0 @@
-{
-  "run_root": "/CONFIRM_DATA_MOUNT/apt/completed-runs",
-  "expected_manifest": "/CONFIRM_DATA_MOUNT/apt/evaluator-private/agent_split_manifest.json",
-  "upstream": "/CONFIRM_DATA_MOUNT/apt/upstream-private/source-metadata",
-  "authorized_tasks": []
-}

@@ -46,7 +46,7 @@ def get_default_cfg(args):
     cfg._artifact_dir = args.artifact_dir_in_container or DEFAULT_ROOT_ARTIFACT_DIR
 
     cfg._test_mode = args.test_mode
-    cfg._debug = not args.wandb
+    cfg._debug = True
     cfg._is_running_mc_dropout = False
 
     cfg._force_restart = args.force_restart
@@ -110,9 +110,9 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
         action="store_true",
         help="Starts pipeline in a fresh new task path",
     )
-    parser.add_argument("--wandb", action="store_true", help="Whether to submit logs to wandb")
+    pass
     parser.add_argument(
-        "--project", type=str, default="", help="Name of the wandb project (optional)"
+        "--project", type=str, default="", help="Project label (optional)"
     )
     parser.add_argument("--exp", type=str, default="", help="Name of the experiment")
     parser.add_argument(
@@ -131,7 +131,7 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
         "--tuning_mode",
         type=str,
         default="none",
-        help="Name of the tuning mode to run the pipeline with wandb sweeps",
+        help="Name of the tuning mode to run the pipeline",
     )
     parser.add_argument(
         "--tuned", action="store_true", help="Whether to load the best fine-tuned hyperparameters"
@@ -139,9 +139,9 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
     parser.add_argument(
         "--tuning_file_path", default="", help="If set, use the given YML path for tuning"
     )
-    parser.add_argument("--sweep_id", default="", help="ID of a wandb sweep for multi-agent runs")
+    parser.add_argument("--sweep_id", default="", help="Sweep identifier (unsupported)")
     parser.add_argument(
-        "--artifact_dir_in_container", default="", help="ID of a wandb sweep for multi-agent runs"
+        "--artifact_dir_in_container", default="", help="Sweep identifier (unsupported)"
     )
     parser.add_argument(
         "--test_mode",
@@ -460,7 +460,7 @@ def get_yml_cfg(args):
         tuning_file = (
             "orthrus" if args.model in ["orthrus_non_snooped", "orthrus_fixed"] else args.model
         )
-        if args.model == "orthrus_fixed" and args.dataset == "CLEARSCOPE_E3":  # speciifc case
+        if args.model == "orthrus_fixed" and args.dataset == "clearscope_e3":  # speciifc case
             tuning_file = args.model
         yml_file = get_yml_file(
             f"tuned_{tuning_file}", folder=f"tuned_baselines/{cfg.dataset.name.lower()}/"

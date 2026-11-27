@@ -1,6 +1,6 @@
 import os
 
-import wandb
+
 
 from pidsmaker.detection.evaluation_methods import (
     edge_evaluation,
@@ -33,7 +33,7 @@ def standard_evaluation(cfg, evaluation_fn):
     )
     out_dir = cfg.detection.evaluation._precision_recall_dir
 
-    save_files_to_wandb = cfg._experiment != "uncertainty"
+    save_plot_files = cfg._experiment != "uncertainty"
 
     for model_epoch_dir in sorted_files:
         log(f"[@{model_epoch_dir}] - Test Evaluation", pre_return_line=True)
@@ -54,37 +54,34 @@ def standard_evaluation(cfg, evaluation_fn):
 
         stats["epoch"] = int(model_epoch_dir.split("_")[-1])
 
-        if save_files_to_wandb:
-            # stats["simple_scores_img"] = wandb.Image(os.path.join(out_dir, f"simple_scores_{model_epoch_dir}.png"))
+        if save_plot_files:
 
             scores = os.path.join(out_dir, f"scores_{model_epoch_dir}.png")
             if os.path.exists(scores):
-                stats["scores_img"] = wandb.Image(scores)
+                stats["scores_img"] = str(scores)
 
             # pr = os.path.join(out_dir, f"pr_curve_{model_epoch_dir}.png")
             # if os.path.exists(pr):
-            #     stats["precision_recall_img"] = wandb.Image(pr)
 
             adp = os.path.join(out_dir, f"adp_curve_{model_epoch_dir}.png")
             if os.path.exists(adp):
-                stats["adp_img"] = wandb.Image(adp)
+                stats["adp_img"] = str(adp)
 
             seen_scores = os.path.join(out_dir, f"seen_score_{model_epoch_dir}.png")
             if os.path.exists(seen_scores):
-                stats["seen_scores_img"] = wandb.Image(seen_scores)
+                stats["seen_scores_img"] = str(seen_scores)
 
             discrim = os.path.join(out_dir, f"discrim_curve_{model_epoch_dir}.png")
             if os.path.exists(discrim):
-                stats["discrim_img"] = wandb.Image(discrim)
+                stats["discrim_img"] = str(discrim)
 
-        wandb.log(stats)
+        pass
 
         best_metrics = best_metric_pick_best_epoch(stats, best_metrics, cfg)
 
-    if save_files_to_wandb:
+    if save_plot_files:
         # We only store the scores for the best run
-        # wandb.save(best_metrics["stats"]["scores_file"], out_dir)
-        wandb.save(best_metrics["stats"]["neat_scores_img_file"], out_dir)
+        pass
 
     return best_metrics["stats"]
 

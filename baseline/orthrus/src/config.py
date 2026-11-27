@@ -1,3 +1,4 @@
+from storage import SEED
 import argparse
 import os
 import hashlib
@@ -141,7 +142,7 @@ TASK_ARGS = {
 }
 
 DATASET_DEFAULT_CONFIG = {
-     "THEIA_E5": {
+     "theia_e5": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "theia_e5",
           "database_all_file": "theia_e5",
@@ -158,7 +159,7 @@ DATASET_DEFAULT_CONFIG = {
                ["E5-THEIA/node_THEIA_1_Firefox_Drakon_APT_BinFmt_Elevate_Inject.csv" , '2019-05-15 14:47:00', '2019-05-15 15:08:00'],
           ]
      },
-     "THEIA_E3": {
+     "theia_e3": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "theia_e3",
           "database_all_file": "theia_e3",
@@ -180,7 +181,7 @@ DATASET_DEFAULT_CONFIG = {
                ["E3-THEIA/node_Firefox_Backdoor_Drakon_In_Memory.csv" , '2018-04-10 14:30:00', '2018-04-10 15:00:00'],
           ]
      },
-     "CADETS_E5": {
+     "cadets_e5": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "cadets_e5",
           "database_all_file": "cadets_e5",
@@ -199,7 +200,7 @@ DATASET_DEFAULT_CONFIG = {
                ["E5-CADETS/node_Nginx_Drakon_APT_17.csv" , '2019-05-17 10:15:00', '2019-05-17 15:33:00'],
           ]
      },
-     "CADETS_E3": {
+     "cadets_e3": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "cadets_e3",
           "database_all_file": "cadets_e3",
@@ -221,7 +222,7 @@ DATASET_DEFAULT_CONFIG = {
                ["E3-CADETS/node_Nginx_Backdoor_13.csv" , '2018-04-13 09:03:00', '2018-04-13 09:16:00'],
           ],
      },
-     "CLEARSCOPE_E5": {
+     "clearscope_e5": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "clearscope_e5",
           "database_all_file": "clearscope_e5",
@@ -244,7 +245,7 @@ DATASET_DEFAULT_CONFIG = {
                ["E5-CLEARSCOPE/node_clearscope_e5_tester_0517.csv", '2019-05-17 16:20:00', '2019-05-17 16:28:00'],
           ],
      },
-     "CLEARSCOPE_E3": {
+     "clearscope_e3": {
           "raw_dir": "/data/",  # NOTE: /path/to/json/files/
           "database": "clearscope_e3",
           "database_all_file": "clearscope_e3",
@@ -279,7 +280,7 @@ def get_default_cfg(args):
      cfg._use_cpu = args.cpu
      cfg._from_weights = args.from_weights
      cfg._from_weights_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "weights/")
-     cfg._seed = args.seed
+     cfg._seed = SEED
 
      # Database: we simply create variables for all configurations described in the dict
      cfg.database = CN()
@@ -291,7 +292,7 @@ def get_default_cfg(args):
      cfg.dataset.name = args.dataset
      for attr, value in DATASET_DEFAULT_CONFIG[cfg.dataset.name].items():
           setattr(cfg.dataset, attr, value)
-     
+
      # Tasks: we create nested None variables for all arguments
      def create_cfg_recursive(cfg, task_args_dict: dict):
           for task, subtasks in task_args_dict.items():
@@ -303,20 +304,19 @@ def get_default_cfg(args):
                     setattr(cfg, task, None)
 
      create_cfg_recursive(cfg, TASK_ARGS)
-     
+
      return cfg
 
 def get_runtime_required_args(return_unknown_args=False, args=None):
      parser = argparse.ArgumentParser()
      parser.add_argument('dataset', type=str, help="Name of the dataset")
      parser.add_argument('--model', type=str, help="Name of the model (Orthrus)")
-     parser.add_argument('--wandb', action="store_true", help="Whether to submit logs to wandb")
+     pass
      parser.add_argument('--exp', type=str, default="", help="Name of the experiment")
      parser.add_argument('--tags', type=str, default="", help="Name of the tag to use. Tags are used to group runs together")
      parser.add_argument('--cpu', action="store_true", help="Whether to run on CPU rather than GPU")
      parser.add_argument('--run_from_training', action="store_true", help="Runs Orthrus from training when graphs are arleady preprocessed")
      parser.add_argument('--from_weights', action="store_true", help="Whether to load Orthrus from pkl weights")
-     parser.add_argument('--seed', type=int, default=0, help="Manual seed")
 
      parser.add_argument('--show_attack', type=int, help="Number of attack for plotting", default=0)
      parser.add_argument('--gt_type', type=str, help="Type of ground truth", default="orthrus")
@@ -324,7 +324,7 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
 
      # All args in the cfg can be also set in the arg parser from CLI
      parser = add_cfg_args_to_parser(TASK_ARGS, parser)
-     
+
      try:
           args, unknown_args = parser.parse_known_args(args)
      except:
@@ -332,7 +332,7 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
           sys.exit(1)
 
      args.model = "orthrus"
-     
+
      if return_unknown_args:
           return args, unknown_args
      return args
@@ -341,9 +341,9 @@ def overwrite_cfg_with_args(cfg, args):
      """
      The framework can be also parametrized using the CLI args.
      These args are priorited compared to yml file parameters.
-     This function simply overwrites the cfg with the parameters 
+     This function simply overwrites the cfg with the parameters
      given within args.
-     
+
      To override a parameter in cfg, use a dotted style:
      ```python orthrus.py --detection.gnn_training.seed=42```
      """
@@ -352,7 +352,7 @@ def overwrite_cfg_with_args(cfg, args):
                cfg_ptr = cfg
                dots = arg.split(".")
                path, attr_name = dots[:-1], dots[-1]
-               
+
                for attr in path:
                     cfg_ptr = getattr(cfg_ptr, attr)
                setattr(cfg_ptr, attr_name, value)
@@ -371,7 +371,7 @@ def set_task_paths(cfg):
                clean_hash_args = ["".join([c for c in str(restart_value) if c not in set(" []\"\'")]) for restart_value in restart_values]
                final_hash_string = ",".join(clean_hash_args)
                final_hash_string = hashlib.sha256(final_hash_string.encode("utf-8")).hexdigest()
-               
+
                subtask_to_hash[subtask_name] = final_hash_string
 
      # Then, for each subtask, we want its unique hash to also depend from its previous dependencies' hashes.
@@ -383,19 +383,19 @@ def set_task_paths(cfg):
                subtask_cfg = getattr(task_cfg, subtask_name)
                deps = sorted(list(get_dependees(subtask_name, TASK_DEPENDENCIES, set())))
                deps_hash = "".join([subtask_to_hash[dep] for dep in deps])
-               
+
                final_hash_string = deps_hash + subtask_to_hash[subtask_name]
                final_hash_string = hashlib.sha256(final_hash_string.encode("utf-8")).hexdigest()
-               
+
                if task in ["graph_construction", "edge_featurization"]:
                     subtask_cfg._task_path = os.path.join(cfg._artifact_dir, task, cfg.dataset.name, subtask_name, final_hash_string)
                else:
                     subtask_cfg._task_path = os.path.join(cfg._artifact_dir, task, subtask_name, final_hash_string, cfg.dataset.name)
-               
+
                # The directory to save logs related to the graph_construction task
                subtask_cfg._logs_dir = os.path.join(subtask_cfg._task_path, "logs/")
                os.makedirs(subtask_cfg._logs_dir, exist_ok=True)
-     
+
      # graph_construction paths
      cfg.graph_construction.build_graphs._graphs_dir = os.path.join(cfg.graph_construction.build_graphs._task_path, "nx/")
      cfg.graph_construction.build_graphs._tw_labels = os.path.join(cfg.graph_construction.build_graphs._task_path, "tw_labels/")
@@ -416,7 +416,7 @@ def set_task_paths(cfg):
 
      # Triage paths
      cfg.attack_reconstruction.tracing._tracing_graph_dir = os.path.join(cfg.attack_reconstruction.tracing._task_path, "tracing_graphs")
-     
+
      # TODO
      cfg.postprocessing._task_path = None
 
@@ -443,7 +443,7 @@ def validate_yml_file(yml_file: str):
                               # Optional: check for type correctness
                          if not isinstance(sub_config, sub_tasks):
                               raise TypeError(f"Parameter '{' > '.join(path + [key])}' should be of type {sub_tasks.__name__}.")
-     
+
      validate_config(user_config, TASK_ARGS)
      print(f"YAML configuration file \"{yml_file.split('/')[-1]}\" is valid")
 
@@ -451,7 +451,7 @@ def check_args(args):
      available_models = os.listdir(os.path.join(os.path.dirname(os.path.dirname(__file__)), "config"))
      if not any([args.model in model for model in available_models]):
           raise ValueError(f"Unknown model {args.model}. Available models are {available_models}")
-     
+
      available_datasets = DATASET_DEFAULT_CONFIG.keys()
      if args.dataset not in available_datasets:
           raise ValueError(f"Unknown dataset {args.dataset}. Available datasets are {available_datasets}")
@@ -459,7 +459,7 @@ def check_args(args):
 def check_task_dependency_graph(yml_file: str):
      with open(yml_file, 'r') as file:
           user_config = yaml.safe_load(file)
-     
+
      subtasks = [j for i in user_config.values() for j in i]
      deps = TASK_DEPENDENCIES
      subtask_set = set(subtasks)
@@ -480,7 +480,7 @@ def check_task_dependency_graph(yml_file: str):
 def get_yml_cfg(args):
      # Checks that CLI args are OK
      check_args(args)
-     
+
      # Inits with default configurations
      cfg = get_default_cfg(args)
 
@@ -491,7 +491,7 @@ def get_yml_cfg(args):
 
      # Overrides default config with config from yml file
      cfg.merge_from_file(yml_file)
-     
+
      # Overwrites args to the cfg
      overwrite_cfg_with_args(cfg, args)
 
@@ -542,7 +542,7 @@ def flatten_arg_values(cfg):
                          helper(f"{key}={value}", flatten_list)
           else:
                flatten_list.append(dict_or_val)
-     
+
      flatten_list = []
      helper(cfg, flatten_list)
      return flatten_list
@@ -572,7 +572,7 @@ def add_cfg_args_to_parser(cfg, parser):
                return separator_dict
 
           return _create_separator_dict(deepcopy(nested_dict))
-   
+
      separator_dict = nested_dict_to_separator_dict(cfg)
 
      for k, v in separator_dict.items():

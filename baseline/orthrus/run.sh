@@ -15,4 +15,4 @@ for arg in "$@"; do
 done
 
 # Execute the Python script with the passed arguments
-PYTHONHASHSEED=0 nohup python src/orthrus.py $args --wandb &
+PYTHONHASHSEED=42 nohup python src/orthrus.py $args  &

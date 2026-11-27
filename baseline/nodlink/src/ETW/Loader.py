@@ -6,14 +6,14 @@ class Loader(torch.utils.data.Dataset):
         super(Loader, self).__init__()
         self.dataset = ''
         self.idx2processnum = []
-    
+
     def __len__(self):
         return len(self.dataset)
-    
+
     def __getitem__(self, idx):
         data = self.dataset[self.idx2processnum[idx]]
         return data
-    
+
 class Train_Loader(Loader):
     def __init__(self, path):
         super(Train_Loader, self).__init__()

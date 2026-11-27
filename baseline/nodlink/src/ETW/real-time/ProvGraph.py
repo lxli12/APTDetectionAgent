@@ -71,8 +71,8 @@ class ProvGraph(object):
             self.attack_process = set(['764fca56fee5525bd098ae311e073bfb', '484f2e9e85b7e62dddd465a31198b585', 'be40b7b24c3f1cfd6679a4b01d056551', '6aa4b847eacd92f5e2c681a0d3c54a03', '6d7355758464615200f7aa4b8743e16d', 'c8fec1ae0c091f3b6c091617ccc35f9b', 'fb7c3d30d2ede90d1b60f559145211b8', '747b302d0a5747497a39d11e41efbf82', 'ee89d7c76d0b239c6790833dabb32534', '3f11106677a3a7783e77278e987ceab0', 'f62f117f72acc2bd9fc55fbf2551d586', 'dafb9acf62a3c17b609c217b9f6ebafd', '24ebedb2c2f077bb2eeae7a6e6f6f5ca', '1e2f7d4afdedff6e4e0be8378bf059a2', '6ea1872984a507282fc609fa9b9a76ca', 'bd564e0db1992d4bc0fc7139a4b7d6a9', '4b1d560f1821ad43a18427b64366b8fa', 'e1af9edecf8a93ce10c5183a287ed85e', '5c1f1ec6667430a87316f608d94b08fb', '7fbf49bfe0c7cde8f5d0f5421c5b18eb', '6f4214d38f991b8722648c02d50b675b', '3637266d9466dfb354c8772ff0f98641', 'd2eb3ad6a536c74d3c752b140426a45c', 'c2c7e73fd2cd1797ba62fa01ef623e84', '15094515321e9a167576fb6c4f3c433f', 'b868af32b977dfa5011d88627c0af145', 'ed7c8c83c0b6b1df0327e707903d52b6', '307da1fa3a178afd457660831860edf4', '44786c5c50d71bc00e04e633bdd0b831', '225c8f50794427b2fb461024dafdde54', '2d9fbaa11285195278b7628f2caaeb0f', '33de4b9ea8f1c9aafe92710419d95143', '2752bc2703e41eaf33a2301cfa1f5c1f', '04f5a5a45fdb50084ab3708c9c908fc0', 'a0f6003803e827608b224c04e364f438', '091a0c1f09e73353a6d8e8ba84f1cade', 'c048a7a0768926eb85be76c14142d6de', '9dedd3ea211f0390339381739d51dada', 'd473594f5acf4b329514538c244fabab', '3e8a8baf0b5590d91eba150688a32ab1', '17779c98dd6da8170a9de2d84aa835ba', '1b8326ac3bb130497a914bf3e61a32cc', '49d9f7376e5f19bf033f9e72a9cf34c6', '5bbea65f624ffa1f320b4d75fe1c7ea7', 'bd96749d1abf7e07bd8225a91174cda6', '008f14889fd6d6148f5e9c70432e663c', '9ede27e6212e0843fd5c4430232186b5', 'b04e523bfedd353c6e3bb7cc319d14b4', '2c6e292ad77c072b4c92b94914852d30', '52d0ca37a3c5fe8f3309e9fa0273634b', 'dbd5b344fb014d28a76ca731fcc57fff', '5c58da0b111b362defa12ab596180ddf', '55298e9ae4d311fe243de9fc1e533f84', '9396883177bd36660ae7c646114e0e5e', '84e12f6250d627d6ba1a12f3dddbd04c', '759704b886ac06733f8fc992bfc7de9c', '5715235bc2b02e9f34d890fa14953938', '5e12637dd830aed4f3cb549fac7dfd9b', 'fab3fff54cc4f783e5a72071af32cd3e', '4e70650635a98288f1f0cfe04b550dab', 'abf3516eb4f4caeb03ce2dfa19dbc2a7', 'a1e8de60e23e3f324c36b9378969ea08', '2ac870b17c92ab54a7ba9547aebcb305', 'e39d571f71d6292902c3c39a5e21c977', '52d7b261ba14c817842d0a2f9b538b0f', '3ee4ec5a751ed1179f2d924769316085', 'c36e2b63556a5ccfd5a78b59db63fed0', '339308cb6bd88b55125faead9ace911c', 'c1d589e40a769447021fd2acc65a40c8', 'f0e4df06ae86e6c323d83ff3c072a879', '809e51ee3cbff21501be81c061738d1b', 'cbe340e3ff67718ae324a5e4390237be', 'b55c667a37006e047e54e885b1eaf9fe', '9f5384bdc4cebf0cb642ba187a479ec0', 'a7282139cf9f0cbf076f55d4e7902ba6', '0cdaee25d0cd9116e3812f4e6d4fe9a4', '5587f150c0358f0ad3dcf9f84dd71ee6', 'b858a13262f386fbac41cd17374e1ac7', 'a3b86bada278894aa453d9c6bdbe1274', '25a14ba702abfec52c13f7e33b886299', '5eea79c6c531f29341ae4e25b6fe9d6b', '2d954ddcd0093da192abe80dd3f83e11', '278cc8115c77c430c1d14a2b744f88dc', '2661adaa332a1c223922cd347dbfb7b5', 'd8f0ed902b7550668b57d563c541d0d1', '1ded9060df1fda735d79b550201b0c67', '2c6a2a71db489f4561e5a85ef8fd1482', 'd7a9ad19052ee4098a8b5c735701e544', '3169ebd8b6031ce8956adb0ed2a3f858', '8b2f9b22ecfe6b2ddb52a77761619846', 'de4f9baea5244cdf958a623a2dd72028', 'e9d89963ab9fceb9ff089e2eaaf225eb', '2a60c3d87d451d150a37d0f31fa6911c', '9df1b94afc0353f76deb49d55190ae13', '1e7eb86b40f4c3f68f0f51e223070154', '3a259778269282e4a09b4a856797dc15', '0c3d74ba40536293c20233ac3cfb6720', '55a73d532f718229128ec346dbd4ee6b', '8249e89792dda0719d8582200659ad02', '4a57d81060bf4867ec40f15dd03b627e', '67d9cae75a2d14696ab25a260cf0010e', 'dac0ed1dc93f2cb4ccecb2bae549acd8', '9194afceb5d8129dd23f83b6a04376d7', '44699200bc08dcb978c30ba671a609ca', 'bc69c69958320e3ca2e4968545d7b0c2', 'b94d0583eb0e99d10df3aa3a2ce5a8c2', '89bf84dafc665b4bbbd07f618b4242fc', 'bdb8bdb62d428be491244ec8f5d1dbb8', '85d6e762c3b92380ba653e6f44637323', '371a17f7f42975fa3da87b974b267213', '9d0dafe13ade690edad4e0da3c968cd9', '786c5bdb18b5a11056a54759d5657969', '9fbad24cff99105de50031447920738b', '995a2aa04d7cf345fdbaaac71792cc30', 'aa7bac2c8ad523fd9cf42818540c1f63', 'e7b99b95470525851849a9e32794d9dc', 'e036be85de6c8d6a91d48b577e508c3c', '39574f9a5022bca38a1311f0d7241e77', '41763c7e00328748423ea7d80ed9dc79', '59341dca416c4f949c0994e65e2f2982', 'e19b64fbfd12a97cc150eb61db8ca60e', 'ffd9f1cb634eff0254ee323364d2c18a', '939fa1c205ab2074b644e9c474f8d278', 'a72132b3a4fe293868d34fe8c355c86d', '62b14810ae5b30e790fd6dba0c4a984b', 'e59436d33fe479afe5717e2c2281c1fc', 'c76b8591b1015a9be42ea9821efd3785', 'ecfe951c4581a5ec041a1e5dd55243f9', '8819ad4e484e7252de2df0b31a41dcce', '969a027b2bcf1e638bc0d6d346a67e3c', '2f59412338daa45b9011a9e252568a40', '9eb942893ded97f1c0ddd00791761070', 'a8838e8ff703f1eda68ab14e86e08fe8', '750a8ef07d281b08f4c7b55ed7890b16', '3f35843b3c2c569f5f1dd0cc6accdddb'])
         self.nodes = defaultdict(dict)
         print(len(self.attack_process))
-         
-        
+
+
     def graph_add_node_mgr(self, row, key, event_type):
         self.lock.acquire()
         node_attr = {}
@@ -146,7 +146,7 @@ class ProvGraph(object):
         r = np.mean(tmp,axis=0)
         return r.tolist()
     # def Gettfidf(self,node_attr_vec):
-        
+
     #     cos = cosine_similarity([node_attr_vec],list(self.tfidf.values()))
     #     sim_list = []
     #     for i in cos[0]:
@@ -173,7 +173,7 @@ class ProvGraph(object):
         if update_node_list == -1:
             self.thread_lock.release()
             return
-            
+
         relabel_dic = {}
         for node in self.G.nodes():
             origion = node
@@ -208,7 +208,7 @@ class ProvGraph(object):
         #     if attr == "cron" or attr == "bash" or attr == "sh" or attr == "sshd":
         #     if attr == "cron":
         #         cron_list.append(node)
-        
+
         self.G = nx.DiGraph(self.G)
         # cron_process = set()
         # reserved_process = dict()
@@ -249,7 +249,7 @@ class ProvGraph(object):
 
 
         print('update_list ', len(update_node_list))
-        
+
         # node_centrality = nx.eigenvector_centrality(self.G,max_iter=200,tol = 1e-2)
 
         connected_graph_list = self.propagation(update_node_list)
@@ -258,9 +258,9 @@ class ProvGraph(object):
         self.update_cache(connected_graph_list,topK)
         print('update finished')
         self.thread_lock.release()
-    
 
-    def merge_nodes(self,g,nodes, new_node,remove_nodes_list): 
+
+    def merge_nodes(self,g,nodes, new_node,remove_nodes_list):
         edge = list(g.edges(nodes,data=True))
         edge.extend(list(g.in_edges(nodes,data=True)))
         for n1,n2,data in edge:
@@ -272,7 +272,7 @@ class ProvGraph(object):
                 g.add_edge(new_node,n2,e_type = data['e_type'])
             elif n2 in nodes:
                 g.add_edge(n1,new_node,e_type = data['e_type'])
-    
+
         self.nodes[new_node]['score'] = max(max([self.GetNodeScore(i) for i in nodes]),self.nodes[new_node]['score'])
         for i in nodes:
             self.taylor_map[i] = new_node
@@ -286,7 +286,7 @@ class ProvGraph(object):
             if t.count('/') >= threshold or t.count('/') >= 3:
                 return n
         return -1
-    
+
     def graph_taylor(self,g):
         cnt = 0
         remove_nodes_list = set()
@@ -294,7 +294,7 @@ class ProvGraph(object):
             if g.degree(node) < 5 or node in remove_nodes_list:
                 continue
             rbp = RandomBinaryProjections('rbp', 10)
-            engine = Engine(256, lshashes=[rbp])    
+            engine = Engine(256, lshashes=[rbp])
             merge_node = defaultdict(list)
             for i in g.successors(node):
                 if i in remove_nodes_list:
@@ -321,13 +321,13 @@ class ProvGraph(object):
                     remove_nodes_list |= set(merge_node[i][1:])
             merge_node = defaultdict(list)
             rbp = RandomBinaryProjections('rbp', 10)
-            engine = Engine(256, lshashes=[rbp]) 
+            engine = Engine(256, lshashes=[rbp])
             for i in g.predecessors(node):
                 if i in remove_nodes_list:
                     continue
                 name = self.GetNodeNewName(i)
                 if name == -1:
-                    continue                              
+                    continue
                 v = np.array([])
                 if self.GetNodeType(i) == NODE_TYPE.PROCESS:
                     v = self.GetEmbedding(name.split('/'), self.c2v)
@@ -360,7 +360,7 @@ class ProvGraph(object):
                     continue
                 merge_node = defaultdict(list)
                 rbp = RandomBinaryProjections('rbp', 10)
-                engine = Engine(256, lshashes=[rbp])   
+                engine = Engine(256, lshashes=[rbp])
                 for i in g.successors(node):
                     if i in remove_nodes_list:
                         continue
@@ -379,14 +379,14 @@ class ProvGraph(object):
                     else:
                         c = name
                         engine.store_vector(np.array(v), name)
-                    merge_node[c].append(i)  
-            
+                    merge_node[c].append(i)
+
                 for i in merge_node:
                     if len(merge_node[i]) >= 2:
                         g = self.merge_nodes(g,merge_node[i][1:],merge_node[i][0],remove_nodes_list)
                         remove_nodes_list |= set(merge_node[i][1:])
                 rbp = RandomBinaryProjections('rbp', 10)
-                engine = Engine(256, lshashes=[rbp])  
+                engine = Engine(256, lshashes=[rbp])
                 merge_node = defaultdict(list)
                 for i in g.predecessors(node):
                     if i in remove_nodes_list:
@@ -406,7 +406,7 @@ class ProvGraph(object):
                         c = name
                         engine.store_vector(np.array(v), name)
 
-                    merge_node[c].append(i)                        
+                    merge_node[c].append(i)
                 for i in merge_node:
                     if len(merge_node[i]) >= 2:
                         g = self.merge_nodes(g,merge_node[i][1:],merge_node[i][0],remove_nodes_list)
@@ -495,7 +495,7 @@ class ProvGraph(object):
         attr_list = {}
         for i in self.G.predecessors(node):
             score[i] = (self.GetNodeScore(i), self.G.out_degree(i)/ (self.G.in_degree(i) + 1))
-        
+
         new_score = sorted(score.items(), key=lambda d: (d[1][0],d[1][1]), reverse=True)[:10]
         node_list = [i[0] for i in new_score]
         for i in node_list:
@@ -507,7 +507,7 @@ class ProvGraph(object):
             subgraph |= x
 
         return subgraph
-        
+
     def GetforeSubgraph(self, node, depth,sense):
         subgraph = set()
         if depth == 0:
@@ -517,7 +517,7 @@ class ProvGraph(object):
         attr_list = {}
         for i in self.G.successors(node):
             score[i] = (self.GetNodeScore(i),self.G.out_degree(i)/ (self.G.in_degree(i) + 1))
-        
+
         new_score = sorted(score.items(), key=lambda d:(d[1][0],d[1][1]), reverse=True)[:10]
         node_list = [i[0] for i in new_score]
 
@@ -530,7 +530,7 @@ class ProvGraph(object):
             subgraph |= x
 
         return subgraph
-        
+
     def propagation(self,update_node_list, f_depth = 5, b_depth = 5, alg = 'sum'):
         if alg == 'sum':
             subgraph_node = set(update_node_list)
@@ -550,7 +550,7 @@ class ProvGraph(object):
                 # assert(nx.is_weakly_connected(g))
                 g.graph['score'] = np.sum([self.GetNodeScore(i) for i in g.nodes()])
                 connected_graph.append(g)
-            
+
             return connected_graph
 
     def GetSubset(self,mmap,x,y):
@@ -570,7 +570,7 @@ class ProvGraph(object):
                 result += self.GetSubset(mmap,i,y)
 
         return result
-    
+
     def MergeGraph(self,graph_cache,graph_list):
         connection_map = np.zeros((len(graph_cache), len(graph_list)), dtype=int)
         for i,g1 in enumerate(graph_cache):
@@ -594,7 +594,7 @@ class ProvGraph(object):
             if np.all(col == 0):
                 cache_graph = CacheGraph(graph_list[y])
                 merged_graph_list.append(cache_graph)
-         
+
         Merged_graph = []
         while not np.all(connection_map == 0):
             start_x, start_y = 0, 0
@@ -608,7 +608,7 @@ class ProvGraph(object):
                         break
                 if find:
                     break
-            
+
             r = self.GetSubset(connection_map,start_x,start_y)
             r.append(start_x)
             r.append(start_y + connection_map.shape[0])
@@ -637,20 +637,20 @@ class ProvGraph(object):
             # assert(nx.is_weakly_connected(G))
             G.graph['score'] = np.sum([self.nodes[node]['score'] for node in G.nodes])
             merged_graph_list.append(CacheGraph(G))
-        
-        return merged_graph_list    
-        
-            
+
+        return merged_graph_list
+
+
     def update_cache(self,graph_list,topK):
         merged_graph_list = self.MergeGraph(self.graph_cache,graph_list)
         merged_graph_list = [g for g in merged_graph_list if g.GetGraphScore() > 0 and g.graph.number_of_nodes() > 10]
         score = [x.GetGraphScore() for x in merged_graph_list]
         if len(score) == 0:
-            return 
+            return
         print(score)
         if len(score) < 3:
             self.graph_cache = merged_graph_list[:topK]
-            return 
+            return
         # Different method
         # cov = EllipticEnvelope(random_state=0).fit_predict(score)
         # clf = OneClassSVM(kernel="rbf",gamma='auto').fit(score)
@@ -666,11 +666,11 @@ class ProvGraph(object):
             g = merged_graph_list[i].graph
             print('[Alert]: ', score[i], len(g.nodes()),self.attack_node(g.nodes()))
         merged_graph_list.sort(key = lambda x: x.GetGraphScore(),reverse = True)
-        
-        
+
+
         self.graph_cache = merged_graph_list[:topK]
         print('size of cache:',get_size(self.graph_cache))
-        
+
     def attack_node(self,node_list):
         result = []
         for node in node_list:

@@ -1,45 +1,66 @@
 # Server only. episodes.json must contain coordinator-approved full EpisodeTasks.
-base_model_path: /root/autodl-tmp/llm-models/Qwen3-8B
-sft_checkpoint: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0/checkpoints/step-REPLACE
-episode_manifest: /root/autodl-tmp/data/rl/v1/train.json
-output: /root/autodl-tmp/result/learning/rl/EXPERIMENT/seed-0
+# base_model_path：本地基础模型路径；运行前必须指定真实路径。
+base_model_path: '@model_root/llm-models/Qwen3.5-9B'
+# sft_checkpoint：强化学习初始化使用的 SFT 检查点路径。
+sft_checkpoint: '@result.sft/EXPERIMENT/checkpoints/step-REPLACE'
+# episode_manifest：强化学习任务清单路径。
+episode_manifest: '@data.rl_episodes'
+# output：本次训练输出目录。
+output: '@result.rl/EXPERIMENT'
+# device：执行设备，例如 cuda、cuda:0 或 cpu。
 device: cuda
-seed: 0
-knowledge_manifest_hash: sha256:REPLACE_WITH_COMPLETE_KNOWLEDGE_MANIFEST_HASH
+# epochs：训练轮数。
 epochs: 2
+# learning_rate：优化器学习率。
 learning_rate: 0.000005
+# num_generations：每个训练任务采样的候选轨迹数。
 num_generations: 4
+# H：DEC 信用向前回溯的决策步数。
 H: 4
+# kappa：DEC 信用随决策距离衰减的系数，范围 0～1。
 kappa: 0.8
+# alpha：DEC 直接证据信用权重；与 gamma 之和不超过 1。
 alpha: 0.4
+# gamma：DEC 异常线索信用的权重；与 alpha 之和不超过 1。
 gamma: 0.3
+# lambda_dec：决策信用在组归一化优势中的权重。
 lambda_dec: 0.3
+# credit_clip：标准化决策信用的对称裁剪边界。
 credit_clip: 3.0
+# clip_epsilon：策略概率比的 PPO 裁剪幅度。
 clip_epsilon: 0.2
+# beta：RL 损失中参考策略 KL 惩罚系数。
 beta: 0.01
+# temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
 temperature: 0.7
 # RL/base/SFT消融应保持同一实际tokenizer和消息格式；计入输出预留。
 context:
+  # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
   max_input_tokens: 16384
+  # max_output_tokens：单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
   max_output_tokens: 4096
+  # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
   safety_margin_tokens: 256
   # 本地模型容量读取model.config，tokenizer复用训练实例，不单独加载。
-  limits: {recent_actions: 12, card_page_size: 20}
+# evaluator_command：独立评估进程的命令和参数；不向策略暴露私有标签。
 evaluator_command:
-  - /CONFIRMED_DATA_DISK/apt/envs/agent/bin/python
+  - '@runtime.python'
   - -I
   - -m
   - evaluation
   - client
   - --socket
-  - /CONFIRMED_DATA_DISK/apt/reward-ipc/reward.sock
+  - '@runtime.reward_socket'
   - --evaluator-uid
   - REPLACE_WITH_EVALUATOR_NUMERIC_UID
-# resume_from: /root/autodl-tmp/result/learning/rl/EXPERIMENT/seed-0/recovery.json
 
 # 梯度范数裁剪阈值；同时写入训练运行记录。
+# max_grad_norm：梯度全局范数裁剪阈值。
 max_grad_norm: 1.0
 optimizer:
+  # weight_decay：优化器权重衰减系数。
   weight_decay: 0.01
+  # betas：Adam 优化器一阶和二阶矩指数衰减系数。
   betas: [0.9, 0.999]
+  # eps：Adam 优化器分母的数值稳定项。
   eps: 1.0e-8

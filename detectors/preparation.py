@@ -1,0 +1,1119 @@
+"""检测器任务、依赖身份和产物准备编排。"""
+
+
+from __future__ import annotations
+
+from importlib.metadata import PackageNotFoundError, version
+from itertools import groupby
+from pathlib import Path
+from types import SimpleNamespace
+import fcntl
+import importlib
+import importlib.util
+import json
+import os
+import platform
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+from gensim.models import FastText
+from torch_geometric.data import Batch
+import torch
+import yaml
+
+from artifacts import ArtifactStore, ResultStore, update_run
+from baseline.common import build_graph_store
+from baseline.ocr_apt.subgraphs import score_window_subgraphs
+from baseline.native_io import upstream_source
+from config import load_config, resource_root
+from detectors.artifacts import (
+    detector_result_root,
+    iter_visible_rows,
+    load_deployment,
+    verify_prepared_artifact,
+    write_score_shards,
+)
+from detectors.inference import (
+    NormalReference,
+    reference_profile,
+)
+from detectors.native import runtime_descriptor
+from detectors.training import (
+    NODLINKTrainer,
+    OCRAPTTrainer,
+    _TRAIN_LOCK,
+    early_stopping_config,
+    models_PINS,
+    organize_training_output,
+)
+from preprocessing.datasets import (
+    DatasetAdapter,
+    Visibility,
+    date_bounds,
+    get_rel2id,
+    public_dataset,
+    source_TEST as TEST,
+    source_TRAIN as TRAIN,
+)
+from preprocessing.features.ocr_apt import (
+    ocr_features,
+    fit_time_bounds,
+    typed_relation_vocabulary,
+)
+from preprocessing.features.text import fit_nodlink_text, nodlink_features
+from preprocessing.features.views import input_identity, prepare_source
+from runtime_metrics import Progress, log_tqdm, record_run
+from storage import (
+    SEED,
+    load_yaml,
+    atomic_json,
+    digest,
+    file_hash,
+    load_tensor_artifact,
+    require_test_inputs,
+)
+
+
+def materialize_stage(store, kind, parameters, dependencies, builder):
+    """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
+    with Progress(total=1, desc=f"Preparing: {kind}", unit="stage") as progress:
+        try:
+            result = store.materialize(kind, parameters, dependencies, builder)
+        except Exception as exc:
+            progress.set_description(f"Failed: {kind} ({type(exc).__name__})")
+            raise
+        progress.update(1)
+    return result
+
+
+def runtime_versions():
+    result = {"python": platform.python_version()}
+    for name in ("torch", "torch-geometric", "numpy", "scipy", "pydantic"):
+        try:
+            result[name] = version(name)
+        except PackageNotFoundError:
+            result[name] = None
+    return result
+
+
+def implementation_identity(spec):
+    """Hash controller/runtime helpers and the installed plugin's source tree."""
+    module_name = spec.adapter.split(":")[0]
+    loaded = sys.modules.get(module_name)
+    origin = getattr(loaded, "__file__", None)
+    if not origin:
+        found = importlib.util.find_spec(module_name)
+        origin = found.origin if found else None
+    if not origin or not Path(origin).is_file():
+        raise ValueError("plugin must have an inspectable installed source file")
+    plugin = Path(origin).resolve()
+    package_root = plugin.parent
+    while (package_root.parent / "__init__.py").is_file():
+        package_root = package_root.parent
+    benchmark = Path(__file__).resolve().parents[1]
+    roots = {
+        "controller": benchmark / "detectors",
+        "datasets": benchmark / "preprocessing",
+        "plugin": package_root,
+        "baseline": resource_root() / "baseline",
+    }
+    hashes = {
+        name: file_hash(benchmark / name)
+        for name in ("storage.py", "artifacts.py", "config.py", "experiments.py")
+    }
+    for label, root in roots.items():
+        for path in sorted(root.rglob("*")):
+            if "__pycache__" in path.parts or path.suffix not in {
+                ".py",
+                ".json",
+                ".yaml",
+                ".yml",
+            }:
+                continue
+            if path.is_symlink():
+                raise ValueError("implementation sources cannot be symlinks")
+            if path.is_file():
+                hashes[label + "/" + str(path.relative_to(root))] = file_hash(path)
+    return {"hash": digest(hashes), "files": hashes}
+
+
+def jobs(config, split):
+    allowed = set(TRAIN if split == "agent_train" else TEST)
+    # 展开已启用检测器的分区和随机种子任务。
+    for spec in config.detectors:
+        if spec.enabled:
+            implementation = implementation_identity(spec)
+            module, name = spec.adapter.split(":")
+            plugin = getattr(importlib.import_module(module), name)
+            for partition in spec.supported_partitions:
+                if partition in allowed:
+                    inputs = plugin.input_identity(
+                        spec, partition, config.partitions[partition]
+                    )
+                    body = spec.model_dump(
+                        mode="json",
+                        exclude={
+                            "supported_partitions",
+                            "enabled",
+                            "partition_parameters",
+                        },
+                    )
+                    body["partition_parameters"] = spec.partition_parameters.get(
+                        partition, {}
+                    )
+                    identity = {
+                        "detector": body,
+                        "offline_scoring": config.offline_scoring,
+                        "implementation": implementation,
+                        "inputs": inputs,
+                        "partition": partition,
+                        "source": config.partitions[partition].model_dump(
+                            mode="json"
+                        ),
+                    }
+                    yield spec, partition, digest(identity), identity
+
+
+def gate(config, split):
+    if split not in ("agent_train", "agent_test"):
+        raise ValueError("invalid Agent split")
+    if split == "agent_test":
+
+        if not config.frozen_inventory or not config.frozen_config_hash:
+            raise ValueError("test preparation requires a verified input manifest")
+        require_test_inputs(config.frozen_inventory, config.frozen_config_hash)
+        frozen = json.loads(config.frozen_inventory.read_text())
+        # Freeze the full detector YAML as a input resource, not only capability names.
+        expected = frozen["resources"].get("detector_configuration")
+        if not expected:
+            raise ValueError("freeze lacks detector_configuration")
+        pinned = load_config(expected["path"])
+        if (
+            pinned.registry_hash != config.registry_hash
+            or pinned.partitions != config.partitions
+        ):
+            raise ValueError("detector configuration changed after freeze")
+
+
+def state(config, job, verify=False):
+    spec, partition, key, identity = job
+    root = detector_result_root(
+        config.output_root,
+        partition,
+        spec.template_id,
+        config.experiment,
+    )
+    path = root / "run.json"
+    status, error = "MISSING", None
+    if path.exists():
+        try:
+            _, manifest = load_deployment(path)
+            if manifest["job_key"] != key or manifest["identity"] != identity:
+                raise ValueError(
+                    "experiment configuration changed; use another experiment name"
+                )
+            status = "COMPLETE"
+        except FileNotFoundError:
+            status = json.loads(path.read_text()).get("status", "MISSING").upper()
+        except (ValueError, OSError, KeyError):
+            status, error = "FAILED", "integrity_check_failed"
+    if status != "COMPLETE" and (root / ".prepare.lock").exists():
+        with (root / ".prepare.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                status = "BUILDING"
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                if status in {"RUNNING", "BUILDING"}:
+                    status = "FAILED"
+    if verify and status != "COMPLETE":
+        raise ValueError(f"{spec.template_id}/{partition}: {status}")
+    return {
+        "template_id": spec.template_id,
+        "partition": partition,
+        "split_role": "agent_train" if partition in TRAIN else "agent_test",
+        "key": key,
+        "status": status,
+        "error": error,
+        "manifest": str(path),
+    }
+
+
+def prepare_one(config, job):
+    """准备一次实验；大文件由 ResultStore 直接写入最终职责目录。"""
+    spec, partition, key, identity = job
+    module, name = spec.adapter.split(":")
+    plugin = getattr(importlib.import_module(module), name)
+    root = detector_result_root(
+        config.output_root,
+        partition,
+        spec.template_id,
+        config.experiment,
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run_path = root / "run.json"
+        previous = json.loads(run_path.read_text()) if run_path.exists() else {}
+        if previous.get("job_key") not in (None, key):
+            raise ValueError(
+                "experiment configuration changed; use another experiment name"
+            )
+        if previous.get("deployment"):
+            load_deployment(run_path)
+            return state(config, job, verify=True)
+        if implementation_identity(spec) != identity["implementation"]:
+            raise ValueError("implementation changed after job selection")
+        if (
+            plugin.input_identity(spec, partition, config.partitions[partition])
+            != identity["inputs"]
+        ):
+            raise ValueError("plugin inputs changed after job selection")
+        (root / "config.yaml").write_text(
+            yaml.safe_dump(
+                config.model_dump(mode="json"), allow_unicode=True, sort_keys=False
+            )
+        )
+        update_run(
+            root,
+            status="running",
+            job_key=key,
+            identity=identity,
+        )
+        # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
+        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=root) as scratch:
+            started = time.perf_counter()
+            try:
+
+                artifact = plugin().prepare(
+                    spec,
+                    partition,
+                    config.partitions[partition],
+                    config,
+                    Path(scratch),
+                )
+                if (
+                    artifact["partition"],
+                    artifact["template_id"],
+                ) != (partition, spec.template_id):
+                    raise ValueError("adapter output identity mismatch")
+                if implementation_identity(spec) != identity["implementation"]:
+                    raise ValueError("implementation changed during preparation")
+                if (
+                    plugin.input_identity(spec, partition, config.partitions[partition])
+                    != identity["inputs"]
+                ):
+                    raise ValueError("plugin inputs changed during preparation")
+                artifact["deployment_manifest"] = str(run_path)
+                verification = verify_prepared_artifact(artifact)
+                manifest = {
+                    "status": "COMPLETE",
+                    "job_key": key,
+                    "identity": identity,
+                    "split_role": "agent_train" if partition in TRAIN else "agent_test",
+                    "registry_hash": config.registry_hash,
+                    "artifact": artifact,
+                    "artifact_store": str(config.artifact_store),
+                    "parents": artifact.get("dependency_hashes", {}),
+                    "runtime": runtime_versions(),
+                    "preparation_cost": {
+                        "wall_seconds": time.perf_counter() - started,
+                        "process_peak_rss_bytes": resource.getrusage(
+                            resource.RUSAGE_SELF
+                        ).ru_maxrss
+                        * (1 if platform.system() == "Darwin" else 1024),
+                        "gpu_seconds": None,
+                        "peak_vram_bytes": None,
+                    },
+                    "verification": verification,
+                }
+                manifest["deployment_hash"] = digest(manifest)
+                update_run(root, status="prepared", deployment=manifest)
+                return state(config, job, verify=True)
+            except BaseException as exc:
+                update_run(root, status="failed", error_type=type(exc).__name__)
+                raise
+
+
+def execute(config, command, split):
+    gate(config, split)
+    selected = list(jobs(config, split))
+    if not selected:
+        raise ValueError("no enabled detector/partition/seed combinations")
+    if command == "prepare":
+        return [prepare_one(config, job) for job in selected]
+    if command in ("status", "verify"):
+        return [state(config, job, verify=command == "verify") for job in selected]
+    raise ValueError("unsupported operation")
+
+
+def _parameters(spec, partition, source):
+    """按模板、数据来源、分区覆盖的顺序合并；保留原来的浅合并语义。
+
+    每次返回新字典，候选准备阶段移除临时字段时不会修改已加载配置。
+    嵌套参数整体替换，不擅自改为递归合并。
+    """
+    return {
+        **spec.parameters,
+        **source.parameters,
+        **spec.partition_parameters.get(partition, {}),
+    }
+
+
+class CoreAdapter:
+    """原始评分核心的独立进程入口；完整系统通过同一方法驱动选择后续阶段。"""
+
+    @staticmethod
+    def input_identity(spec, partition, source):
+        params = _parameters(spec, partition, source)
+        return {
+            **input_identity(params, partition, source),
+            "method_config": file_hash(resource_root() / params["method_config"]),
+        }
+
+    # production_data, upstream_commit, stage, runtime_backend, source_identity…。
+    def prepare(self, spec, partition, source, config, work):
+        params = _parameters(spec, partition, source)
+        index_path = prepare_source(params, partition, source, config, work)
+        index = json.loads(index_path.read_text())
+        root = work.parent
+        method = {
+            "velox": "velox",
+            "orthrus": "orthrus",
+            "nodlink": "nodlink",
+        }[spec.template_id]
+        settings = load_yaml(resource_root() / params["method_config"])[method]
+        settings = {**settings, **params.get("method", {})}
+        native_source = (
+            resource_root() / "baseline" / settings.get("source_directory", method)
+        )
+        identity = upstream_source(native_source)
+        shared = (
+            Path(config.artifact_store)
+            / "public_graphs"
+            / digest(
+                {
+                    "snapshot": index["source_snapshot_hash"],
+                    "views": index["views"],
+                    "window_ns": index["window_ns"],
+                }
+            )[7:]
+        )
+        shared.mkdir(parents=True, exist_ok=True)
+        graph_store = shared / "graph.sqlite"
+        with (shared / ".build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not graph_store.exists():
+                temporary = shared / "graph.building.sqlite"
+                temporary.unlink(missing_ok=True)
+                build_graph_store(index_path, temporary)
+                temporary.replace(graph_store)
+                atomic_json(
+                    shared / "source.json",
+                    {
+                        "partition": partition,
+                        "source_index_hash": file_hash(index_path),
+                        "source_snapshot_hash": index["source_snapshot_hash"],
+                    },
+                )
+        job = root / "native-job.json"
+        atomic_json(
+            job,
+            {
+                "system": method,
+                "dataset": partition,
+                "store": str(graph_store),
+                "output": str(root),
+                "source_root": str(native_source),
+                "source": identity,
+                "configuration": settings,
+                "pipeline": "detector",
+                "stage": "all" if config.offline_scoring else "prepare",
+                "device": settings["device"],
+                "cpu_threads": settings["cpu_threads"],
+            },
+        )
+        environment = dict(
+            os.environ,
+            PYTHONHASHSEED=str(SEED),
+        )
+        if settings.get("blas_coretype"):
+            environment["OPENBLAS_CORETYPE"] = settings["blas_coretype"]
+        subprocess.run(
+            [sys.executable, "-m", "baseline.native_worker", "--job", str(job)],
+            env=environment,
+            check=True,
+        )
+        calibration = json.loads((root / "scores/calibration.json").read_text())
+        stream = (
+            json.loads((root / "scores/score-stream.json").read_text())
+            if config.offline_scoring
+            else {"artifact_kind": "runtime_resources"}
+        )
+        runtime = dict(params["runtime"])
+        runtime["blas_coretype"] = settings.get("blas_coretype")
+        if method == "nodlink":
+            runtime.update(
+                update_interval_ns=settings["update_interval_ns"],
+                graph_top_k=settings["graph_top_k"],
+            )
+        elif method == "orthrus":
+            runtime["fuse_edges"] = settings["fuse_edges"]
+        else:
+            native = yaml.safe_load((root / "native-config.yaml").read_text())
+            runtime["fuse_edges"] = native["preprocessing"]["build_graphs"]["fuse_edge"]
+        return {
+            **stream,
+            "partition": partition,
+            "template_id": spec.template_id,
+            "threshold": calibration["threshold"],
+            "fit_split": "train",
+            "calibration_split": "validation",
+            "production_data": True,
+            "upstream_repository": identity["repository"],
+            "stage": "native_score" if config.offline_scoring else "runtime_ready",
+            "resource_files": [
+                *json.loads((root / "training/model-selection.json").read_text())[
+                    "files"
+                ],
+                *[
+                    {"path": str(path), "hash": file_hash(path)}
+                    for path in (
+                        root / "training/model-selection.json",
+                        root / "scores/calibration.json",
+                        root / "native-config.yaml",
+                    )
+                    if path.is_file()
+                ],
+            ],
+            "runtime_backend": runtime_descriptor(
+                method,
+                root,
+                native_source,
+                graph_store,
+                {
+                    **runtime,
+                    "partition": partition,
+                    "threshold": calibration["threshold"],
+                    "log_path": str(root / "logs/native-inference.log"),
+                },
+            ),
+            "source_identity": identity,
+            "weights_hash": file_hash(root / "training/model-selection.json"),
+            "calibration_hash": file_hash(root / "scores/calibration.json"),
+        }
+
+
+class ReconstructionPreparation:
+    @staticmethod
+    def input_identity(spec, partition, source):
+
+        params = _parameters(spec, partition, source)
+        return input_identity(params, partition, source)
+
+    # spec.template_id, 'seed': seed, 'artifact_store': str(config.artifact_s…。
+    def prepare(self, spec, partition, source, config, work):
+        params = _parameters(spec, partition, source)
+        params.setdefault("implementation_root", str(resource_root()))
+        if spec.template_id == "ocr_apt":
+            defaults = load_yaml(resource_root() / "configs/baselines.yaml")["ocr_apt"]["subgraphs"]
+            params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
+        allowed = {
+            "source_index",
+            "source_index_hash",
+            "source_export",
+            "implementation_root",
+            "embedding_epochs",
+            "embedding_workers",
+            "graph_mode",
+            "subgraphs",
+            "cpu_threads",
+        }
+        if set(params) - allowed:
+            raise ValueError("unsupported candidate adapter parameters")
+
+        torch.set_num_threads(params.get("cpu_threads", 8))
+        source_index = prepare_source(params, partition, source, config, work)
+        params.pop("source_export", None)
+        params.pop("source_index_hash", None)
+        params["source_index"] = str(source_index)
+        # 在训练锁内执行候选模型准备。
+        with _TRAIN_LOCK:
+            return prepare_reconstruction_detector(
+                {
+                    **params,
+                    "profile": spec.fit,
+                    "template": spec.template_id,
+                    "artifact_store": str(config.artifact_store),
+                    "result_run": str(
+                        detector_result_root(
+                            config.output_root,
+                            partition,
+                            spec.template_id,
+                            config.experiment,
+                        )
+                    ),
+                    "output": str(work),
+                    "frozen_inventory": config.frozen_inventory,
+                    "scoring": spec.scoring.model_dump(),
+                    "offline_scoring": config.offline_scoring,
+                    "feature_view": spec.feature_view,
+                    "source_identity": source.model_dump(
+                        mode="json", exclude={"parameters"}
+                    ),
+                }
+            )
+
+
+def public_source(config):
+    partition = config["partition"]
+    metadata = public_dataset(partition)
+    if partition in TEST:
+
+        require_test_inputs(config["frozen_inventory"], config["frozen_config_hash"])
+    elif partition not in TRAIN:
+        raise ValueError("partition outside fixed benchmark split")
+    relations = sorted(
+        k
+        for k in get_rel2id(SimpleNamespace(dataset=SimpleNamespace(name=partition)))
+        if isinstance(k, str)
+    )
+    dates = {
+        role: sorted(metadata[field])
+        for role, field in [
+            ("train", "train_dates"),
+            ("validation", "val_dates"),
+            ("test", "test_dates"),
+        ]
+    }
+    if not config["snapshot_id"]:
+        raise ValueError("source snapshot required")
+    return {
+        "partition": partition,
+        "snapshot_id": config["snapshot_id"],
+        "dates": dates,
+        "relations": relations,
+        "frozen_config_hash": config.get("frozen_config_hash"),
+    }
+
+
+def iter_windows(adapter, dates, interval_ns, page_size=10000):
+    """Stable prefix order; official date endpoints are excluded by the adapter."""
+    for date in dates:
+        start, stop = date_bounds(date)
+        # Use the same integer-epoch windows as the auxiliary score definition.
+        cursor = start
+        while cursor < stop:
+            end = min((cursor // interval_ns + 1) * interval_ns, stop)
+            after = None
+            rows = []
+            while True:
+                page = adapter.query(
+                    Visibility(end), cursor, end, after=after, limit=page_size
+                )
+                rows.extend(page)
+                if len(page) < page_size:
+                    break
+                after = (page[-1].event_ns, page[-1].edge_id)
+            yield cursor, end, rows
+            cursor = end
+
+
+# source['snapshot_id'])。
+def source_adapter(config, source, splits):
+    bounds = [date_bounds(date) for split in splits for date in source["dates"][split]]
+    return DatasetAdapter(
+        source["partition"],
+        bounds,
+        source["relations"],
+        source["snapshot_id"],
+    )
+
+
+def prepare_normal_reference(config, output, adapter=None):
+    """Fit only normal training references; do not calibrate or score a detector."""
+    source = public_source(config)
+    interval = int(config["interval_ns"])
+    output = Path(output)
+    if interval <= 0 or 900_000_000_000 % interval:
+        raise ValueError("reference interval must divide the 900-second agent window")
+    owned = adapter is None
+    if owned:
+        adapter = source_adapter(config, source, ("train",))
+    source["production_data"] = adapter.production
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        profile = NormalReference(source["partition"], interval)
+        total = len(source["dates"]["train"]) * 86_400_000_000_000 // interval
+        windows = log_tqdm(
+            iter_windows(adapter, source["dates"]["train"], interval),
+            total=total,
+            desc="Normal training reference",
+            unit="window",
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="normal-fit-", dir=output.parent
+        ) as scratch:
+            profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
+        normal = reference_profile(
+            profile.profile, source, profile.feature_distributions
+        )
+        atomic_json(output, normal)
+        return normal["profile_hash"]
+    finally:
+        if owned:
+            adapter.close()
+
+
+def prepare_reconstruction_detector(config):
+
+    index = json.loads(Path(config["source_index"]).read_text())
+    partition, template = index["partition"], config["template"]
+    freeze = {}
+    if partition in TEST:
+
+        freeze = {
+            "frozen_inventory": config["frozen_inventory"],
+            "frozen_config_hash": index["frozen_config_hash"],
+        }
+        require_test_inputs(freeze["frozen_inventory"], freeze["frozen_config_hash"])
+        frozen = json.loads(Path(freeze["frozen_inventory"]).read_text())
+        registry = json.loads(
+            Path(frozen["resources"]["detector_registry"]["path"]).read_text()
+        )
+        if template not in registry["templates"]:
+            raise ValueError(
+                "candidate was not admitted before the test input manifest"
+            )
+    elif partition not in TRAIN:
+        raise ValueError("candidate partition outside the fixed split")
+    views = {}
+    # 为各数据角色构建独立特征并保留来源身份。
+    for role in ("train", "validation", "test"):
+        views[role] = []
+        for item in index["views"][role]:
+            if file_hash(item["path"]) != item["hash"]:
+                raise ValueError("source FeatureView changed")
+            view = json.loads(Path(item["path"]).read_text())
+            if (
+                view["partition"] != partition
+                or view["split"] != role
+                or view["source_snapshot_hash"] != index["source_snapshot_hash"]
+                or view.get("frozen_config_hash") != index.get("frozen_config_hash")
+            ):
+                raise ValueError("source FeatureView identity mismatch")
+            views[role].append(view)
+        if not views[role]:
+            raise ValueError("candidate requires all three nonempty source splits")
+        views[role].sort(key=lambda view: (view["start_ns"], view["end_ns"]))
+    vocabularies = {
+        tuple(view["relation_vocabulary"])
+        for values in views.values()
+        for view in values
+    }
+    if len(vocabularies) != 1:
+        raise ValueError("relation vocabulary must be frozen across source splits")
+    profile = dict(config["profile"])
+    early_stopping = early_stopping_config(profile.pop("early_stopping", None))
+    # 按候选算法选择关系度数或进程文本特征。
+    if template == "ocr_apt":
+
+        vocabulary = next(iter(vocabularies))
+        profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
+        adapter = OCRAPTTrainer(
+            config["implementation_root"], partition, profile, **freeze
+        )
+        combine = Batch.from_data_list
+    elif template == "nodlink":
+
+        adapter = NODLINKTrainer(
+            config["implementation_root"], partition, profile, **freeze
+        )
+        combine = Batch.from_data_list
+    else:
+        raise ValueError("unregistered candidate template")
+    store = (
+        ResultStore(
+            config["artifact_store"],
+            config["result_run"],
+            partition,
+        )
+        if config.get("result_run")
+        else ArtifactStore(config["artifact_store"])
+    )
+    identity = {
+        "template": template,
+        "partition": partition,
+        "upstream_commit": models_PINS[template][0],
+        "adapter_code": digest(
+            {
+                p.name: file_hash(p)
+                for p in (Path(__file__), Path(__file__).with_name("training.py"))
+            }
+        ),
+        "feature_code": digest(
+            {
+                str(p.relative_to(Path(__file__).parent.parent)): file_hash(p)
+                for p in sorted(
+                    (Path(__file__).parent.parent / "preprocessing").rglob("*.py")
+                )
+            }
+        ),
+        "pipeline_code": file_hash(__file__),
+        "feature_view": config.get("feature_view"),
+        "source_identity": config.get("source_identity"),
+    }
+
+    # builder)。
+    def stage(kind, parameters, dependencies, builder):
+        external = {
+            key: value
+            for key, value in dependencies.items()
+            if value in sources.values()
+        }
+        parameters = {**parameters, "source_views": external}
+        dependencies = {
+            key: value for key, value in dependencies.items() if key not in external
+        }
+        return materialize_stage(
+            store, kind, {**identity, **parameters}, dependencies, builder
+        )
+
+    # 来源身份直接进入依赖，不为 hash 列表另造中转产物。
+    sources = {role: digest(values) for role, values in views.items()}
+    text_key, reference = None, None
+    if template == "nodlink":
+
+        text_key, text_path = stage(
+            "candidate_text_reference",
+            {
+                "embedding_epochs": config["embedding_epochs"],
+                "workers": config.get("embedding_workers", 1),
+            },
+            {"source": sources["train"]},
+            lambda path: fit_nodlink_text(
+                views["train"],
+                path,
+                config["embedding_epochs"],
+                config.get("embedding_workers", 1),
+            ),
+        )
+        reference = {
+            "model": FastText.load(str(text_path / "fasttext.pkl")),
+            "manifest_hash": file_hash(text_path / "text.json"),
+        }
+    time_bounds = fit_time_bounds(views["train"]) if template == "ocr_apt" else None
+    features = {}
+    for role in (
+        views if config.get("offline_scoring", False) else ("train", "validation")
+    ):
+        dependencies = {"source": sources[role]}
+        if text_key:
+            dependencies["normal_text"] = text_key
+
+        def build_features(path, role=role):
+            rows = [
+                (
+                    ocr_features(view, time_bounds)
+                    if reference is None
+                    else nodlink_features(view, reference)
+                )
+                for view in log_tqdm(views[role], f"Features {role}")
+            ]
+            torch.save(rows, path / "features.pt")
+
+        features[role] = stage(
+            "feature_views", {"split": role}, dependencies, build_features
+        )
+
+    # weights_only=False)。
+    def read_features(role):
+        # ArtifactStore checksums were verified; these are trusted local tensors,
+        # not externally supplied pickle files. PyG Data needs weights_only=False.
+        return load_tensor_artifact(
+            features[role][1] / "features.pt", map_location="cpu", weights_only=False
+        )
+
+    def combined(role):
+        pairs = read_features(role)
+        manifests = [manifest for _, manifest in pairs]
+        metadata = {
+            **manifests[0],
+            "node_uuids": [node for m in manifests for node in m["node_uuids"]],
+            "node_types": [kind for m in manifests for kind in m["node_types"]],
+            "feature_view_hash": digest([m["feature_view_hash"] for m in manifests]),
+        }
+        return combine([data for data, _ in pairs]), metadata
+
+    def fit(path):
+        data, metadata = combined("train")
+
+        record_run(
+            path,
+            {**config, "profile": profile},
+            stage="detector",
+            identity={
+                "template_id": template,
+                "training_features_hash": digest(metadata),
+            },
+        )
+        adapter.fit(
+            data,
+            metadata,
+            output=path,
+            **(
+                {"validation": combined("validation"), "early_stopping": early_stopping}
+                if template == "ocr_apt"
+                else {}
+            ),
+        )
+        weights = (
+            adapter.model.snapshot()
+            if template == "ocr_apt"
+            else {"state_dict": adapter.model.state_dict()}
+        )
+        torch.save(weights, path / "weights.pt")
+        atomic_json(
+            path / "fit.json",
+            {
+                "split": "train",
+                "profile": profile,
+                "selection": getattr(adapter, "selection", "last"),
+            },
+        )
+
+        if isinstance(store, ResultStore):
+            organize_training_output(path, store.run)
+
+    weights_key, weights_path = stage(
+        "candidate_weights",
+        {
+            "profile": profile,
+            "selection": (
+                "benign_tnr" if template == "ocr_apt" else "minimum_training_loss"
+            ),
+            **({"early_stopping": early_stopping} if template == "ocr_apt" else {}),
+        },
+        {
+            "features": features["train"][0],
+            **(
+                {"validation_features": features["validation"][0]}
+                if template == "ocr_apt"
+                else {}
+            ),
+        },
+        fit,
+    )
+    weights = load_tensor_artifact(
+        weights_path / "weights.pt", map_location="cpu", weights_only=False
+    )
+    if template == "ocr_apt":
+        adapter.model.restore(weights)
+    else:
+        adapter.model.load_state_dict(weights["state_dict"])
+
+    calibration_split = "validation"
+
+    def calibrate(path):
+        torch.manual_seed(SEED)
+        data, metadata = combined(calibration_split)
+        result = adapter.calibrate(data, metadata)
+        atomic_json(
+            path / "calibration.json",
+            {**result, "sorted_benign_scores": adapter.benign_scores},
+        )
+
+    calibration_key, calibration_path = stage(
+        "candidate_calibration",
+        {"split": calibration_split},
+        {"weights": weights_key, "features": features[calibration_split][0]},
+        calibrate,
+    )
+    calibration = json.loads((calibration_path / "calibration.json").read_text())
+    adapter.threshold = calibration["threshold"]
+    adapter.benign_scores = calibration["sorted_benign_scores"]
+
+    def score(path):
+        torch.manual_seed(SEED)
+
+        def raw_rows():
+            for data, metadata in log_tqdm(
+                read_features("test"), "Scoring test windows"
+            ):
+                yield from adapter.score_stream(data, metadata)["rows"]
+
+        # config['seed'], adapter.threshold, adapter.benign_scores)。
+        def group_rows():
+            settings = (
+                config.get("subgraphs")
+                or load_yaml(resource_root() / "configs/baselines.yaml")["ocr_apt"]["subgraphs"]
+            )
+            windows = groupby(
+                iter_visible_rows(raw, 2**63 - 1), key=lambda row: row["available_ns"]
+            )
+            for view, (_, rows) in log_tqdm(
+                zip(views["test"], windows),
+                "Constructing OCR anomaly subgraphs",
+                total=len(views["test"]),
+                unit="window",
+            ):
+                scored = list(rows)
+                first = scored[0]
+                metadata = {
+                    key: first[key]
+                    for key in ("event_time_min", "event_time_max", "available_ns")
+                }
+                metadata["input_edge_ids"] = first["required_edge_ids"]
+                yield from score_window_subgraphs(
+                    scored,
+                    metadata,
+                    view["edges"],
+                    settings,
+                    SEED,
+                    adapter.threshold,
+                    adapter.benign_scores,
+                )
+
+        if template == "ocr_apt":
+            raw = write_score_shards(
+                path / "node-scores", raw_rows(), max_rows=10000, shard_by="event_day"
+            )
+            atomic_json(
+                path / "node-score-stream.json",
+                {
+                    **raw,
+                    "score_root": "node-scores",
+                    "template_id": template,
+                    "partition": partition,
+                    "threshold": adapter.threshold,
+                    "weights_hash": file_hash(weights_path / "weights.pt"),
+                    "calibration_hash": file_hash(
+                        calibration_path / "calibration.json"
+                    ),
+                    "stage": "node_candidates",
+                    "fit_split": "train",
+                    "calibration_split": calibration_split,
+                },
+            )
+        shards = write_score_shards(
+            path / "scores",
+            group_rows() if template == "ocr_apt" else raw_rows(),
+            max_rows=config.get("scoring", {}).get("max_rows", 10000),
+            shard_by=config.get("scoring", {}).get("shard_by", "rows"),
+        )
+        atomic_json(
+            path / "candidate_score_stream.json",
+            {
+                **shards,
+                "score_root": "scores",
+                "partition": partition,
+                "template_id": template,
+                "status": (
+                    "frozen_admitted_candidate"
+                    if partition in TEST
+                    else "qualification_candidate"
+                ),
+                "frozen_config_hash": index.get("frozen_config_hash"),
+                "threshold": adapter.threshold,
+                "selection": (
+                    "native_subgraph_selection"
+                    if template == "ocr_apt"
+                    else "node_threshold"
+                ),
+                "profile": profile,
+                "weights_hash": file_hash(weights_path / "weights.pt"),
+                "calibration_hash": file_hash(calibration_path / "calibration.json"),
+                "fit_split": "train",
+                "calibration_split": calibration_split,
+                "upstream_commit": models_PINS[template][0],
+            },
+        )
+
+    if config.get("offline_scoring", False):
+        score_key, score_path = stage(
+            "candidate_score_stream",
+            {"scoring": config.get("scoring", {})},
+            {
+                "weights": weights_key,
+                "calibration": calibration_key,
+                "features": features["test"][0],
+            },
+            score,
+        )
+        artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
+        artifact["production_data"] = True
+        artifact["score_root"] = str(score_path / "scores")
+        if template == "ocr_apt":
+            artifact["stages"] = {
+                "node_candidates": str(score_path / "node-score-stream.json")
+            }
+    else:
+        artifact = {
+            "artifact_kind": "runtime_resources",
+            "partition": partition,
+            "template_id": template,
+            "threshold": adapter.threshold,
+            "fit_split": "train",
+            "calibration_split": calibration_split,
+            "production_data": True,
+            "weights_hash": file_hash(weights_path / "weights.pt"),
+            "calibration_hash": file_hash(calibration_path / "calibration.json"),
+            "upstream_commit": models_PINS[template][0],
+        }
+    artifact["dependency_hashes"] = {
+        "weights": weights_key,
+        "calibration": calibration_key,
+        **({"score_stream": score_key} if config.get("offline_scoring", False) else {}),
+        **{"features_" + role: value[0] for role, value in features.items()},
+    }
+    resources = {
+        "weights": {
+            "path": str(weights_path / "weights.pt"),
+            "hash": file_hash(weights_path / "weights.pt"),
+        },
+        "calibration": {
+            "path": str(calibration_path / "calibration.json"),
+            "hash": file_hash(calibration_path / "calibration.json"),
+        },
+    }
+    if text_key:
+        resources["text"] = {
+            "path": str(text_path),
+            "files": {f.name: file_hash(f) for f in text_path.iterdir() if f.is_file()},
+        }
+        artifact["dependency_hashes"]["text"] = text_key
+    artifact["runtime_backend"] = {
+        "kind": "reconstruction",
+        "template_id": template,
+        "partition": partition,
+        "profile": profile,
+        "window_ns": index["window_ns"],
+        "graph_mode": index.get("graph_mode", "fixed"),
+        "test_dates": index.get("test_dates", []),
+        "relation_vocabulary": list(next(iter(vocabularies))),
+        "source_snapshot_hash": index["source_snapshot_hash"],
+        "frozen_config_hash": index.get("frozen_config_hash"),
+        "resources": resources,
+        "update_order": "score_before_update",
+        "time_bounds": time_bounds,
+        "subgraphs": config.get("subgraphs")
+        or load_yaml(resource_root() / "configs/baselines.yaml")[
+            "ocr_apt"
+        ]["subgraphs"],
+    }
+    artifact["resource_files"] = [
+        {"path": value["path"], "hash": value["hash"]}
+        for value in resources.values()
+        if "hash" in value
+    ]
+    if text_key:
+        artifact["resource_files"].extend(
+            {"path": str(text_path / name), "hash": checksum}
+            for name, checksum in resources["text"]["files"].items()
+        )
+    # 正式发布由 prepare_one 写入 run.json，不在临时目录重复发布同一清单。
+    return artifact

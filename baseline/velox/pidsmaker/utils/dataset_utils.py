@@ -232,5 +232,5 @@ ntype2id = {
     "netflow": 3,
 }
 
-OPTC_DATASETS = {"optc_h201", "optc_h501", "optc_h051"}
+OPTC_DATASETS = {"optc_201", "optc_501", "optc_051"}
 ATLASv2_DATASETS = {"atlasv2_h1"}

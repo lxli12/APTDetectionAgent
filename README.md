@@ -6,36 +6,59 @@ An evidence-grounded LLM Agent for streaming provenance investigation, with reus
 
 ## Installation
 
-Run the following commands inside your working container, with the current
-folder already set to the APTDetectionAgent checkout. Python 3.11 must be
-installed first; the previous setup script selected 3.11.18. Creating a venv
-uses an existing interpreter and does not install Python itself. If
-`python3.11` is unavailable, ask the container administrator to install it
-with its venv support before continuing.
+Run installation commands inside the working container. Start in the
+APTDetectionAgent checkout. Choose either the administrator or ordinary-user
+installation method below, according to the permissions available to you.
 
-### Install Python 3.11
+### 1. Install Python 3.11 and project dependencies
 
-For Ubuntu releases whose configured repositories provide Python 3.11, an
-administrator can install the interpreter and venv support:
+**With administrator access:** on Ubuntu releases whose configured repositories
+provide Python 3.11, install the interpreter and venv support:
 
 ```bash
 sudo apt update
 sudo apt install python3.11 python3.11-venv
 ```
 
-These commands require administrator privileges and available packages; Ubuntu
-20.04's default repositories do not supply Python 3.11. For the school container,
-ask the administrator to provide Python 3.11, or agree on a user-space installation
-location before installing another interpreter. Creating a venv does not require
-sudo once Python and its venv support are available.
+Ubuntu 20.04's default repositories do not provide Python 3.11. Alternatively,
+use the ordinary-user method used in the school container below. It needs an
+existing Python with pip and a writable `/workspace`; replace that prefix with
+your own writable location when deploying elsewhere.
 
-### 1. Create and activate the Python environment
-（已验证）
+```bash
+python3 -m pip install --no-cache-dir --target "$PWD/.cache/uv-tool" uv
+export UV_PYTHON_INSTALL_DIR=/workspace/python
+export UV_PYTHON_BIN_DIR=/workspace/bin
+export UV_CACHE_DIR="$PWD/.cache/uv"
+"$PWD/.cache/uv-tool/bin/uv" python install 3.11.18
+export PATH="/workspace/bin:$PATH"
+```
+
+For either method, create the project environment and install dependencies:
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+```
+
+If GitHub cloning stalls on the pinned nostril dependency, download its exact
+source archive and use a temporary requirements file instead:
+
+```bash
+mkdir -p .cache
+curl -fL --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+  -o .cache/nostril.zip \
+  https://codeload.github.com/casics/nostril/zip/fbc0c91249283a9fbc9036206391ce1138826fd3
+python - <<'PYTHON'
+from pathlib import Path
+source = Path("requirements.txt")
+archive = Path(".cache/nostril.zip").resolve()
+lines = [str(archive) if line.strip().startswith("nostril @") else line
+         for line in source.read_text().splitlines()]
+Path(".cache/requirements-local.txt").write_text("\n".join(lines) + "\n")
+PYTHON
+python -m pip install --no-cache-dir -r .cache/requirements-local.txt
 ```
 
 Repeat `source .venv/bin/activate` in each new terminal before running Python
@@ -50,51 +73,37 @@ The host NVIDIA driver must support the selected build; installing Python
 packages does not install or upgrade the host driver. The CUDA version shown
 by `nvidia-smi` describes driver capability, not an installed CUDA Toolkit.
 
-### 2. Install and configure PostgreSQL 17
+### 2. Download datasets
 
-PostgreSQL is a separate service. The psycopg packages in requirements.txt
-provide Python clients, not the database server. An administrator can use the
-[official Ubuntu installation instructions](https://www.postgresql.org/download/linux/ubuntu/)
-to configure the PostgreSQL package repository on a supported Ubuntu release,
-then install the selected major version:
+The experiment inputs are PIDSMaker's preprocessed provenance datasets, published
+as Parquet files in the
+[`pidsmaker/datasets`](https://huggingface.co/datasets/pidsmaker/datasets)
+repository. Datasets are read in place; no database server or import step is
+required.
 
 ```bash
-# Administrator only; after configuring the supported PostgreSQL repository.
-sudo apt update
-sudo apt install postgresql-17 postgresql-client-17
+python -m pip install --upgrade huggingface_hub
+
+huggingface-cli download pidsmaker/datasets \
+  --repo-type dataset \
+  --include "cadets_e3/*" "theia_e3/*" \
+  --local-dir data/datasets
 ```
 
-Ubuntu 20.04 is not listed among the current supported Ubuntu releases in that
-repository. Do not blindly apply these repository instructions to the school's
-20.04 host. The administrator must choose an appropriate PostgreSQL 17 deployment
-for the container or provide an existing service. Containers also may not run
-systemd, so service startup depends on that deployment.
+Replace the `--include` patterns with the datasets listed in
+configs/experiment.yaml. Each dataset keeps its upstream lower-case folder name,
+which is also the dataset name used throughout this repository.
+Available datasets and their sizes are listed in the upstream
+[dataset documentation](https://ubc-provenance.github.io/PIDSMaker/guide/datasets/).
+`configs/paths.yaml` defines the dataset directory (`data.datasets`), with the
+default layout:
 
-For a copied PostgreSQL 17 data directory, have the administrator configure the
-server to use the restored cluster with the correct ownership, extensions and
-configuration. Do not run `initdb` over the copied directory. Installing the
-server does not automatically import the project's datasets.
-
-The investigation database account needs CONNECT on the chosen database,
-USAGE on its data schema, and SELECT on the provenance tables. It must not be a
-superuser or have write privileges: the current dataset reader checks this.
-An administrator can provision it for an existing restored database, for example:
-
-```sql
-CREATE ROLE apt_reader LOGIN;
--- In psql, set its password interactively:
-\password apt_reader
-GRANT CONNECT ON DATABASE your_dataset_database TO apt_reader;
-\connect your_dataset_database
-GRANT USAGE ON SCHEMA public TO apt_reader;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO apt_reader;
+```text
+data/datasets/cadets_e3/
+data/datasets/theia_e3/
 ```
 
-Replace the database and schema names with the restored dataset's actual names.
-Inside a container, `127.0.0.1` means that container's network namespace; use the
-address supplied by the administrator when PostgreSQL runs elsewhere.
-
-### 3. Configure API keys and database connections
+### 3. Configure API keys
 
 `api_key_env` in configs/agent.yaml or configs/baselines.yaml names the environment
 variable holding the key. The current API Agent profile uses DEEPSEEK_API_KEY;
@@ -106,15 +115,7 @@ A fully local model does not need the API Agent's key.
 export DEEPSEEK_API_KEY='YOUR_API_KEY'
 # Only for the corresponding OCR-APT API profile:
 export CLOSEAI_API_KEY='YOUR_API_KEY'
-
-# Example: replace every connection value with the actual restored database.
-export APT_DSN_THEIA_E3='host=DATABASE_HOST port=5432 dbname=YOUR_DATABASE user=apt_reader password=YOUR_PASSWORD'
 ```
-
-The detector registry's `dsn_env` selects the variable for each dataset, for
-example APT_DSN_CADETS_E3 or APT_DSN_THEIA_E3. Defining a DSN does not create a
-database. Quote/escape values according to PostgreSQL conninfo syntax if a
-password contains spaces, quotes or backslashes.
 
 For reuse across terminals, put these assignments in a private, Git-ignored
 `.env` file and load your own file explicitly after activating the environment:
@@ -128,9 +129,6 @@ set +a
 Copying a template or creating `.env` alone does not load it. There is currently
 no .env.example supplied by this repository; the assignments above document the
 required names. Paths stay in configs/paths.yaml, not in a second .env path list.
-The current source-export CLI separately accepts a protected JSON credential
-file with `host`, `port`, `user` and `password`; its example below documents that existing
-interface. It has not yet been unified with the DSN interface.
 
 ### Container home directory and writable paths
 
@@ -153,96 +151,30 @@ This redirects compatible tools' caches; it is not a substitute for correcting
 the container user's home directory. The virtual environment remains in .venv.
 Dataset/result/model paths are configured in configs/paths.yaml.
 
-## Download datasets manually
+## Labels and splits
 
-The experiment inputs are PIDSMaker's preprocessed PostgreSQL dumps of DARPA
-TC E3/E5 and OpTC, rather than a second automatic raw-log download pipeline.
-Sources: [upstream installation guide](https://github.com/ubc-provenance/PIDSMaker/blob/velox/settings/ten-minute-install.md),
-[shared download folder](https://drive.google.com/drive/folders/1hqfz8__zVqb3QzBuOI2SxrW4lLIdYqFr),
-and [upstream per-dataset download identifiers](https://github.com/ubc-provenance/PIDSMaker/blob/main/download_datasets.sh).
-Download the selected files in your browser and transfer them yourself; this
-repository does not download datasets or labels during preprocessing.
+Evaluation reads the pinned `data/metadata/labels-manifest.json` and its
+`Ground_Truth/orthrus` CSV files. The manifest records campaign time ranges,
+UUID counts and SHA-256 checksums. Public dataset dates are stored in
+`preprocessing/metadata/dataset_public.json`. Agent training and test membership
+is defined in `configs/experiment.yaml` and must agree with the label manifest.
 
-configs/paths.yaml lists the exact destination of every dump under `dumps`.
-Their relative paths are resolved from data_root. Default layout:
+## Prepare splits
 
-```text
-data/raw_datasets/
-  cadets_e3.dump             cadets_e5.dump
-  theia_e3.dump              theia_e5.dump
-  clearscope_e3.dump         clearscope_e5.dump
-  fivedirections_e3.dump     fivedirections_e5.dump
-  trace_e3.dump
-  optc_h201.dump             optc_h501.dump             optc_h051.dump
-```
-
-| Dataset | Manual download | Dump path relative to data_root |
-|---|---|---|
-| CADETS_E3 | [Google Drive](https://drive.google.com/file/d/1DGcGBhpavNmXTnCDd_s4NWBNh2n4-6nd/view) | `data/raw_datasets/cadets_e3.dump` |
-| THEIA_E3 | [Google Drive](https://drive.google.com/file/d/1p7HoH5SdMEFi0vkrEtMeG7B-hpw741p6/view) | `data/raw_datasets/theia_e3.dump` |
-| CLEARSCOPE_E3 | [Google Drive](https://drive.google.com/file/d/1v8vsgJxv4OPFVxx8UlYvixDq8FpkIqkd/view) | `data/raw_datasets/clearscope_e3.dump` |
-| FIVEDIRECTIONS_E3 | [Google Drive](https://drive.google.com/file/d/17YHqUMbuNwP05iaOaifxvcQc2oC9pJbZ/view) | `data/raw_datasets/fivedirections_e3.dump` |
-| TRACE_E3 | [Google Drive](https://drive.google.com/file/d/1xZNBbhWQO0xGVBsg6ujdPh9UMUXiUQQd/view) | `data/raw_datasets/trace_e3.dump` |
-| FIVEDIRECTIONS_E5 | [Google Drive](https://drive.google.com/file/d/1EkxlbReJgMHW4TwAypPggQBA-RTRVxs4/view) | `data/raw_datasets/fivedirections_e5.dump` |
-| optc_h201 | [Google Drive](https://drive.google.com/file/d/1OSZXCQrocFSRN7wkPM02p-BqE2WmgdLD/view) | `data/raw_datasets/optc_h201.dump` |
-| optc_h501 | [Google Drive](https://drive.google.com/file/d/1046BVjpMql1bb5WHr9yQeB6Uq6RpngbM/view) | `data/raw_datasets/optc_h501.dump` |
-| CADETS_E5 | [Google Drive](https://drive.google.com/file/d/1Xiq7w0Ofz4jZG2PVFuNqi_i0fm28kRcT/view) | `data/raw_datasets/cadets_e5.dump` |
-| THEIA_E5 | [Google Drive](https://drive.google.com/file/d/1Q0rCCj2KnJeOqJN2NcmHnDBF1sl33g9x/view) | `data/raw_datasets/theia_e5.dump` |
-| CLEARSCOPE_E5 | [Google Drive](https://drive.google.com/file/d/1zfQBbpIRIqo5EugAT5Ou0354Ii_naINC/view) | `data/raw_datasets/clearscope_e5.dump` |
-| optc_h051 | [Google Drive](https://drive.google.com/file/d/1zzwge346AdAdxldykZOai5FtUrIaWc6q/view) | `data/raw_datasets/optc_h051.dump` |
-
-An upstream archive may bundle several dumps; extract it manually and put each
-.dump at its configured destination. These names are input locations, not a
-claim that the dumps have already been downloaded or restored.
-
-For labels and dataset date metadata, manually download the upstream PIDSMaker
-repository archive from [GitHub](https://github.com/ubc-provenance/PIDSMaker).
-Copy `pidsmaker/config/config.py` and `Ground_Truth/orthrus/`, preserving their
-relative structure, into the configured data.evaluation_source_metadata folder.
-The evaluator reads those files; they are not Agent inputs. This project uses
-ORTHRUS node-UUID labels, not labels inferred from model output. The upstream
-[dataset documentation](https://ubc-provenance.github.io/PIDSMaker/guide/datasets/)
-describes the available label sources. Do not mix a dataset configuration from
-one upstream snapshot with labels from an unrelated snapshot.
-
-Edit train_partitions and test_partitions in configs/experiment.yaml to choose
-Agent training and evaluation datasets. Attack counts are derived from the
-selected label files, not configured beside the partition names. Per-dataset
-normal train/validation/test dates are distinct from this Agent-level split.
-
-## Preprocess the downloaded inputs
-
-Start PostgreSQL 17 and configure its connection variables. Use an account
-allowed to create and restore databases for this step; the Agent's read-only
-account is configured afterwards.
-
-```bash
-export PGHOST='DATABASE_HOST'
-export PGPORT=5432
-export PGUSER='RESTORE_USER'
-read -s -p 'PostgreSQL password: ' PGPASSWORD; echo
-export PGPASSWORD
-bash scripts/run_preprocessing.sh THEIA_E3
-```
-
-The script reads each dump path from configs/paths.yaml, creates its configured
-database, and runs pg_restore. It does not download files or overwrite an
-existing database. Restoring a PostgreSQL dump is the input preparation step;
-method-specific graph construction and feature extraction run through
-scripts/run_detectors.sh, so the two stages do not duplicate feature pipelines.
-A running cluster copied from AutoDL must not be restored over blindly.
+Datasets are read in place from `data/datasets/<DATASET>`; there is no import,
+restore or database step before running detectors.
 
 After placing the private metadata and labels, generate the split manifests
 with the existing `control split` command, specifying those configured paths:
 
 ```bash
-PYTHONPATH=src python -m main control split --help
+python -m main control split --help
 ```
 
 ## Prepare detectors and run the Agent
 
-After input preparation and selecting actual database connections, detector
-settings and model credentials, use these entries in order:
+After downloading the datasets and configuring detector settings and model
+credentials, use these entries in order:
 
 ```bash
 bash scripts/run_detectors.sh
@@ -258,10 +190,10 @@ constant; they are not experiment configuration choices.
 
 ## Quick Start
 
-Display CLI usage without model API or database calls:
+Display CLI usage without model API calls:
 
 ```bash
-PYTHONPATH=src python -m main --help
+python -m main --help
 ```
 
 A real investigation requires prepared graphs, detector weights and model credentials; the commands below use those inputs. Debugging fixtures are not an experiment dependency.
@@ -284,14 +216,13 @@ Commands below are interfaces, not claims that a complete paper matrix has been 
 
 ### Detectors
 
-For a fresh experiment, use a new `experiment` name and processed-artifact directory in the task YAML. Keep historical artifacts in their original directories. Select `THEIA_E3`; every method uses the fixed random seed 42. The shared public split is April 2–8 for training, April 9 for normal validation, and April 10, 12 and 13 for testing (2018, source dates in US/Eastern); input windows are UTC-aligned half-open 900-second intervals.
+For a fresh experiment, use a new `experiment` name and processed-artifact directory in the task YAML. Keep historical artifacts in their original directories. Select `theia_e3`; every method uses the fixed random seed 42. The shared public split is April 2–8 for training, April 9 for normal validation, and April 10, 12 and 13 for testing (2018, source dates in US/Eastern); input windows are UTC-aligned half-open 900-second intervals.
 
-After restoring the raw database snapshot, export the shared evaluation population. The source receipt identifies the restored snapshot and dataset; credentials are a protected JSON file containing `host`, `port`, `user` and `password`. This command reads public provenance events, not attack labels.
+After preparing the dataset, export the shared evaluation population. The source receipt identifies the dataset snapshot. This command reads public provenance events, not attack labels.
 
 ```bash
-PYTHONPATH=src python -m preprocessing.source_cli \
-  --source /path/to/verified-source-receipt.json \
-  --credentials /path/to/protected-readonly-credentials.json
+python -m preprocessing.source_cli \
+  --source /path/to/verified-source-receipt.json
 ```
 
 Prepare one configured task:
@@ -306,7 +237,7 @@ Run the same public command through the shell entry point:
 bash scripts/run_detectors.sh prepare --config /path/to/detector-config.yaml
 ```
 
-Select methods, datasets and `workers` in the detector YAML. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded database credentials.
+Select methods, datasets and `workers` in the detector YAML. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
 
 Default preparation publishes preprocessing resources, selected model weights, benign-validation calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
@@ -324,7 +255,7 @@ Long stages show timestamped progress bars. Interactive terminals update in plac
 
 ### Agent
 
-Prepare the auxiliary normal reference from the same database snapshot before starting an investigation. Its JSON configuration specifies `partition`, `snapshot_id`, `dsn_env` and `interval_ns`; the random seed is fixed at 42. The DSN is read from the named environment variable. Choose a reference interval that divides the 900-second Agent window. This command reads only the public normal training dates, writes one reference JSON and removes temporary fit summaries; it does not train or calibrate a fifth detector.
+Prepare the auxiliary normal reference from the same dataset before starting an investigation. Its JSON configuration specifies `partition`, `snapshot_id`, `relations` and `interval_ns`; the random seed is fixed at 42. Choose a reference interval that divides the 900-second Agent window. This command reads only the public normal training dates, writes one reference JSON and removes temporary fit summaries; it does not train or calibrate a fifth detector.
 
 ```bash
 apt-control prepare-reference --config /path/to/normal-reference-config.json \
@@ -334,14 +265,14 @@ apt-control prepare-reference --config /path/to/normal-reference-config.json \
 Prepare one run using a reusable model profile and existing detector artifacts:
 
 ```bash
-bash scripts/run_agent.sh prepare --partition CADETS_E3 --model deepseek-v4-pro \
+bash scripts/run_agent.sh prepare --partition cadets_e3 --model deepseek-v4-pro \
   --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
   --job /path/to/job --tool-uid TOOL_UID \
   --set normal_profiles=/path/to/normal_profiles.json \
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per database read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with an explicitly configured deployment launcher; deployment helpers are local-only and are not part of the public source. The prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with an explicitly configured deployment launcher; deployment helpers are local-only and are not part of the public source. The prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -352,7 +283,7 @@ bash scripts/run_agent.sh evaluate --output /path/to/result
 ### Full-system baseline
 
 ```bash
-bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 \
+bash scripts/run_baseline.sh --system ocr_apt --dataset cadets_e3 \
   --protocol normal_validation --source-run /path/to/ocr/run.json
 ```
 
@@ -397,7 +328,7 @@ Teacher generation uses the shared Agent loop; filtering precedes SFT conversion
 
 ## Source conventions
 
-Public commands are implemented in `src/` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
+Public commands are implemented in `` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
 Design documents remain local and are excluded from source releases. Implementation comments may be Chinese; runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
 
@@ -450,7 +381,7 @@ Memory contains cases, notes/hypotheses, tasks, links and alerts. Tasks point to
 
 `ablations.disable_memory`, `disable_detector`, `disable_history`, and `disable_compaction` control cross-window memory, detector access, historical input and summarization. Disabling compaction prevents history summarization; paging remains available, and input that still cannot fit stops explicitly. Memory replacement uses `get_agent(..., memory_factory=...)`; training and evaluation share model/context interfaces.
 
-The default total context cap is 32,768 tokens, matching [Qwen3-8B's native context](https://huggingface.co/Qwen/Qwen3-8B), and further bounded by actual model metadata. With 4,096 output tokens and a 1,024-token margin, input allowance is 27,648. These are configurable allocations. Thinking shares the output allowance. Compaction has a separate 2,048-token output allowance and checks its own complete input against capacity; it starts when candidate decision input exceeds its reserved budget. Its English prompt receives the previous summary, source actions and retained context. Empty summaries are accepted. Updating current memory does not invalidate historical summaries; later budget pressure extends the summarized prefix.
+The default total context cap is 32,768 tokens, and further bounded by actual model metadata. With 4,096 output tokens and a 1,024-token margin, input allowance is 27,648. These are configurable allocations. Thinking shares the output allowance. History compaction records a deterministic action range and consumes no model tokens.
 
 ## Investigation prompt
 

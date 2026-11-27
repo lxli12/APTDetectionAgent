@@ -27,7 +27,7 @@ if __name__ == "__main__":
             break
         if line == '\n' or line == 'None' or line == 'none':
             continue
-    
+
         splitline = sanitize_string(line)
         print(splitline)
 

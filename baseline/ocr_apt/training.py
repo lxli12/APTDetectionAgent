@@ -160,7 +160,6 @@ def train_models(
         atomic_json(
             out / "training" / f"{kind}.json",
             {
-                "seed": seed,
                 "contamination": model.contamination,
                 "threshold": float(model.threshold_),
                 "threshold_source": "native_last_training_epoch_scores",

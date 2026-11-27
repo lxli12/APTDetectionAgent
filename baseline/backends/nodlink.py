@@ -1,5 +1,6 @@
 """原始 Sysdig NODLINK：双 FastText、稳定性、VAE 与原生图告警。"""
 
+from storage import SEED
 import ast
 import importlib
 import json
@@ -114,7 +115,7 @@ def run(context):
     progress.__enter__()
 
     def seeded_fasttext(self, *args, **kwargs):
-        kwargs["seed"] = context.seed
+        kwargs["seed"] = SEED
         kwargs["workers"] = context.config["embedding_workers"]
         return original_fasttext(self, *args, **kwargs)
 
@@ -173,7 +174,7 @@ def run(context):
         module = importlib.import_module("ProvGraph")
         original_projection = module.RandomBinaryProjections
         module.RandomBinaryProjections = lambda name, count: original_projection(
-            name, count, rand_seed=context.seed
+            name, count, rand_seed=SEED
         )
         alarm_nodes = set()
         alarm_records = []
@@ -316,6 +317,17 @@ def run(context):
             cutoff = float(
                 np.quantile(validation_scores, context.config["validation_quantile"])
             )
+        if context.stage == "prepare":
+            atomic_json(
+                context.output / "scores/calibration.json",
+                {
+                    "threshold": cutoff,
+                    "source": "benign_validation",
+                    "validation_score_count": validation_count,
+                    "selected_epoch": selected_epoch,
+                },
+            )
+            return
         # Validation alarms are diagnostics, never test predictions.
         alarm_nodes.clear()
         alarm_records.clear()
@@ -333,7 +345,7 @@ def run(context):
                 "validation" if context.pipeline == "detector" else "train"
             ),
             partition=context.dataset,
-            seed=context.seed,
+            seed=SEED,
         )
         atomic_json(context.output / "scores/score-stream.json", artifact)
         graph, measured = records["graph"], records["measured"]
@@ -396,7 +408,6 @@ def run(context):
             final,
             calibration={
                 "source": "upstream_nodlink_sysdig",
-                "seed": context.seed,
                 "threshold": cutoff,
                 "native_train_Q80": train_cutoff,
                 "validation_score_count": validation_count,

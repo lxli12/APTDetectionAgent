@@ -2,7 +2,7 @@ import os
 from collections import defaultdict
 
 import torch
-import wandb
+
 
 from pidsmaker.detection.evaluation_methods.evaluation_utils import classifier_evaluation
 from pidsmaker.triage.tracing_methods import (
@@ -129,5 +129,4 @@ def main(cfg):
             stats_traced["tracing_" + k] = v
         log("==" * 20)
 
-        # wandb.log(best_stats)
-        wandb.log(stats_traced)
+        pass

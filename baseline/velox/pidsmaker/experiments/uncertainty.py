@@ -4,7 +4,7 @@ import shutil
 
 import numpy as np
 import torch.nn as nn
-import wandb
+
 from torch_geometric.nn import MessagePassing
 
 
@@ -94,7 +94,7 @@ def clear_files_from_feat_training(cfg):
 
 
 def include_metric_in_stats(value):
-    return np.isreal(value) and not isinstance(value, wandb.Image)
+    return np.isscalar(value) and np.isreal(value)
 
 
 def fuse_hyperparameter_metrics(method_to_metrics):
@@ -161,14 +161,7 @@ def min_metrics(method_to_metrics, metric="adp_score"):
     return result
 
 
-def push_best_files_to_wandb(method_to_metrics, cfg):
-    if "deep_ensemble" in method_to_metrics:
-        best_run = best_metric_pick_best_run(method_to_metrics)
-        for metric, value in best_run.items():
-            if metric.endswith("img"):
-                out_dir = "/".join(best_run["scores_file"].split("/")[:-1])
-                wandb.save(best_run["scores_file"], out_dir)  # saves the scores for the best run
-        wandb.log(best_run)  # logs all best metrics and images for easy analysis
+  # logs all best metrics and images for easy analysis
 
 
 def best_metric_pick_best_run(method_to_metrics):
