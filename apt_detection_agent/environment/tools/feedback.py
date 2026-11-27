@@ -1,12 +1,11 @@
-"""合同错误的公开反馈；只传播固定原因、字段约束和已净化的 RPC 提示。"""
+"""生成合同错误的公开反馈，只返回固定原因和字段约束，不传播底层敏感上下文。"""
 
+from datetime import datetime, timezone
 import json
 import re
-from pydantic import ValidationError
+
 import jsonschema
-from datetime import datetime, timezone
-
-
+from pydantic import ValidationError
 
 # 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
 _CONTRACT_ERRORS = {
@@ -46,11 +45,12 @@ _CONTRACT_ERRORS = {
 
 
 class PublicValidationError(ValueError):
-    """已由合同校验生成的公开提示；跨 RPC 保留而不再次压缩。"""
+    """表示可直接向策略展示的合同纠正提示。"""
 
 
 # 调查动作与历史摘要共用，避免把额度耗尽误报为缺少业务字段。
 def generation_error(response):
+    """区分生成额度耗尽、思考未闭合及服务返回异常。"""
     if not isinstance(response, dict):
         return None
     reason = response.get("invalid_generation_response")
@@ -71,7 +71,6 @@ def generation_error(response):
     return None
 
 
-# tool_executed, memory_committed）。
 def rejection_feedback(error, requested, visible_until):
     """保留拒绝的原请求和稳定规则，明确事务与工具均未执行。"""
     head, _, detail = error.partition(":")
@@ -95,22 +94,22 @@ class ContractError(PublicValidationError):
     """稳定错误码决定反馈；提示文字不参与错误分类。"""
 
     def __init__(self, code):
+        """用固定错误码构造统一的公开纠正提示。"""
         self.code = code
         super().__init__(f"{code}: {_CONTRACT_ERRORS[code]}")
 
 
-# 'arguments'。
 def _field_path(parts):
     # 路径只包含有限长度的字段字符，不附带输入值或异常上下文。
+    """限制字段路径字符及长度，不回显输入值。"""
     return (
         ".".join(re.sub(r"[^a-zA-Z0-9_\[\]-]", "?", str(p))[:80] for p in parts)
         or "arguments"
     )
 
 
-# ── 策略可见的固定纠错反馈 ──
 def validate_references(refs, available, *, field, addressable=()):
-    """Reject absent evidence without echoing arbitrary model-supplied strings."""
+    """拒绝未展示的证据引用，区分可读取索引和未知身份。"""
     missing = set(refs) - set(available)
     if not missing:
         return
@@ -133,10 +132,8 @@ def validate_references(refs, available, *, field, addressable=()):
     )
 
 
-# '.join(('[' + ' '.join(dict.fromkeys(errors)) + ']' for errors in alternatives.v…；或
-# (f'Invalid decision field {path}: {exc.validator}.' if path.startswith('memory_ops')
-# else f'Invalid tool parameter at {path}: {exc.validator}.') + …；或 其他分支见函数内 return。
 def public_validation_error(exc, prefix=("action", "arguments")):
+    """从 JSON Schema 或 Pydantic 错误提取相关操作分支与字段纠正提示。"""
     if isinstance(exc, PublicValidationError):
         return str(exc)
     if isinstance(exc, jsonschema.ValidationError):
@@ -280,8 +277,6 @@ def public_validation_error(exc, prefix=("action", "arguments")):
     return "invalid tool request"
 
 
-# isinstance(error.get('ctx', {}).get('error'), PublicValidationError) for error in e…；或
-# isinstance(exc, (PublicValidationError, jsonschema.ValidationError))。
 def is_contract_error(exc):
     """只有显式请求错误或字段约束错误可归为 invalid。"""
     if isinstance(exc, ValidationError):
@@ -291,7 +286,6 @@ def is_contract_error(exc):
             for error in exc.errors(include_input=False, include_url=False)
         )
     return isinstance(exc, (PublicValidationError, jsonschema.ValidationError))
-
 
 
 def utc_ns(value):

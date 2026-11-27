@@ -1,131 +1,27 @@
 """工具合同与模型目录共用同一名称；执行器仅在同名入口内分派子操作。"""
 
 import base64
-import json
 from copy import deepcopy
+import json
+
+from .detector import anomaly_view, query_detector
+from .graph import query_graph, search_observed_entities
+from .reference import compare_normal_profile
 import jsonschema
+
+from apt_detection_agent.agent.memory.records import evidence_view
 from apt_detection_agent.detectors.inference import BASELINE_FEATURES
+from apt_detection_agent.environment.tools.feedback import (
+    ContractError,
+    PublicValidationError,
+)
 from apt_detection_agent.environment.tools.interface import ToolSpec
 from apt_detection_agent.environment.windows import default_tool_limits
-from .detector import query_detector, anomaly_view
-from .graph import search_observed_entities, query_graph
-from .reference import compare_normal_profile
-from apt_detection_agent.agent.memory.records import evidence_view
-from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError
 from apt_detection_agent.utils.storage import digest
 
 
-
-
-
-
-def advance_time(env, call, call_id):
-    page = {"next_page_token": None, "truncated": False}
-    env.pending_advance = True
-    return (
-        {
-            "window": env.manifest,
-            "advance_pending": True,
-            "detector_processing": (
-                env.detector_window_timings[-1].get("processing", {})
-                if env.manifest
-                else {}
-            ),
-        },
-        page,
-        [],
-        [],
-    )
-
-
-def read_records(env, call, call_id):
-    a = dict(call.arguments)
-    offset = env._page_token(a)
-    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
-    cards = []
-    more = False
-    for key in a["record_ids"]:
-        card = env.evidence.get(key) or env.anomalies.get(key)
-        if card is None:
-            raise PublicValidationError(
-                "unknown_retrieval_record: use existing record IDs and the returned page token"
-            )
-        raw = card.model_dump()
-        if raw["kind"] == "evidence" and offset:
-            observation = raw["observation"]
-            members = observation.get(
-                "neighbors",
-                observation.get("events") or observation.get("entities", []),
-            )
-            if offset >= len(members):
-                continue
-        view = (
-            anomaly_view(env, raw, offset, limit)
-            if raw["kind"] == "anomaly"
-            else evidence_view(raw, offset, limit)
-        )
-        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
-            continue
-        more |= view.get("page", {}).get("next_offset") is not None
-        cards.append(view)
-    return (
-        {"records": cards},
-        {
-            "next_page_token": env._page_token(a, offset + limit) if more else None,
-            "truncated": more,
-        },
-        [],
-        [],
-    )
-
-
-def read_memory(env, call, call_id):
-    if env.memory_reader is None:
-        raise PublicValidationError(
-            "memory_reader_unavailable: use existing record IDs and the returned page token"
-        )
-    payload = env.memory_reader(call.arguments)
-    token = payload.pop("next_page_token", None)
-    page = payload.pop("page", {})
-    return payload, {**page, "next_page_token": token, "truncated": bool(token)}, [], []
-
-
-def memory_receipt(env, call, call_id):
-    # Agent负责事务；工具进程只记录同名操作的预算和回执。
-    return (
-        {
-            "operation": call.arguments["operation"],
-            "case_id": call.arguments.get("case_id"),
-        },
-        {"next_page_token": None, "truncated": False},
-        [],
-        [],
-    )
-
-
-DEFAULT_EXECUTORS = {
-    "advance_time": advance_time,
-    "query_detector": query_detector,
-    "read_records": read_records,
-    "read_memory": read_memory,
-    "compare_normal_profile": compare_normal_profile,
-    "search_observed_entities": search_observed_entities,
-    "read_audit_events": query_graph,
-    "query_entity_events": query_graph,
-    "manage_case": memory_receipt,
-    "update_investigation": memory_receipt,
-    "manage_alert": memory_receipt,
-}
-
-
-def configure_investigation(environment, ablations, memory_reader=None):
-    """按消融配置绑定工具可见性和记忆读取接口。"""
-    environment.ablations = dict(ablations)
-    environment.registry = environment.registry.for_investigation(ablations)
-    environment.memory_reader = memory_reader
-
-
 def object_schema(properties, required=()):
+    """建立拒绝额外字段的对象合同。"""
     return {
         "type": "object",
         "properties": properties,
@@ -184,8 +80,8 @@ def memory_schemas():
         ("node_uuid", "reason", "sources"),
     )
 
-    # ('operation', *required))。
     def branch(operation, fields, required=()):
+        """为指定记忆操作构建判别分支及必填字段。"""
         return object_schema(
             {**case, "operation": {"const": operation}, **fields},
             ("operation", *required),
@@ -284,7 +180,10 @@ MEMORY_TOOLS = frozenset(memory_schemas())
 
 
 class ToolRegistry:
+    """统一持有公开工具合同、复用校验器及执行器。"""
+
     def __init__(self, specs, executors=None):
+        """检查唯一工具名和合同结构，编译各工具校验器并固定注册表身份。"""
         self.specs = {s.name: s for s in specs}
         self.executors = dict(executors or {})
         if len(self.specs) != len(specs) or self.executors.keys() - self.specs.keys():
@@ -292,14 +191,18 @@ class ToolRegistry:
         for spec in specs:
             jsonschema.Draft202012Validator.check_schema(spec.input_schema)
             jsonschema.Draft202012Validator.check_schema(spec.output_schema)
+        self.validators = {
+            s.name: jsonschema.Draft202012Validator(s.input_schema) for s in specs
+        }
         self.hash = digest(
             [s.model_dump() for s in sorted(specs, key=lambda s: s.name)]
         )
 
     def validate(self, call):
+        """剔除环境解析的时间与预算字段，再校验模型提交参数。"""
         if call.tool_name not in self.specs:
             raise ContractError("unknown_tool")
-        # Public time is resolved once by the harness; backend limits are frozen config.
+
         args = {
             k: v
             for k, v in call.arguments.items()
@@ -311,21 +214,22 @@ class ToolRegistry:
         }
         if "page_token" in args and len(args) > 1:
             args.pop("page_token")
-        jsonschema.validate(args, self.specs[call.tool_name].input_schema)
+        self.validators[call.tool_name].validate(args)
 
     def execute(self, env, call, call_id):
+        """通过环境的统一查询入口执行已注册工具。"""
         return env.execute_query(call, call_id, self.executors[call.tool_name])
 
     def filtered(self, names):
+        """按指定名称创建工具及执行器一致的子集。"""
         names = set(names)
         return ToolRegistry(
             [s for n, s in self.specs.items() if n in names],
             {n: f for n, f in self.executors.items() if n in names},
         )
 
-    # (ablations.get('disable_detector') and s.category == 'detector' or
-    # (ablations.get('disable…。
     def for_investigation(self, ablations):
+        """根据消融配置确定当前调查可见的工具集合。"""
         return self.filtered(
             n
             for n, s in self.specs.items()
@@ -337,6 +241,7 @@ class ToolRegistry:
 
 
 def default_registry(limits=None):
+    """组装固定公开工具合同，统一首次查询和令牌续页形式。"""
     limits = default_tool_limits() if limits is None else limits
     query = {"time": TIME, "page_token": STRING}
     definitions = {
@@ -524,6 +429,7 @@ def default_registry(limits=None):
         )
 
     def initial_schema(schema):
+        """从首次查询合同移除续页字段，避免重复提供两套查询参数。"""
         schema = deepcopy(schema)
         if "oneOf" in schema:
             schema["oneOf"] = [initial_schema(branch) for branch in schema["oneOf"]]
@@ -575,6 +481,7 @@ def default_registry(limits=None):
 
 
 def model_tools(registry, submission_required=False):
+    """从实际注册表导出模型工具目录，必要时只允许结束当前窗口。"""
     return [
         {
             "name": s.name,
@@ -584,6 +491,13 @@ def model_tools(registry, submission_required=False):
         for s in registry.specs.values()
         if not submission_required or s.name == "advance_time"
     ]
+
+
+def configure_investigation(environment, ablations, memory_reader=None):
+    """按消融配置绑定工具可见性和记忆读取接口。"""
+    environment.ablations = dict(ablations)
+    environment.registry = environment.registry.for_investigation(ablations)
+    environment.memory_reader = memory_reader
 
 
 def restore_page_arguments(arguments):
@@ -600,3 +514,106 @@ def restore_page_arguments(arguments):
         raise PublicValidationError(
             "invalid_page_token: use next_page_token from the previous result"
         ) from None
+
+
+def advance_time(env, call, call_id):
+    """记录推进请求，当前决策提交后再发布下一完整窗口。"""
+    page = {"next_page_token": None, "truncated": False}
+    env.pending_advance = True
+    return (
+        {
+            "window": env.manifest,
+            "advance_pending": True,
+            "detector_processing": (
+                env.detector_window_timings[-1].get("processing", {})
+                if env.manifest
+                else {}
+            ),
+        },
+        page,
+        [],
+        [],
+    )
+
+
+def read_records(env, call, call_id):
+    """读取已取得证据或告警记录，按成员页返回原始内容。"""
+    a = dict(call.arguments)
+    offset = env._page_token(a)
+    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
+    cards = []
+    more = False
+    for key in a["record_ids"]:
+        card = env.evidence.get(key) or env.anomalies.get(key)
+        if card is None:
+            raise PublicValidationError(
+                "unknown_retrieval_record: use existing record IDs and the returned page token"
+            )
+        raw = card.model_dump()
+        if raw["kind"] == "evidence" and offset:
+            observation = raw["observation"]
+            members = observation.get(
+                "neighbors",
+                observation.get("events") or observation.get("entities", []),
+            )
+            if offset >= len(members):
+                continue
+        view = (
+            anomaly_view(env, raw, offset, limit)
+            if raw["kind"] == "anomaly"
+            else evidence_view(raw, offset, limit)
+        )
+        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
+            continue
+        more |= view.get("page", {}).get("next_offset") is not None
+        cards.append(view)
+    return (
+        {"records": cards},
+        {
+            "next_page_token": env._page_token(a, offset + limit) if more else None,
+            "truncated": more,
+        },
+        [],
+        [],
+    )
+
+
+def read_memory(env, call, call_id):
+    """调用绑定的记忆读取接口，返回当前查询页。"""
+    if env.memory_reader is None:
+        raise PublicValidationError(
+            "memory_reader_unavailable: use existing record IDs and the returned page token"
+        )
+    payload = env.memory_reader(call.arguments)
+    token = payload.pop("next_page_token", None)
+    page = payload.pop("page", {})
+    return payload, {**page, "next_page_token": token, "truncated": bool(token)}, [], []
+
+
+def memory_receipt(env, call, call_id):
+    # Agent负责事务；工具进程只记录同名操作的预算和回执。
+    """返回已经由记忆事务提交的操作回执。"""
+    return (
+        {
+            "operation": call.arguments["operation"],
+            "case_id": call.arguments.get("case_id"),
+        },
+        {"next_page_token": None, "truncated": False},
+        [],
+        [],
+    )
+
+
+DEFAULT_EXECUTORS = {
+    "advance_time": advance_time,
+    "query_detector": query_detector,
+    "read_records": read_records,
+    "read_memory": read_memory,
+    "compare_normal_profile": compare_normal_profile,
+    "search_observed_entities": search_observed_entities,
+    "read_audit_events": query_graph,
+    "query_entity_events": query_graph,
+    "manage_case": memory_receipt,
+    "update_investigation": memory_receipt,
+    "manage_alert": memory_receipt,
+}

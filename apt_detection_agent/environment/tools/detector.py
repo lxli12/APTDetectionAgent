@@ -1,16 +1,16 @@
 """读取已发布 detector 结果。"""
 
-from apt_detection_agent.preprocessing.events import event_view
 from .feedback import ContractError
 from .interface import result_page
+
+from apt_detection_agent.preprocessing.events import event_view
 from apt_detection_agent.utils.storage import digest
 
 
-
 def query_detector(env, call, call_id):
+    """分页筛选已发布异常卡，附带当前检测器完成状态。"""
     a = dict(call.arguments)
     visible = env.query_visible
-    page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     offset = env._page_token(a)
     cards, total = env.detectors.query(
@@ -61,6 +61,7 @@ def query_detector(env, call, call_id):
 
 
 def anomaly_view(env, raw, offset, limit):
+    """先分页原始事件，再补充孤立实体，保留当前页事件端点。"""
     if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
         raise ContractError("invalid_card_page")
     visible = env.query_visible

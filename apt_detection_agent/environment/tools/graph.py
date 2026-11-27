@@ -1,17 +1,17 @@
 """检索已释放溯源图并形成证据记录。"""
 
-from apt_detection_agent.agent.memory.records import EvidenceCard
-from apt_detection_agent.preprocessing.events import event_view
-from apt_detection_agent.utils.storage import digest
 from .feedback import ContractError
 from .interface import query_state, result_page
 
+from apt_detection_agent.agent.memory.records import EvidenceCard
+from apt_detection_agent.preprocessing.events import event_view
+from apt_detection_agent.utils.storage import digest
 
 
 def search_observed_entities(env, call, call_id):
+    """在已观察实体中匹配公开属性，并确认查询时段存在可见事件。"""
     a = dict(call.arguments)
     visible = env.query_visible
-    page = {"next_page_token": None, "truncated": False}
     tr = a["time_range"]
     saved = query_state(env, a)
     if "entity_ids" not in saved:
@@ -33,147 +33,167 @@ def search_observed_entities(env, call, call_id):
         "edge_ids": [],
     }
 
-    return _evidence_result(env, call, call_id, payload, page, rows)
+    return evidence_result(env, call, call_id, payload, page, rows)
 
 
 def query_graph(env, call, call_id):
+    """按公开操作分派实体读取、邻居汇总和事件分页。"""
+    arguments = call.arguments
+    if arguments.get("operation") == "entities":
+        return entity_result(env, call, call_id)
+    if call.tool_name == "read_audit_events" and arguments.get("event_ids"):
+        return read_event_ids(env, call, call_id)
+    if arguments.get("operation") == "neighbors":
+        return query_neighbors(env, call, call_id)
+    return query_event_page(env, call, call_id)
+
+
+def entity_result(env, call, call_id):
+    """读取指定可见实体并形成证据记录。"""
     a = dict(call.arguments)
-    name = call.tool_name
     visible = env.query_visible
     page = {"next_page_token": None, "truncated": False}
-    operation = a.get("operation")
-    if operation == "entities":
-        node = env.adapter.node(a["node_uuid"], visible)
-        return _evidence_result(
-            env,
-            call,
-            call_id,
-            {
-                "entities": [node.model_dump()],
-                "node_uuids": [node.node_uuid],
-                "edge_ids": [],
-            },
-            page,
-            [],
-        )
+    node = env.adapter.node(a["node_uuid"], visible)
+    return evidence_result(
+        env,
+        call,
+        call_id,
+        {
+            "entities": [node.model_dump()],
+            "node_uuids": [node.node_uuid],
+            "edge_ids": [],
+        },
+        page,
+        [],
+    )
+
+
+def read_event_ids(env, call, call_id):
+    """按已知事件 ID 分页读取，核对事件属于请求时间范围。"""
+    a = dict(call.arguments)
+    visible = env.query_visible
     tr = a["time_range"]
-    if name == "read_audit_events" and a.get("event_ids"):
-        requested = a["event_ids"]
-        offset = env._page_token(a)
-        chosen = requested[offset : offset + a["audit_events_per_page"]]
-        rows = [env.adapter.edge(key, visible) for key in chosen]
-        page = result_page(env, a, len(requested), offset, len(chosen), "events")
-        if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
-            raise ContractError("event_outside_visible_query_range")
-        nodes = sorted({n for e in rows for n in (e.src_uuid, e.dst_uuid)})
-        return _evidence_result(
-            env,
-            call,
-            call_id,
-            {
-                "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
-                "events": [event_view(e) for e in rows],
-                "node_uuids": nodes,
-                "edge_ids": [e.edge_id for e in rows],
-            },
-            page,
-            rows,
+    requested = a["event_ids"]
+    offset = env._page_token(a)
+    chosen = requested[offset : offset + a["audit_events_per_page"]]
+    rows = [env.adapter.edge(key, visible) for key in chosen]
+    page = result_page(env, a, len(requested), offset, len(chosen), "events")
+    if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
+        raise ContractError("event_outside_visible_query_range")
+    nodes = sorted({n for e in rows for n in (e.src_uuid, e.dst_uuid)})
+    return evidence_result(
+        env,
+        call,
+        call_id,
+        {
+            "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
+            "events": [event_view(e) for e in rows],
+            "node_uuids": nodes,
+            "edge_ids": [e.edge_id for e in rows],
+        },
+        page,
+        rows,
+    )
+
+
+def query_neighbors(env, call, call_id):
+    """完整汇总当前范围内邻居活动，分页只读取选中邻居的示例事件。"""
+    a = dict(call.arguments)
+    visible = env.query_visible
+    tr = a["time_range"]
+    saved = query_state(env, a)
+    events_per_read = env.task.tool_execution.neighbor_query_events_per_read
+    example_limit = env.task.tool_execution.neighbor_event_example_limit
+    groups = {}
+    after = None
+    while "neighbor_groups" not in saved:
+        batch = env.adapter.query(
+            visible,
+            tr["start"],
+            tr["end"],
+            {a["node_uuid"]},
+            {"outgoing": "forward", "incoming": "backward"}.get(
+                a.get("direction"), "both"
+            ),
+            a.get("relation_types", ()),
+            after,
+            events_per_read,
         )
-    if operation == "neighbors":
-        saved = query_state(env, a)
-        events_per_read = env.task.tool_execution.neighbor_query_events_per_read
-        example_limit = env.task.tool_execution.neighbor_event_example_limit
-        groups = {}
-        after = None
-        while "neighbor_groups" not in saved:
-            batch = env.adapter.query(
-                visible,
-                tr["start"],
-                tr["end"],
-                {a["node_uuid"]},
-                {"outgoing": "forward", "incoming": "backward"}.get(
-                    a.get("direction"), "both"
-                ),
-                a.get("relation_types", ()),
-                after,
-                events_per_read,
+        if not batch:
+            break
+        for edge in batch:
+            neighbor = (
+                edge.dst_uuid if edge.src_uuid == a["node_uuid"] else edge.src_uuid
             )
-            if not batch:
-                break
-            for edge in batch:
-                neighbor = (
-                    edge.dst_uuid if edge.src_uuid == a["node_uuid"] else edge.src_uuid
-                )
-                group = groups.setdefault(
-                    neighbor,
-                    {
-                        "entity": env.adapter.node(neighbor, visible).model_dump(),
-                        "relations": {},
-                        "first_seen": edge.event_ns,
-                        "last_seen": edge.event_ns,
-                        "events": [],
-                    },
-                )
-                group["relations"][edge.relation] = (
-                    group["relations"].get(edge.relation, 0) + 1
-                )
-                group["first_seen"] = min(group["first_seen"], edge.event_ns)
-                group["last_seen"] = max(group["last_seen"], edge.event_ns)
-                if len(group["events"]) < example_limit:
-                    group["events"].append(edge)
-            after = (batch[-1].event_ns, batch[-1].edge_id)
-            if len(batch) < events_per_read:
-                break
-        if "neighbor_groups" not in saved:
-            saved["neighbor_groups"] = {
-                key: {**group, "events": [edge.edge_id for edge in group["events"]]}
-                for key, group in groups.items()
-            }
-        else:
-            groups = {
-                key: {
-                    **group,
-                    "events": [
-                        env.adapter.edge(eid, visible) for eid in group["events"]
-                    ],
+            if neighbor not in groups:
+                groups[neighbor] = {
+                    "entity": env.adapter.node(neighbor, visible).model_dump(),
+                    "relations": {},
+                    "first_seen": edge.event_ns,
+                    "last_seen": edge.event_ns,
+                    "events": [],
                 }
-                for key, group in saved["neighbor_groups"].items()
-            }
-        offset = env._page_token(a)
-        keys = sorted(groups)[offset : offset + a["neighbors_per_page"]]
-        more = offset + len(keys) < len(groups)
-        page = {
-            "unit": "neighbors",
-            "total": len(groups),
-            "start": offset + 1 if keys else 0,
-            "end": offset + len(keys),
-            "next_page_token": env._page_token(a, offset + len(keys)) if more else None,
-            "truncated": more,
+            group = groups[neighbor]
+            group["relations"][edge.relation] = (
+                group["relations"].get(edge.relation, 0) + 1
+            )
+            group["first_seen"] = min(group["first_seen"], edge.event_ns)
+            group["last_seen"] = max(group["last_seen"], edge.event_ns)
+            if len(group["events"]) < example_limit:
+                group["events"].append(edge)
+        after = (batch[-1].event_ns, batch[-1].edge_id)
+        if len(batch) < events_per_read:
+            break
+    if "neighbor_groups" not in saved:
+        saved["neighbor_groups"] = {
+            key: {**group, "events": [edge.edge_id for edge in group["events"]]}
+            for key, group in groups.items()
         }
-        rows = [e for key in keys for e in groups[key]["events"]]
-        neighbors = [
-            {
-                **{k: v for k, v in groups[key].items() if k != "events"},
-                "event_ids": [e.edge_id for e in groups[key]["events"]],
-            }
-            for key in keys
-        ]
-        nodes = sorted(set(keys) | {a["node_uuid"]})
-        return _evidence_result(
-            env,
-            call,
-            call_id,
-            {
-                "neighbors": neighbors,
-                "node_uuids": nodes,
-                "edge_ids": [e.edge_id for e in rows],
-                "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
-                "events": [event_view(e) for e in rows],
-                "query_range": tr,
-            },
-            page,
-            rows,
-        )
+    offset = env._page_token(a)
+    saved_groups = saved["neighbor_groups"]
+    keys = sorted(saved_groups)[offset : offset + a["neighbors_per_page"]]
+    groups = {
+        key: {
+            **saved_groups[key],
+            "events": [
+                env.adapter.edge(eid, visible) for eid in saved_groups[key]["events"]
+            ],
+        }
+        for key in keys
+    }
+    page = result_page(env, a, len(saved_groups), offset, len(keys), "neighbors")
+    rows = [e for key in keys for e in groups[key]["events"]]
+    neighbors = [
+        {
+            **{k: v for k, v in groups[key].items() if k != "events"},
+            "event_ids": [e.edge_id for e in groups[key]["events"]],
+        }
+        for key in keys
+    ]
+    nodes = sorted(set(keys) | {a["node_uuid"]})
+    return evidence_result(
+        env,
+        call,
+        call_id,
+        {
+            "neighbors": neighbors,
+            "node_uuids": nodes,
+            "edge_ids": [e.edge_id for e in rows],
+            "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
+            "events": [event_view(e) for e in rows],
+            "query_range": tr,
+        },
+        page,
+        rows,
+    )
+
+
+def query_event_page(env, call, call_id):
+    """使用稳定游标读取筛选后的事件页，并保存下一页边界。"""
+    a = dict(call.arguments)
+    visible = env.query_visible
+    name = call.tool_name
+    tr = a["time_range"]
     offset = env._page_token(a)
     limit = (
         a["audit_events_per_page"]
@@ -219,11 +239,8 @@ def query_graph(env, call, call_id):
         {n for e in rows for n in (e.src_uuid, e.dst_uuid)}
         | ({node} if node else set())
     )
-    cursor_rows = rows
-    if more:
-        page = {"next_page_token": None, "truncated": True}
-    if more and cursor_rows:
-        next_offset = offset + len(cursor_rows)
+    if more and rows:
+        next_offset = offset + len(rows)
         key = (
             name,
             digest({k: v for k, v in a.items() if k != "page_token"}),
@@ -231,10 +248,9 @@ def query_graph(env, call, call_id):
             next_offset,
         )
         env.page_keys[key] = (
-            cursor_rows[-1].event_ns,
-            cursor_rows[-1].edge_id,
+            rows[-1].event_ns,
+            rows[-1].edge_id,
         )
-        page = {"next_page_token": env._page_token(a, next_offset), "truncated": True}
     page = result_page(env, a, saved["total"], offset, len(rows), "events")
     node_views = [env.adapter.node(n, visible).model_dump() for n in nodes]
     payload = {
@@ -244,10 +260,11 @@ def query_graph(env, call, call_id):
         "edge_ids": [e.edge_id for e in rows],
     }
 
-    return _evidence_result(env, call, call_id, payload, page, rows)
+    return evidence_result(env, call, call_id, payload, page, rows)
 
 
-def _evidence_result(env, call, call_id, payload, page, rows):
+def evidence_result(env, call, call_id, payload, page, rows):
+    """将原始观察、时间范围和覆盖缺口封装为内容稳定的证据卡。"""
     a = dict(call.arguments)
     name = call.tool_name
     visible = env.query_visible
@@ -264,10 +281,11 @@ def _evidence_result(env, call, call_id, payload, page, rows):
         "payload": payload,
         "page": {"truncated": page["truncated"]},
     }
-    card_id = "EV-" + digest(body)[7:27]
+    identity = digest(body)[7:27]
+    card_id = "EV-" + identity
     card = env.evidence.get(card_id) or EvidenceCard(
         record_id=card_id,
-        query_id="QRY-" + digest(body)[7:27],
+        query_id="QRY-" + identity,
         produced_by_call_id=call_id,
         event_time_min=min(event_times, default=None),
         event_time_max=max(event_times, default=None),

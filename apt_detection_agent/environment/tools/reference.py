@@ -1,14 +1,16 @@
 """对照冻结的正常活动参考。"""
 
-from apt_detection_agent.detectors.inference import compare_reference
 import copy
-from .feedback import ContractError
-from .interface import query_state, result_page
-from .graph import _evidence_result
 
+from .feedback import ContractError
+from .graph import evidence_result
+from .interface import query_state, result_page
+
+from apt_detection_agent.detectors.inference import compare_reference
 
 
 def compare_normal_profile(env, call, call_id):
+    """按稳定分页累计当前活动，与冻结正常参考比较；重读同页不重复累加。"""
     a = dict(call.arguments)
     visible = env.query_visible
     node = env.adapter.node(a["node_uuid"], visible)
@@ -88,4 +90,4 @@ def compare_normal_profile(env, call, call_id):
         "node_uuids": sorted({node.node_uuid} | {e.dst_uuid for e in rows}),
         "edge_ids": [e.edge_id for e in rows],
     }
-    return _evidence_result(env, call, call_id, payload, page, rows)
+    return evidence_result(env, call, call_id, payload, page, rows)

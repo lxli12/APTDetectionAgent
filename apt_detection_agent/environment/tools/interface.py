@@ -3,18 +3,23 @@
 import base64
 import json
 from typing import Any, Literal
-from typing_extensions import TypedDict
+
 from pydantic import Field
+from typing_extensions import TypedDict
+
 from apt_detection_agent.utils.configuration import Contract
 
 
-
 class ToolCall(Contract):
+    """声明唯一工具名和参数对象。"""
+
     tool_name: str
     arguments: dict
 
 
 class ToolSpec(Contract):
+    """定义工具类别及统一的模型输入、执行输出合同。"""
+
     name: str
     description: str
     category: Literal["detector", "provenance", "memory_read", "control"]
@@ -23,7 +28,7 @@ class ToolSpec(Contract):
 
 
 class ToolFeedback(TypedDict):
-    """所有新调用的执行事实；历史产物可缺失，不能补造。"""
+    """记录调用结果及工具执行、记忆提交的实际状态。"""
 
     code: str
     field: str | None
@@ -35,6 +40,8 @@ class ToolFeedback(TypedDict):
 
 
 class ToolResult(Contract):
+    """承载工具反馈、可见边界、记录引用、分页及用量。"""
+
     feedback: ToolFeedback | None = None
     call_id: str
     tool_name: str
@@ -87,11 +94,13 @@ def model_schema(tools, *, prompt_view=False):
 
 
 def query_state(env, arguments):
+    """定位当前不透明查询令牌绑定的持久分页状态。"""
     token = env._page_token(arguments, 0)
     return env.page_queries[json.loads(base64.urlsafe_b64decode(token))["identity"]]
 
 
 def result_page(env, arguments, total, offset, count, unit):
+    """按统一格式生成当前页范围和后续查询令牌。"""
     end = offset + count
     identity = json.loads(base64.urlsafe_b64decode(env._page_token(arguments, offset)))[
         "identity"

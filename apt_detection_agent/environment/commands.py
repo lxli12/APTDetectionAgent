@@ -1,20 +1,27 @@
 """环境准备命令。"""
 
 from __future__ import annotations
-from pathlib import Path
+
 import argparse
 import json
-from apt_detection_agent.environment.apt_env import build_environment as control_build_environment, data_preflight
-from apt_detection_agent.environment.tools.registry import default_registry
-from apt_detection_agent.utils.storage import atomic_json, digest, read_json, require_test_inputs, resource_inventory, verify_input_manifest
-from apt_detection_agent.utils.configuration import resolve_root_paths
+from pathlib import Path
+
 from apt_detection_agent.detectors.training import prepare_normal_reference
-
-
-
+from apt_detection_agent.environment.apt_env import build_environment, data_preflight
+from apt_detection_agent.environment.tools.registry import default_registry
+from apt_detection_agent.utils.configuration import resolve_root_paths
+from apt_detection_agent.utils.storage import (
+    atomic_json,
+    digest,
+    read_json,
+    require_test_inputs,
+    resource_inventory,
+    verify_input_manifest,
+)
 
 
 def control_main(argv=None):
+    """分派环境预检、冻结输入登记、正常参考准备和工具合同导出。"""
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"
     )
@@ -47,9 +54,7 @@ def control_main(argv=None):
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     # 分派公开数据准备、预检和输入管理命令。
     if args.command == "preflight":
-        env, task = control_build_environment(
-            resolve_root_paths(read_json(args.config))
-        )
+        env, task = build_environment(resolve_root_paths(read_json(args.config)))
         try:
             result = data_preflight(env, task, args.universe_output)
             atomic_json(args.output, result)
@@ -62,7 +67,6 @@ def control_main(argv=None):
         finally:
             env.close()
     elif args.command == "prepare-inputs":
-
         if args.output.exists():
             raise FileExistsError("use a new input manifest path")
         body = {
@@ -77,17 +81,14 @@ def control_main(argv=None):
         atomic_json(args.output, manifest, indent=2)
         print(manifest["freeze_hash"])
     elif args.command == "check-inputs":
-
         print(require_test_inputs(args.inventory))
     elif args.command == "prepare-reference":
-
         print(
             prepare_normal_reference(
                 resolve_root_paths(read_json(args.config)), args.output
             )
         )
     elif args.command == "tool-registry":
-
         registry = default_registry()
         atomic_json(
             args.output,
