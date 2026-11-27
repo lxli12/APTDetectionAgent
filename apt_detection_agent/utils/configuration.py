@@ -1,13 +1,13 @@
 """读取实验协议、路径和组件配置，提供统一的配置数据类型。"""
 
 from __future__ import annotations
-from pydantic import BaseModel, ConfigDict
-from pathlib import Path
-from functools import lru_cache
+
 import copy
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
 import yaml
-
-
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPERIMENT = yaml.safe_load((ROOT / "configs/experiment.yaml").read_text())
@@ -16,13 +16,15 @@ WINDOW_NS = EXPERIMENT["window_minutes"] * 60 * 1_000_000_000
 
 
 class Contract(BaseModel):
+    """定义禁止额外字段并校验赋值的公共数据合同。"""
+
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
 
 class Strict(BaseModel):
+    """定义拒绝额外配置字段的基础类型。"""
+
     model_config = ConfigDict(extra="forbid")
-
-
 
 
 def resource_root():
@@ -30,18 +32,8 @@ def resource_root():
     return ROOT
 
 
-def _path_settings():
-    return yaml.safe_load((resource_root() / "configs/paths.yaml").read_text())
-
-
-def _resolve_path_tree(values, base):
-    if isinstance(values, dict):
-        return {key: _resolve_path_tree(value, base) for key, value in values.items()}
-    path = Path(values).expanduser()
-    return path if path.is_absolute() else (base / path).resolve()
-
-
 def project_paths(data_root=None, result_root=None):
+    """按数据与结果根目录解析各阶段使用的路径。"""
     settings = _path_settings()
     project = _resolve_path_tree(settings["root"], ROOT)
     data_base = _resolve_path_tree(data_root or ".", project)
@@ -68,6 +60,7 @@ def resolve_root_paths(value):
     }
 
     def alias(value):
+        """展开显式路径引用，普通文本保持原值。"""
         if value.startswith("@model_root/"):
             return str(paths["model_root"] / value[len("@model_root/") :])
         for namespace, tree in aliases.items():
@@ -82,6 +75,7 @@ def resolve_root_paths(value):
         return value
 
     def expand(item):
+        """递归解析配置容器中的路径引用，保留容器类型。"""
         if isinstance(item, Path):
             return Path(expand(str(item)))
         if isinstance(item, str):
@@ -104,13 +98,6 @@ def load_yaml(path):
     return resolve_root_paths(yaml.safe_load(path.read_text()))
 
 
-@lru_cache(maxsize=1)
-def _agent_defaults():
-    return yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())[
-        "defaults"
-    ]
-
-
 def agent_defaults():
     """返回独立副本；运行配置仍须冻结并记录实际覆盖值。"""
     return {
@@ -118,3 +105,24 @@ def agent_defaults():
         "result_root": str(project_paths()["result_root"]),
         **resolve_root_paths(copy.deepcopy(_agent_defaults())),
     }
+
+
+def _path_settings():
+    """读取唯一的项目路径配置。"""
+    return yaml.safe_load((resource_root() / "configs/paths.yaml").read_text())
+
+
+def _resolve_path_tree(values, base):
+    """递归将相对路径解析为指定根目录下的绝对路径。"""
+    if isinstance(values, dict):
+        return {key: _resolve_path_tree(value, base) for key, value in values.items()}
+    path = Path(values).expanduser()
+    return path if path.is_absolute() else (base / path).resolve()
+
+
+@lru_cache(maxsize=1)
+def _agent_defaults():
+    """缓存磁盘上的 Agent 默认配置。"""
+    return yaml.safe_load((resource_root() / "configs/agent.yaml").read_text())[
+        "defaults"
+    ]

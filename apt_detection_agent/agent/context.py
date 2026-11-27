@@ -106,7 +106,7 @@ def deduplicate_records(value):
 
 def load_prompt(name):
     """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
-    return (resource_root() / "prompts" / f"{name}.txt").read_text().rstrip("\n")
+    return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
 
 
 def has_window_detector_result(

@@ -1,45 +1,45 @@
-# Server only. LoRA/warmup choices must be preregistered before fitting.
-# base_model：基础模型标识。
+# 在服务器执行；LoRA 与预热参数须在训练前固定。
+# 基础模型标识。
 base_model: Qwen/Qwen3.5-9B
-# model_path：本地训练模型目录。
+# 本地训练模型目录。
 model_path: '@model_root/llm-models/Qwen3.5-9B'
-# dataset：训练数据路径。
+# 训练数据路径。
 dataset: '@data.sft_dataset'
-# corpus_manifest：训练语料来源与筛选清单路径。
+# 训练语料来源与筛选清单路径。
 corpus_manifest: '@data.sft_corpus_manifest'
-# output：本次训练输出目录。
+# 本次训练输出目录。
 output: '@result.sft/EXPERIMENT'
-# device：执行设备，例如 cuda、cuda:0 或 cpu。
+# 执行设备，例如 cuda、cuda:0 或 cpu。
 device: cuda
-# epochs：训练轮数。
+# 训练轮数。
 epochs: 2
-# learning_rate：优化器学习率。
+# 优化器学习率。
 learning_rate: 0.000005
 # effective_global_batch_size：SFT 每次优化更新覆盖的有效全局样本数。
 effective_global_batch_size: 16
-# eval_dataset：可选训练验证集路径；null 不额外指定。
+# 可选训练验证集路径；null 不额外指定。
 eval_dataset: null
 # lora_rank：LoRA 低秩适配矩阵的秩。
 lora_rank: 32
 # lora_alpha：LoRA 缩放系数；与秩共同决定更新幅度。
 lora_alpha: 64
-# target_modules：应用 LoRA 的模型层名称列表。
+# 应用 LoRA 的模型层名称列表。
 target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
-# warmup_steps：学习率预热的优化步数。
+# 学习率预热的优化步数。
 warmup_steps: 0
-# checkpoint_interval：每隔多少优化步保存一次训练检查点。
+# 每隔多少优化步保存一次训练检查点。
 checkpoint_interval: 100
 
-# length_quantile：用训练样本长度分布确定截断长度的分位数。
+# 用训练样本长度分布确定截断长度的分位数。
 length_quantile: 0.99
-# max_sequence_length：训练序列允许的最大 token 数。
+# 训练序列允许的最大 token 数。
 max_sequence_length: 32768
 
 # 梯度范数裁剪阈值；同时写入训练运行记录。
-# max_grad_norm：梯度全局范数裁剪阈值。
+# 梯度全局范数裁剪阈值。
 max_grad_norm: 1.0
 optimizer:
-  # weight_decay：优化器权重衰减系数。
+  # 优化器权重衰减系数。
   weight_decay: 0.01
   # betas：Adam 优化器一阶和二阶矩指数衰减系数。
   betas: [0.9, 0.999]

@@ -1,43 +1,43 @@
 # Agent 默认值与模型配置；--set 覆盖值会写入实验的最终配置。
 defaults:
   progress:
-    # timezone：进度日志显示时区；不改变数据的 UTC 时间边界。
+    # 进度日志显示时区；不改变数据的 UTC 时间边界。
     timezone: Asia/Shanghai
-    # mode：进度输出模式；auto 按终端环境自动选择。
+    # 进度输出模式；auto 按终端环境自动选择。
     mode: auto
-    # refresh_seconds：普通进度日志刷新间隔，单位秒。
+    # 普通进度日志刷新间隔，单位秒。
     refresh_seconds: 15
-    # terminal_refresh_seconds：交互终端进度刷新间隔，单位秒。
+    # 交互终端进度刷新间隔，单位秒。
     terminal_refresh_seconds: 0.5
-  # detectors：运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
+  # 运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
   detectors: [velox, orthrus, ocr_apt, nodlink]
-  # detector_workers：同一已释放窗口并行计算的 detector 数量。
+  # 同一已释放窗口并行计算的 detector 数量。
   detector_workers: 4
-  # detector_prefetch：是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
+  # 是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
   detector_prefetch: true
-  # normal_profiles：正常训练参考产物路径；null 表示未提供比较参考。
+  # 正常训练参考产物路径；null 表示未提供比较参考。
   normal_profiles: null
-  # tool_timeout_seconds：工具工作进程调用超时秒数。
+  # 工具工作进程调用超时秒数。
   tool_timeout_seconds: 3600
   tool_execution:
     # replay_events_per_read：EnvStream 回放每次从数据库读取的事件数；不改变 15 分钟数据窗口。
     replay_events_per_read: 10000
-    # neighbor_query_events_per_read：邻居聚合每次从数据库读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
+    # 邻居聚合每次从数据库读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
     neighbor_query_events_per_read: 1000
-    # neighbor_event_example_limit：每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
+    # 每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
     neighbor_event_example_limit: 10
   generation:
-    # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
+    # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.7
-    # prefill_chunk_size：本地模型预填充的输入分块 token 数；null 表示整段处理。
+    # 本地模型预填充的输入分块 token 数；null 表示整段处理。
     prefill_chunk_size: 2048
   # 各分页数量是上限；完整输入超预算时缩小实际展示页，并明确未展示区间及可靠续页。
   tool_limits:
     query_detector:
-      # anomaly_cards_per_page：按检测器评分顺序返回的异常卡数上限；不会再按另一套卡片数静默筛选。
+      # 按检测器评分顺序返回的异常卡数上限；不会再按另一套卡片数静默筛选。
       anomaly_cards_per_page: 100
     read_audit_events:
-      # audit_events_per_page：每页按查询顺序读取的审计事件数，不是随机采样。
+      # 每页按查询顺序读取的审计事件数，不是随机采样。
       audit_events_per_page: 10
     query_entity_events:
       # entity_events_per_page：events 操作每页返回的关联事件数。
@@ -45,144 +45,144 @@ defaults:
       # neighbors_per_page：neighbors 操作每页返回的邻居实体数，不是底层扫描事件数。
       neighbors_per_page: 10
     compare_normal_profile:
-      # profile_event_read_limit：正常参考比较每页读取的出向事件数上限；续页累计统计，读完整个查询范围后才计算可比百分位。
+      # 正常参考比较每页读取的出向事件数上限；续页累计统计，读完整个查询范围后才计算可比百分位。
       profile_event_read_limit: 10
     search_observed_entities:
-      # matched_entities_per_page：属性搜索每页返回的匹配实体数。
+      # 属性搜索每页返回的匹配实体数。
       matched_entities_per_page: 10
     read_records:
-      # record_members_per_page：每张记录每页成员数：有边子图按事件计并补齐端点，纯节点卡按实体计。
+      # 每张记录每页成员数：有边子图按事件计并补齐端点，纯节点卡按实体计。
       record_members_per_page: 10
     read_memory:
-      # memory_entries_per_page：每页返回的调查记忆条目或搜索命中数。
+      # 每页返回的调查记忆条目或搜索命中数。
       memory_entries_per_page: 10
   context:
-    # model_info_timeout_seconds：请求模型容量元数据 /models 的超时秒数；必须有限且大于 0。
+    # 请求模型容量元数据 /models 的超时秒数；必须有限且大于 0。
     model_info_timeout_seconds: 30
-    # estimated_message_overhead_tokens：无法使用完整聊天模板时，每条消息额外估计的包装 token 数；非负整数。
+    # 无法使用完整聊天模板时，每条消息额外估计的包装 token 数；非负整数。
     estimated_message_overhead_tokens: 4
-    # estimated_reply_overhead_tokens：无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
+    # 无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
-    # context_window_tokens：运行总容量上限；默认 32768，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
+    # 运行总容量上限；默认 32768，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
     context_window_tokens: 32768
-    # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
+    # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: 23552
-    # max_output_tokens：单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。
+    # 单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。
     max_output_tokens: 8192
-    # model_info：显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
+    # 显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
-    # safety_margin_tokens：上下文容量预留 token 数，用于吸收模板及估算误差。
+    # 上下文容量预留 token 数，用于吸收模板及估算误差。
     safety_margin_tokens: 1024
   artifacts:
-    # retain_checkpoints：是否保留历史检查点；false 只保留最新检查点。
+    # 是否保留历史检查点；false 只保留最新检查点。
     retain_checkpoints: false
   memory:
     trigger_limits:
-      # per_case：单个案件最多允许的活动任务触发订阅数。
+      # 单个案件最多允许的活动任务触发订阅数。
       per_case: 32
-      # per_run：整次运行最多允许的活动任务触发订阅数。
+      # 整次运行最多允许的活动任务触发订阅数。
       per_run: 4096
     retrieval:
-      # bm25_k1：词频饱和系数；正数。
+      # 词频饱和系数；正数。
       bm25_k1: 1.2
-      # bm25_b：文档长度归一化强度；0～1。
+      # 文档长度归一化强度；0～1。
       bm25_b: 0.75
-      # snippet_before_chars：命中位置前保留的字符数；非负整数。
+      # 命中位置前保留的字符数；非负整数。
       snippet_before_chars: 60
-      # snippet_after_chars：命中位置起保留的字符数；正整数。
+      # 命中位置起保留的字符数；正整数。
       snippet_after_chars: 260
   ablations:
-    # disable_memory：关闭跨窗口调查记忆输入和唤醒，保留原始审计及本窗记忆操作。
+    # 关闭跨窗口调查记忆输入和唤醒，保留原始审计及本窗记忆操作。
     disable_memory: false
-    # disable_detector：移除检测器查询入口及相关输入，并跳过检测器获取前置条件。
+    # 移除检测器查询入口及相关输入，并跳过检测器获取前置条件。
     disable_detector: false
-    # disable_history：不向模型提供历史动作/摘要；保留最新反馈与正式记忆。
+    # 不向模型提供历史动作/摘要；保留最新反馈与正式记忆。
     disable_history: false
-    # disable_compaction：不调用摘要模型；输入超限时明确停止，不静默丢弃必要上下文。
+    # 不调用摘要模型；输入超限时明确停止，不静默丢弃必要上下文。
     disable_compaction: false
   budgets:
-    # policy_decision_limit：整次运行最多的策略决策次数，含失败决策。
+    # 整次运行最多的策略决策次数，含失败决策。
     policy_decision_limit: 10000
-    # tool_call_limit：整次运行最多的工具调用次数。
+    # 整次运行最多的工具调用次数。
     tool_call_limit: 10000
-    # total_input_token_limit：整次运行累计模型输入 token 上限。
+    # 整次运行累计模型输入 token 上限。
     total_input_token_limit: 50000000
-    # tool_output_byte_limit：整次运行累计工具输出字节上限。
+    # 整次运行累计工具输出字节上限。
     tool_output_byte_limit: 500000000
-    # retrieved_node_limit：整次运行累计检索实体数量上限。
+    # 整次运行累计检索实体数量上限。
     retrieved_node_limit: 200000
-    # retrieved_edge_limit：整次运行累计检索事件边数量上限。
+    # 整次运行累计检索事件边数量上限。
     retrieved_edge_limit: 1000000
-    # consecutive_rejection_limit：同一纠错周期内连续失败上限，包含格式/参数/工具拒绝；成功才清零，提交有独立同额周期。
+    # 同一纠错周期内连续失败上限，包含格式/参数/工具拒绝；成功才清零，提交有独立同额周期。
     consecutive_rejection_limit: 5
-    # window_action_limit：每个窗口的成功普通动作上限；失败不扣，结束提交不计入；切换案件不重置。
+    # 每个窗口的成功普通动作上限；失败不扣，结束提交不计入；切换案件不重置。
     window_action_limit: 20
 models:
   deepseek-v4-pro:
     policy:
-      # kind：模型推理后端，只可选择 api 或 local。
+      # 模型推理后端，只可选择 api 或 local。
       kind: api
-      # base_url：服务 API 基础地址。
+      # 服务 API 基础地址。
       base_url: https://api.deepseek.com
-      # model：推理模型名称。
+      # 推理模型名称。
       model: DeepSeek-V4-Pro
-      # wire_model：实际发送给供应商 API 的模型名。
+      # 实际发送给供应商 API 的模型名。
       wire_model: deepseek-v4-pro
-      # reported_model：预期的响应模型名称，用于核对身份。
+      # 预期的响应模型名称，用于核对身份。
       reported_model: deepseek-v4-pro
-      # snapshot：不可变模型版本；null 表示未获得固定版本。
+      # 不可变模型版本；null 表示未获得固定版本。
       snapshot: null
-      # version_kind：模型版本性质，例如 rolling_api 表示滚动 API。
+      # 模型版本性质，例如 rolling_api 表示滚动 API。
       version_kind: rolling_api
-      # api_key_env：保存 API 密钥的环境变量名；配置不写密钥值。
+      # 保存 API 密钥的环境变量名；配置不写密钥值。
       api_key_env: DEEPSEEK_API_KEY
-      # supports_seed：供应商是否接受 seed 参数；false 时不发送。
+      # 供应商是否接受 seed 参数；false 时不发送。
       supports_seed: false
-      # response_mode：模型响应格式模式，例如 json_object。
+      # 模型响应格式模式，例如 json_object。
       response_mode: json_object
-      # request_timeout_seconds：单次请求允许的最长等待时间，单位秒。
+      # 单次请求允许的最长等待时间，单位秒。
       request_timeout_seconds: 600
       generation_options:
         thinking:
-          # type：供应商思考模式的状态值。
+          # 供应商思考模式的状态值。
           type: enabled
-        # reasoning_effort：供应商支持的推理强度档位。
+        # 供应商支持的推理强度档位。
         reasoning_effort: high
       version_evidence:
-        # source_url：模型或来源配置的官方依据地址。
+        # 模型或来源配置的官方依据地址。
         source_url: https://api-docs.deepseek.com/api/create-chat-completion/
-        # verified_on：版本证据核对日期。
+        # 版本证据核对日期。
         verified_on: '2026-10-16'
-        # limitation：该版本证据或服务的已知限制。
+        # 该版本证据或服务的已知限制。
         limitation: Provider alias is rolling; record actual response model and fingerprint.
     context:
       tokenizer:
         # backend：tokenizer 实现后端。
         backend: huggingface
-        # name：分词器模型名或编码名称。
+        # 分词器模型名或编码名称。
         name: deepseek-ai/DeepSeek-V4-Pro
-        # revision：加载模型或分词器时使用的版本，可固定到提交哈希。
+        # 加载模型或分词器时使用的版本，可固定到提交哈希。
         revision: main
         chat_template_kwargs:
-          # enable_thinking：是否启用模型聊天模板或 API 的思考模式。
+          # 是否启用模型聊天模板或 API 的思考模式。
           enable_thinking: true
   local:
     policy:
-      # kind：模型推理后端，只可选择 api 或 local。
+      # 模型推理后端，只可选择 api 或 local。
       kind: local
-      # base_model_path：本地基础模型路径；运行前必须指定真实路径。
+      # 本地基础模型路径；运行前必须指定真实路径。
       base_model_path: null
-      # adapter_path：可选 SFT/RL 适配器路径；null 使用基础模型。
+      # 可选 SFT/RL 适配器路径；null 使用基础模型。
       adapter_path: null
-      # device：执行设备，例如 cuda、cuda:0 或 cpu。
+      # 执行设备，例如 cuda、cuda:0 或 cpu。
       device: cuda
-      # dtype：模型权重及计算使用的数据类型。
+      # 模型权重及计算使用的数据类型。
       dtype: bfloat16
-      # attn_implementation：本地模型注意力实现；null 使用模型默认实现。
+      # 本地模型注意力实现；null 使用模型默认实现。
       attn_implementation: null
-      # device_map：模型分片设备映射；null 使用指定 device。
+      # 模型分片设备映射；null 使用指定 device。
       device_map: null
-      # max_memory：设备映射时各设备的内存上限；null 不额外指定。
+      # 设备映射时各设备的内存上限；null 不额外指定。
       max_memory: null
     context:
       tokenizer: {}

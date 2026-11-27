@@ -1,50 +1,27 @@
-"""通用序列化、身份校验、配置资源清单与历史 Tensor 读取。"""
+"""提供 JSON 序列化、原子写入、内容摘要和冻结输入校验。"""
 
 from __future__ import annotations
-from pathlib import Path
+
 import hashlib
 import json
 import os
+from pathlib import Path
 import uuid
-from apt_detection_agent.utils.configuration import resource_root
+
 import torch
 
-
-
-
+from apt_detection_agent.utils.configuration import resource_root
 
 ROOT = resource_root()
 
 
 def read_json(path):
+    """读取 UTF-8 JSON 文件。"""
     return json.loads(Path(path).read_text())
 
 
-def canonical(value):
-    if hasattr(value, "model_dump"):
-        value = value.model_dump(mode="json")
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-
-
-def digest(value):
-    return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
-
-
-def file_hash(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return "sha256:" + h.hexdigest()
-
-
 def atomic_json(path, value, *, indent=2):
+    """写入独立临时文件并同步落盘，再原子替换目标文件。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # 展示格式与内容哈希分离；规范化哈希仍由 canonical 负责。
@@ -69,6 +46,33 @@ def atomic_json(path, value, *, indent=2):
         tmp.unlink(missing_ok=True)
 
 
+def canonical(value):
+    """按稳定键序列化数据，拒绝非有限数值。"""
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="json")
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def digest(value):
+    """计算规范化数据的 SHA-256 摘要。"""
+    return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def file_hash(path):
+    """分块计算文件摘要，避免将大文件一次读入内存。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
 def path_component(value):
     """实验名称只能是单级目录，避免配置无意越出结果根目录。"""
     value = str(value)
@@ -84,6 +88,7 @@ def load_tensor_artifact(*args, **kwargs):
 
 
 def resource_inventory(path):
+    """列出冻结资源的常规文件与摘要，拒绝符号链接和空目录。"""
     path = Path(path)
     if not path.is_absolute() or path.is_symlink():
         raise ValueError("resource must have an absolute non-symlink path")
@@ -107,11 +112,20 @@ def resource_inventory(path):
 
 
 def verify_resources(resources):
+    """核对冻结资源内容与声明清单一致，并返回清单摘要。"""
     for name, expected in resources.items():
         actual = resource_inventory(expected["path"])
         if actual != expected:
             raise ValueError(f"frozen resource changed: {name}")
     return digest(resources)
+
+
+def require_test_inputs(path, expected_hash=None):
+    """准备/评价测试数据之前验证输入文件及可选的预期身份。"""
+    actual = verify_input_manifest(json.loads(Path(path).read_text()))
+    if expected_hash is not None and actual != expected_hash:
+        raise ValueError("requested test input identity differs from manifest")
+    return actual
 
 
 def verify_input_manifest(inventory):
@@ -127,14 +141,3 @@ def verify_input_manifest(inventory):
     if inventory.get("freeze_hash") != digest(body):
         raise ValueError("input manifest identity mismatch")
     return inventory["freeze_hash"]
-
-
-def require_test_inputs(path, expected_hash=None):
-    """准备/评价测试数据之前验证输入文件及可选的预期身份。"""
-    actual = verify_input_manifest(json.loads(Path(path).read_text()))
-    if expected_hash is not None and actual != expected_hash:
-        raise ValueError("requested test input identity differs from manifest")
-    return actual
-
-
-# 'configs/agent.yaml').read_text())['defaults']。

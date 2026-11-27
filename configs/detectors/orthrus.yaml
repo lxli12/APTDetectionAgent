@@ -1,4 +1,4 @@
-# orthrus：方法定义、原生超参数与已确认的 benign 划分适配。
+# 方法定义、原生超参数与已确认的 benign 划分适配。
 spec:
   scoring:
     shard_by: event_day

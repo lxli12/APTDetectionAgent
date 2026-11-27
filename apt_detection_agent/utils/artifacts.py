@@ -1,110 +1,22 @@
 """实验产物的校验、目录发布和索引维护。"""
 
 from __future__ import annotations
+
 from contextlib import contextmanager
-from pathlib import Path
 import fcntl
 import json
 import os
+from pathlib import Path
 import shutil
 import tempfile
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash, path_component
+
 from apt_detection_agent.utils.configuration import project_paths
-
-
-
-
-
-def update_run(root, **fields):
-    """集中保存状态、产物引用和评价状态，保留其他阶段已写入的字段。"""
-    path = Path(root) / "run.json"
-    body = json.loads(path.read_text()) if path.exists() else {}
-    body.update(fields)
-    atomic_json(path, body, indent=2)
-    return body
-
-
-def refresh_result_index(detector_root):
-    root = Path(detector_root)
-    results = []
-    for path in sorted(root.glob("detectors/*/*/*/run.json")):
-        run = json.loads(path.read_text())
-        if run.get("status") != "prepared":
-            continue
-        results.append(
-            {
-                "path": str(path.parent.relative_to(root)),
-                "effectiveness": run.get("evaluation", {}).get(
-                    "effectiveness", "not_measured"
-                ),
-                "inference_and_realtime": run.get("performance", {}).get(
-                    "status", "not_measured"
-                ),
-            }
-        )
-    atomic_json(
-        root / "index.json",
-        {
-            "prepared_count": len(results),
-            "effectiveness_complete_count": sum(
-                r["effectiveness"] == "complete" for r in results
-            ),
-            "queue_status": str(
-                project_paths()["result"]["jobs"] / "detectors/status.json"
-            ),
-            "results": results,
-        },
-        indent=2,
-    )
-
-
-def _sync_directory(path):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _payload_files(path):
-    """Reject links and special files; only regular, contained payload is reusable."""
-    result = {}
-    for item in sorted(path.rglob("*")):
-        if item.is_symlink():
-            raise ValueError("artifact cannot contain symbolic links")
-        if item.is_file():
-            name = item.relative_to(path).as_posix()
-            if name not in {"READY", "manifest.json"}:
-                result[name] = item
-        elif not item.is_dir():
-            raise ValueError("artifact cannot contain special files")
-    return result
-
-
-def _sync_payload_checksums(path):
-    """同步构建完成的文件并计算清单；布局和完成标记由发布者决定。"""
-    checksums = {}
-    for name, payload in _payload_files(path).items():
-        with payload.open("rb") as handle:
-            os.fsync(handle.fileno())
-        checksums[name] = file_hash(payload)
-    return checksums
-
-
-def pending_publication_state(path):
-    """An unfinished publisher is alive only while its OS lock is held."""
-    if path.with_suffix(".building").exists():
-        with open(path.with_suffix(".lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return "BUILDING"
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-        return "FAILED"
-    if path.with_suffix(".failed.json").exists() or path.exists():
-        return "FAILED"
-    return "MISSING"
+from apt_detection_agent.utils.storage import (
+    atomic_json,
+    digest,
+    file_hash,
+    path_component,
+)
 
 
 class ResultStore:
@@ -115,21 +27,25 @@ class ResultStore:
     """
 
     def __init__(self, root, run, dataset):
+        """绑定共享预处理根目录、当前实验和分区。"""
         self.root, self.run = Path(root).resolve(), Path(run).resolve()
         self.dataset = path_component(dataset)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _index(self):
+        """读取共享产物路径索引。"""
         path = self.root / "index.json"
         return json.loads(path.read_text()) if path.exists() else {}
 
     def path(self, key):
+        """按内容键查找已登记产物路径。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
         return Path(item["path"])
 
     def read(self, key):
+        """核对产物身份及文件清单后返回路径和索引记录。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
@@ -144,6 +60,7 @@ class ResultStore:
         return path, item
 
     def _destination(self, kind, key):
+        """按产物职责选择实验内路径或共享预处理路径。"""
         destinations = {
             "fit": "model/weights",
             "calibrate": "model/calibration",
@@ -166,6 +83,7 @@ class ResultStore:
         return self.root / self.dataset / kind / key[7:]
 
     def materialize(self, kind, config, upstream, builder):
+        """持锁复用或构建产物，并登记当前实验的引用。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
         key = digest(identity)
         locks = self.root / ".locks"
@@ -211,16 +129,19 @@ class ResultStore:
 
 
 class ArtifactStore:
-    """Immutable content-addressed DAG nodes, process locks, and atomic publication."""
+    """管理不可变内容寻址产物及其并发构建与原子发布。"""
 
     def __init__(self, root):
+        """创建内容寻址产物根目录。"""
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def key(self, kind, config, upstream):
+        """根据类型、配置和依赖生成产物内容键。"""
         return digest({"kind": kind, "config": config, "upstream": upstream})
 
     def path(self, key):
+        """将合法内容键映射为根目录中的产物路径。"""
         if (
             not key.startswith("sha256:")
             or len(key) != 71
@@ -230,6 +151,7 @@ class ArtifactStore:
         return self.root / key[7:]
 
     def read(self, key):
+        """核对完成标记、身份和文件摘要，读取已发布产物。"""
         path = self.path(key)
         if path.is_symlink():
             raise ValueError("artifact directory cannot be a symbolic link")
@@ -255,7 +177,7 @@ class ArtifactStore:
         return path, manifest
 
     def materialize(self, kind, config, upstream, builder):
-        """Read a verified DAG node, or build it once under the existing lock."""
+        """复用已发布产物，否则持锁构建后读取。"""
         key = self.key(kind, config, upstream)
         try:
             path, _ = self.read(key)
@@ -264,11 +186,12 @@ class ArtifactStore:
                 with self.build(kind, config, upstream) as (_, temporary):
                     builder(temporary)
             except FileExistsError:
-                pass  # Another publisher completed this same node under the lock.
+                pass
             path, _ = self.read(key)
         return key, path
 
     def state(self, key):
+        """检查产物是否完整、正在构建、失败或尚未生成。"""
         try:
             self.read(key)
             return "COMPLETE"
@@ -279,6 +202,7 @@ class ArtifactStore:
 
     @contextmanager
     def build(self, kind, config, upstream):
+        """持独占锁构建临时目录，写入清单后原子发布产物。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
         key = digest(identity)
         path = self.path(key)
@@ -296,15 +220,12 @@ class ArtifactStore:
                 self.read(dep)
             marker = path.with_suffix(".building")
             marker.touch()
-            # The key-specific prefix permits safe cleanup after a dead writer,
-            # while holding this artifact lock, without touching other jobs.
+
             prefix = ".building-" + key[7:] + "-"
             for abandoned in self.root.glob(prefix + "*"):
                 if abandoned.is_dir() and not abandoned.is_symlink():
                     shutil.rmtree(abandoned)
             if path.exists():
-                # A final directory without READY is an incomplete publication.
-                # COMPLETE but corrupted artifacts are rejected by read above.
                 shutil.rmtree(path)
             tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=self.root))
             try:
@@ -343,3 +264,97 @@ class ArtifactStore:
                 raise
             finally:
                 marker.unlink(missing_ok=True)
+
+
+def update_run(root, **fields):
+    """集中保存状态、产物引用和评价状态，保留其他阶段已写入的字段。"""
+    path = Path(root) / "run.json"
+    body = json.loads(path.read_text()) if path.exists() else {}
+    body.update(fields)
+    atomic_json(path, body, indent=2)
+    return body
+
+
+def refresh_result_index(detector_root):
+    """汇总已准备检测器产物的路径和评价状态。"""
+    root = Path(detector_root)
+    results = []
+    for path in sorted(root.glob("detectors/*/*/*/run.json")):
+        run = json.loads(path.read_text())
+        if run.get("status") != "prepared":
+            continue
+        results.append(
+            {
+                "path": str(path.parent.relative_to(root)),
+                "effectiveness": run.get("evaluation", {}).get(
+                    "effectiveness", "not_measured"
+                ),
+                "inference_and_realtime": run.get("performance", {}).get(
+                    "status", "not_measured"
+                ),
+            }
+        )
+    atomic_json(
+        root / "index.json",
+        {
+            "prepared_count": len(results),
+            "effectiveness_complete_count": sum(
+                r["effectiveness"] == "complete" for r in results
+            ),
+            "queue_status": str(
+                project_paths()["result"]["jobs"] / "detectors/status.json"
+            ),
+            "results": results,
+        },
+        indent=2,
+    )
+
+
+def pending_publication_state(path):
+    """结合构建标记和操作系统锁判断未完成发布是否仍在运行。"""
+    if path.with_suffix(".building").exists():
+        with open(path.with_suffix(".lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "BUILDING"
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        return "FAILED"
+    if path.with_suffix(".failed.json").exists() or path.exists():
+        return "FAILED"
+    return "MISSING"
+
+
+def _payload_files(path):
+    """枚举产物的普通文件，拒绝链接和特殊文件并排除发布元数据。"""
+    result = {}
+    for item in sorted(path.rglob("*")):
+        if item.is_symlink():
+            raise ValueError("artifact cannot contain symbolic links")
+        if item.is_file():
+            name = item.relative_to(path).as_posix()
+            if name not in {"READY", "manifest.json"}:
+                result[name] = item
+        elif not item.is_dir():
+            raise ValueError("artifact cannot contain special files")
+    return result
+
+
+def _sync_payload_checksums(path):
+    """同步构建完成的文件并计算清单；布局和完成标记由发布者决定。"""
+    checksums = {}
+    for name, payload in _payload_files(path).items():
+        with payload.open("rb") as handle:
+            os.fsync(handle.fileno())
+        checksums[name] = file_hash(payload)
+    return checksums
+
+
+def _sync_directory(path):
+    """同步目录元数据，保证原子发布后的目录项持久化。"""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

@@ -105,7 +105,7 @@ data/datasets/theia_e3/
 
 ### 3. Configure API keys
 
-`api_key_env` in configs/agent.yaml or configs/baselines.yaml names the environment
+`api_key_env` in configs/agent.yaml names the environment
 variable holding the key. The current API Agent profile uses DEEPSEEK_API_KEY;
 the OCR-APT API profiles use CLOSEAI_API_KEY. Set only the keys needed by the
 selected profile, and configure its provider URL/model in the corresponding YAML.
@@ -198,10 +198,9 @@ Inspect reusable experiment commands:
 ```bash
 bash scripts/run_agent.sh prepare --help
 bash scripts/run_detectors.sh --help
-bash scripts/run_baseline.sh --help
 ```
 
-The four non-baseline launch scripts keep editable defaults at the top. After binding real paths and resource identities, use `bash scripts/run_agent.sh`, `bash scripts/run_detectors.sh`, `bash scripts/train_sft.sh`, or `bash scripts/train_rl.sh` without repeating arguments. Agent defaults prepare a task; they do not start an investigation. Replace the `REPLACE_*` entries before use. Detector defaults prepare the `agent_train` split. Passing options only extends the defaults (for example, `bash scripts/train_sft.sh --config /path/to/sft.yaml`); explicit Agent/detector subcommands retain the full CLI usage below. Scalar options supplied last override defaults; repeatable options such as `--set` accumulate. All four scripts resolve relative paths from the repository root. `PYTHON=/path/to/python` selects the interpreter.
+The four launch scripts keep editable defaults at the top. After binding real paths and resource identities, use `bash scripts/run_agent.sh`, `bash scripts/run_detectors.sh`, `bash scripts/train_sft.sh`, or `bash scripts/train_rl.sh` without repeating arguments. Agent defaults prepare a task; they do not start an investigation. Replace the `REPLACE_*` entries before use. Detector defaults prepare the `agent_train` split. Passing options only extends the defaults (for example, `bash scripts/train_sft.sh --config /path/to/sft.yaml`); explicit Agent/detector subcommands retain the full CLI usage below. Scalar options supplied last override defaults; repeatable options such as `--set` accumulate. All four scripts resolve relative paths from the repository root. `PYTHON=/path/to/python` selects the interpreter.
 
 Configure `configs/agent.yaml`, `configs/detectors.yaml` and the relevant method profiles. `configs/paths.yaml` sets the shared root for relative paths. Replace path/snapshot placeholders with actual prepared inputs. Credentials belong in environment variables or protected server files, never committed YAML.
 
@@ -275,16 +274,9 @@ Evaluate a completed run using its saved configuration:
 bash scripts/run_agent.sh evaluate --output /path/to/result
 ```
 
-### Full-system baseline
+### Local upstream references
 
-```bash
-bash scripts/run_baseline.sh --system ocr_apt --dataset cadets_e3 \
-  --protocol normal_validation --source-run /path/to/ocr/run.json
-```
-
-`official` and `normal_validation` are different validation protocols. See [baseline documentation](baseline/README.md).
-
-OCR-APT selects its device through `ocr_apt.model.gpu` in `configs/baselines.yaml`: `0` uses the first visible CUDA device and `-1` uses CPU. `CUDA_VISIBLE_DEVICES` controls which physical GPUs the process can see. Validation metrics are computed on detached CPU tensors while model computation stays on the configured device.
+`baseline/` is ignored by Git and retained only as a local source reference. Its former launch script and duplicate configuration are removed from the public repository. Detector training and inference use the project entry points documented above.
 
 ### Background execution and GPU allocation
 
@@ -302,7 +294,7 @@ echo "$!" > /path/to/job/pid
 tail -f /path/to/job/run.log
 ```
 
-Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts; evaluation is a separate explicit action. Replace the wrapped command with the corresponding baseline or Agent command for those stages. Baseline products must use a separate `--output-root`, and their `--source-run` must refer to the new detector preparation's public graphs.
+Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts; evaluation is a separate explicit action. Replace the wrapped command with the corresponding Agent command for that stage.
 
 
 `defaults.budgets.window_action_limit` defaults to `20`: successful ordinary tools (including empty reads and memory writes) count across all cases in one window; rejected actions do not. At the limit, the final result is shown and only `advance_time` is accepted. Its optional `updates` reuse ordinary `update_investigation` / `manage_alert` arguments and commit atomically before the checkpoint releases the next window. New IDs are returned through `memory_changes`; unresolved tasks and recent action history enter subsequent contexts. The removed phase-based contract is not compatible with old checkpoints: inspect or resume historical runs with their exact archived source.

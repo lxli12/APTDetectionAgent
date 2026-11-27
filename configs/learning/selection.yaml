@@ -1,51 +1,51 @@
 # 轨迹筛选的科研超参数；修改后必须生成新的语料清单。
 quotas:
-  # monitor_benign：正常监测轨迹目标占比。
+  # 正常监测轨迹目标占比。
   monitor_benign: 0.2
-  # detector_triage：检测器线索筛选轨迹目标占比。
+  # 检测器线索筛选轨迹目标占比。
   detector_triage: 0.15
-  # causal_investigation：因果调查轨迹目标占比。
+  # 因果调查轨迹目标占比。
   causal_investigation: 0.2
-  # competing_hypotheses：相对假设轨迹目标占比。
+  # 相对假设轨迹目标占比。
   competing_hypotheses: 0.1
-  # long_horizon_memory：长程记忆轨迹目标占比。
+  # 长程记忆轨迹目标占比。
   long_horizon_memory: 0.1
-  # multi_case_scheduling：多案件调度轨迹目标占比。
+  # 多案件调度轨迹目标占比。
   multi_case_scheduling: 0.1
-  # error_recovery：错误修复轨迹目标占比。
+  # 错误修复轨迹目标占比。
   error_recovery: 0.05
-  # alert_lifecycle：告警生命周期轨迹目标占比。
+  # 告警生命周期轨迹目标占比。
   alert_lifecycle: 0.1
 minimum:
-  # monitor_benign：正常监测轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 正常监测轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   monitor_benign:
   - 4
   - 0.6
-  # detector_triage：检测器线索筛选轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 检测器线索筛选轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   detector_triage:
   - 4
   - 0.6
-  # causal_investigation：因果调查轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 因果调查轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   causal_investigation:
   - 8
   - 0.6
-  # competing_hypotheses：相对假设轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 相对假设轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   competing_hypotheses:
   - 8
   - 0.6
-  # long_horizon_memory：长程记忆轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 长程记忆轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   long_horizon_memory:
   - 12
   - 0.55
-  # multi_case_scheduling：多案件调度轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 多案件调度轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   multi_case_scheduling:
   - 12
   - 0.55
-  # error_recovery：错误修复轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 错误修复轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   error_recovery:
   - 6
   - 0.55
-  # alert_lifecycle：告警生命周期轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
+  # 告警生命周期轨迹筛选门槛：[最少匹配决策数，匹配决策占比]。
   alert_lifecycle:
   - 8
   - 0.6
