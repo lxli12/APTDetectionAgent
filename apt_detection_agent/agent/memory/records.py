@@ -1,21 +1,30 @@
 """版本化调查记录及其可重建读视图；原始观察由不可变卡片仓库保存。"""
 
-from typing import Literal
-from pydantic import Field, model_validator
-from apt_detection_agent.utils.configuration import Contract, agent_defaults
-from apt_detection_agent.preprocessing.events import Edge
-from apt_detection_agent.environment.tools.feedback import ContractError
 import copy
-from apt_detection_agent.utils.storage import digest
 from datetime import datetime, timezone
+from typing import Literal
 
+from pydantic import Field, model_validator
+
+from apt_detection_agent.environment.tools.feedback import ContractError
+from apt_detection_agent.preprocessing.events import Edge
+from apt_detection_agent.utils.configuration import Contract, agent_defaults
+from apt_detection_agent.utils.storage import digest
 
 CLOSED_CASE_STATUSES = frozenset(
     {"closed_benign", "closed_inconclusive", "closed_malicious"}
 )
+MAPPINGS = (
+    "cases",
+    "alerts",
+    "notes",
+    "tasks",
+)
 
 
 class EvidenceCard(Contract):
+    """保存原始观察、证据成员和实际查询覆盖范围。"""
+
     record_id: str
     kind: Literal["evidence"] = "evidence"
     query_id: str
@@ -33,6 +42,7 @@ class EvidenceCard(Contract):
 
     @model_validator(mode="after")
     def visible_event_bounds(self):
+        """验证原始事件有真实时间范围且早于可见边界。"""
         lo, hi = self.event_time_min, self.event_time_max
         if (lo is None) != (hi is None):
             raise ContractError("empty_event_bounds_must_both_be_null")
@@ -44,6 +54,8 @@ class EvidenceCard(Contract):
 
 
 class AnomalyCard(Contract):
+    """保存冻结检测器产生的异常线索及其事件来源。"""
+
     record_id: str
     kind: Literal["anomaly"] = "anomaly"
     produced_by_call_id: str
@@ -67,6 +79,7 @@ class AnomalyCard(Contract):
 
     @model_validator(mode="after")
     def visible_event_bounds(self):
+        """约束异常依据的时间范围早于可见边界。"""
         if (
             not self.event_time_min
             <= self.event_time_max
@@ -77,6 +90,8 @@ class AnomalyCard(Contract):
 
 
 class IncidentAlert(Contract):
+    """保存 Agent 正式告警、预测节点及对应原始证据。"""
+
     alert_id: str
     case_id: str
     status: Literal["active", "retracted"] = "active"
@@ -94,22 +109,103 @@ class IncidentAlert(Contract):
 
 
 class Trigger(Contract):
+    """定义已观察实体活动或未来时间条件。"""
+
     type: Literal["entity_activity", "time_deadline"]
     node_uuid: str | None = None
     review_at: int | None = None
 
 
 class PublicMemoryArgs(Contract):
+    """承载已解析的案件归属、操作和领域参数。"""
+
     case_id: str
     operation: str
     data: dict
 
 
 class MemoryOp(Contract):
+    """记录内部记忆事务及其原始证据、异常来源。"""
+
     op: Literal["manage_case", "update_investigation", "manage_alert"]
     arguments: PublicMemoryArgs
     evidence_refs: list[str] = Field(default_factory=list)
     anomaly_refs: list[str] = Field(default_factory=list)
+
+
+def append_versions(records, state, *, source, event_time, case_ids):
+    """只检查被写入案件的记录；缓存内容摘要，不重复扫描历史或维护哈希链。"""
+    for collection in MAPPINGS:
+        current = getattr(state, collection)
+        selected = {
+            key
+            for key, value in current.items()
+            if (key if collection == "cases" else value["case_id"]) in case_ids
+        }
+        selected.update(
+            key
+            for (name, key), head in state._record_heads.items()
+            if name == collection and head["case_id"] in case_ids
+        )
+        for key in sorted(selected):
+            value = current.get(key)
+            previous = state._record_heads.get((collection, key))
+            value_hash = digest(value)
+            if previous and previous["value_hash"] == value_hash:
+                continue
+            version = previous["version"] + 1 if previous else 1
+            records.append(
+                {
+                    "sequence": len(records) + 1,
+                    "collection": collection,
+                    "record_id": key,
+                    "version": version,
+                    "source": source,
+                    "event_time": event_time,
+                    "value": copy.deepcopy(value),
+                    "value_hash": value_hash,
+                }
+            )
+            state._record_heads[collection, key] = {
+                "version": version,
+                "value_hash": value_hash,
+                "case_id": (
+                    (key if collection == "cases" else value["case_id"])
+                    if value is not None
+                    else previous["case_id"]
+                ),
+            }
+
+
+def record_heads(records):
+    """从已有版本记录恢复轻量索引，不把缓存重复写入检查点。"""
+    heads = {}
+    for row in records:
+        key = row["collection"], row["record_id"]
+        value = row["value"]
+        case_id = (
+            (row["record_id"] if row["collection"] == "cases" else value["case_id"])
+            if value is not None
+            else heads[key]["case_id"]
+        )
+        heads[key] = {
+            "version": row["version"],
+            "value_hash": row["value_hash"],
+            "case_id": case_id,
+        }
+    return heads
+
+
+def rebuild_views(records):
+    """按版本顺序重建当前调查读视图，删除已撤除记录。"""
+    views = {name: {} for name in MAPPINGS}
+    for row in records:
+        store = views[row["collection"]]
+        if row["value"] is None:
+            store.pop(row["record_id"], None)
+        else:
+            store[row["record_id"]] = copy.deepcopy(row["value"])
+    return views
 
 
 def evidence_view(card, offset=0, limit=None):
@@ -179,65 +275,6 @@ def evidence_view(card, offset=0, limit=None):
     view.pop("coverage", None)
     return view
 
-
-MAPPINGS = (
-    "cases",
-    "alerts",
-    "notes",
-    "tasks",
-)
-
-
-def append_versions(records, state, *, source, event_time, case_ids):
-    """只检查被写入案件的记录；缓存内容摘要，不重复扫描历史或维护哈希链。"""
-    for collection in MAPPINGS:
-        current = getattr(state, collection)
-        selected = {key for key, value in current.items() if (key if collection == "cases" else value["case_id"]) in case_ids}
-        selected.update(key for (name, key), head in state._record_heads.items() if name == collection and head["case_id"] in case_ids)
-        for key in sorted(selected):
-            value = current.get(key)
-            previous = state._record_heads.get((collection, key))
-            value_hash = digest(value)
-            if previous and previous["value_hash"] == value_hash:
-                continue
-            version = previous["version"] + 1 if previous else 1
-            records.append({"sequence": len(records) + 1, "collection": collection,
-                "record_id": key, "version": version, "source": source,
-                "event_time": event_time, "value": copy.deepcopy(value), "value_hash": value_hash})
-            state._record_heads[collection, key] = {"version": version, "value_hash": value_hash,
-                "case_id": (key if collection == "cases" else value["case_id"]) if value is not None else previous["case_id"]}
-
-
-def record_heads(records):
-    """从已有版本记录恢复轻量索引，不把缓存重复写入检查点。"""
-    heads = {}
-    for row in records:
-        key = row["collection"], row["record_id"]
-        value = row["value"]
-        case_id = (row["record_id"] if row["collection"] == "cases" else value["case_id"]) if value is not None else heads[key]["case_id"]
-        heads[key] = {"version": row["version"], "value_hash": row["value_hash"], "case_id": case_id}
-    return heads
-
-
-def rebuild_views(records):
-    views = {name: {} for name in MAPPINGS}
-    for row in records:
-        store = views[row["collection"]]
-        if row["value"] is None:
-            store.pop(row["record_id"], None)
-        else:
-            store[row["record_id"]] = copy.deepcopy(row["value"])
-    return views
-
-
-
-def _utc_time(value):
-    seconds, nanos = divmod(value, 10**9)
-    return (
-        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        + (f".{nanos:09d}" if nanos else "")
-        + "Z"
-    )
 
 def model_view(value):
     """只投影模型所需语义字段；原记录与执行审计不改写。"""
@@ -346,3 +383,13 @@ def model_view(value):
         if value["page"].get("truncated") and not result["page"]["has_more"]:
             result["page"]["incomplete"] = True
     return result
+
+
+def _utc_time(value):
+    """将整数纳秒精确格式化为 UTC，避免浮点损失。"""
+    seconds, nanos = divmod(value, 10**9)
+    return (
+        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        + (f".{nanos:09d}" if nanos else "")
+        + "Z"
+    )

@@ -1,24 +1,36 @@
 """当前调查记录、分页读视图、原子记忆事务与任务唤醒。"""
 
 from __future__ import annotations
+
 import copy
+
 from pydantic import BaseModel, ConfigDict, Field
-from apt_detection_agent.agent.memory.retrieval import read_memory
-from apt_detection_agent.agent.memory.records import append_versions, rebuild_views, record_heads
-from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
-from apt_detection_agent.environment.tools.feedback import ContractError, validate_references
-from apt_detection_agent.environment.tools.feedback import PublicValidationError
-from apt_detection_agent.utils.storage import digest
-from apt_detection_agent.utils.configuration import agent_defaults
+
+from apt_detection_agent.agent.memory.records import (
+    CLOSED_CASE_STATUSES,
+    append_versions,
+    rebuild_views,
+    record_heads,
+)
+from apt_detection_agent.agent.memory.retrieval import memory_page, read_memory
+from apt_detection_agent.agent.memory.triggers import (
+    TriggerIndex,
+    TriggerLimits,
+    subscriptions,
+)
 from apt_detection_agent.agent.memory.updates import apply_public
-
-
-
-
+from apt_detection_agent.environment.tools.feedback import (
+    ContractError,
+    PublicValidationError,
+    validate_references,
+)
+from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.utils.storage import digest
 
 
 class RetrievalConfig(BaseModel):
+    """定义记忆检索的 BM25 参数和命中片段范围。"""
+
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     bm25_k1: float = Field(gt=0)
     bm25_b: float = Field(ge=0, le=1)
@@ -27,7 +39,10 @@ class RetrievalConfig(BaseModel):
 
 
 class MemoryController:
+    """管理调查记录、可见证据、检索分页、原子更新和唤醒状态。"""
+
     def __init__(self, run_id, partition, trigger_limits=None, retrieval=None):
+        """初始化独立运行的调查存储与唯一配置来源。"""
         self.run_id, self.partition = run_id, partition
         self.retrieval = RetrievalConfig.model_validate(
             {
@@ -60,208 +75,8 @@ class MemoryController:
         self.queries = []
         self.provisional_snapshots = []
 
-    def context_view(self, start):
-        """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
-        memory = copy.deepcopy(self)
-        memory.cases = {
-            k: c for k, c in memory.cases.items() if c["last_review"] > start
-        }
-        memory.focus = memory.focus if memory.focus in memory.cases else None
-        memory.alerts = {
-            k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases
-        }
-        for field in ("notes", "tasks"):
-            setattr(
-                memory,
-                field,
-                {
-                    k: v
-                    for k, v in getattr(memory, field).items()
-                    if v["case_id"] in memory.cases
-                },
-            )
-        memory.summaries = {}
-        memory.queries = [
-            q for q in memory.queries if q["visible_until_exclusive"] > start
-        ]
-        return memory
-
-    def case_record_ids(self, case_id):
-        case = self._case(case_id)
-        refs = set(case.get("source_refs", []))
-        for item in [
-            *case.get("links", []),
-            *(n for n in self.notes.values() if n["case_id"] == case_id),
-        ]:
-            refs.update(source["record_id"] for source in item.get("sources", []))
-        return refs
-
-    def task_records(self, task_id):
-        if task_id not in self.tasks:
-            raise PublicValidationError("unknown_task: choose an existing task_id")
-        task = self.tasks[task_id]
-        notes = [
-            n
-            for n in self.notes.values()
-            if n["case_id"] == task["case_id"]
-            and (
-                n["kind"] == "finding"
-                or n["note_id"] in task.get("hypothesis_ids", [])
-                or n["note_id"] == task.get("completion_note_id")
-            )
-        ]
-        refs = {r["record_id"] for n in notes for r in n.get("sources", [])}
-        refs.update(self.cases[task["case_id"]].get("source_refs", []))
-        return [
-            copy.deepcopy(task),
-            *copy.deepcopy(notes),
-            *[
-                copy.deepcopy(self.evidence.get(key) or self.anomalies[key])
-                for key in sorted(refs)
-                if key in self.evidence or key in self.anomalies
-            ],
-        ]
-
-    def read_memory(self, arguments: dict, size: int | None = None) -> dict:
-        return read_memory(self, arguments, size)
-
-    # 只用于 Context 已选定的记录；原持久记录不裁剪，页大小不参与查询身份。
-    def record_display(self, receipt: dict) -> None:
-        if self.queries and receipt["limit"] is not None:
-            self.queries[-1].update(
-                display_limit=receipt["limit"], display_page=receipt["page"]
-            )
-        self.presented_pages.update(receipt["pages"])
-        self.presented_records.update(receipt["records"])
-        for key, members in receipt["records"].items():
-            coverage = self.presented_members.setdefault(key, {})
-            for field, values in members.items():
-                coverage[field] = sorted(set(coverage.get(field, ())).union(values))
-
-    def page_records(self, arguments, rows, size):
-        identity = digest([self.run_id, arguments, rows])
-        self.query_pages.setdefault(
-            identity,
-            {
-                "arguments": copy.deepcopy(arguments),
-                "rows": copy.deepcopy(rows),
-                "result": {},
-            },
-        )
-        return self._memory_page(identity, 0, size)
-
-    def present_result(self, result, size):
-        shown = copy.deepcopy(result)
-        page = shown["page"]
-        sliced = self._memory_page(page["query_id"], max(0, page["start"] - 1), size)
-        shown["page"] = sliced.pop("page")
-        shown["page"]["next_page_token"] = sliced.pop("next_page_token", None)
-        shown["payload"] = sliced
-        return shown
-
-    def set_focus(self, case_id, now):
-        """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
-        self._case(case_id)
-        if self.focus != case_id:
-            self.focus = case_id
-            self.version += 1
-
-    def select_task(self, task_id, now):
-        task = self.tasks[task_id]
-        case = self._case(task["case_id"])
-        if case.get("current_task_id") != task_id:
-            case["current_task_id"] = task_id
-            self.version += 1
-            self._publish_views("select_task", now, {task["case_id"]})
-
-    def capabilities(self):
-        return {"trigger_limits": self.trigger_limits}
-
-    def snapshot(self):
-        return {
-            **copy.deepcopy(
-                {
-                    k: v
-                    for k, v in vars(self).items()
-                    if k not in {"_trigger_index", "_record_heads", "presented_records"}
-                }
-            ),
-            "presented_records": sorted(self.presented_records),
-            "trigger_records": copy.deepcopy(self._trigger_index.records),
-        }
-
-    def restore(self, data):
-        if data["run_id"] != self.run_id or data["partition"] != self.partition:
-            raise ValueError("cross-run memory restore")
-        if "investigation_records" not in data:
-            raise ValueError("historical memory checkpoint is read-only")
-        if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads"}) | {"trigger_records"}:
-            raise ValueError("memory snapshot fields differ from the current contract")
-        views = rebuild_views(data["investigation_records"])
-        if any(views[name] != data[name] for name in views):
-            raise ValueError("memory projection differs from investigation records")
-        self.__dict__.update(
-            copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"})
-        )
-        self._record_heads = record_heads(self.investigation_records)
-        self.presented_records = set(data.get("presented_records", []))
-        self._trigger_index = TriggerIndex(data.get("trigger_records", {}))
-
-    def record_query(
-        self,
-        decision,
-        result,
-        context,
-        visible_until,
-        requested=None,
-        result_ref=None,
-        memory_changes=None,
-    ):
-        self.version += 1
-        action = (requested or {}).get("action") or {}
-        if not isinstance(action, dict):
-            action = {}
-        self.queries.append(
-            {
-                "decision_id": decision.decision_id if decision else None,
-                "call_id": result.call_id if result else None,
-                "case_id": (
-                    decision.focus_case_id if decision else context.get("focus_case_id")
-                ),
-                "tool": action.get("tool_name")
-                or (result.tool_name if result else None),
-                "status": result.status if result else None,
-                "arguments": action.get(
-                    "arguments", decision.action.arguments if decision else {}
-                ),
-                "requested_decision": requested,
-                "result_ref": result_ref,
-                "memory_changes": memory_changes or [],
-                "resolved_action": (decision.action.model_dump() if decision else None),
-                "error": result.error if result else None,
-                "feedback": result.feedback if result else None,
-                "card_refs": (
-                    (
-                        result.evidence_card_ids
-                        + result.anomaly_card_ids
-                        + [
-                            c[k]
-                            for c in result.payload.get("records", [])
-                            for k in ("record_id",)
-                            if k in c
-                        ]
-                    )
-                    if result
-                    else []
-                ),
-                "page": result.page if result else None,
-                "visible_until_exclusive": visible_until,
-            }
-        )
-
-    # ── 观察接入：收录环境已产生的不可变证据与异常卡片 ──
-
     def ingest(self, env):
+        """接收环境已产生的证据与异常卡，拒绝同身份内容变更。"""
         changed = False
         for kind in ("evidence", "anomalies"):
             store = getattr(self, kind)
@@ -275,37 +90,6 @@ class MemoryController:
         if changed:
             self.version += 1
 
-    def _case(self, case_id):
-        if case_id not in self.cases:
-            raise ContractError("unknown_case")
-        return self.cases[case_id]
-
-    # ── 证据与结论：卡片是观察，假设状态是模型解释 ──
-
-    def _refs(self, op, context_ids):
-        if not set(op.evidence_refs) <= set(self.evidence) or not set(
-            op.anomaly_refs
-        ) <= set(self.anomalies):
-            raise ContractError("unobserved_evidence_or_anomaly")
-        validate_references(
-            set(op.evidence_refs) | set(op.anomaly_refs),
-            set(context_ids) | self.presented_records,
-            field=f"memory_ops.{op.op}.references",
-            addressable=set(self.evidence) | set(self.anomalies),
-        )
-
-    def preview(self, operations, env, context_ids, decision_id):
-        """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
-        projected = type(self)(
-            self.run_id,
-            self.partition,
-            trigger_limits=self.trigger_limits,
-            retrieval=self.retrieval,
-        )
-        projected.restore(self.snapshot())
-        projected.transaction(operations, env, context_ids, decision_id)
-        return projected
-
     def transaction(
         self,
         operations,
@@ -314,6 +98,7 @@ class MemoryController:
         decision_id,
         decision_index=None,
     ):
+        """幂等提交整组记忆更新并发布所有受影响案件；失败时恢复原状态。"""
         if not operations:
             return
         operation_hash = digest([op.model_dump() for op in operations])
@@ -324,11 +109,12 @@ class MemoryController:
                 )
             return
         before = self.snapshot()
+        affected_cases = set()
         try:
             for index, op in enumerate(operations):
                 try:
                     self._refs(op, context_ids)
-                    self._apply(op, env)
+                    affected_cases.update(apply_public(self, op, env))
                 except (ContractError, PublicValidationError) as exc:
                     raise PublicValidationError(
                         f"updates[{index}]: {exc}" if len(operations) > 1 else str(exc)
@@ -347,7 +133,7 @@ class MemoryController:
                 self.trigger_limits,
                 env.observed_nodes,
             )
-            self._publish_views(decision_id, env.visible_until, {op.arguments.case_id for op in operations})
+            self._publish_views(decision_id, env.visible_until, affected_cases)
             self.committed_decisions[decision_id] = operation_hash
             if operations:
                 self.provisional_snapshots.append(
@@ -391,38 +177,6 @@ class MemoryController:
             self.restore(before)
             raise
 
-    def _apply(self, op, env):
-
-        apply_public(self, op, env)
-
-    def _open_case(self, env, a, now, evidence, anomalies, cid):
-        if (
-            cid in self.cases
-            or not a["seed_entities"]
-            or not set(a["seed_entities"]) <= env.observed_nodes
-        ):
-            raise ContractError("invalid_case_seeds")
-        if not (evidence or anomalies):
-            raise ContractError("case_requires_source")
-        cards = [
-            self.evidence.get(ref, self.anomalies.get(ref))
-            for ref in evidence | anomalies
-        ]
-        self.cases[cid] = {
-            **a,
-            "status": "open",
-            "version": 1,
-            "source_refs": sorted(evidence | anomalies),
-            "provisional_malicious_nodes": [],
-            "opened_at": now,
-            "event_time_start": min(
-                [c["event_time_min"] for c in cards if c["event_time_min"] is not None]
-                or [now]
-            ),
-            "last_review": now,
-        }
-        self.focus = cid
-
     def wake(self, env):
         """仅匹配新释放窗口；命中为复查线索，不生成恶意判断。"""
         result = env.match_triggers(self._trigger_index.records)
@@ -447,12 +201,256 @@ class MemoryController:
             self._publish_views("trigger", env.visible_until, set(matches))
         return matches
 
+    def snapshot(self):
+        """保存领域状态与触发记录，派生索引在恢复时重建。"""
+        return {
+            **copy.deepcopy(
+                {
+                    k: v
+                    for k, v in vars(self).items()
+                    if k not in {"_trigger_index", "_record_heads", "presented_records"}
+                }
+            ),
+            "presented_records": sorted(self.presented_records),
+            "trigger_records": copy.deepcopy(self._trigger_index.records),
+        }
+
+    def restore(self, data):
+        """校验运行身份与当前合同，恢复状态并重建版本和触发索引。"""
+        if data["run_id"] != self.run_id or data["partition"] != self.partition:
+            raise ValueError("cross-run memory restore")
+        if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads"}) | {
+            "trigger_records"
+        }:
+            raise ValueError("memory snapshot fields differ from the current contract")
+        views = rebuild_views(data["investigation_records"])
+        if any(views[name] != data[name] for name in views):
+            raise ValueError("memory projection differs from investigation records")
+        self.__dict__.update(
+            copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"})
+        )
+        self._record_heads = record_heads(self.investigation_records)
+        self.presented_records = set(data["presented_records"])
+        self._trigger_index = TriggerIndex(data["trigger_records"])
+
+    def context_view(self, start):
+        """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
+        memory = copy.deepcopy(self)
+        memory.cases = {
+            k: c for k, c in memory.cases.items() if c["last_review"] > start
+        }
+        memory.focus = memory.focus if memory.focus in memory.cases else None
+        memory.alerts = {
+            k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases
+        }
+        for field in ("notes", "tasks"):
+            setattr(
+                memory,
+                field,
+                {
+                    k: v
+                    for k, v in getattr(memory, field).items()
+                    if v["case_id"] in memory.cases
+                },
+            )
+        memory.summaries = {}
+        memory.queries = [
+            q for q in memory.queries if q["visible_until_exclusive"] > start
+        ]
+        return memory
+
+    def case_record(self, case_id):
+        """读取已存在案件，缺失时返回统一合同错误。"""
+        if case_id not in self.cases:
+            raise ContractError("unknown_case")
+        return self.cases[case_id]
+
+    def case_record_ids(self, case_id):
+        """汇总案件及笔记实际引用的原始证据和异常记录。"""
+        case = self.case_record(case_id)
+        refs = set(case.get("source_refs", []))
+        for item in [
+            *case.get("links", []),
+            *(n for n in self.notes.values() if n["case_id"] == case_id),
+        ]:
+            refs.update(source["record_id"] for source in item.get("sources", []))
+        return refs
+
+    def task_records(self, task_id):
+        """读取任务及其案件、假设和完成依据，供显式选择调查任务。"""
+        if task_id not in self.tasks:
+            raise PublicValidationError("unknown_task: choose an existing task_id")
+        task = self.tasks[task_id]
+        notes = [
+            n
+            for n in self.notes.values()
+            if n["case_id"] == task["case_id"]
+            and (
+                n["kind"] == "finding"
+                or n["note_id"] in task.get("hypothesis_ids", [])
+                or n["note_id"] == task.get("completion_note_id")
+            )
+        ]
+        refs = {r["record_id"] for n in notes for r in n.get("sources", [])}
+        refs.update(self.cases[task["case_id"]].get("source_refs", []))
+        return [
+            copy.deepcopy(task),
+            *copy.deepcopy(notes),
+            *[
+                copy.deepcopy(self.evidence.get(key) or self.anomalies[key])
+                for key in sorted(refs)
+                if key in self.evidence or key in self.anomalies
+            ],
+        ]
+
+    def read_memory(self, arguments: dict, size: int | None = None) -> dict:
+        """使用统一检索入口读取案件、任务或搜索结果。"""
+        return read_memory(self, arguments, size)
+
+    def page_records(self, arguments, rows, size):
+        """冻结已选定记录并复用内容相同的分页结果。"""
+        identity = digest([self.run_id, arguments, rows])
+        if identity not in self.query_pages:
+            self.query_pages[identity] = {
+                "arguments": copy.deepcopy(arguments),
+                "rows": copy.deepcopy(rows),
+                "result": {},
+            }
+        return memory_page(self, identity, 0, size)
+
+    def present_result(self, result, size):
+        """按指定展示规模重取冻结记忆页，保留可靠的续页令牌。"""
+        shown = copy.deepcopy(result)
+        page = shown["page"]
+        sliced = memory_page(self, page["query_id"], max(0, page["start"] - 1), size)
+        shown["page"] = sliced.pop("page")
+        shown["page"]["next_page_token"] = sliced.pop("next_page_token", None)
+        shown["payload"] = sliced
+        return shown
+
+    def record_display(self, receipt: dict) -> None:
+        """提交实际展示覆盖，扩大已读成员集合而不篡改原始记录。"""
+        if self.queries and receipt["limit"] is not None:
+            self.queries[-1].update(
+                display_limit=receipt["limit"], display_page=receipt["page"]
+            )
+        self.presented_pages.update(receipt["pages"])
+        self.presented_records.update(receipt["records"])
+        for key, members in receipt["records"].items():
+            coverage = self.presented_members.setdefault(key, {})
+            for field, values in members.items():
+                coverage[field] = sorted(set(coverage.get(field, ())).union(values))
+
+    def set_focus(self, case_id, now):
+        """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
+        self.case_record(case_id)
+        if self.focus != case_id:
+            self.focus = case_id
+            self.version += 1
+
+    def select_task(self, task_id, now):
+        """校验任务归属后更新当前案件和任务焦点。"""
+        task = self.tasks[task_id]
+        case = self.case_record(task["case_id"])
+        if case.get("current_task_id") != task_id:
+            case["current_task_id"] = task_id
+            self.version += 1
+            self._publish_views("select_task", now, {task["case_id"]})
+
+    def record_query(
+        self,
+        decision,
+        result,
+        context,
+        visible_until,
+        requested=None,
+        result_ref=None,
+        memory_changes=None,
+    ):
+        """记录决策请求、实际动作、反馈和结果引用，推进记忆版本。"""
+        self.version += 1
+        action = (requested or {}).get("action") or {}
+        if not isinstance(action, dict):
+            action = {}
+        self.queries.append(
+            {
+                "decision_id": decision.decision_id if decision else None,
+                "call_id": result.call_id if result else None,
+                "case_id": (
+                    decision.focus_case_id if decision else context.get("focus_case_id")
+                ),
+                "tool": action.get("tool_name")
+                or (result.tool_name if result else None),
+                "status": result.status if result else None,
+                "arguments": action.get(
+                    "arguments", decision.action.arguments if decision else {}
+                ),
+                "requested_decision": requested,
+                "result_ref": result_ref,
+                "memory_changes": memory_changes or [],
+                "resolved_action": (decision.action.model_dump() if decision else None),
+                "error": result.error if result else None,
+                "feedback": result.feedback if result else None,
+                "card_refs": (
+                    (
+                        result.evidence_card_ids
+                        + result.anomaly_card_ids
+                        + [
+                            c[k]
+                            for c in result.payload.get("records", [])
+                            for k in ("record_id",)
+                            if k in c
+                        ]
+                    )
+                    if result
+                    else []
+                ),
+                "page": result.page if result else None,
+                "visible_until_exclusive": visible_until,
+            }
+        )
+
     def active_alerts(self):
+        """返回独立的有效告警视图。"""
         return [
             copy.deepcopy(a) for a in self.alerts.values() if a["status"] == "active"
         ]
 
+    def capabilities(self):
+        """给出当前记忆事务支持的操作名。"""
+        return {"trigger_limits": self.trigger_limits}
+
+    def preview(self, operations, env, context_ids, decision_id):
+        """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
+        projected = type(self)(
+            self.run_id,
+            self.partition,
+            trigger_limits=self.trigger_limits,
+            retrieval=self.retrieval,
+        )
+        projected.restore(self.snapshot())
+        projected.transaction(operations, env, context_ids, decision_id)
+        return projected
+
+    def _refs(self, op, context_ids):
+        """检查事务证据存在且已实际展示给策略。"""
+        if not set(op.evidence_refs) <= set(self.evidence) or not set(
+            op.anomaly_refs
+        ) <= set(self.anomalies):
+            raise ContractError("unobserved_evidence_or_anomaly")
+        validate_references(
+            set(op.evidence_refs) | set(op.anomaly_refs),
+            set(context_ids) | self.presented_records,
+            field=f"memory_ops.{op.op}.references",
+            addressable=set(self.evidence) | set(self.anomalies),
+        )
+
     def _publish_views(self, source, event_time, case_ids):
+        """只为本次受影响案件追加实际内容变化的记录版本。"""
         append_versions(
-            self.investigation_records, self, source=source, event_time=event_time, case_ids=case_ids
+            self.investigation_records,
+            self,
+            source=source,
+            event_time=event_time,
+            case_ids=case_ids,
         )

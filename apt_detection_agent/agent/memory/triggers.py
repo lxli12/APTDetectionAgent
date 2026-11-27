@@ -3,18 +3,18 @@
 from collections import Counter, defaultdict
 import copy
 import heapq
+
 from pydantic import BaseModel, ConfigDict, Field
+
 from apt_detection_agent.agent.memory.records import Trigger
-from apt_detection_agent.environment.tools.feedback import ContractError
-from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.environment.tools.feedback import ContractError, utc_ns
 from apt_detection_agent.utils.configuration import agent_defaults
-from apt_detection_agent.environment.tools.feedback import utc_ns
-
-
-
+from apt_detection_agent.utils.storage import digest
 
 
 class TriggerLimits(BaseModel):
+    """限制单案件和单运行的前瞻订阅数量。"""
+
     model_config = ConfigDict(extra="forbid")
     per_case: int = Field(
         default_factory=lambda: agent_defaults()["memory"]["trigger_limits"][
@@ -29,7 +29,10 @@ class TriggerLimits(BaseModel):
 
 
 class TriggerIndex:
+    """维护实体反向索引和时间最小堆，对新窗口单次匹配。"""
+
     def __init__(self, records=None):
+        """从持久订阅重建活动实体索引和期限堆。"""
         self.records = copy.deepcopy(records or {})
         self.entities = defaultdict(set)
         self.deadlines = []
@@ -37,14 +40,8 @@ class TriggerIndex:
             if row["status"] == "active":
                 self._index(key, row)
 
-    def _index(self, key, row):
-        p = row["predicate"]
-        if p["type"] == "entity_activity":
-            self.entities[p["node_uuid"]].add(key)
-        else:
-            heapq.heappush(self.deadlines, (p["review_at"], key))
-
     def synchronize(self, desired, now, limits, observed_nodes):
+        """先验证来源、期限和配额，再应用订阅新增、取消及重新激活。"""
         limits = TriggerLimits.model_validate(limits)
         validated = {}
         for owner, case_id, predicate in desired:
@@ -103,18 +100,8 @@ class TriggerIndex:
             ]
             heapq.heapify(self.deadlines)
 
-    @staticmethod
-    def _transition(row, status, now):
-        row.setdefault("history", []).append(
-            {"status": row["status"], "version": row["version"], "until": now}
-        )
-        row.update(
-            status=status,
-            ended_at=None if status == "active" else now,
-            version=row["version"] + 1,
-        )
-
     def match(self, edges, now):
+        """匹配到期时间或激活后的实体事件，每个订阅只触发一次。"""
         hits = defaultdict(set)
         while self.deadlines and self.deadlines[0][0] <= now:
             _, key = heapq.heappop(self.deadlines)
@@ -135,6 +122,8 @@ class TriggerIndex:
         for key, refs in sorted(hits.items()):
             row = self.records[key]
             self._transition(row, "matched", now)
+            if row["predicate"]["type"] == "entity_activity":
+                self.entities[row["predicate"]["node_uuid"]].discard(key)
             result[row["case_id"]].append(
                 {
                     "trigger_id": key,
@@ -144,10 +133,30 @@ class TriggerIndex:
             )
         return dict(result)
 
+    def _index(self, key, row):
+        """将活动订阅加入实体索引或时间堆。"""
+        p = row["predicate"]
+        if p["type"] == "entity_activity":
+            self.entities[p["node_uuid"]].add(key)
+        else:
+            heapq.heappush(self.deadlines, (p["review_at"], key))
 
-# node})；或 ('task:' + tid, task['case_id'], predicate)。
+    @staticmethod
+    def _transition(row, status, now):
+        """保存订阅状态变化并推进版本和结束时间。"""
+        row.setdefault("history", []).append(
+            {"status": row["status"], "version": row["version"], "until": now}
+        )
+        row.update(
+            status=status,
+            ended_at=None if status == "active" else now,
+            version=row["version"] + 1,
+        )
+
+
 def subscriptions(alerts, tasks):
     # 告警归属独立于案件调度状态；同一告警实体保持稳定订阅身份。
+    """从有效告警和等待任务生成身份稳定的前瞻订阅。"""
     for aid, alert in alerts.items():
         if alert["status"] == "active":
             for node in sorted(set(alert["predicted_malicious_nodes"])):
@@ -161,7 +170,6 @@ def subscriptions(alerts, tasks):
             continue
         wake = task["wake"]
         if "after" in wake:
-
             predicate = {"type": "time_deadline", "review_at": utc_ns(wake["after"])}
         else:
             predicate = {"type": "entity_activity", "node_uuid": wake["node_uuid"]}

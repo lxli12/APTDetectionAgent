@@ -1,25 +1,26 @@
-"""维护 Agent 已选择的调查焦点；新唤醒任务由目录交付。"""
+"""维护显式调查焦点、记忆搜索及可恢复的冻结分页。"""
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+import base64
+from collections import Counter
 import copy
+import json
 import math
 import re
-from collections import Counter
-from apt_detection_agent.utils.storage import digest
-from apt_detection_agent.utils.configuration import agent_defaults
-from apt_detection_agent.environment.tools.feedback import PublicValidationError
-import base64
-import json
-from apt_detection_agent.agent.memory.records import model_view
-from apt_detection_agent.environment.tools.registry import restore_page_arguments
 
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, model_view
+from apt_detection_agent.environment.tools.feedback import PublicValidationError
+from apt_detection_agent.environment.tools.registry import restore_page_arguments
+from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.utils.storage import digest
 
 
 def task_ready(task, now):
+    """检查任务是否已由唤醒机制转为可执行状态。"""
     return task["state"] == "ready"  # 时间和实体条件均由 wake 匹配并记录具体依据。
 
 
 def current_task(memory, cid, now):
+    """返回案件明确选中的就绪任务，不自动选择其他问题。"""
     tasks = [
         t for t in memory.tasks.values() if t["case_id"] == cid and task_ready(t, now)
     ]
@@ -28,7 +29,10 @@ def current_task(memory, cid, now):
 
 
 class Scheduler:
+    """保留仍可调查的当前焦点，其他案件通过目录交由 Agent 选择。"""
+
     def select(self, memory, now):
+        """在未关闭、未纯等待的案件中保留已有焦点。"""
         cases = [
             c for c in memory.cases.values() if c["status"] not in CLOSED_CASE_STATUSES
         ]
@@ -47,31 +51,13 @@ class Scheduler:
 
 
 def read_memory(self, arguments, size=None):
-
-
+    """按操作读取记忆或执行 BM25 搜索，续页复用原冻结结果。"""
     size = (
         agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"]
         if size is None
         else size
     )
     arguments = restore_page_arguments(arguments)
-    identity = digest(
-        {
-            "run": self.run_id,
-            "state": digest(
-                [
-                    self.cases,
-                    self.notes,
-                    self.tasks,
-                    self.alerts,
-                    sorted(self.evidence),
-                    sorted(self.anomalies),
-                ]
-            ),
-            "args": {k: v for k, v in arguments.items() if k != "page_token"},
-            "retrieval": self.retrieval,
-        }
-    )
     offset = 0
     if arguments.get("page_token"):
         try:
@@ -91,6 +77,14 @@ def read_memory(self, arguments, size=None):
             raise PublicValidationError(
                 "invalid_memory_page_token: use next_page_token from the previous result"
             ) from None
+    identity = digest(
+        {
+            "run": self.run_id,
+            "version": self.version,
+            "arguments": arguments,
+            "retrieval": self.retrieval,
+        }
+    )
     if arguments["operation"] == "cases":
         rows = [
             copy.deepcopy(c)
@@ -110,7 +104,7 @@ def read_memory(self, arguments, size=None):
         result = {"case_id": self.tasks[arguments["task_id"]]["case_id"]}
     elif arguments["operation"] == "case":
         cid = arguments["case_id"]
-        case = self._case(cid)
+        case = self.case_record(cid)
         rows = (
             [{"kind": "note", **n} for n in self.notes.values() if n["case_id"] == cid]
             + [
@@ -134,15 +128,22 @@ def read_memory(self, arguments, size=None):
         query = arguments["query"].casefold()
 
         def terms(text):
+            """提取英文标识、路径及中文字符作为检索词项。"""
             return re.findall(r"[a-z0-9_./:@-]+|[\u4e00-\u9fff]", text.casefold())
 
+        case_refs = (
+            self.case_record_ids(arguments["case_id"])
+            if arguments.get("case_id")
+            else set()
+        )
+        query_terms = set(terms(query))
         documents = []
         for kind in ("cases", "notes", "tasks", "alerts", "evidence", "anomalies"):
             for key, value in getattr(self, kind).items():
                 if (
                     arguments.get("case_id")
                     and value.get("case_id") != arguments["case_id"]
-                    and key not in self.case_record_ids(arguments["case_id"])
+                    and key not in case_refs
                 ):
                     continue
                 tr = arguments.get("time_range")
@@ -163,7 +164,7 @@ def read_memory(self, arguments, size=None):
         ranked = []
         for key, kind, value, text, counts in documents:
             score = 0.0
-            for token in set(terms(query)):
+            for token in query_terms:
                 frequency = counts[token]
                 if frequency:
                     idf = math.log(
@@ -235,7 +236,7 @@ def read_memory(self, arguments, size=None):
 
 
 def memory_page(self, identity, offset, size):
-
+    """读取冻结结果的指定区间，并登记允许继续读取的偏移。"""
     saved = self.query_pages[identity]
     rows = saved["rows"]
     result = {
