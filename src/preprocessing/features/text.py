@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from storage import SEED
 from pathlib import Path
 import os
 import re
@@ -243,7 +244,6 @@ def train_word2vec(corpus, cfg, model_save_path):
     epochs = cfg.featurization.epochs
     compute_loss = cfg.featurization.word2vec.compute_loss
     negative = cfg.featurization.word2vec.negative
-    SEED = cfg.featurization.seed
 
     model = Word2Vec(
         corpus,

@@ -108,7 +108,7 @@ def public_identity(environment, memory):
     env = copy.deepcopy(environment)
     mem = copy.deepcopy(memory)
     task = env.get("task", {})
-    for key in ("run_id", "seed", "budgets"):
+    for key in ("run_id", "budgets"):
         task.pop(key, None)
     mem.pop("run_id", None)
     env.pop("worker_state_ref", None)

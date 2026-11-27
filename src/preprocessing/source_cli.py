@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from preprocessing.datasets import export
-from storage import atomic_json
+from storage import atomic_json, project_paths, resolve_root_paths
 
 
 # 用途：解析本模块命令行入口，按参数执行对应数据处理／训练／评价流程。
@@ -18,31 +18,25 @@ def main(argv=None):
         description="Export the evaluation universe from a verified raw snapshot"
     )
     parser.add_argument(
-        "--source", type=Path, required=True, help="RESTORED_VERIFIED source receipt"
+        "--source", type=Path, required=True, help="Ready source receipt"
     )
-    parser.add_argument(
-        "--credentials",
-        type=Path,
-        required=True,
-        help="Protected read-only database credential JSON",
-    )
-    parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--artifact-store", type=Path, required=True)
-    parser.add_argument(
-        "--output", type=Path, required=True, help="Evaluation universe reference JSON"
-    )
-    args = parser.parse_args(argv)
-    root = args.data_root.resolve()
-    if root not in args.output.resolve().parents or args.output.is_symlink():
-        parser.error("--output must be a regular reference file below --data-root")
-    reference = export(
-        args.source, args.credentials, args.artifact_store, args.data_root
-    )
-    if args.output.exists() and json.loads(args.output.read_text()) != reference:
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--artifact-store", type=Path)
+    parser.add_argument("--output", type=Path, help="Evaluation universe reference JSON")
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
+    paths = project_paths(data_root=args.data_root)
+    data_root = paths["data_root"]
+    artifact_store = args.artifact_store or paths["data"]["processed"]
+    receipt = json.loads(args.source.read_text())
+    output = args.output or paths["data"]["evaluation_universes"] / f"{receipt['partition']}.json"
+    if data_root.resolve() not in output.resolve().parents or output.is_symlink():
+        parser.error("--output must be a regular reference file below data_root")
+    reference = export(args.source, artifact_store, data_root)
+    if output.exists() and json.loads(output.read_text()) != reference:
         raise ValueError(
             "Existing evaluation universe differs; choose a fresh output path"
         )
-    atomic_json(args.output, reference)
+    atomic_json(output, reference)
     print(json.dumps(reference))
 
 

@@ -66,7 +66,7 @@ if __name__ == "__main__":
 
         md5_to_node = {}
         node_to_type = {}
-        
+
         G, _ = graph_add_node_benign(G, file_op_logs, APTLOG_KEY.FILE, md5_to_node, node_to_type)
         G, _ = graph_add_node_benign(G, process_op_logs, APTLOG_KEY.PROCESS, md5_to_node, node_to_type)
         G, _ = graph_add_node_benign(G, net_op_logs, APTLOG_KEY.NET, md5_to_node, node_to_type)
@@ -121,7 +121,7 @@ if __name__ == "__main__":
                 else:
                     data.write(G.nodes[node]['label'] + '\n')
                 # data.write(G.nodes[node]['label'] + '\n')
-                
+
                 for i in G.successors(node):
                     if G.nodes[i]['label'] != 'unknown' and G.nodes[i]['type'] != APTLOG_NODE_TYPE.PROCESS and G.nodes[i]['label'] != '':
                         data.write(G.nodes[i]['label'] + '\n')

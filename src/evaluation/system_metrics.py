@@ -16,7 +16,6 @@ import os
 import platform
 import time
 
-import yaml
 
 from config import load_config
 from detectors.inference import score_is_anomalous
@@ -30,7 +29,7 @@ from env.tools.server import verify_public_receipt
 from evaluation.detection_metrics import ratio
 from preprocessing.datasets import DatasetAdapter, SourceCalendar, source_TRAIN as TRAIN
 from runtime_metrics import WINDOW_NS, verify_timing_evidence
-from storage import atomic_json, digest, file_hash
+from storage import atomic_json, digest, file_hash, load_yaml, project_paths, resolve_root_paths
 
 
 # 用途：对有效数值样本汇总分布统计，不把缺失值伪造成零。
@@ -331,8 +330,8 @@ def measurement_templates(cfg, partition):
             for s in preparation.detectors
             if s.enabled and partition in s.supported_partitions
         ]
-        if not selected or any(cfg["seed"] not in s.seeds for s in selected):
-            raise ValueError("measurement seed is outside preparation matrix")
+        if not selected:
+            raise ValueError("no detector supports the measurement partition")
         return {s.template_id: s.public_metadata() for s in selected}
     return load_public_registry(cfg["detector_registry"], cfg["detector_registry_hash"])
 
@@ -349,7 +348,7 @@ def measure_main(argv=None):
     )
     parser.add_argument("--hardware", action="store_true")
     parser.add_argument("--config", type=Path)
-    args = parser.parse_args(argv)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     if args.hardware:
         print(json.dumps(hardware_inventory(), indent=2))
         return
@@ -357,9 +356,9 @@ def measure_main(argv=None):
         parser.error("--config required")
 
     cfg = (
-        json.loads(args.config.read_text())
+        resolve_root_paths(json.loads(args.config.read_text()))
         if args.config.suffix.lower() == ".json"
-        else yaml.safe_load(args.config.read_text())
+        else load_yaml(args.config)
     )
     partition = cfg["partition"]
     if partition not in TRAIN:
@@ -367,9 +366,10 @@ def measure_main(argv=None):
         verify_public_receipt(cfg["public_freeze_receipt"], cfg["frozen_config_hash"])
     if cfg["hardware_profile"] != hardware_inventory():
         raise ValueError("hardware/runtime differs from frozen measurement profile")
-    root, output = Path(cfg["data_root"]).resolve(), Path(cfg["output"]).resolve()
-    if root not in output.parents:
-        raise ValueError("timing output must be on data_root")
+    output_root = Path(cfg.get("result_root", project_paths()["result_root"])).resolve()
+    output = Path(cfg["output"]).resolve()
+    if output_root not in output.parents:
+        raise ValueError("timing output must be below result_root")
     templates = measurement_templates(cfg, partition)
     artifacts = {
         key: load_deployment(path)[0] for key, path in cfg["deployments"].items()
@@ -386,7 +386,6 @@ def measure_main(argv=None):
     }
     if set(artifacts) != selected or any(
         a.get("production_data") is not True
-        or ("preparation_config" in cfg and a["seed"] != cfg["seed"])
         for a in artifacts.values()
     ):
         raise ValueError(
@@ -396,14 +395,12 @@ def measure_main(argv=None):
     calendar = SourceCalendar.for_partition(partition)
     bounds = list(calendar.intervals)
     windows = [list(window) for window in calendar.windows(bounds[0][0], bounds[-1][1])]
-    db = cfg["database"]
+    db = cfg.get("database", {})
     adapter = DatasetAdapter(
-        os.environ[db["dsn_env"]],
         partition,
         bounds,
-        db["relations"],
-        db["snapshot_id"],
-        db["dump_hash"],
+        db.get("relations") or cfg.get("relations"),
+        db.get("snapshot_id") or cfg.get("snapshot_id"),
     )
     try:
         manager = FrozenDetectorRegistry(

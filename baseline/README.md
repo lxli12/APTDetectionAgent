@@ -5,8 +5,8 @@ OCR-APT uses the project's public provenance graph and evaluation labels, with t
 ## Run
 
 ```bash
-bash scripts/run_baseline.sh --system ocr_apt --dataset CADETS_E3 \
-  --seed 2026 --protocol official --source-run /path/to/ocr/run.json
+bash scripts/run_baseline.sh --system ocr_apt --dataset cadets_e3 \
+  --protocol official --source-run /path/to/ocr/run.json
 ```
 
 Configuration is in `configs/baselines.yaml`. Chat and embedding models are separately configurable; credentials are read from the configured environment or protected file. `--stage detect` performs detection, `--stage investigate` continues from saved subgraphs, and `all` runs both.
@@ -21,7 +21,7 @@ export NLTK_DATA=/path/to/nltk_data
 
 Set `ocr_apt.model.gpu` to a visible CUDA device index (default `0`), or `-1` for CPU. For example, `CUDA_VISIBLE_DEVICES=1` with `gpu: 0` assigns the first device visible to that process. Training and forward passes use that device; only detached validation labels and scores cross to CPU for sklearn. The original F1/AUC/TNR stopping rules and contamination threshold remain unchanged. Per-type timing records contain the actual model device; the resource summary distinguishes the requested device.
 
-`--dataset` accepts the project's public dataset partitions. `--source-run` must contain fixed-window public graphs for that same partition. Set `--output-root /path/to/data-disk/baseline` (or `ocr_apt.output_root` in the YAML) to choose the products root; the default remains `<data-root>/result/baseline`. Dataset, system, seed and protocol subdirectories are retained under that root.
+`--dataset` accepts the project's public dataset partitions. `--source-run` must contain fixed-window public graphs for that same partition. Set `--output-root /path/to/APTDetectionAgent/result/baseline` (or `ocr_apt.output_root` in the YAML) to choose the products root; the default is the configured `result.baseline` path. Dataset, system, seed and protocol subdirectories are retained under that root.
 
 ## Validation protocols
 
@@ -32,22 +32,22 @@ Both protocols share the same implementation. The selected seed controls split, 
 
 ## Products
 
-`result/baseline/<dataset>/input/` holds shared public graph inputs. Method results live under `<dataset>/<system>/seed-N/<protocol>/`. OCR-APT results contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
+`result/baseline/<dataset>/input/` holds shared public graph inputs. Method results live under `<dataset>/<system>/<protocol>/`. OCR-APT results contain `configuration.yaml`, `model/`, `training/`, `scores/`, `subgraphs/`, `reports/`, `evaluation/`, `resources.json` and `status.json`. Training plots are PNG. Scores are model outputs; evaluation compares them to labels. Unmeasured realtime performance is not reported as zero.
 
 ## Native source adapters
 
 ORTHRUS and NODLINK use their original native systems; VELOX uses the authors' `1.0.0` release (`91ba9a1ce20be8099dc9afea270b2031ce59607c`). These experimental adapters run in separate processes, use the shared fixed UTC 900-second public source graphs, and retain the selected source profile's feature construction and decision rules. They are not yet qualified by a full CADETS GPU run.
 
-Install the project's `native` extra alongside the supported PyTorch/PyG environment for these adapters. It includes `wget`, imported by PIDSMaker's feature dispatcher even for Word2Vec, and `igraph`, imported by its evaluation module. `baseline/requirements-native.txt` also lists dependencies for the bundled standalone system scripts. Do not replace an active detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
+Install the project's `native` extra alongside the supported PyTorch/PyG environment for these adapters. It includes `wget`, imported by PIDSMaker's feature dispatcher even for Word2Vec, and `igraph`, imported by its evaluation module. The root `requirements.txt` also includes dependencies for the bundled standalone system scripts. Do not replace an active detector environment's numerical packages blindly. Download NLTK `punkt` and `punkt_tab` into a persistent `NLTK_DATA` directory before starting offline workers.
 
 ```bash
 PYTHON=/path/to/runtime/python-isolated bash scripts/run_baseline.sh \
-  --system velox --dataset CADETS_E3 --seed 42 \
+  --system velox --dataset cadets_e3 \
   --protocol normal_validation --source-run /path/to/prepared/run.json \
-  --data-root /path/to/data-disk --device cuda --cpu-threads 8
+  --data-root /path/to/APTDetectionAgent --device cuda --cpu-threads 8
 ```
 
-Replace `velox` with `orthrus` or `nodlink`. ORTHRUS selects the pinned source under `baseline/orthrus/`; VELOX selects `profile: velox` in the author source under `baseline/velox/`. The same configured core serves detector preparation and full-system execution. NODLINK requires CUDA because its original VAE constructor allocates CUDA tensors. These adapters currently require `--stage all` and `normal_validation`. They use upstream default YAML parameters, with seed 42 supplied explicitly in this example; they do not claim to reproduce separately tuned paper hyperparameters. `native_args` in `configs/baselines.yaml` are recorded in the frozen configuration.
+Replace `velox` with `orthrus` or `nodlink`. ORTHRUS selects the pinned source under `baseline/orthrus/`; VELOX selects `profile: velox` in the author source under `baseline/velox/`. The same configured core serves detector preparation and full-system execution. NODLINK requires CUDA because its original VAE constructor allocates CUDA tensors. These adapters currently require `--stage all` and `normal_validation`. They use upstream default YAML parameters and the shared seed from `configs/experiment.yaml`; they do not claim to reproduce separately tuned paper hyperparameters. `native_args` in `configs/baselines.yaml` are recorded in the frozen configuration.
 
 Native baselines may set `blas_coretype` in their YAML configuration to select an OpenBLAS CPU kernel before the worker imports numerical libraries; `null` leaves the library default. For example, `nodlink.blas_coretype: Haswell` avoids a reproduced large-cosine-matrix heap failure in the installed OpenBLAS Sapphire Rapids path on the experiment host. Detectors expose the same setting as `parameters.method.blas_coretype` and retain it for native window workers. This changes the numerical backend, not NODLINK's similarity threshold, training objective or alarm rules. The requested setting and actual thread-pool architecture are recorded with the run.
 
@@ -63,7 +63,7 @@ Native outputs include `native-config.yaml`, `native-runtime.json`, `training/mo
 - `velox`: authors' PIDSMaker package containing VELOX.
 - `nodlink`: original NODLINK source.
 
-Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Bundled source files are checked against that inventory. VELOX has one recorded import fix: file and netflow feature descriptions belong to `Arg`, not the `AND` list constructor. `SOURCE.json` records the original file hash and patch reason, while the inventory verifies the patched file; allowed values and algorithm settings are unchanged. The adapters select the requested dataset's upstream configuration and replace its split lists with dates from the shared public inputs. THEIA_E3 uses the same typed table bridge as CADETS_E3; use `--dataset THEIA_E3` with a THEIA_E3 source run. Accepting a dataset or passing an input check does not establish a completed GPU experiment.
+Each has a pinned commit, license, and SHA-256 inventory in `SOURCE.json`. Bundled source files are checked against that inventory. VELOX has one recorded import fix: file and netflow feature descriptions belong to `Arg`, not the `AND` list constructor. `SOURCE.json` records the original file hash and patch reason, while the inventory verifies the patched file; allowed values and algorithm settings are unchanged. The adapters select the requested dataset's upstream configuration and replace its split lists with dates from the shared public inputs. theia_e3 uses the same typed table bridge as cadets_e3; use `--dataset theia_e3` with a theia_e3 source run. Accepting a dataset or passing an input check does not establish a completed GPU experiment.
 
 ## NODLINK integration boundary
 

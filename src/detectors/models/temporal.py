@@ -28,6 +28,19 @@ from preprocessing.graph_data import GraphReindexer
 from runtime_metrics import log
 
 
+def _update_temporal_state(self, src, dst, t, raw_msg):
+    """共享时序记忆更新流程，保留训练和推理各自的消息更新顺序。"""
+    n_id = torch.cat([src, dst]).unique()
+    if self.training:
+        self._update_memory(n_id)
+        self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
+        self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
+    else:
+        self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
+        self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
+        self._update_memory(n_id)
+
+
 # 用途：由 one-hot 标签计算类别均衡权重，缺失类别权重保持零。
 # 输入：labels：训练或评价的目标标签；调查运行时不能引入真实攻击标签。
 #       num_classes：目标类别数或事件关系类型数。
@@ -470,16 +483,7 @@ class TGNMemory(torch.nn.Module):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
         """
-        n_id = torch.cat([src, dst]).unique()
-
-        if self.training:
-            self._update_memory(n_id)
-            self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
-            self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
-        else:
-            self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
-            self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
-            self._update_memory(n_id)
+        _update_temporal_state(self, src, dst, t, raw_msg)
 
     # 用途：清空待处理消息缓冲。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
@@ -583,7 +587,7 @@ class TGNMemory(torch.nn.Module):
         if self.training and not mode:
             # Flush message store to memory in case we just entered eval mode.
             # NOTE: this line below was originaly here. However, it is called when calling model.eval()
-            # during inference and generates a memory overflow on large datasets like CADETS_E5.
+            # during inference and generates a memory overflow on large datasets like cadets_e5.
             # As we load directly the memory from a pkl file, I don't think we need this line anymore so we
             # removed it. If results become strange in the future, try to add this line back to ensure it
             # doen't affect performance.
@@ -644,16 +648,7 @@ class TimeEncodingMemory(torch.nn.Module):
         """Updates the memory with newly encountered interactions
         :obj:`(src, dst, t, raw_msg)`.
         """
-        n_id = torch.cat([src, dst]).unique()
-
-        if self.training:
-            self._update_memory(n_id)
-            self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
-            self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
-        else:
-            self._update_msg_store(src, dst, t, raw_msg, self.msg_s_store)
-            self._update_msg_store(dst, src, t, raw_msg, self.msg_d_store)
-            self._update_memory(n_id)
+        _update_temporal_state(self, src, dst, t, raw_msg)
 
     # 用途：清空待处理消息缓冲。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
@@ -729,7 +724,7 @@ class TimeEncodingMemory(torch.nn.Module):
         if self.training and not mode:
             # Flush message store to memory in case we just entered eval mode.
             # NOTE: this line below was originaly here. However, it is called when calling model.eval()
-            # during inference and generates a memory overflow on large datasets like CADETS_E5.
+            # during inference and generates a memory overflow on large datasets like cadets_e5.
             # As we load directly the memory from a pkl file, I don't think we need this line anymore so we
             # removed it. If results become strange in the future, try to add this line back to ensure it
             # doen't affect performance.

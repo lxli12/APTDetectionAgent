@@ -10,8 +10,6 @@ nodlink:
   graph_top_k: 20
   # embedding_workers：词向量训练工作线程数。
   embedding_workers: 1
-  # source_revision：原生系统源码提交版本。
-  source_revision: 434dbe2d0be88bd034c4af0c819aed641d2b3758
   # device：执行设备，例如 cuda、cuda:0 或 cpu。
   device: cuda
   # cpu_threads：检测器 CPU 运算线程数。
@@ -21,8 +19,6 @@ nodlink:
 orthrus:
   # fuse_edges：是否启用原生图的边融合。
   fuse_edges: true
-  # source_revision：原生系统源码提交版本。
-  source_revision: e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543
   # device：执行设备，例如 cuda、cuda:0 或 cpu。
   device: cuda
   # cpu_threads：检测器 CPU 运算线程数。
@@ -32,8 +28,6 @@ orthrus:
   # native_args：额外传给原生系统入口的命令行参数列表。
   native_args: []
 velox:
-  # source_revision：原生系统源码提交版本。
-  source_revision: 91ba9a1ce20be8099dc9afea270b2031ce59607c
   # profile：原生检测器采用的配置档案名称。
   profile: velox
   # embedding_workers：词向量训练工作线程数。
@@ -45,8 +39,6 @@ velox:
   # native_args：额外传给原生系统入口的命令行参数列表。
   native_args: []
 ocr_apt:
-  # source_revision：原生系统源码提交版本。
-  source_revision: d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3
   protocols:
     normal_validation:
       # validation_source：验证集来源协议；与正常验证和官方协议的标签可见性对应。
@@ -121,8 +113,6 @@ ocr_apt:
       model: gpt-4o-mini
       # api_key_env：保存 API 密钥的环境变量名；配置不写密钥值。
       api_key_env: CLOSEAI_API_KEY
-      # credentials_file：部署环境凭据文件路径；不包含密钥正文。
-      credentials_file: /root/.config/apt-detection-agent/closeai.json
       # temperature：模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
       temperature: 0.0
       # timeout：请求超时时间，单位秒。
@@ -134,8 +124,6 @@ ocr_apt:
       model: text-embedding-3-large
       # api_key_env：保存 API 密钥的环境变量名；配置不写密钥值。
       api_key_env: CLOSEAI_API_KEY
-      # credentials_file：部署环境凭据文件路径；不包含密钥正文。
-      credentials_file: /root/.config/apt-detection-agent/closeai.json
       # base_url：服务 API 基础地址。
       base_url: https://api.openai-proxy.org/v1
     # chunk_size：原生调查文本切分的块大小，单位 token。

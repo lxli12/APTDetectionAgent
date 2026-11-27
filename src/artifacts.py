@@ -12,7 +12,7 @@ import os
 import shutil
 import tempfile
 
-from storage import atomic_json, digest, file_hash, path_component
+from storage import atomic_json, digest, file_hash, path_component, project_paths
 
 
 # 输入：root：所属组件的根目录或产物存储对象。
@@ -28,13 +28,12 @@ def update_run(root, **fields):
 
 
 # 用途：扫描已发布实验并刷新结果索引，供统一结果入口定位。
-# 输入：data_root：数据、结果或工作文件根目录。
-#       result_root：数据、结果或工作文件根目录；默认 None。
+# 输入：detector_root：检测器结果目录。
 # 返回：None；具体状态／文件更新见下方执行步骤。
-def refresh_result_index(data_root, *, result_root=None):
-    root = Path(result_root) if result_root is not None else Path(data_root) / "result"
+def refresh_result_index(detector_root):
+    root = Path(detector_root)
     results = []
-    for path in sorted(root.glob("detectors/*/*/seed-*/*/run.json")):
+    for path in sorted(root.glob("detectors/*/*/*/run.json")):
         run = json.loads(path.read_text())
         if run.get("status") != "prepared":
             continue
@@ -56,7 +55,10 @@ def refresh_result_index(data_root, *, result_root=None):
             "effectiveness_complete_count": sum(
                 r["effectiveness"] == "complete" for r in results
             ),
-            "queue_status": str(Path(data_root) / "jobs/detectors/status.json"),
+            "queue_status": str(
+                project_paths()["result"]["jobs"]
+                / "detectors/status.json"
+            ),
             "results": results,
         },
         indent=2,

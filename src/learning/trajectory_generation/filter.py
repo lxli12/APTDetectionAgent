@@ -14,7 +14,7 @@ import yaml
 from env.trace import validate_trace
 from evaluation.report import read_completed_run
 from evaluation.reward import request_reward
-from storage import digest, resource_root
+from storage import SEED, digest, resource_root
 
 # 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
@@ -408,12 +408,12 @@ def select_corpus(
 # 输入：candidates：候选产物、轨迹或方案。
 #       manifest：资源、图或输入的清单，保留来源和校验信息。
 #       count：本次实际输入 token 数或待累计数量；默认 32。
-#       seed：实验随机种子；默认 11。
+#       seed：统一实验随机种子；默认值来自 configs/experiment.yaml。
 #       reviewer_type：轨迹人工／模型审阅方类型；默认 'human'。
 # 返回：字典（packet_hash）。
-def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"):
-    if type(count) is not int or count < 1 or type(seed) is not int:
-        raise ValueError("freeze a positive review count and integer seed")
+def review_packet(candidates, manifest, count=32, reviewer_type="human"):
+    if type(count) is not int or count < 1:
+        raise ValueError("freeze a positive review count")
     if reviewer_type not in {"human", "assistant"}:
         raise ValueError("reviewer_type must be human or assistant")
     if reviewer_type == "assistant":
@@ -429,7 +429,7 @@ def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"
         groups[key].sort(
             key=lambda c: digest(
                 {
-                    "seed": seed,
+                    "seed": SEED,
                     "trajectory": c["trajectory_id"],
                     "span": c["spans"][-1]["span_hash"],
                 }
@@ -442,7 +442,6 @@ def review_packet(candidates, manifest, count=32, seed=11, reviewer_type="human"
     body = {
         "reviewer_type": reviewer_type,
         "coverage": "all" if reviewer_type == "assistant" else "stratified_sample",
-        "seed": seed,
         "requested_count": count,
         "selection_hash": digest(manifest["source_span_hashes"]),
         "quality_policy_hash": manifest["quality_policy_hash"],

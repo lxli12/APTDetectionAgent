@@ -1,5 +1,6 @@
 """原始完整系统的隔离子进程；不接收评价标签或评价文件路径。"""
 
+from storage import SEED
 import argparse
 import datetime
 import importlib
@@ -9,7 +10,6 @@ import os
 from pathlib import Path
 import platform
 import resource
-import site
 import time
 import traceback
 
@@ -27,21 +27,17 @@ def main(argv=None):
     parser.add_argument("--job", type=Path, required=True)
     args = parser.parse_args(argv)
     job = json.loads(args.job.read_text())
-    if os.environ.get("PYTHONHASHSEED") != str(job["seed"]):
-        raise ValueError("Native baseline requires PYTHONHASHSEED matching --seed")
-    extra = os.environ.get("BASELINE_EXTRA")
-    if extra:
-        site.addsitedir(extra)
+    if os.environ.get("PYTHONHASHSEED") != str(SEED):
+        raise ValueError("Native baseline requires PYTHONHASHSEED matching the fixed seed 42")
     # bare config 名称属于部分上游；先固定项目输入类的模块绑定。
     importlib.import_module("env.schemas")
     importlib.import_module("preprocessing.datasets")
     import torch
-    import wandb
+
 
     context = NativeRun(
         job["system"],
         job["dataset"],
-        job["seed"],
         Path(job["store"]),
         Path(job["output"]),
         Path(job["source_root"]),
@@ -51,7 +47,7 @@ def main(argv=None):
         job["stage"],
         job.get("pipeline", "baseline"),
     )
-    seed_runtime(context.seed, context.cpu_threads)
+    seed_runtime(context.cpu_threads)
     if context.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested for native baseline but unavailable")
     trusted_native_load(context.output)
@@ -59,7 +55,6 @@ def main(argv=None):
     from threadpoolctl import threadpool_info, threadpool_limits
 
     pools = threadpool_limits(limits=context.cpu_threads)
-    wandb.init(mode="disabled", project="apt-full-baselines")
     started = time.perf_counter()
     versions = {}
     for name in (
@@ -83,8 +78,6 @@ def main(argv=None):
         "pid": os.getpid(),
         "platform": platform.platform(),
         "packages": versions,
-        "seed": context.seed,
-        "pythonhashseed": os.environ["PYTHONHASHSEED"],
         "cpu_threads": torch.get_num_threads(),
         "device": context.device,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
@@ -105,7 +98,7 @@ def main(argv=None):
             raise ValueError("Native backend returned without published predictions")
         atomic_json(
             context.output / "native-status.json",
-            {"status": "complete", "seed": context.seed},
+            {"status": "complete"},
             indent=2,
         )
     except Exception as error:
@@ -131,7 +124,7 @@ def main(argv=None):
             }
         )
         atomic_json(context.output / "native-runtime.json", metadata, indent=2)
-        wandb.finish()
+        pass
         pools.restore_original_limits()
 
 

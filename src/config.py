@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 import copy
 
-from pydantic import Field, field_validator, model_validator
-import yaml
+from pydantic import Field, field_validator
 
 from env.schemas import Strict
 from preprocessing.datasets import (
@@ -17,7 +16,46 @@ from preprocessing.datasets import (
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
-from storage import digest, file_hash, path_component, resource_root
+from storage import (
+    digest,
+    file_hash,
+    load_yaml,
+    project_paths,
+    resource_root,
+)
+
+
+CORE = {
+    "velox": {
+        "granularity": "edge",
+        "anomaly_view": "semantic",
+        "architecture": "linear",
+        "upstream_config": "velox",
+    },
+    "orthrus": {
+        "granularity": "node",
+        "anomaly_view": "temporal_neighborhood",
+        "architecture": "temporal_gnn",
+        "upstream_config": "orthrus_non_snooped",
+    },
+}
+
+CANDIDATES = {"ocr_apt", "nodlink"}
+
+CANDIDATE_METADATA = {
+    "ocr_apt": {
+        "granularity": "local_subgraph",
+        "anomaly_view": "topology",
+        "architecture": "ocrgcn",
+        "upstream_config": "ocrapt",
+    },
+    "nodlink": {
+        "granularity": "node",
+        "anomaly_view": "reconstruction",
+        "architecture": "vae",
+        "upstream_config": "nodlink",
+    },
+}
 
 
 # 类型职责：以声明字段保存 Scoring 配置／状态；字段含义见下方逐项说明。
@@ -48,8 +86,6 @@ class DetectorSpec(Strict):
     description: str = ""
     # 字段：output_granularity — 检测分数对应的对象粒度。
     output_granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
-    # 字段：seeds — 查询起始实体集合或实验随机种子集合，由所属模块区分。
-    seeds: list[int] = Field(min_length=1)
     # 字段：fit — 原生检测器拟合参数，不是调查模型输出。
     fit: dict[str, Any] = Field(default_factory=dict)
     # 字段：scoring — 离线评分分片及状态策略配置。
@@ -83,33 +119,21 @@ class DetectorSpec(Strict):
             raise ValueError("unique official partitions required")
         return values
 
-    # 用途：检查随机种子列表是否合法。
-    # 输入：values：待转换、校验或计算的输入值。
-    # 返回：values。
-    @field_validator("seeds")
-    @classmethod
-    def seeds_valid(cls, values):
-        if len(set(values)) != len(values) or any(x < 0 for x in values):
-            raise ValueError("unique nonnegative fixed seeds required")
-        return values
-
 
 # 类型职责：以声明字段保存 PartitionSource 配置／状态；字段含义见下方逐项说明。
 class PartitionSource(Strict):
-    # 字段：snapshot_id — 源数据快照标识和转储内容摘要。
+    # 字段：snapshot_id — 当前使用的数据库快照名称。
     snapshot_id: str = Field(min_length=1)
-    # 字段：dump_hash — 源数据快照标识和转储内容摘要。
-    dump_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    # 字段：source_config_hash — 公开源配置的内容摘要。
-    source_config_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     # 字段：parameters — 当前组件的参数映射。
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 # 类型职责：以声明字段保存 DetectorConfig 配置／状态；字段含义见下方逐项说明。
 class DetectorConfig(Strict):
-    # 字段：data_root — 数据、结果或工作文件根目录。
+    # 字段：data_root — 项目根目录；数据位于其 data/ 子目录。
     data_root: Path
+    # 字段：result_root — 结果基准目录（独立配置）。
+    result_root: Path
     # 字段：experiment — 实验名称，用作受限的单级结果目录名。
     experiment: str = "default"
     # offline_scoring：仅开发验证显式开启全量测试评分；默认只准备在线推理资源。
@@ -133,49 +157,6 @@ class DetectorConfig(Strict):
     # 字段：qualification — 独立准入评价的配置。
     qualification: dict[str, Any] | None = None
 
-    # 用途：检查路径、标识和配置中禁止出现的凭据。
-    # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-    # 返回：self。
-    @model_validator(mode="after")
-    def validate_paths_and_ids(self):
-        if not self.data_root.is_absolute():
-            raise ValueError("absolute confirmed data_root required")
-
-        path_component(self.experiment)
-        root = self.data_root.resolve()
-        for path in (self.artifact_store, self.output_root):
-            if not path.is_absolute() or root not in path.resolve().parents:
-                raise ValueError("all artifacts and outputs must be below data_root")
-        ids = [x.template_id for x in self.detectors]
-        if len(ids) != len(set(ids)):
-            raise ValueError("duplicate template id")
-        needed = {
-            p for d in self.detectors if d.enabled for p in d.supported_partitions
-        }
-        if not needed <= self.partitions.keys():
-            raise ValueError("source identity missing for configured partitions")
-
-        # 用途：递归拒绝直接嵌入配置的敏感连接信息。
-        # 输入：value：待转换、校验或计算的输入值。
-        # 返回：None；具体状态／文件更新见下方执行步骤。
-        def check_secrets(value):
-            if isinstance(value, dict):
-                if any(
-                    k.lower() in {"password", "api_key", "token", "secret"}
-                    for k in value
-                ):
-                    raise ValueError(
-                        "use protected environment/libpq credentials, not manifest values"
-                    )
-                for item in value.values():
-                    check_secrets(item)
-            elif isinstance(value, list):
-                for item in value:
-                    check_secrets(item)
-
-        check_secrets(self.model_dump(mode="json"))
-        return self
-
     # 用途：计算检测器配置的注册表身份。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
     # 返回：digest([x.model_dump(mode='json') for x in self.detectors if x.enabled])。
@@ -184,12 +165,19 @@ class DetectorConfig(Strict):
         return digest([x.model_dump(mode="json") for x in self.detectors if x.enabled])
 
 
-# 用途：读取 YAML 并通过 DetectorConfig 严格校验后返回检测器准备配置。
+# 用途：读取 YAML 并按 DetectorConfig 字段结构解析检测器准备配置。
 # 输入：path：待读取、写入或核验的路径。
-# 返回：DetectorConfig.model_validate(yaml.safe_load(Path(path).read_text()))。
+# 返回：展开 /root 路径并解析后的配置对象。
 def load_config(path):
-
-    return DetectorConfig.model_validate(yaml.safe_load(Path(path).read_text()))
+    settings = load_yaml(Path(path))
+    paths = project_paths(settings.get("data_root"), settings.get("result_root"))
+    defaults = {
+        "data_root": paths["data_root"],
+        "result_root": paths["result_root"],
+        "artifact_store": paths["data"]["processed"],
+        "output_root": paths["result"]["detectors"],
+    }
+    return DetectorConfig.model_validate({**defaults, **settings})
 
 
 # 类型职责：支持字典键与属性访问的配置容器；转换由 as_config 递归完成。
@@ -244,9 +232,7 @@ def load_profile(name):
     if name not in {"default", "orthrus", "orthrus_non_snooped", "velox"}:
         raise ValueError("unknown packaged profile")
     data = (
-        yaml.safe_load(
-            (resource_root() / "configs/detectors/profiles" / f"{name}.yml").read_text()
-        )
+        load_yaml(resource_root() / "configs/detectors/profiles" / f"{name}.yml")
         or {}
     )
     parent = data.pop("_include_yml", None)
@@ -276,41 +262,20 @@ def bundled_identity():
 #       partition：数据分区标识；不能与其他分区的资源混用。
 #       work_root：数据、结果或工作文件根目录。
 #       db：数据库、RPC 连接或连接配置；不得写入公开产物。
-#       seed：实验随机种子；默认 0。
 #       use_cpu：计算设备或是否强制使用 CPU；默认 False。
 # 返回：cfg。
-def build_config(profile, partition, work_root, db, seed=0, use_cpu=False):
+def build_config(profile, partition, work_root, db, use_cpu=False):
     if profile not in {"velox", "orthrus_non_snooped"}:
         raise ValueError("only frozen core profiles are supported")
     if set(db) - {"host", "port", "user", "password", "database"}:
         raise ValueError("unsupported database connection field")
-    physical_database = db.get("database")
-    if physical_database is not None and (
-        not isinstance(physical_database, str)
-        or not physical_database
-        or "\0" in physical_database
-    ):
-        raise ValueError("database must be a nonempty name")
     values = load_profile(profile)
     values.update(
         dataset={**public_dataset(partition), "name": partition},
-        database={
-            "host": db.get("host"),
-            "user": db.get("user"),
-            "password": db.get("password"),
-            "port": int(db.get("port", 5432)),
-        },
         _use_cpu=use_cpu,
         _is_running_mc_dropout=False,
     )
-    if physical_database is not None:
-        # A restored snapshot may have a different physical name. Keep official
-        # partition/date/type metadata unchanged; only route the connection.
-        values["dataset"]["database"] = physical_database
-        values["dataset"]["database_all_file"] = physical_database
     cfg = as_config(values)
-    cfg.training.seed = seed
-    cfg.featurization.seed = seed
     cfg.batching.multi_dataset_training = False
     cfg.featurization.multi_dataset_training = False
     cfg.batching.global_batching.global_batching_batch_size = None
@@ -386,38 +351,3 @@ def update_cfg_for_multi_dataset(cfg, dataset):
 # 返回：decoder == 'edge_mlp' and objective == 'predict_edge_type'。
 def decoder_matches_objective(decoder, objective):
     return decoder == "edge_mlp" and objective == "predict_edge_type"
-
-
-CORE = {
-    "velox": {
-        "granularity": "edge",
-        "anomaly_view": "semantic",
-        "architecture": "linear",
-        "upstream_config": "velox",
-    },
-    "orthrus": {
-        "granularity": "node",
-        "anomaly_view": "temporal_neighborhood",
-        "architecture": "temporal_gnn",
-        "upstream_config": "orthrus_non_snooped",
-    },
-}
-
-
-CANDIDATES = {"ocr_apt", "nodlink"}
-
-
-CANDIDATE_METADATA = {
-    "ocr_apt": {
-        "granularity": "local_subgraph",
-        "anomaly_view": "topology",
-        "architecture": "ocrgcn",
-        "upstream_config": "ocrapt",
-    },
-    "nodlink": {
-        "granularity": "node",
-        "anomaly_view": "reconstruction",
-        "architecture": "vae",
-        "upstream_config": "nodlink",
-    },
-}

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytz
 import torch
-import wandb
+
 from sklearn.cluster import KMeans
 from sklearn.metrics import (
     average_precision_score as ap_score,
@@ -1352,7 +1352,7 @@ def viz_graph(
     plt.close(fig)
 
     print(f"Graph {svg} saved, with attack nodes:\t {','.join([str(n) for n in source_nodes])}.")
-    return {out_file: wandb.Image(svg)}
+    return {out_file: str(svg)}
 
 
 def compute_kmeans_labels(results, topk_K):

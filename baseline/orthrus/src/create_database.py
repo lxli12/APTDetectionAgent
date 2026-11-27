@@ -4,17 +4,17 @@ from provnet_utils import *
 
 def main(cfg):
     dataset = cfg.dataset.name
-    if dataset == 'CADETS_E3':
+    if dataset == 'cadets_e3':
         cadets_e3.main(cfg)
-    elif dataset == 'CADETS_E5':
+    elif dataset == 'cadets_e5':
         cadets_e5.main(cfg)
-    elif dataset == 'THEIA_E3':
+    elif dataset == 'theia_e3':
         theia_e3.main(cfg)
-    elif dataset == 'THEIA_E5':
+    elif dataset == 'theia_e5':
         theia_e5.main(cfg)
-    elif dataset == 'CLEARSCOPE_E3':
+    elif dataset == 'clearscope_e3':
         clearscope_e3.main(cfg)
-    elif dataset == 'CLEARSCOPE_E5':
+    elif dataset == 'clearscope_e5':
         clearscope_e5.main(cfg)
 
 if __name__ == '__main__':

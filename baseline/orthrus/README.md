@@ -57,52 +57,52 @@ Running `orthrus.py` will run by default the `graph_construction`, `edge_featuri
 #### Expected results
 | Name             | TP  | FP  | TN       | FN  | Precision | MCC       |
 |------------------|-----|-----|----------|-----|-----------|-----------|
-| CADETS_E3_full  | 22  | 10  | 268,075   | 46  | 0.69   | 0.47   |
-| CADETS_E3_ano   | 15   | 0   | 268,085   | 53  | 1.00   | 0.47   |
-| THEIA_E3_full  | 22  | 0  | 699,177   | 96  | 1.00   | 0.43   |
-| THEIA_E3_ano    | 2   | 0   | 699,177   | 116 | 1.00   | 0.13   |
-| CADETS_E5_full  | 3   | 1318  | 3,132,823  | 120 | 0.00   | 0.01   |
-| CADETS_E5_ano   | 1   | 2   | 3,134,139  | 122 | 0.33   | 0.05   |
-| THEIA_E5_full  | 13  | 2   | 747,381   | 56  | 0.86   | 0.40   |
-| THEIA_E5_ano    | 2   | 0   | 747,383   | 67  | 1.00   | 0.17   |
-| CLEARSCOPE_E3_full  | 1   | 647   | 110,715   | 40 | 0.00  | 0.00 |
-| CLEARSCOPE_E3_ano | 1 | 5 | 111,357 | 40  | 0.17  | 0.06  |
-| CLEARSCOPE_E5_full  | 4  | 8   | 150,666 | 47  | 0.33   | 0.16   |
-| CLEARSCOPE_E5_ano | 2   | 5   | 150,669 | 49  | 0.29   | 0.10   |
+| cadets_e3_full  | 22  | 10  | 268,075   | 46  | 0.69   | 0.47   |
+| cadets_e3_ano   | 15   | 0   | 268,085   | 53  | 1.00   | 0.47   |
+| theia_e3_full  | 22  | 0  | 699,177   | 96  | 1.00   | 0.43   |
+| theia_e3_ano    | 2   | 0   | 699,177   | 116 | 1.00   | 0.13   |
+| cadets_e5_full  | 3   | 1318  | 3,132,823  | 120 | 0.00   | 0.01   |
+| cadets_e5_ano   | 1   | 2   | 3,134,139  | 122 | 0.33   | 0.05   |
+| theia_e5_full  | 13  | 2   | 747,381   | 56  | 0.86   | 0.40   |
+| theia_e5_ano    | 2   | 0   | 747,383   | 67  | 1.00   | 0.17   |
+| clearscope_e3_full  | 1   | 647   | 110,715   | 40 | 0.00  | 0.00 |
+| clearscope_e3_ano | 1 | 5 | 111,357 | 40  | 0.17  | 0.06  |
+| clearscope_e5_full  | 4  | 8   | 150,666 | 47  | 0.33   | 0.16   |
+| clearscope_e5_ano | 2   | 5   | 150,669 | 49  | 0.29   | 0.10   |
 
 
 #### Experiments
 
 These experiments use pre-trained weights of Orthrus.
 
-**CADETS_E3**
+**cadets_e3**
 ```
-PYTHONHASHSEED=0 python src/orthrus.py CADETS_E3 --from_weights --detection.gnn_training.encoder.graph_attention.dropout=0.25 --detection.gnn_training.node_hid_dim=256 --detection.gnn_training.node_out_dim=256 --detection.gnn_training.lr=0.001 --detection.gnn_training.num_epochs=20 --seed=4
-```
-
-**THEIA_E3**
-```
-PYTHONHASHSEED=0 python src/orthrus.py THEIA_E3 --from_weights --detection.gnn_training.encoder.graph_attention.dropout=0.1 --seed=2
+PYTHONHASHSEED=42 python src/orthrus.py cadets_e3 --from_weights --detection.gnn_training.encoder.graph_attention.dropout=0.25 --detection.gnn_training.node_hid_dim=256 --detection.gnn_training.node_out_dim=256 --detection.gnn_training.lr=0.001 --detection.gnn_training.num_epochs=20
 ```
 
-**CLEARSCOPE_E3**
+**theia_e3**
 ```
-PYTHONHASHSEED=0 python src/orthrus.py CLEARSCOPE_E3 --from_weights --graph_construction.build_graphs.time_window_size=1.0 --detection.gnn_training.encoder.graph_attention.dropout=0.1 --seed=2
-```
-
-**CADETS_E5**
-```
-PYTHONHASHSEED=0 python src/orthrus.py CADETS_E5 --from_weights --detection.gnn_training.node_out_dim=128 --detection.gnn_training.lr=0.0001 --detection.gnn_training.encoder.graph_attention.dropout=0.1 --graph_construction.build_graphs.time_window_size=1.0
+PYTHONHASHSEED=42 python src/orthrus.py theia_e3 --from_weights --detection.gnn_training.encoder.graph_attention.dropout=0.1
 ```
 
-**THEIA_E5**
+**clearscope_e3**
 ```
-PYTHONHASHSEED=0 python src/orthrus.py THEIA_E5 --from_weights
+PYTHONHASHSEED=42 python src/orthrus.py clearscope_e3 --from_weights --graph_construction.build_graphs.time_window_size=1.0 --detection.gnn_training.encoder.graph_attention.dropout=0.1
 ```
 
-**CLEARSCOPE_E5**
+**cadets_e5**
 ```
-PYTHONHASHSEED=0 python src/orthrus.py CLEARSCOPE_E5 --from_weights --detection.gnn_training.lr=0.0001 --detection.gnn_training.encoder.graph_attention.dropout=0.1 --detection.gnn_training.node_out_dim=64
+PYTHONHASHSEED=42 python src/orthrus.py cadets_e5 --from_weights --detection.gnn_training.node_out_dim=128 --detection.gnn_training.lr=0.0001 --detection.gnn_training.encoder.graph_attention.dropout=0.1 --graph_construction.build_graphs.time_window_size=1.0
+```
+
+**theia_e5**
+```
+PYTHONHASHSEED=42 python src/orthrus.py theia_e5 --from_weights
+```
+
+**clearscope_e5**
+```
+PYTHONHASHSEED=42 python src/orthrus.py clearscope_e5 --from_weights --detection.gnn_training.lr=0.0001 --detection.gnn_training.encoder.graph_attention.dropout=0.1 --detection.gnn_training.node_out_dim=64
 ```
 
 ### Subsequent runs
@@ -110,7 +110,7 @@ PYTHONHASHSEED=0 python src/orthrus.py CLEARSCOPE_E5 --from_weights --detection.
 When run once, datasets are preprocessed and stored in the `ROOT_ARTIFACT_DIR` path within `config.py`. There is thus no need to recompute them. To avoid re-computing the `graph_construction` and `edge_featurization` tasks, Orthrus can be run directly from the `detection` task using the arg `--run_from_training`.
 
 ```shell
-python src/orthrus.py CADETS_E3 --run_from_training
+python src/orthrus.py cadets_e3 --run_from_training
 ```
 
 ### Weights & Biases interface
@@ -118,14 +118,14 @@ python src/orthrus.py CADETS_E3 --run_from_training
 W&B is used as the default interface to visualize and historize experiments. First log into your account from the CLI using:
 
 ```shell
-wandb login
+# External experiment tracking is not used by this project.
 ```
 
-Set your API key, which can be found on the website. Then you can push the logs and results of experiments to the interface using the `--wandb` arg.
+Set your API key, which can be found on the website. Then you can push the logs and results of experiments to the interface using the `` arg.
 The preferred solution is to run the `run.sh` script, which directly logs the experiments to the W&B interface.
 
 ```shell
-python src/orthrus.py THEIA_E3 --wandb
+python src/orthrus.py theia_e3
 ```
 
 ## License

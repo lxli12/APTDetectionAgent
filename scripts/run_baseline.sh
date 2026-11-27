@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
-# baseline 附加依赖放在独立目录，优先使用现有模型环境，避免覆盖 NumPy/PyTorch。
+# 使用统一项目环境；参数原样传递，不安装额外依赖。
 set -euo pipefail
 # Set before Python/CUDA initialization for deterministic cuBLAS matrix products.
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
-export PYTHONPATH="$ROOT/src:$ROOT"
-export BASELINE_EXTRA="${BASELINE_EXTRA:-/root/autodl-tmp/envs/baseline-extra}"
-BASELINE_ARGS=("$@")
-for ((i=0; i<${#BASELINE_ARGS[@]}; i++)); do
-  if [[ "${BASELINE_ARGS[$i]}" == "--seed" ]]; then
-    export PYTHONHASHSEED="${BASELINE_ARGS[$((i+1))]:?--seed requires a value}"
-  elif [[ "${BASELINE_ARGS[$i]}" == --seed=* ]]; then
-    export PYTHONHASHSEED="${BASELINE_ARGS[$i]#--seed=}"
-  fi
-done
-exec "${PYTHON:-python3}" -c 'import os, runpy, site; site.addsitedir(os.environ.get("BASELINE_EXTRA", "/root/autodl-tmp/envs/baseline-extra")); runpy.run_module("baseline", run_name="__main__")' "$@"
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
+if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
+export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
+cd "$PROJECT_ROOT"
+export PYTHONPATH="$PROJECT_ROOT/src:$PROJECT_ROOT"
+exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m baseline "$@"

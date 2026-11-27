@@ -8,9 +8,12 @@ DEFAULT_ARGS=(--config configs/detectors/registry.yaml --split agent_train)
 # 在 Python/CUDA 初始化前设置确定性计算所需的 cuBLAS 工作区。
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
+if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
+export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
 export PYTHONPATH="$PROJECT_ROOT/src:$PROJECT_ROOT"
 cd "$PROJECT_ROOT"
 if [[ $# -eq 0 || "$1" == -* ]]; then
     set -- "$DEFAULT_COMMAND" "${DEFAULT_ARGS[@]}" "$@"
 fi
-exec "${PYTHON:-python3}" -m main detector "$@"
+exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m main detector "$@"

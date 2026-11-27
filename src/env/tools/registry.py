@@ -16,6 +16,13 @@ from env.tools.feedback import ContractError, PublicValidationError
 from storage import digest
 
 
+def configure_investigation(environment, ablations, memory_reader=None):
+    """本地环境与远程代理复用同一工具可见性和调查状态绑定。"""
+    environment.ablations = dict(ablations)
+    environment.registry = environment.registry.for_investigation(ablations)
+    environment.memory_reader = memory_reader
+
+
 # 用途：构造禁止额外字段的 JSON 对象合同，统一工具及子操作的必填字段。
 # 输入：properties：JSON schema 的字段到约束映射。
 #       required：必须具备的字段或评分依赖集合；默认 ()。
@@ -287,6 +294,14 @@ def default_registry(limits=None):
                 {
                     **query,
                     "event_ids": STRINGS,
+                    "relation_types": STRINGS,
+                    "dst_addr": STRING,
+                    "exclude_dst_ports": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": 65535},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
                     "node_types": {
                         "type": "array",
                         "items": {"enum": ["subject", "file", "netflow"]},
@@ -295,7 +310,7 @@ def default_registry(limits=None):
                     },
                 }
             ),
-            "Read exact observed event IDs or a chronological time page, including endpoint properties. Event IDs and time are mutually exclusive.",
+            "Read exact observed event IDs or a chronological time page, including endpoint properties. For a range, match netflow destination address or exclude known destination ports before paging. Exact event IDs take no filters.",
         ),
         "query_entity_events": (
             "provenance",

@@ -12,12 +12,18 @@ from apt_agent.interfaces import Formatter
 from apt_agent.memory.retrieval import Scheduler
 from env.schemas import model_schema
 from env.tools.registry import model_tools
-from env.event_store import hydrate
 from storage import agent_defaults, canonical, digest, resource_root
 
 
-# 输入：value：待转换、校验或计算的输入值。
-# 返回：模型展示用的递归副本；保留语义字段，将纳秒时间转为 UTC 文本，隐藏内部哈希和审计字段。
+def _utc_time(value):
+    seconds, nanos = divmod(value, 10**9)
+    return (
+        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        + (f".{nanos:09d}" if nanos else "")
+        + "Z"
+    )
+
+
 def model_view(value):
     """只投影模型所需语义字段；原记录与执行审计不改写。"""
     if isinstance(value, list):
@@ -44,6 +50,7 @@ def model_view(value):
     # 只转换有时间语义的字段；持久原文和Validator内部仍用整数纳秒。
     time_fields = {
         "event_ns",
+        "event_time",
         "event_time_min",
         "event_time_max",
         "visible_until_exclusive",
@@ -59,17 +66,18 @@ def model_view(value):
         "start_ns",
         "end_ns",
         "history_start_ns",
+        "review_at",
+        "activated_at",
+        "ended_at",
     }
     for key in time_fields & result.keys():
         if type(result[key]) is int:
-            seconds, nanos = divmod(result[key], 10**9)
-            result[key] = (
-                datetime.fromtimestamp(seconds, timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S"
-                )
-                + (f".{nanos:09d}" if nanos else "")
-                + "Z"
-            )
+            result[key] = _utc_time(result[key])
+    # 已补全的历史动作使用 time_range.start/end；不能把分页 start/end 当作时间。
+    if isinstance(result.get("time_range"), dict):
+        for key in ("start", "end"):
+            if type(result["time_range"].get(key)) is int:
+                result["time_range"][key] = _utc_time(result["time_range"][key])
     for old, new in {
         "event_ns": "event_time",
         "history_start_ns": "history_start",
@@ -127,8 +135,7 @@ def model_view(value):
 
 # 类型职责：只负责模型展示投影与去重；原始反馈及持久数据不改写。
 class JSONFormatter:
-    # 输入：上下文、实际工具合同和系统指令；输出：去重后的 system/user 消息。
-    def format(self, context, tools, system):
+    def format(self, context: dict, tools: list[dict], system: str) -> list[dict]:
         return [
             {"role": "system", "content": system},
             {
@@ -145,7 +152,6 @@ class JSONFormatter:
         ]
 
 
-# 输入：本轮上下文；输出副本，同版本检索命中保留 ID 而不重复片段。
 def reuse_memory_hits(context):
     """完整正文已在本轮时，命中保留 ID；不生成位置路径引用。"""
     body = copy.deepcopy(context)
@@ -172,7 +178,6 @@ def reuse_memory_hits(context):
     return body
 
 
-# 输入：已投影的本轮数据；返回同身份同正文只出现一次的副本。
 def deduplicate_records(value):
     """不同版本分别保留；重复位置只保留记录 ID，实体直接展示属性。"""
     seen = set()
@@ -213,20 +218,29 @@ def deduplicate_records(value):
     return project(value)
 
 
-# 输入：name：当前对象、资源或字段的名称。
-# 返回：去掉末尾换行的版本控制提示词文本。
 def load_prompt(name):
     """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
     return (resource_root() / "prompts" / f"{name}.txt").read_text().rstrip("\n")
 
 
 # 类型职责：必需上下文超过预算；与实现错误分开处理。
+def has_window_detector_result(queries: list[dict], window: dict, visible_until: int) -> bool:
+    interval = {"start": window.get("window_start"), "end": window.get("window_end")}
+    for query in reversed(queries):
+        if query.get("visible_until_exclusive") != visible_until:
+            continue
+        if query.get("tool") != "query_detector" or query.get("status") != "ok":
+            continue
+        arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
+        if not arguments.get("page_token") and arguments.get("time_range") == interval:
+            return True
+    return False
+
+
 class ContextBudgetExceeded(ValueError):
     """必需上下文超过预算；与实现错误分开处理。"""
 
 
-# 输入：value：待转换、校验或计算的输入值。
-# 返回：不含展示 title 的 schema 副本；字段类型、说明和校验约束保留。
 def compact_schema(value):
     """去掉 schema 自动生成的展示标题；保留类型、说明和所有校验约束。"""
     if isinstance(value, dict):
@@ -246,18 +260,6 @@ def compact_schema(value):
 
 # 类型职责：组装实际模型上下文并检查输入预算，维护压缩依赖和已展示成员覆盖。
 class ContextBuilder:
-    # 用途：初始化 ContextBuilder 的依赖、配置和内部状态；构造后由其公开方法执行后续操作。
-    # 输入：token_budget：max_input_tokens 对应的本次模型输入 token 上限；默认 None。
-    #       token_counter：计算文本或完整聊天消息 token 数的回调；默认 None。
-    #       message_counter：计算文本或完整聊天消息 token 数的回调；默认 None。
-    #       model_context：实际模型容量、计数方式与生成预算元数据；默认 None。
-    #       scheduler：实际选择焦点案件／任务的调度器；默认 None。
-    #       formatter：将上下文与工具合同转换为模型消息的实现；默认 None。
-    #       disable_memory：关闭跨窗调查记忆的上下文使用与记忆工具入口；默认 False。
-    #       disable_detector：关闭检测器工具及其上下文目录；默认 False。
-    #       disable_history：不把连续动作历史和历史摘要放入模型上下文；默认 False。
-    #       disable_compaction：禁止调用模型压缩历史，超预算时明确停止；默认 False。
-    # 返回：None；依赖引用与初始状态保存在实例上。
     def __init__(
         self,
         token_budget=None,
@@ -275,10 +277,6 @@ class ContextBuilder:
         self.disable_detector = disable_detector
         self.disable_history = disable_history
         self.disable_compaction = disable_compaction
-        self.compaction_max_output_tokens = (model_context or {}).get(
-            "compaction_max_output_tokens",
-            agent_defaults()["context"]["compaction_max_output_tokens"],
-        )
         if token_budget is None:
             limits = agent_defaults()["context"]
             token_budget = (
@@ -286,9 +284,6 @@ class ContextBuilder:
                 - limits["max_output_tokens"]
                 - limits["safety_margin_tokens"]
             )
-        self.compaction_token_budget = (model_context or {}).get(
-            "compaction_input_tokens", token_budget
-        )
         self.scheduler = scheduler or Scheduler()
         self.formatter = formatter or JSONFormatter()
         if type(token_budget) is not int or token_budget <= 0:
@@ -300,12 +295,6 @@ class ContextBuilder:
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
-    # 用途：按实际可用工具、焦点案件、完整最新页和连续历史组装本轮输入，并在调用模型前检查预算。
-    # 输入：observation：环境当前公开观察，包含窗口、最新反馈及可用能力。
-    #       memory：调查记忆控制器或其受限视图。
-    #       registry：当前工具或检测器注册表。
-    # 返回：上下文字典：messages 供模型，decision_schema／引用集合供校验；超预算或摘要失效抛 ContextBudgetExceeded。
-    # 状态：保存本次压缩要保留的 retained_context，不以记忆版本变化触发重压。
     def build(
         self,
         observation,
@@ -350,30 +339,14 @@ class ContextBuilder:
         tools = model_tools(registry, bool(control.get("submission_required")))
         window = observation.get("window") or {}
         needs_detector = (
-            bool(control)
-            and bool(observation.get("catalog"))
+            bool(control and observation.get("catalog"))
             and not self.disable_detector
             and not control.get("submission_required")
-            and not any(
-                q.get("tool") == "query_detector"
-                and q.get("status") == "ok"
-                and q.get("visible_until_exclusive") == now
-                and not (q.get("resolved_action") or {})
-                .get("arguments", q.get("arguments", {}))
-                .get("page_token")
-                and (q.get("resolved_action") or {})
-                .get("arguments", q.get("arguments", {}))
-                .get("time_range")
-                == {
-                    "start": window.get("window_start"),
-                    "end": window.get("window_end"),
-                }
-                for q in memory.queries
-            )
+            and not has_window_detector_result(memory.queries, window, now)
         )
         if needs_detector:
             tools = [t for t in tools if t["name"] == "query_detector"]
-        registry.model_tools = tools
+
         # 2. 选择焦点案件与当前问题，接入最新工具返回的完整页。
         case = memory.cases.get(focus)
         cards = {}
@@ -578,30 +551,9 @@ class ContextBuilder:
                 item["page"] = copy.deepcopy(last.get("page", {}))
             elif query.get("display_page"):
                 item["page"] = copy.deepcopy(query["display_page"])
-            if query.get("result_ref") and index < len(memory.queries) - 1:
-                result = hydrate(self.artifact_root, {"$artifact": query["result_ref"]})
-                if query.get("display_limit") and result.get("status") == "ok":
-                    if query["tool"] == "read_memory":
-                        result = persisted_memory.present_result(
-                            result, query["display_limit"]
-                        )
-                    elif result_presenter:
-                        result = result_presenter(
-                            result,
-                            query.get("resolved_action")
-                            or {
-                                "tool_name": query["tool"],
-                                "arguments": query["arguments"],
-                            },
-                            query["display_limit"],
-                        )
-                item["result"] = result["payload"]
-            else:
-                item["result_location"] = (
-                    "latest observation"
-                    if index == len(memory.queries) - 1
-                    else "saved record IDs"
-                )
+            item["result_location"] = (
+                "latest observation" if index == len(memory.queries) - 1 else "saved record IDs"
+            )
             history.append(item)
         body["investigation"]["history"] = history
         if summary and summary["text"]:
@@ -708,36 +660,11 @@ class ContextBuilder:
             + canonical(compact_schema(model_schema(tools, prompt_view=True)))
         )
 
-        # 用途：用当前 body、工具目录和系统指令生成候选消息。
-        # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-        # 返回：system／user 消息列表；不调用模型。
-        def messages():
-            return self.formatter.format(body, tools, system)
 
-        # 用途：对包含系统指令、工具 schema 和完整正文的候选消息计数。
-        # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
-        # 返回：本次候选消息的 token 数；夹具无分词器时使用注入计数器。
-        def count():
-            return (
-                self.message_counter(messages())
-                if self.message_counter
-                else self.count(canonical(messages()))
-            )
 
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
-        self.retained_context = model_view(
-            copy.deepcopy(
-                {
-                    k: v
-                    for k, v in body["investigation"].items()
-                    if k not in {"history", "history_summary"}
-                }
-            )
-        )
-        # 5. 对最终消息而非局部正文计数，已为有效输出和安全余量预留空间。
         pending_pages = {}
 
-        # 输入：最终候选正文；按查询身份合并实际展示区间，不把未展示记录登记为已读。
         def page_coverage(value):
             if isinstance(value, list):
                 for item in value:
@@ -776,7 +703,8 @@ class ContextBuilder:
 
         body = copy.deepcopy(body)
         page_coverage(body)
-        actual = count()
+        messages = self.formatter.format(body, tools, system)
+        actual = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
         if actual > self.token_budget:
             if allow_paging and result_presenter and page_limit != 1:
                 current = page_limit or max(
@@ -805,10 +733,6 @@ class ContextBuilder:
             raise ContextBudgetExceeded(
                 "current investigation state and complete result page exceed input budget; reduce configured tool page size"
             )
-        if latest_query and page_limit is not None:
-            latest_query["display_limit"] = page_limit
-            latest_query["display_page"] = copy.deepcopy((last or {}).get("page", {}))
-        persisted_memory.presented_pages.update(pending_pages)
         included = set(cards)
         for card in cards.values():
             if card:
@@ -818,21 +742,11 @@ class ContextBuilder:
             included.add(focus)
         # 展示覆盖累积保存，后续裁剪不使已读取记录失去引用资格。
         # 6. 只有能放进本轮输入的卡片才登记展示覆盖，随后生成供执行层校验的引用集合。
-        persisted_memory.presented_records.update(
-            key
+        displayed = {
+            key: {field: card.get(field, []) for field in ("node_uuids", "edge_ids")}
             for key, card in cards.items()
             if card.get("kind") in {"evidence", "anomaly"} and "snippet" not in card
-        )
-        for key, card in cards.items():
-            if card.get("kind") not in {"evidence", "anomaly"} or "snippet" in card:
-                continue
-            coverage = persisted_memory.presented_members.setdefault(
-                key, {"node_uuids": [], "edge_ids": []}
-            )
-            for field in coverage:
-                coverage[field] = sorted(
-                    set(coverage[field]) | set(card.get(field, []))
-                )
+        }
         context = {
             "available_tool_names": sorted(t["name"] for t in tools),
             "current_detector_query_required": needs_detector,
@@ -850,12 +764,18 @@ class ContextBuilder:
             "focus_case_id": focus,
             "included_record_ids": sorted(included),
             "body": body,
-            "messages": messages(),
+            "messages": messages,
             "serialized_token_count": actual,
             "token_budget": self.token_budget,
             "model_context": self.model_context,
         }
-        context["read_record_ids"] = sorted(memory.presented_records)
+        context["display_receipt"] = {
+            "pages": pending_pages,
+            "records": displayed,
+            "limit": page_limit,
+            "page": (last or {}).get("page", {}),
+        }
+        context["read_record_ids"] = sorted(memory.presented_records.union(displayed))
         context["tool_limits"] = observation.get("tool_limits", {})
         context["resolution_state"] = {
             "cases": {

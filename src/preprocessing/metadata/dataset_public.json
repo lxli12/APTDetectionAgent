@@ -3,12 +3,8 @@
   "source_commit": "32602734bc9f896be5fc0f03f0a185c967cd6624",
   "source_path": "pidsmaker/config/config.py:DATASET_DEFAULT_CONFIG",
   "license": "Apache-2.0",
-  "modifications": "Selected v3 partitions; removed all ground-truth paths and attack-time metadata. Original public values preserved.",
   "datasets": {
-    "CADETS_E3": {
-      "raw_dir": "",
-      "database": "cadets_e3",
-      "database_all_file": "cadets_e3",
+    "cadets_e3": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2018-04-02",
@@ -33,10 +29,7 @@
       ],
       "unused_dates": []
     },
-    "THEIA_E3": {
-      "raw_dir": "",
-      "database": "theia_e3",
-      "database_all_file": "theia_e3",
+    "theia_e3": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2018-04-02",
@@ -62,10 +55,7 @@
         "2018-04-11"
       ]
     },
-    "CLEARSCOPE_E3": {
-      "raw_dir": "",
-      "database": "clearscope_e3",
-      "database_all_file": "clearscope_e3",
+    "clearscope_e3": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2018-04-02",
@@ -91,10 +81,7 @@
         "2018-04-13"
       ]
     },
-    "FIVEDIRECTIONS_E3": {
-      "raw_dir": "",
-      "database": "fivedirections_e3",
-      "database_all_file": "fivedirections_e3",
+    "fivedirections_e3": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2018-04-02",
@@ -119,10 +106,7 @@
         "2018-04-12"
       ]
     },
-    "TRACE_E3": {
-      "raw_dir": "",
-      "database": "trace_e3",
-      "database_all_file": "trace_e3",
+    "trace_e3": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2018-04-02",
@@ -147,10 +131,7 @@
       ],
       "unused_dates": []
     },
-    "FIVEDIRECTIONS_E5": {
-      "raw_dir": "",
-      "database": "fivedirections_e5",
-      "database_all_file": "fivedirections_e5",
+    "fivedirections_e5": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-05-08",
@@ -174,10 +155,7 @@
         "2019-05-16"
       ]
     },
-    "optc_h201": {
-      "raw_dir": "",
-      "database": "optc_201",
-      "database_all_file": "optc_201",
+    "optc_201": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-09-15",
@@ -201,10 +179,7 @@
         "2019-09-18"
       ]
     },
-    "optc_h501": {
-      "raw_dir": "",
-      "database": "optc_501",
-      "database_all_file": "optc_501",
+    "optc_501": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-09-15",
@@ -228,10 +203,7 @@
         "2019-09-18"
       ]
     },
-    "CADETS_E5": {
-      "raw_dir": "",
-      "database": "cadets_e5",
-      "database_all_file": "cadets_e5",
+    "cadets_e5": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-05-08",
@@ -255,10 +227,7 @@
         "2019-05-14"
       ]
     },
-    "THEIA_E5": {
-      "raw_dir": "",
-      "database": "theia_e5",
-      "database_all_file": "theia_e5",
+    "theia_e5": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-05-08",
@@ -282,10 +251,7 @@
         "2019-05-17"
       ]
     },
-    "CLEARSCOPE_E5": {
-      "raw_dir": "",
-      "database": "clearscope_e5",
-      "database_all_file": "clearscope_e5",
+    "clearscope_e5": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-05-08",
@@ -309,10 +275,7 @@
         "2019-05-16"
       ]
     },
-    "optc_h051": {
-      "raw_dir": "",
-      "database": "optc_051",
-      "database_all_file": "optc_051",
+    "optc_051": {
       "num_node_types": 3,
       "num_edge_types": 10,
       "start_date": "2019-09-15",

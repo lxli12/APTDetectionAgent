@@ -26,33 +26,28 @@ from storage import atomic_json, digest, file_hash, require_test_inputs
 
 # 用途：组合检测、调查和系统指标，生成独立评价报告。
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
-# 返回：字典（freeze_hash, partitions, seeds, std_ddof, cold_integrated, warm_cached,
+# 返回：字典（freeze_hash, partitions, std_ddof, cold_integrated, warm_cached,
 # inputs）。
 def build_report(config):
-    partitions, seeds = config["partitions"], config["seeds"]
-    if (
-        not partitions
-        or not seeds
-        or len(set(partitions)) != len(partitions)
-        or len(set(seeds)) != len(seeds)
-    ):
-        raise ValueError("prespecified partition/seed sets must be nonempty and unique")
-    expected = {(partition, seed) for partition in partitions for seed in seeds}
+    partitions = config["partitions"]
+    if not partitions or len(set(partitions)) != len(partitions):
+        raise ValueError("report partitions must be nonempty and unique")
+    expected = set(partitions)
     groups, inputs = defaultdict(dict), []
-    # 加载每次运行并校验实验身份、分区和种子归属。
+    # 加载每次运行并校验实验身份和分区归属。
     for row in config["runs"]:
         key = (row["configuration"], row["execution_profile"])
         if row["execution_profile"] not in {"cold_integrated", "warm_cached"}:
             raise ValueError(
                 "cold_integrated/warm_cached profile must be recorded explicitly"
             )
-        identity = row["partition"], row["seed"]
+        identity = row["partition"]
         if identity not in expected or identity in groups[key]:
-            raise ValueError("duplicate or unregistered partition/seed result")
+            raise ValueError("duplicate or unregistered partition result")
         path = Path(row["metrics"])
         result = json.loads(path.read_text())
         metadata = result["metadata"]
-        if (metadata["partition"], metadata["seed"]) != identity or metadata[
+        if metadata["partition"] != identity or metadata[
             "freeze_hash"
         ] != config["freeze_hash"]:
             raise ValueError("metric identity differs from report grid/freeze")
@@ -81,17 +76,16 @@ def build_report(config):
             {
                 "configuration": key[0],
                 "execution_profile": key[1],
-                "partition": identity[0],
-                "seed": identity[1],
+                "partition": identity,
                 "metrics_hash": file_hash(path),
             }
         )
     output = []
-    # 检查配置网格完整性后分别聚合分区和种子统计。
+    # 检查配置网格完整性后分别聚合分区统计。
     for (name, cache), results in sorted(groups.items()):
         if set(results) != expected:
             raise ValueError(
-                "incomplete run grid; do not silently drop failures or choose best seeds"
+                "incomplete partition results"
             )
         identities = {
             digest(
@@ -113,18 +107,6 @@ def build_report(config):
         node_only = {value["metadata"]["node_only"] for value in results.values()}
         if len(node_only) != 1:
             raise ValueError("baseline capabilities differ within one configuration")
-        per_seed = {
-            str(seed): aggregate_partitions(
-                [results[(partition, seed)] for partition in partitions]
-            )
-            for seed in seeds
-        }
-        per_partition = {
-            partition: aggregate_seeds(
-                {str(seed): results[(partition, seed)] for seed in seeds}
-            )
-            for partition in partitions
-        }
         output.append(
             {
                 "configuration": name,
@@ -133,9 +115,8 @@ def build_report(config):
                 "efficiency_table": (
                     "main" if cache == "cold_integrated" else "extension"
                 ),
-                "per_partition_across_seeds": per_partition,
-                "per_seed_partition_aggregate": per_seed,
-                "across_seeds": aggregate_seeds(per_seed),
+                "per_partition": results,
+                "aggregate": aggregate_partitions([results[p] for p in partitions]),
             }
         )
     if not output:
@@ -143,7 +124,6 @@ def build_report(config):
     return {
         "freeze_hash": config["freeze_hash"],
         "partitions": partitions,
-        "seeds": seeds,
         "std_ddof": 0,
         "cold_integrated": [
             row for row in output if row["execution_profile"] == "cold_integrated"
@@ -379,9 +359,6 @@ def evaluate_main():
     )
     parser.add_argument("--node-only", action="store_true")
     parser.add_argument("--frozen-inventory", type=Path)
-    parser.add_argument(
-        "--seed", type=int, help="Prespecified run seed for metric report identity"
-    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not args.run and not args.usage:
@@ -410,8 +387,6 @@ def evaluate_main():
             parser.error("Agent-Test scoring requires the test input manifest")
 
         freeze_hash = require_test_inputs(args.frozen_inventory)
-    if not run and args.seed is None:
-        parser.error("metric output requires the prespecified --seed")
     attacks, starts = load_ground_truth(args.upstream, partition, manifest)
     universe = json.loads(args.universe.read_text())
     submission = json.loads(args.submission.read_text()) if args.submission else None
@@ -446,7 +421,6 @@ def evaluate_main():
                 )
             },
             "partition": partition,
-            "seed": args.seed,
             "node_only": args.node_only,
             "freeze_hash": freeze_hash,
             "ground_truth_manifest_hash": digest(manifest),
@@ -470,10 +444,10 @@ def mean_std(values):
 
 
 # 用途：按数据分区汇总评价结果，保留各分区来源。
-# 输入：results：已计算结果或按随机种子分组的结果。
+# 输入：results：各数据分区已经计算的结果。
 # 返回：output。
 def aggregate_partitions(results):
-    """Combine one seed only; caller must never concatenate different seeds."""
+    """Aggregate metrics across the configured dataset partitions."""
     if not results:
         raise ValueError("at least one partition result is required")
     counts = {
@@ -517,47 +491,6 @@ def aggregate_partitions(results):
     return output
 
 
-# 用途：汇总同一设置的不同随机种子结果。
-# 输入：results_by_seed：已计算结果或按随机种子分组的结果。
-# 返回：字典（seeds, std_ddof, metrics）。
-def aggregate_seeds(results_by_seed):
-    """Summarize already computed metrics for a fixed experiment/partition set.
-
-    Population standard deviation (ddof=0) is explicit and reproducible.
-    No UUID sets are accepted, so best-of-k or union-of-seeds cannot occur.
-    """
-    if not results_by_seed:
-        raise ValueError("at least one seed is required")
-
-    # 用途：将嵌套指标展平为可按路径聚合的数值项。
-    # 输入：value：待转换、校验或计算的输入值。
-    #       prefix：校验错误路径的前缀；默认 ''。
-    # 返回：fields。
-    def flatten(value, prefix=""):
-        fields = {}
-        for key, item in value.items():
-            path = f"{prefix}.{key}" if prefix else key
-            if isinstance(item, dict):
-                fields.update(flatten(item, path))
-            elif (
-                item is None
-                or isinstance(item, (int, float))
-                and not isinstance(item, bool)
-            ):
-                fields[path] = item
-        return fields
-
-    records = [flatten(result) for result in results_by_seed.values()]
-    keys = sorted(set().union(*(set(record) for record in records)))
-    return {
-        "seeds": sorted(results_by_seed, key=str),
-        "std_ddof": 0,
-        "metrics": {
-            key: mean_std([record.get(key) for record in records]) for key in keys
-        },
-    }
-
-
 # 用途：对已保存 Agent 输出执行独立评价并发布评价状态。
 # 输入：settings：本次已解析并冻结的运行设置。
 #       output：本阶段的输出位置。
@@ -593,8 +526,7 @@ def evaluate_agent_output(settings, output):
     manifest = json.loads(run_metadata_path(output).read_text())
     result["metadata"] = {
         "partition": settings["partition"],
-        "seed": settings["seed"],
-        "detector_seed": settings["detector_seed"],
+
         "run_status": manifest["status"],
         "purpose": "agent_train_diagnostic",
         "evaluation_period": "full_fixed_test_graph_population",

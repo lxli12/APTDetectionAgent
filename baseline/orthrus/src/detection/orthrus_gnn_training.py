@@ -2,7 +2,7 @@ import logging
 from time import perf_counter as timer
 
 import torch.nn as nn
-import wandb
+
 
 from encoders import OrthrusEncoder
 from config import *
@@ -36,7 +36,7 @@ def main(cfg):
     gnn_models_dir = cfg.detection.gnn_training._trained_models_dir
     os.makedirs(gnn_models_dir, exist_ok=True)
     device = get_device(cfg)
-    
+
     # Reset the peak memory usage counter
     if device == torch.device("cuda"):
         torch.cuda.reset_peak_memory_stats(device=device)
@@ -72,27 +72,21 @@ def main(cfg):
 
         tot_loss /= len(train_data)
         log(f'GNN training loss Epoch: {epoch:02d}, Loss: {tot_loss:.4f}')
-        
+
         epoch_times.append(timer() - start)
-        
+
         # Log peak CUDA memory usage
         peak_memory = torch.cuda.max_memory_allocated(device=device) / (1024 ** 3)  # Convert to GB
         log(f'Peak CUDA memory usage Epoch {epoch}: {peak_memory:.2f} GB')
-        
-        wandb.log({
-            "train_epoch": epoch,
-            "train_loss": round(tot_loss, 4),
-            "peak_cuda_memory_GB": round(peak_memory, 2),
-        })
+
+        pass
 
         # Check points
         if cfg._test_mode or epoch % 1 == 0:
             model_path = os.path.join(gnn_models_dir, f"model_epoch_{epoch}")
             save_model(model, model_path)
-            
-    wandb.log({
-        "train_epoch_time": round(np.mean(epoch_times), 2),
-    })
+
+    pass
 
 
 if __name__ == "__main__":

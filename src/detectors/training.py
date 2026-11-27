@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from storage import SEED
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock
@@ -13,7 +14,6 @@ import shutil
 
 import numpy as np
 import torch
-import yaml
 
 from detectors.inference import (
     reconstruction_rows,
@@ -33,6 +33,7 @@ from runtime_metrics import (
     log_tqdm,
 )
 from storage import (
+    load_yaml,
     ROOT,
     digest,
     file_hash,
@@ -172,7 +173,6 @@ class ReconstructionTrainer:
         template,
         partition,
         profile,
-        seed,
         frozen_inventory=None,
         frozen_config_hash=None,
     ):
@@ -186,18 +186,17 @@ class ReconstructionTrainer:
         elif partition not in TRAIN:
             raise ValueError("partition outside registered split")
         self.root = Path(root).resolve()
-        self.template, self.partition, self.profile, self.seed = (
+        self.template, self.partition, self.profile = (
             template,
             partition,
             profile,
-            seed,
-        )
+            )
         # 同一实验seed控制Python、NumPy及PyTorch，不留下第三方默认随机状态。
 
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
+        random.seed(SEED)
+        np.random.seed(SEED)
+        torch.manual_seed(SEED)
+        torch.cuda.manual_seed_all(SEED)
         self.implementation_hash = digest(
             {
                 str(p.relative_to(Path(__file__).parent)): file_hash(p)
@@ -269,7 +268,6 @@ class ReconstructionTrainer:
             "rows": rows,
             "threshold": self.threshold,
             "status": "qualification_candidate",
-            "seed": self.seed,
         }
 
     # 用途：对传入特征计算冻结模型分数，评分过程不更新训练权重。
@@ -290,10 +288,8 @@ class OCRAPTTrainer(ReconstructionTrainer):
     #       seed：实验随机种子。
     #       freeze：构造检测器训练器时传入的冻结配置参数。
     # 返回：None；依赖引用与初始状态保存在实例上。
-    def __init__(self, root, partition, profile, seed, **freeze):
-        specifications = yaml.safe_load(
-            (ROOT / "configs/detectors/registry.yaml").read_text()
-        )["detectors"]
+    def __init__(self, root, partition, profile, **freeze):
+        specifications = load_yaml(ROOT / "configs/detectors/registry.yaml")["detectors"]
         defaults = next(
             spec["fit"] for spec in specifications if spec["template_id"] == "ocr_apt"
         )
@@ -303,9 +299,9 @@ class OCRAPTTrainer(ReconstructionTrainer):
             },
             **profile,
         }
-        super().__init__(root, "ocr_apt", partition, profile, seed, **freeze)
+        super().__init__(root, "ocr_apt", partition, profile, **freeze)
 
-        torch.manual_seed(seed)
+        torch.manual_seed(SEED)
         self.model = TypedOCRAPTModel(**profile)
 
     # 输入：features：当前模型或预处理阶段使用的图／特征对象。
@@ -325,7 +321,7 @@ class OCRAPTTrainer(ReconstructionTrainer):
         self.model.prototype.in_dim = features.x.shape[1]
         self.model.models = torch.nn.ModuleDict()
         for type_id in sorted(features.node_type.unique().tolist()):
-            set_seed(seed=self.seed)
+            set_seed()
             model = self.model.prototype.init_model(**self.model.prototype.kwargs)
             self.model.models[str(type_id)] = model
             name = self.model.type_names[type_id]
@@ -442,13 +438,13 @@ class NODLINKTrainer(ReconstructionTrainer):
     #       seed：实验随机种子。
     #       freeze：构造检测器训练器时传入的冻结配置参数。
     # 返回：None；依赖引用与初始状态保存在实例上。
-    def __init__(self, root, partition, profile, seed, **freeze):
-        super().__init__(root, "nodlink", partition, profile, seed, **freeze)
+    def __init__(self, root, partition, profile, **freeze):
+        super().__init__(root, "nodlink", partition, profile, **freeze)
 
         self.device = profile.get(
             "device", "cuda" if torch.cuda.is_available() else "cpu"
         )
-        torch.manual_seed(seed)
+        torch.manual_seed(SEED)
         self.model = NODLINKModel(device=self.device).to(self.device)
 
     # 用途：用所属方法声明的训练数据拟合模型或特征资源。

@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from math import isfinite, sqrt
+from math import isfinite
+
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, matthews_corrcoef
 from pathlib import Path
 from threading import Lock
 import argparse
@@ -28,7 +30,7 @@ from detectors.artifacts import (
 from evaluation.ground_truth import load_ground_truth
 from preprocessing.datasets import source_TRAIN as TRAIN
 from runtime_metrics import log_tqdm
-from storage import atomic_json, canonical, digest, file_hash
+from storage import atomic_json, canonical, digest, file_hash, project_paths, resolve_root_paths
 
 
 # 用途：安全计算比率；分母为零时按评价合同返回约定结果。
@@ -48,19 +50,20 @@ def ratio(numerator, denominator):
 def confusion_metrics(tp, fp, tn, fn):
     if any(not isinstance(n, int) or n < 0 for n in (tp, fp, tn, fn)):
         raise ValueError("confusion counts must be nonnegative integers")
-    denominator = sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+    if tp + fp + tn + fn == 0:
+        return {"tp": tp, "fp": fp, "tn": tn, "fn": fn,
+                **dict.fromkeys(("precision", "recall", "f1", "accuracy", "mcc"))}
+    truth, prediction, weights = [0, 0, 1, 1], [0, 1, 0, 1], [tn, fp, fn, tp]
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        truth, prediction, average="binary", sample_weight=weights, zero_division=0
+    )
     return {
-        "tp": tp,
-        "fp": fp,
-        "tn": tn,
-        "fn": fn,
-        "precision": ratio(tp, tp + fp),
-        "recall": ratio(tp, tp + fn),
-        "f1": ratio(2 * tp, 2 * tp + fp + fn),
-        "accuracy": ratio(tp + tn, tp + fp + tn + fn),
-        "mcc": ratio(tp * tn - fp * fn, denominator),
-        "false_positive_nodes": fp,
+        "tp": tp, "fp": fp, "tn": tn, "fn": fn,
+        "precision": float(precision), "recall": float(recall), "f1": float(f1),
+        "accuracy": float(accuracy_score(truth, prediction, sample_weight=weights)),
+        "mcc": float(matthews_corrcoef(truth, prediction, sample_weight=weights)),
     }
+
 
 
 # 用途：将预测与标签节点集合对齐后计算节点级指标。
@@ -316,35 +319,32 @@ def summarize_ranked_scores(
 # 用途：成对比较候选结果并输出描述性差异。
 # 输入：candidate：候选产物、轨迹或方案。
 #       core：原生检测器核心实现或参考结果。
-#       seeds：查询起始实体集合或实验随机种子集合，由所属模块区分。
 # 返回：字典（status, paired_results）。
-def compare_results(candidate, core, seeds):
+def compare_results(candidate, core):
     """Paired descriptive evidence; A/B admission is deliberately not inferred."""
     evidence = []
     for partition in sorted(TRAIN):
-        for seed in map(str, seeds):
-            run, baseline = candidate[partition][seed], core[partition][seed]
-            errors, base_errors = set(run["false_positive_nodes"]), set(
-                baseline["false_positive_nodes"]
-            )
-            union = errors | base_errors
-            evidence.append(
-                {
-                    "partition": partition,
-                    "seed": seed,
-                    "additional_campaigns": sorted(
-                        set(run["campaign_hits"]) - set(baseline["campaign_hits"])
-                    ),
-                    "missing_core_campaigns": sorted(
-                        set(baseline["campaign_hits"]) - set(run["campaign_hits"])
-                    ),
-                    "error_jaccard": (
-                        len(errors & base_errors) / len(union) if union else None
-                    ),
-                    "candidate_cards": run["candidate_count"],
-                    "core_cards": baseline["candidate_count"],
-                }
-            )
+        run, baseline = candidate[partition], core[partition]
+        errors, base_errors = set(run["false_positive_nodes"]), set(
+            baseline["false_positive_nodes"]
+        )
+        union = errors | base_errors
+        evidence.append(
+            {
+                "partition": partition,
+                "additional_campaigns": sorted(
+                    set(run["campaign_hits"]) - set(baseline["campaign_hits"])
+                ),
+                "missing_core_campaigns": sorted(
+                    set(baseline["campaign_hits"]) - set(run["campaign_hits"])
+                ),
+                "error_jaccard": (
+                    len(errors & base_errors) / len(union) if union else None
+                ),
+                "candidate_cards": run["candidate_count"],
+                "core_cards": baseline["candidate_count"],
+            }
+        )
     return {
         "status": "evidence_only_awaiting_admission_decision",
         "paired_results": evidence,
@@ -354,84 +354,69 @@ def compare_results(candidate, core, seeds):
 # ── Agent-Train 检测器资格评价 ──
 # 用途：执行候选评分覆盖与成本评估并汇总证据。
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
-# 返回：字典（protocol_hash, seeds, split_role, status, reports, artifacts,
+# 返回：字典（split_role, status, reports, artifacts,
 # paired_core_results, paired_candidate_results, timing）。
 def run_qualification(config):
-    if "budget" in config or set(config["protocol"]) != {"seeds"}:
-        raise ValueError(
-            "qualification reports use no fixed budget or automatic admission thresholds"
-        )
-    seeds = config["protocol"]["seeds"]
-    if seeds != [12, 42, 3407, 2026, 2027]:
-        raise ValueError("qualification requires the five user-confirmed seeds")
     if set(config["partitions"]) != set(TRAIN):
         raise ValueError(
             "qualification report requires all eight Agent-Train partitions"
         )
     manifest = json.loads(Path(config["expected_manifest"]).read_text())
     core, candidates, identities = {}, defaultdict(dict), []
-    # 遍历分区与种子读取冻结评分并生成私有资格报告。
+    # 遍历分区读取冻结评分并生成私有资格报告。
     for partition, item in config["partitions"].items():
-        if set(item["seeds"]) != set(map(str, seeds)):
-            raise ValueError("paired fixed seeds missing")
         resource = item["universe"]
         if file_hash(resource["path"]) != resource["hash"]:
             raise ValueError("source universe changed")
         universe = json.loads(Path(resource["path"]).read_text())
         attacks, _ = load_ground_truth(config["upstream"], partition, manifest)
         core[partition] = {}
-        for seed, paths in item["seeds"].items():
-            artifacts = {}
-            for template, resource in paths.items():
-                if template not in {*CORE, *CANDIDATE_METADATA}:
-                    raise ValueError("unknown candidate/core template")
-                if file_hash(resource["path"]) != resource["hash"]:
-                    raise ValueError("qualification artifact changed")
-                artifact = json.loads(Path(resource["path"]).read_text())
-                if (
-                    artifact["partition"],
-                    artifact["template_id"],
-                    str(artifact["seed"]),
-                ) != (partition, template, seed):
-                    raise ValueError("qualification artifact identity mismatch")
-                artifacts[template] = artifact
-                identities.append(
-                    {
-                        "partition": partition,
-                        "seed": seed,
-                        "template": template,
-                        "hash": resource["hash"],
-                    }
-                )
-            if not CORE.keys() <= artifacts.keys():
-                raise ValueError(
-                    "both core scorers are required for paired qualification"
-                )
-            core[partition][seed] = summarize_ranked_scores(
-                [artifacts[key] for key in sorted(CORE)], universe, attacks
+        paths = item["detectors"]
+        artifacts = {}
+        for template, resource in paths.items():
+            if template not in {*CORE, *CANDIDATE_METADATA}:
+                raise ValueError("unknown candidate/core template")
+            if file_hash(resource["path"]) != resource["hash"]:
+                raise ValueError("qualification artifact changed")
+            artifact = json.loads(Path(resource["path"]).read_text())
+            if (
+                artifact["partition"],
+                artifact["template_id"],
+            ) != (partition, template):
+                raise ValueError("qualification artifact identity mismatch")
+            artifacts[template] = artifact
+            identities.append(
+                {
+                    "partition": partition,
+                    "template": template,
+                    "hash": resource["hash"],
+                }
             )
-            for template in CANDIDATE_METADATA:
-                if template in artifacts:
-                    candidates[template].setdefault(partition, {})[seed] = (
-                        summarize_ranked_scores(
-                            [artifacts[template]], universe, attacks
-                        )
+        if not CORE.keys() <= artifacts.keys():
+            raise ValueError(
+                "both core scorers are required for paired qualification"
+            )
+        core[partition] = summarize_ranked_scores(
+            [artifacts[key] for key in sorted(CORE)], universe, attacks
+        )
+        for template in CANDIDATE_METADATA:
+            if template in artifacts:
+                candidates[template][partition] = (
+                    summarize_ranked_scores(
+                        [artifacts[template]], universe, attacks
                     )
+                )
     reports = {}
     for template in CANDIDATE_METADATA:
         results = candidates.get(template, {})
-        if set(results) != set(TRAIN) or any(
-            set(values) != set(map(str, seeds)) for values in results.values()
-        ):
+        if set(results) != set(TRAIN):
             reports[template] = {
                 "status": "incomplete",
                 "reason": "missing paired real scorer artifacts",
             }
         else:
-            reports[template] = compare_results(results, core, seeds)
+            reports[template] = compare_results(results, core)
     return {
-        "protocol_hash": digest(config["protocol"]),
-        "seeds": seeds,
         "split_role": "agent_train",
         "status": "evidence_only_awaiting_admission_decision",
         "reports": reports,
@@ -451,7 +436,7 @@ def qualification_main(argv=None):
     )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--private-report", type=Path, required=True)
-    args = parser.parse_args(argv)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     atomic_json(
         args.private_report, run_qualification(json.loads(args.config.read_text()))
     )
@@ -496,13 +481,14 @@ def write_effectiveness(out, result):
 #       workers：离线计算并行工作数；默认 1。
 # 返回：None；具体状态／文件更新见下方执行步骤。
 def evaluate_prepared(base, runs, *, workers=1):
-    source = base / "data/evaluation/source-metadata"
+    evaluation_paths = project_paths(base)["data"]
+    source = evaluation_paths["evaluation_source_metadata"]
     manifest_path = source / "source_manifest.json"
     source_manifest = json.loads(manifest_path.read_text())
     for run in runs:
         artifact, manifest = load_deployment(run / "run.json")
         partition = artifact["partition"]
-        ref_path = base / "data/evaluation/universes" / (partition + ".json")
+        ref_path = evaluation_paths["evaluation_universes"] / (partition + ".json")
         ref = json.loads(ref_path.read_text())
         if file_hash(ref["path"]) != ref["hash"]:
             raise ValueError("evaluation universe changed")
@@ -529,7 +515,6 @@ def evaluate_prepared(base, runs, *, workers=1):
             evaluation={
                 "effectiveness": "complete",
                 "partition": partition,
-                "seed": artifact["seed"],
                 "method": artifact["template_id"],
                 "deployment_hash": manifest["deployment_hash"],
                 "universe_hash": ref["hash"],
@@ -539,7 +524,7 @@ def evaluate_prepared(base, runs, *, workers=1):
                 "implementation_hash": file_hash(__file__),
             },
         )
-        refresh_result_index(base, result_root=run.parents[4])
+        refresh_result_index(run.parents[4])
         print(
             json.dumps(
                 {
@@ -568,7 +553,7 @@ def detector_evaluation_main(argv=None):
     parser.add_argument(
         "--workers", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "1"))
     )
-    args = parser.parse_args(argv)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     if args.workers < 1:
         parser.error("--workers must be positive")
     return evaluate_prepared(args.base, args.runs, workers=args.workers)

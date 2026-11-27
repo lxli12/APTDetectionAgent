@@ -530,20 +530,19 @@ def query_graph(env, call, call_id):
         if name == "read_audit_events"
         else a["entity_events_per_page"]
     )
-    seed = a.get("node_uuid")
+    node = a.get("node_uuid")
+    filters = {
+        "seeds": {node} if node else None,
+        "direction": {"outgoing": "forward", "incoming": "backward"}.get(a.get("direction"), "both"),
+        "relations": a.get("relation_types", ()),
+        "node_types": a.get("node_types", ()),
+    }
+    for field in ("dst_addr", "exclude_dst_ports"):
+        if field in a:
+            filters[field] = a[field]
     saved = query_state(env, a)
     if "total" not in saved:
-        saved["total"] = env.adapter.count_events(
-            visible,
-            tr["start"],
-            tr["end"],
-            {seed} if seed else None,
-            {"outgoing": "forward", "incoming": "backward"}.get(
-                a.get("direction"), "both"
-            ),
-            a.get("relation_types", ()),
-            a.get("node_types", ()),
-        )
+        saved["total"] = env.adapter.count_events(visible, tr["start"], tr["end"], **filters)
     after = None
     if offset:
         if not isinstance(offset, int):
@@ -557,33 +556,14 @@ def query_graph(env, call, call_id):
         if key not in env.page_keys:
             raise ContractError("invalid_page_token")
         after = env.page_keys[key]
-    rows = []
-    scan_after = after
-    while len(rows) <= limit:
-        batch = env.adapter.query(
-            visible,
-            tr["start"],
-            tr["end"],
-            {seed} if seed else None,
-            {"outgoing": "forward", "incoming": "backward"}.get(
-                a.get("direction"), "both"
-            ),
-            a.get("relation_types", ()),
-            scan_after,
-            limit + 1,
-            node_types=a.get("node_types", ()),
-        )
-        if not batch:
-            break
-        rows.extend(batch)
-        scan_after = (batch[-1].event_ns, batch[-1].edge_id)
-        if len(batch) < limit + 1:
-            break
+    rows = env.adapter.query(
+        visible, tr["start"], tr["end"], after=after, limit=limit, **filters
+    )
     more = offset + min(len(rows), limit) < saved["total"]
     rows = rows[:limit]
     nodes = sorted(
         {n for e in rows for n in (e.src_uuid, e.dst_uuid)}
-        | ({seed} if seed else set())
+        | ({node} if node else set())
     )
     cursor_rows = rows
     if more:

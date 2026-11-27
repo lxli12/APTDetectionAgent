@@ -50,6 +50,29 @@ class PublicValidationError(ValueError):
     """已由合同校验生成的公开提示；跨 RPC 保留而不再次压缩。"""
 
 
+# 输入：模型适配层返回的字典；返回：固定生成失败原因，正常响应返回 None。
+# 调查动作与历史摘要共用，避免把额度耗尽误报为缺少业务字段。
+def generation_error(response):
+    if not isinstance(response, dict):
+        return None
+    reason = response.get("invalid_generation_response")
+    messages = {
+        "thinking_limit": "generation_limit: Output budget exhausted before thinking closed; no final JSON was produced.",
+        "thinking_unclosed": "thinking_unclosed: Thinking did not close; no final JSON was produced. The output limit was not reached.",
+        "final_json_limit": "generation_limit: Final JSON was truncated at the output limit.",
+        "output_limit": "generation_limit: Output budget exhausted without a complete final JSON object.",
+    }
+    if isinstance(reason, str) and reason in messages:
+        return messages[reason]
+    if "invalid_provider_model" in response:
+        return "provider_model_error: The service returned a model different from the configured model."
+    if "invalid_finish_reason" in response:
+        return "generation_failed: The service did not finish normally: " + json.dumps(
+            response["invalid_finish_reason"]
+        )
+    return None
+
+
 # 输入：error：待分类或向调用方传播的异常。
 #       requested：模型原始提议或服务响应，不应在补全时原地改写。
 #       visible_until：当前允许公开数据的 UTC 纳秒上界，右端不含。

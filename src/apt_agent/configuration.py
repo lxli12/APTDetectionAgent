@@ -12,7 +12,7 @@ import yaml
 from apt_agent.factory import MemorySettings
 from config import merge
 from env.schemas import EpisodeTask, task_inputs
-from storage import agent_defaults, atomic_json
+from storage import agent_defaults, atomic_json, load_yaml, resolve_root_paths
 
 
 # 类型职责：检查点保留策略；不控制原始证据是否保存。
@@ -27,6 +27,10 @@ class RuntimeConfig(BaseModel):
     """组件私有选项由各工厂验证；运行层拒绝未声明顶层字段。"""
 
     model_config = ConfigDict(extra="forbid")
+    # 字段：data_root — 项目根目录；data/ 与 result/ 均位于其下。
+    data_root: Path
+    # 字段：result_root — 结果基准目录（默认项目根目录）。
+    result_root: Path
     # 字段：task — 一次调查任务，包含数据边界、身份、工具限制与总预算。
     task: EpisodeTask
     # 字段：environment — 环境配置或环境状态。
@@ -52,7 +56,7 @@ def load_runtime(paths, overrides=()):
     """文件按给定顺序递归覆盖，--set 最后覆盖；叶值使用 YAML 类型。"""
     combined = {}
     for path in paths:
-        layer = yaml.safe_load(Path(path).read_text())
+        layer = load_yaml(Path(path))
         if not isinstance(layer, dict):
             raise ValueError("configuration file must contain a mapping")
         combined = merge(combined, layer)
@@ -64,7 +68,7 @@ def load_runtime(paths, overrides=()):
         for part in reversed(key.split(".")):
             layer = {part: layer}
         combined = merge(combined, layer)
-    resolved = RuntimeConfig.model_validate(combined)
+    resolved = RuntimeConfig.model_validate(resolve_root_paths(combined))
     resolved.context = merge(agent_defaults()["context"], resolved.context)
     return resolved
 

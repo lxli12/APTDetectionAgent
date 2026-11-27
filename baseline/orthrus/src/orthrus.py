@@ -2,7 +2,7 @@ import argparse
 import random
 
 import torch
-import wandb
+
 import numpy as np
 from provnet_utils import remove_underscore_keys, log
 
@@ -48,7 +48,7 @@ def main(cfg, args, **kwargs):
         # graph_construction
         build_orthrus_graphs.main(cfg)
         t1 = time.time()
-        
+
         # Featurization
         build_feature_word2vec.main(cfg)
         t2 = time.time()
@@ -85,30 +85,25 @@ def main(cfg, args, **kwargs):
         log(f"{k}: {v} s")
 
     log("==" * 30)
-    wandb.log(time_consumption)
+    pass
 
 
 if __name__ == '__main__':
     args, unknown_args = get_runtime_required_args(return_unknown_args=True)
-    
+
     exp_name = args.exp if args.exp != "" else \
         args.__dict__["dataset"]
         # "|".join([f"{k.split('.')[-1]}={v}" for k, v in args.__dict__.items() if "." in k and v is not None])
     tags = args.tags.split(",") if args.tags != "" else [args.model]
-    
-    wandb.init(
-        mode="online" if args.wandb else "disabled",
-        project="orthrus_repo", # Can be changed
-        name=exp_name,
-        tags=tags,
-    )
-    
+
+    pass
+
     if len(unknown_args) > 0:
         raise argparse.ArgumentTypeError(f"Unknown args {unknown_args}")
 
     cfg = get_yml_cfg(args)
-    wandb.config.update(remove_underscore_keys(dict(cfg), keys_to_keep=["_task_path"]))
+    pass
 
     main(cfg, args)
-    
-    wandb.finish()
+
+    pass

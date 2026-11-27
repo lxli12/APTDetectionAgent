@@ -172,8 +172,6 @@ class EpisodeTask(Contract):
     budgets: Budgets = Field(default_factory=Budgets)
     # 字段：resource_hashes — 当前依赖资源的摘要映射。
     resource_hashes: dict[str, str]
-    # 字段：seed — 实验随机种子。
-    seed: int = 0
     # 字段：frozen_config_hash — 冻结实验配置摘要或输入清单。
     frozen_config_hash: str | None = None
     # 字段：frozen_inventory_path — 冻结输入清单文件路径。

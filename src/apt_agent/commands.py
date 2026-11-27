@@ -27,7 +27,7 @@ from experiments import (
     save_settings,
 )
 from preprocessing.datasets import source_TRAIN
-from storage import canonical
+from storage import canonical, load_yaml, project_paths, resolve_root_paths
 
 
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
@@ -76,8 +76,6 @@ def agent_setup_main(argv=None):
     parser.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
     parser.add_argument("--partition", choices=sorted(source_TRAIN))
     parser.add_argument("--model", help="Reusable model profile in configs/agent.yaml")
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--detector-seed", type=int)
     parser.add_argument("--detector-run")
     parser.add_argument("--detector-config", type=Path)
     parser.add_argument("--run-id")
@@ -91,14 +89,19 @@ def agent_setup_main(argv=None):
     )
     parser.add_argument("--job", type=Path)
     parser.add_argument("--tool-uid", type=int)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
-    output = args.output.resolve()
+    parser.add_argument("--output", type=Path)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
+    if args.command == "evaluate" and args.output is None:
+        parser.error("--output is required to evaluate a saved run")
+    output = (
+        args.output
+        or project_paths()["result"]["agent"]
+        / (args.run_id or f"{args.partition}-{args.model}")
+    ).resolve()
     if args.command == "prepare":
         required = (
             "partition",
             "model",
-            "seed",
             "detector_run",
             "detector_config",
             "job",
@@ -111,7 +114,7 @@ def agent_setup_main(argv=None):
         ]
         if missing:
             parser.error("prepare requires " + ", ".join(missing))
-        settings = resolve_settings(yaml.safe_load(args.config.read_text()), args)
+        settings = resolve_settings(load_yaml(args.config), args)
         settings["runtime"] = {
             "job": str(args.job.resolve()),
             "tool_uid": args.tool_uid,
@@ -133,8 +136,6 @@ def agent_setup_main(argv=None):
                 for key in (
                     "partition",
                     "model",
-                    "seed",
-                    "detector_seed",
                     "detector_run",
                     "detector_config",
                     "run_id",
@@ -182,8 +183,8 @@ def agent_jobs_main(argv=None):
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--ablation", action="append", choices=sorted(AGENT_ABLATIONS))
     parser.add_argument("--execute", action="store_true")
-    args = parser.parse_args(argv)
-    raw = yaml.safe_load(args.config.read_text())
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
+    raw = load_yaml(args.config)
     cfg = ExperimentConfig.model_validate(raw.get("test_grid", raw))
     result = plan(cfg, args.ablation)
     if args.execute:

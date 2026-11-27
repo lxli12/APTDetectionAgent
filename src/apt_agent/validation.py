@@ -12,7 +12,11 @@ import jsonschema
 
 from detectors.inference import BASELINE_FEATURES
 from env.schemas import InternalDecisionEnvelope
-from env.tools.feedback import PublicValidationError, public_validation_error
+from env.tools.feedback import (
+    PublicValidationError,
+    public_validation_error,
+    generation_error,
+)
 from env.tools.registry import MEMORY_TOOLS, restore_page_arguments
 
 
@@ -49,6 +53,12 @@ class ActionValidator:
     # 返回：补全后的 InternalDecisionEnvelope，包含派生的 decision_id、focus_case_id、memory_ops 与
     # action。
     def resolve(self, response, context, env, memory=None):
+        failure = generation_error(response)
+        if failure:
+            raise PublicValidationError(
+                failure
+                + ' Required final shape: {"decision_summary":"purpose","action":{"tool_name":"available name","arguments":{}}}. Keep reasoning brief and fill arguments from the tool schema.'
+            )
         if isinstance(response, dict) and "invalid_raw_response" in response:
             raw = response["invalid_raw_response"]
             example = None
@@ -259,7 +269,7 @@ class ActionValidator:
             spec = args.get("time", "current")
             start, end = window["window_start"], window["window_end"]
             if name == "read_audit_events" and args.get("event_ids"):
-                if "time" in args or "node_types" in args:
+                if args.keys() & {"time", "node_types", "relation_types", "dst_addr", "exclude_dst_ports"}:
                     raise PublicValidationError(
                         "exact_event_lookup: use event_ids only"
                     )

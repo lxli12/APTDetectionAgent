@@ -386,6 +386,16 @@ class MemoryController:
 
     # 输入：本轮工作集和对应记忆读取操作；返回冻结页，续页走同一个 read_memory 接口。
     # 只用于 Context 已选定的记录；原持久记录不裁剪，页大小不参与查询身份。
+    def record_display(self, receipt: dict) -> None:
+        if self.queries and receipt["limit"] is not None:
+            self.queries[-1].update(display_limit=receipt["limit"], display_page=receipt["page"])
+        self.presented_pages.update(receipt["pages"])
+        self.presented_records.update(receipt["records"])
+        for key, members in receipt["records"].items():
+            coverage = self.presented_members.setdefault(key, {})
+            for field, values in members.items():
+                coverage[field] = sorted(set(coverage.get(field, ())).union(values))
+
     def page_records(self, arguments, rows, size):
         identity = digest([self.run_id, arguments, rows])
         self.query_pages.setdefault(

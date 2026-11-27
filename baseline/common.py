@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from runtime_metrics import Progress, log_tqdm
-from storage import atomic_json, file_hash
+from storage import atomic_json, file_hash, project_paths
 
 TYPE_NAMES = {
     "process": "SUBJECT_PROCESS",
@@ -258,12 +258,12 @@ def baseline_root(args, config):
         Path(
             args.output_root
             or config.get("output_root")
-            or args.data_root / "result/baseline"
+            or project_paths(data_root=args.data_root)["result"]["baseline"]
         )
         .expanduser()
         .resolve()
     )
-    detectors = (args.data_root / "result/detectors").resolve()
+    detectors = project_paths(data_root=args.data_root)["result"]["detectors"].resolve()
     if root == detectors or detectors in root.parents:
         raise ValueError("Full baseline products must not use the detector result tree")
     return root / args.dataset / args.system

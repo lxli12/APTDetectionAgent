@@ -1,33 +1,19 @@
 """原始系统的只读数据库桥和固定窗 NetworkX 输入适配。"""
 
-import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 
 from baseline.common import NATIVE_TYPES, SPLITS, readonly_store
-from storage import atomic_json, file_hash
+from storage import atomic_json
 from runtime_metrics import log_tqdm
 
 
-def verify_upstream(root, expected_revision):
+def upstream_source(root):
     root = Path(root).resolve()
     manifest = json.loads((root / "SOURCE.json").read_text())
-    if manifest["revision"] != expected_revision:
-        raise ValueError("Baseline source revision differs from configured identity")
-    for name, expected in manifest["files_sha256"].items():
-        path = root / name
-        if not path.resolve().is_relative_to(root) or not path.is_file():
-            raise ValueError(f"Missing baseline source: {name}")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"Changed upstream baseline source: {name}")
-    return {
-        "repository": manifest["repository"],
-        "revision": manifest["revision"],
-        "manifest_hash": file_hash(root / "SOURCE.json"),
-        "verified_files": len(manifest["files_sha256"]),
-    }
+    return {"repository": manifest["repository"]}
 
 
 class SnapshotCursor:

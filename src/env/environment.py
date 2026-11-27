@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from storage import project_paths
 from detectors.artifacts import verify_prepared_artifact
 
 from collections import Counter
@@ -43,7 +44,7 @@ from env.tools.feedback import (
     public_validation_error,
     rejection_feedback,
 )
-from env.tools.registry import default_registry
+from env.tools.registry import configure_investigation, default_registry
 from env.tools.server import RemoteEnvironment, verify_public_receipt
 from preprocessing.datasets import (
     DatasetAdapter,
@@ -54,7 +55,7 @@ from preprocessing.datasets import (
     source_relations,
 )
 from runtime_metrics import verify_timing_evidence
-from storage import atomic_json, canonical, digest, read_json
+from storage import atomic_json, canonical, digest, read_json, load_yaml
 
 
 # 类型职责：环境内部的预算终止信号，与参数错误及工具工程故障区分。
@@ -93,16 +94,13 @@ def build_environment(config, task=None):
             )
         verify_public_receipt(receipt, task.frozen_config_hash)
     execution, templates, artifacts, descriptors = execution_resources(config, task)
-    database = config.get("database", config)
-    dsn = os.environ[database["dsn_env"]]
+    database = config.get("database", {})
     intervals = database.get("date_intervals_ns", database.get("date_intervals"))
     adapter = DatasetAdapter(
-        dsn,
         task.partition,
         intervals,
-        database["relations"],
-        database["snapshot_id"],
-        database["dump_hash"],
+        database.get("relations") or config.get("relations"),
+        database.get("snapshot_id") or config.get("snapshot_id"),
     )
     try:
 
@@ -247,7 +245,7 @@ def execution_resources(config, task):
 #       task：一次调查任务，包含数据边界、身份、工具限制与总预算。
 #       universe_output：独立评价节点全集的输出位置；默认 None。
 # 返回：字典（ok, production_data, partition, source_edges, source_nodes,
-# postgres_snapshot_id, postgres_dump_hash, tool_registry_hash, detector_registry_hash…。
+# 快照标识只说明所选数据库快照；路径统一从 configs/paths.yaml 读取。
 def data_preflight(env, task, universe_output=None):
     """Exhaustive source-prefix/endpoint validation; run on the server data disk.
 
@@ -309,8 +307,7 @@ def data_preflight(env, task, universe_output=None):
         "partition": task.partition,
         "source_edges": count,
         "source_nodes": len(nodes),
-        "postgres_snapshot_id": adapter.snapshot_id,
-        "postgres_dump_hash": adapter.dump_hash,
+        "source_snapshot_id": adapter.snapshot_id,
         "tool_registry_hash": env.registry.hash,
         "detector_registry_hash": env.detectors.hash,
         "checks": {
@@ -531,9 +528,7 @@ class APTStreamEnv:
     # 返回：None；具体状态／文件更新见下方执行步骤。
     # 状态：更新实例字段 ablations, registry, memory_reader。
     def configure_investigation(self, ablations, memory_reader=None):
-        self.ablations = dict(ablations)
-        self.registry = self.registry.for_investigation(ablations)
-        self.memory_reader = memory_reader
+        configure_investigation(self, ablations, memory_reader)
 
     # 用途：累计真实模型输入 token；达到总预算时停止后续调用。
     # 输入：count：本次实际输入 token 数或待累计数量。
@@ -574,10 +569,7 @@ class APTStreamEnv:
             ):
                 raise ValueError("task must pin normal profile content hash")
             source = self.profiles["source"]
-            if (
-                source["snapshot_id"] != self.adapter.snapshot_id
-                or source["dump_hash"] != self.adapter.dump_hash
-            ):
+            if source["snapshot_id"] != self.adapter.snapshot_id:
                 raise ValueError("normal reference snapshot differs from runtime")
         self.registry = self._custom_registry or default_registry(task.tool_limits)
         if (
@@ -1247,7 +1239,6 @@ class APTStreamEnv:
                 "host",
                 "platform",
                 "interval_ns",
-                "seed",
             )
         ):
             raise ValueError("warm start changes replay protocol")
@@ -1384,9 +1375,9 @@ def prepare_agent_environment(settings, job, tool_uid):
     partition = settings["partition"]
     if partition not in source_TRAIN:
         raise ValueError("this entry is for Agent-Train only")
-    root = Path(settings["data_root"])
+    root = project_paths()["result"]["detectors"]
     artifacts, descriptors, templates = {}, {}, {}
-    configuration = yaml.safe_load(Path(settings["detector_configuration"]).read_text())
+    configuration = load_yaml(Path(settings["detector_configuration"]))
     specifications = {
         spec.template_id: spec
         for spec in map(DetectorSpec.model_validate, configuration["detectors"])
@@ -1403,10 +1394,8 @@ def prepare_agent_environment(settings, job, tool_uid):
     for detector_id in selected:
         path = (
             root
-            / "result/detectors"
             / partition
             / detector_id
-            / f"seed-{settings['detector_seed']}"
             / settings["detector_run"]
             / "run.json"
         )
@@ -1414,7 +1403,6 @@ def prepare_agent_environment(settings, job, tool_uid):
         artifact = body["deployment"]["artifact"]
         if (
             artifact["partition"] != partition
-            or artifact["seed"] != settings["detector_seed"]
             or artifact["template_id"] != detector_id
         ):
             raise ValueError("detector identity differs from requested run")
@@ -1456,7 +1444,6 @@ def prepare_agent_environment(settings, job, tool_uid):
         host=partition,
         platform=public_platform(partition),
         split_role="agent_train",
-        seed=settings["seed"],
         start_ns=min(a for a, b in intervals),
         end_ns=max(b for a, b in intervals),
         budgets=settings["budgets"],
@@ -1489,11 +1476,9 @@ def prepare_agent_environment(settings, job, tool_uid):
         "detector_backends": descriptors,
         "normal_profiles": settings["normal_profiles"],
         "database": {
-            "dsn_env": "APT_DATABASE_DSN",
             "date_intervals_ns": intervals,
             "relations": source_relations(partition),
             "snapshot_id": source["snapshot_id"],
-            "dump_hash": source["dump_hash"],
         },
     }
     atomic_json(job / "environment.json", env, indent=2)

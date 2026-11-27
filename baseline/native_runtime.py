@@ -1,5 +1,6 @@
 """原生子进程的复现设置、模型冻结和无标签结果导出。"""
 
+from storage import SEED
 from dataclasses import dataclass
 from collections import defaultdict, deque
 import csv
@@ -30,7 +31,6 @@ from storage import atomic_json, file_hash
 class NativeRun:
     system: str
     dataset: str
-    seed: int
     store: Path
     output: Path
     source: Path
@@ -41,11 +41,11 @@ class NativeRun:
     pipeline: str = "baseline"
 
 
-def seed_runtime(seed, threads):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+def seed_runtime(threads):
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
     torch.set_num_threads(threads)
 
 
@@ -122,11 +122,11 @@ def check_frozen_checkpoint(output):
     return record
 
 
-def seeded_kmeans(module, seed):
+def seeded_kmeans(module):
     original = module.KMeans
 
     def create(*args, **kwargs):
-        kwargs["random_state"] = seed
+        kwargs["random_state"] = SEED
         return original(*args, **kwargs)
 
     module.KMeans = create
@@ -349,7 +349,7 @@ def export_edge_score_stream(context, validation, testing, graph_manifest, thres
         fit_split="train",
         calibration_split="validation",
         partition=context.dataset,
-        seed=context.seed,
+        seed=SEED,
     )
     atomic_json(context.output / "scores/score-stream.json", artifact)
     return artifact

@@ -10,37 +10,22 @@ import json
 
 from artifacts import ResultStore
 from env.schemas import AGENT_WINDOW_NS
-from storage import (
-    METHOD_NAMES,
-    atomic_json,
-    canonical,
-    digest,
-    file_hash,
-    path_component,
-)
+from storage import atomic_json, canonical, digest, file_hash, path_component
 
 
-# 输入：data_root：数据、结果或工作文件根目录。
+# 输入：detector_output_root：检测器结果的具体输出目录。
 #       dataset：数据分区标识；不能与其他分区的资源混用。
 #       method：当前检测器或算法实现标识。
-#       seed：实验随机种子。
 #       experiment：实验名称，用作受限的单级结果目录名；默认 'default'。
-#       result_root：数据、结果或工作文件根目录；默认 None。
-# 返回：(Path(result_root) if result_root is not None else Path(data_root) /
-# 'result/detectors') / path_component(dataset) / path_component(METHOD_NAMES.ge…。
+# 返回：结果根目录下按分区、方法与实验名组成的路径。
 def detector_result_root(
-    data_root, dataset, method, seed, experiment="default", *, result_root=None
+    detector_output_root, dataset, method, experiment="default"
 ):
     """数据盘根目录下的真实实验目录，不创建别名或软链接。"""
     return (
-        (
-            Path(result_root)
-            if result_root is not None
-            else Path(data_root) / "result/detectors"
-        )
+        Path(detector_output_root)
         / path_component(dataset)
-        / path_component(METHOD_NAMES.get(method, method))
-        / f"seed-{seed}"
+        / path_component(method)
         / path_component(experiment)
     )
 

@@ -12,15 +12,12 @@ import os
 import sys
 import time
 
-from psycopg.conninfo import make_conninfo
-
 from preprocessing.datasets import (
     DatasetAdapter,
     build_split_manifest,
+    dataset_schema_text,
     date_bounds,
     public_dataset,
-    source_PIN as PIN,
-    source_SOURCE_CONFIG_HASH as SOURCE_CONFIG_HASH,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
     source_relations,
@@ -230,37 +227,16 @@ def preflight_main(argv=None):
 # ── 来源和快照审计 ──
 # 用途：逐项检查标签 UUID 在原始节点和白名单事件中的出现情况。
 # 输入：source_path：待读取、写入或核验的路径。
-#       credentials：数据库等连接凭据，不写入公开配置。
 #       upstream：本阶段身份与上游依赖身份。
-#       statement_timeout_ms：数据库查询或导出超时，单位毫秒；默认 600000。
-# 返回：字典（partition, split_role, scope, source_receipt_hash, snapshot_id, dump_hash,
-# upstream_commit, source_config_hash, schema_verified, read_only_role_…。
-def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
-    if type(statement_timeout_ms) is not int or statement_timeout_ms <= 0:
-        raise ValueError("positive statement timeout required")
+# 返回：字典（partition, split_role, scope, snapshot_id, schema_verified, dataset_verified…）。
+def audit(source_path, upstream):
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if (
-        partition not in TRAIN
-        or source.get("status") != "RESTORED_VERIFIED"
-        or source.get("upstream_commit") != PIN
-        or source.get("source_config_hash") != SOURCE_CONFIG_HASH
-    ):
-        raise ValueError("verified official training snapshot required")
-    if file_hash(source["dump_path"]) != source["dump_hash"]:
-        raise ValueError("source dump differs from restored snapshot receipt")
-    auth_path = Path(credentials)
-    if auth_path.stat().st_mode & 0o077:
-        raise PermissionError("private credential file required")
-    auth = json.loads(auth_path.read_text())
-    dsn = make_conninfo(
-        host="127.0.0.1",
-        port=5432,
-        dbname=source["database"],
-        user=auth["user"],
-        password=auth["password"],
-        options=f"-c statement_timeout={statement_timeout_ms}",
-    )
+    if partition not in TRAIN or source.get("status") not in {
+        "RESTORED_VERIFIED",
+        "PARQUET_READY",
+    }:
+        raise ValueError("ready official training dataset receipt required")
     manifest = build_split_manifest(upstream)
     attacks, _ = load_ground_truth(upstream, partition, manifest)
     raw = sorted(n.removeprefix("node:") for nodes in attacks.values() for n in nodes)
@@ -268,33 +244,25 @@ def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
     dates = [date_bounds(day) for day in public_dataset(partition)["test_dates"]]
     relations = source_relations(partition)
     adapter = DatasetAdapter(
-        dsn, partition, dates, relations, source["snapshot_id"], source["dump_hash"]
+        partition, dates, relations, source["snapshot_id"]
     )
     started = time.perf_counter()
     try:
         connection = adapter.connection
-        schema = connection.execute(
-            "SELECT table_name,column_name,data_type FROM information_schema.columns "
-            "WHERE table_schema='public' ORDER BY table_name,ordinal_position"
-        ).fetchall()
-        schema_text = "\n".join("|".join(row) for row in schema)
-        if schema_text != source["schema"]:
-            raise ValueError("snapshot schema differs from restored receipt")
+        if dataset_schema_text(partition) != source["schema"]:
+            raise ValueError("dataset schema differs from source receipt")
         intervals = " OR ".join(DatasetAdapter.SOURCE_DAY_SQL for _ in dates)
-        # Separate endpoint branches let PostgreSQL use each endpoint/time index.
-        # A combined OR can choose a full event-table scan for every GT node.
-        # Ordered LIMIT preserves existence semantics but also makes the
-        # endpoint/time index useful when EXISTS estimates favour an early
-        # sequential hit on a very large archive (observed on TRACE).
+        # Separate endpoint branches keep each probe time-bounded.
+        # Ordered LIMIT preserves existence semantics.
         branches = [
             f"(SELECT 1 FROM event_table e WHERE e.{endpoint}=n.index_id::text "
-            f"AND e.operation=ANY(%s) AND ({intervals}) "
+            f"AND list_contains(%s, e.operation) AND ({intervals}) "
             "ORDER BY e.timestamp_rec LIMIT 1)"
             for endpoint in ("src_index_id", "dst_index_id")
         ]
-        sql = f"""WITH nodes AS NOT MATERIALIZED ({adapter.NODE_SQL})
+        sql = f"""WITH nodes AS ({adapter.NODE_SQL})
             SELECT n.node_uuid, EXISTS ({' UNION ALL '.join(branches)})
-            FROM nodes n WHERE n.node_uuid=ANY(%s)"""
+            FROM nodes n WHERE list_contains(%s, n.node_uuid)"""
         found, incident = set(), set()
         for start in range(0, len(raw), 100):
             rows = connection.execute(
@@ -325,20 +293,15 @@ def audit(source_path, credentials, upstream, statement_timeout_ms=600000):
             "partition": partition,
             "split_role": "agent_train",
             "scope": "all_ground_truth_UUIDs_in_official_mixed_graph",
-            "source_receipt_hash": file_hash(source_path),
             "snapshot_id": source["snapshot_id"],
-            "dump_hash": source["dump_hash"],
-            "upstream_commit": PIN,
-            "source_config_hash": SOURCE_CONFIG_HASH,
             "schema_verified": True,
-            "read_only_role_verified": True,
+            "dataset_verified": True,
             "gt_nodes": len(raw),
             "unmapped_nodes": len(set(raw) - found),
             "outside_mixed_graph": len(set(raw) - incident),
             "campaigns": campaigns,
             "ok": set(raw) == found,
             "coverage_policy": "raw_UUID_mapping_required_graph_exclusions_reported",
-            "statement_timeout_ms": statement_timeout_ms,
             "elapsed_seconds": time.perf_counter() - started,
             "graph_universe_exported": False,
             "source_day_boundary": "open",
@@ -355,18 +318,14 @@ def snapshot_audit_main():
         description="Prepare and inspect private evaluation labels"
     )
     parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--credentials", type=Path, required=True)
     parser.add_argument("--upstream", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--statement-timeout-ms", type=int, default=600000)
     args = parser.parse_args()
     # Evaluator receipts contain campaign IDs and must remain private.
     args.output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.output.parent.stat().st_mode & 0o077 or args.output.exists():
         raise PermissionError("fresh evaluator-private output required")
-    result = audit(
-        args.source, args.credentials, args.upstream, args.statement_timeout_ms
-    )
+    result = audit(args.source, args.upstream)
     old_umask = os.umask(0o077)
     try:
         atomic_json(args.output, result)

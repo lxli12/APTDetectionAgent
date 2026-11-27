@@ -1,7 +1,7 @@
 # Datasets
 
 DATASET_DEFAULT_CONFIG = {
-    "THEIA_E5": {
+    "theia_e5": {
         "raw_dir": "",
         "database": "theia_e5",
         "database_all_file": "theia_e5",
@@ -25,7 +25,7 @@ DATASET_DEFAULT_CONFIG = {
             ],
         ],
     },
-    "THEIA_E3": {
+    "theia_e3": {
         "raw_dir": "",
         "database": "theia_e3",
         "database_all_file": "theia_e3",
@@ -64,7 +64,7 @@ DATASET_DEFAULT_CONFIG = {
             ],
         ],
     },
-    "CADETS_E5": {
+    "cadets_e5": {
         "raw_dir": "",
         "database": "cadets_e5",
         "database_all_file": "cadets_e5",
@@ -89,7 +89,7 @@ DATASET_DEFAULT_CONFIG = {
             ],
         ],
     },
-    "CADETS_E3": {
+    "cadets_e3": {
         "raw_dir": "",
         "database": "cadets_e3",
         "database_all_file": "cadets_e3",
@@ -123,7 +123,7 @@ DATASET_DEFAULT_CONFIG = {
             ["E3-CADETS/node_Nginx_Backdoor_13.csv", "2018-04-13 09:03:00", "2018-04-13 09:16:00"],
         ],
     },
-    "CLEARSCOPE_E5": {
+    "clearscope_e5": {
         "raw_dir": "",
         "database": "clearscope_e5",
         "database_all_file": "clearscope_e5",
@@ -160,7 +160,7 @@ DATASET_DEFAULT_CONFIG = {
             ],
         ],
     },
-    "CLEARSCOPE_E3": {
+    "clearscope_e3": {
         "raw_dir": "",
         "database": "clearscope_e3",
         "database_all_file": "clearscope_e3",
@@ -193,7 +193,7 @@ DATASET_DEFAULT_CONFIG = {
             # ["E3-CLEARSCOPE/node_clearscope_e3_firefox_0412.csv", '2018-04-12 15:18:00', '2018-04-12 15:25:00'],
         ],
     },
-    "optc_h201": {
+    "optc_201": {
         "raw_dir": "",
         "database": "optc_201",
         "database_all_file": "optc_201",
@@ -212,7 +212,7 @@ DATASET_DEFAULT_CONFIG = {
             ["h201/node_h201_0923.csv", "2019-09-23 11:23:00", "2019-09-23 13:25:00"],
         ],
     },
-    "optc_h501": {
+    "optc_501": {
         "raw_dir": "",
         "database": "optc_501",
         "database_all_file": "optc_501",
@@ -231,7 +231,7 @@ DATASET_DEFAULT_CONFIG = {
             ["h501/node_h501_0924.csv", "2019-09-24 10:28:00", "2019-09-24 15:29:00"],
         ],
     },
-    "optc_h051": {
+    "optc_051": {
         "raw_dir": "",
         "database": "optc_051",
         "database_all_file": "optc_051",
@@ -606,7 +606,7 @@ TASK_ARGS = {
             "save_on_disk": Arg(
                 bool,
                 desc="Whether to store the graphs on disk upon building the graphs. \
-                Used to avoid re-computation of very complex batching operations that take time. Can take up to 300GB storage for CADETS_E5.",
+                Used to avoid re-computation of very complex batching operations that take time. Can take up to 300GB storage for cadets_e5.",
             ),
             "node_features": Arg(
                 str,

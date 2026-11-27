@@ -53,7 +53,7 @@ def transform_graphs(cfg):
 # 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验。
 # 返回：None；具体状态／文件更新见下方执行步骤。
 def fit_features(cfg):
-    set_seed(cfg, seed=cfg.featurization.seed)
+    set_seed(cfg)
     if cfg.featurization.used_method != "word2vec":
         raise ValueError("core feature profile mismatch")
     fit(cfg)

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import argparse
 import hashlib
 import json
 import math
@@ -13,7 +12,6 @@ import subprocess
 import time
 
 import torch
-import yaml
 
 from apt_agent.factory import get_agent, get_environment, get_model
 from apt_agent.loop import AgentRunner
@@ -24,6 +22,7 @@ from learning.training_state import (
     optimizer_options,
     prepare_training,
     publish_checkpoint,
+    run_training_cli,
     training_identity,
     validate_final_checkpoint,
 )
@@ -34,7 +33,7 @@ from runtime_metrics import (
     record_run,
     resume_metrics,
 )
-from storage import atomic_json, file_hash, load_tensor_artifact
+from storage import SEED, atomic_json, file_hash, load_tensor_artifact
 
 # 根据独立评估信号计算证据信用、组内优势和裁剪优化目标。
 
@@ -111,7 +110,7 @@ def planned_worker_tasks(config, episodes):
                         {
                             **episode["task"],
                             "run_id": f"rl-e{epoch}-p{index}-g{generation}",
-                            "seed": episode["task"].get("seed", 0),
+
                         }
                     ).model_dump()
                 )
@@ -163,7 +162,7 @@ def train(config):
     if config["learning_rate"] <= 0:
         raise ValueError("learning_rate must be positive")
 
-    torch.manual_seed(config["seed"])
+    torch.manual_seed(SEED)
 
     identity = training_identity(
         config,
@@ -340,16 +339,13 @@ def train(config):
                     {
                         **episode["task"],
                         "run_id": f"rl-e{epoch}-p{episode_index}-g{generation}",
-                        "seed": episode["task"].get("seed", 0),
+
                     }
                 )
                 runtime = {
                     **config,
                     "policy": {
                         "kind": "local",
-                        "seed": config["seed"]
-                        + version * config["num_generations"]
-                        + generation,
                         "temperature": config.get("temperature", 0.7),
                     },
                 }
@@ -498,11 +494,7 @@ def train(config):
 # 输入：无显式参数；使用本模块声明的配置或进程参数。
 # 返回：None；具体状态／文件更新见下方执行步骤。
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--config", required=True)
-    a = p.parse_args()
-
-    train(yaml.safe_load(Path(a.config).read_text()))
+    run_training_cli(train)
 
 
 if __name__ == "__main__":

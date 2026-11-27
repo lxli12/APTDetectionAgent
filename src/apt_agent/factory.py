@@ -53,7 +53,7 @@ def _local_model(config, context_components, resources=None):
                 model,
                 tokenizer,
                 policy_hash,
-                seed=options.get("seed", 0),
+
                 temperature=options.get(
                     "temperature", agent_defaults()["generation"]["temperature"]
                 ),
@@ -77,7 +77,7 @@ def _local_model(config, context_components, resources=None):
             policy.model,
             tokenizer,
             policy.policy_hash,
-            seed=policy.seed,
+
             temperature=policy.temperature,
             max_new_tokens=output_limit,
             enable_thinking=builder.model_context["chat_template_kwargs"][
@@ -218,7 +218,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     defaults = agent_defaults()["context"]
     allowed = {
         "context_window_tokens",
-        "compaction_max_output_tokens",
         "max_input_tokens",
         "max_output_tokens",
         "model_info",
@@ -302,16 +301,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     if type(configured_capacity) is not int or configured_capacity <= 0:
         raise ValueError("context_window_tokens must be a positive integer")
     capacity = min(capacity, configured_capacity)
-    compaction_output = options.get(
-        "compaction_max_output_tokens", defaults["compaction_max_output_tokens"]
-    )
-    if (
-        type(compaction_output) is not int
-        or not 0 < compaction_output < capacity - margin
-    ):
-        raise ValueError(
-            "compaction_max_output_tokens must fit the model context with its safety margin"
-        )
     available = capacity - output - margin
     input_limit = options.get("max_input_tokens")
     if input_limit is None:
@@ -414,10 +403,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         raise ValueError("tokenizer backend must be huggingface or tiktoken")
     resolved = {
         "context_window": capacity,
-        "compaction_max_output_tokens": compaction_output,
-        "compaction_input_tokens": min(
-            input_limit, capacity - compaction_output - margin
-        ),
         "max_input_tokens": input_limit,
         "max_output_tokens": output,
         "safety_margin_tokens": margin,

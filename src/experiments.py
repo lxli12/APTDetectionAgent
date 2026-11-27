@@ -1,6 +1,6 @@
 """实验配置解析、策略绑定和组合计划。"""
 
-# 模块关系：模型配置和默认参数 → 数据分区／种子／消融组合 → 独立实验计划与冻结设置；实验调度不改写 Agent 内部工具合同。
+# 模块关系：模型配置和默认参数 → 数据分区／消融组合 → 独立实验计划与冻结设置；实验调度不改写 Agent 内部工具合同。
 
 from __future__ import annotations
 
@@ -15,7 +15,25 @@ import yaml
 from config import merge
 from env.schemas import task_inputs
 from preprocessing.datasets import source_TEST as TEST
-from storage import digest, file_hash, path_component
+from storage import (
+    SEED,
+    agent_defaults,
+    digest,
+    file_hash,
+    load_yaml,
+    path_component,
+    project_paths,
+    resolve_root_paths,
+)
+
+
+AGENT_ABLATIONS = {
+    "full": {},
+    "no_memory": {"disable_memory": True},
+    "no_detector": {"disable_detector": True},
+    "no_history": {"disable_history": True},
+    "no_compaction": {"disable_compaction": True},
+}
 
 
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
@@ -23,9 +41,10 @@ from storage import digest, file_hash, path_component
 # 返回：settings。
 def resolve_settings(config, args):
     """CLI选择本次实验，允许覆盖已有参数；不为每次运行另建源码配置。"""
+    config = resolve_root_paths(config)
     if args.model not in config["models"]:
         raise ValueError("unknown model profile: " + args.model)
-    settings = merge(config["defaults"], config["models"][args.model])
+    settings = merge(merge(agent_defaults(), config.get("defaults", {})), config["models"][args.model])
     # 通用生成默认值必须进入实际 policy 配置，而非只保留在准备阶段。
     local = settings["policy"]["kind"] == "local"
     generation_fields = {
@@ -57,25 +76,22 @@ def resolve_settings(config, args):
     settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings[
         "context"
     ]["max_output_tokens"]
-    if args.seed < 0 or (args.detector_seed is not None and args.detector_seed < 0):
-        raise ValueError("seeds must be nonnegative")
-    root = Path(args.data_root or settings["data_root"]).resolve()
+    settings = resolve_root_paths(settings)
+    root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
+    results = Path(settings["result_root"]).resolve()
     settings.update(
         partition=args.partition,
-        seed=args.seed,
-        run_id=args.run_id or f"{args.partition}-{args.model}-seed{args.seed}",
+        run_id=args.run_id or f"{args.partition}-{args.model}",
         data_root=str(root),
+        result_root=str(results),
         model_profile=args.model,
-        detector_seed=(
-            args.detector_seed if args.detector_seed is not None else args.seed
-        ),
         detector_run=path_component(args.detector_run),
         detector_configuration=str(args.detector_config.resolve()),
     )
-    settings["policy"]["seed"] = args.seed
+    data_paths = project_paths(data_root=root)["data"]
     settings["evaluation"] = {
-        "source_metadata": str(root / "data/evaluation/source-metadata"),
-        "universe": str(root / "data/evaluation/universes" / f"{args.partition}.json"),
+        "source_metadata": str(data_paths["evaluation_source_metadata"]),
+        "universe": str(data_paths["evaluation_universes"] / f"{args.partition}.json"),
     }
     path_component(settings["run_id"])
     return settings
@@ -106,16 +122,16 @@ class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # 字段：experiment_id — 实验组合的稳定名称。
     experiment_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
-    # 字段：data_root — 数据、结果或工作文件根目录。
+    # 字段：data_root — 项目根目录；原始和处理后的数据位于 data/ 子目录。
     data_root: Path
+    # 字段：result_root — 结果基准目录（独立配置）；实验产物位于 result/ 子目录。
+    result_root: Path
     # 字段：output_root — 当前实验或准备阶段的结果根目录。
     output_root: Path
     # 字段：python — 运行计划使用的 Python 可执行文件路径。
     python: Path
     # 字段：launcher — 执行任务计划的启动入口路径。
     launcher: Path
-    # 字段：seeds — 独立实验随机种子列表。
-    seeds: list[int] = Field(min_length=1)
     # 字段：partitions — 本配置实际运行的数据分区集合。
     partitions: list[str]
     # 字段：variants — 策略与消融组合清单。
@@ -123,7 +139,7 @@ class ExperimentConfig(BaseModel):
     # 字段：tasks — 数据分区到任务模板路径的映射。
     tasks: dict[str, Path]
 
-    # 用途：检查测试分区、种子和变体组合的完整性。
+    # 用途：检查测试分区和变体组合的完整性。
     # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
     # 返回：self。
     @model_validator(mode="after")
@@ -132,8 +148,6 @@ class ExperimentConfig(BaseModel):
             raise ValueError(
                 "formal grid requires exactly the four held-out partitions"
             )
-        if len(set(self.seeds)) != len(self.seeds) or any(s < 0 for s in self.seeds):
-            raise ValueError("unique nonnegative seeds required")
         identities = [(v.policy, v.ablation) for v in self.variants]
         if len(set(identities)) != len(identities):
             raise ValueError("duplicate experimental variant")
@@ -141,6 +155,7 @@ class ExperimentConfig(BaseModel):
             raise ValueError("one full-period task template per partition required")
         for p in [
             self.data_root,
+            self.result_root,
             self.output_root,
             self.python,
             self.launcher,
@@ -153,8 +168,8 @@ class ExperimentConfig(BaseModel):
         ]:
             if not p.is_absolute():
                 raise ValueError("absolute paths required")
-        if self.data_root.resolve() not in self.output_root.resolve().parents:
-            raise ValueError("experiment products must be below data_root")
+        if self.result_root.resolve() not in self.output_root.resolve().parents:
+            raise ValueError("experiment products must be below result_root")
         return self
 
 
@@ -214,7 +229,7 @@ def bind_policy(variant, agent, frozen):
     policy["base_model_hash"], policy["policy_hash"] = base_hash, expected
 
 
-# 用途：展开实验配置中的模型、分区、种子与消融组合，返回独立任务计划。
+# 用途：展开实验配置中的模型、分区与消融组合，返回独立任务计划。
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
 #       selected：已经选择的候选成员或行；默认 None。
 # 返回：字典（plan_hash）。
@@ -226,7 +241,7 @@ def plan(config, selected=None):
         raise ValueError("no preregistered variants selected")
     inputs = {}
     rows = []
-    # 展开变体、分区与种子组合并固定每个任务输入身份。
+    # 展开变体、分区组合并固定每个任务输入身份。
     for variant in variants:
         # Planning reads small local configuration files only, not models or datasets.
         for path in (
@@ -235,8 +250,8 @@ def plan(config, selected=None):
             variant.frozen_inventory,
         ):
             inputs[str(path)] = file_hash(path)
-        agent_template = yaml.safe_load(variant.agent_template.read_text())
-        launch_template = json.loads(variant.launch_template.read_text())
+        agent_template = load_yaml(variant.agent_template)
+        launch_template = load_yaml(variant.launch_template)
         bind_policy(
             variant, agent_template, json.loads(variant.frozen_inventory.read_text())
         )
@@ -249,94 +264,81 @@ def plan(config, selected=None):
                 or task_template["split_role"] != "agent_test"
             ):
                 raise ValueError("task template partition/split mismatch")
-            for seed in config.seeds:
-                run_id = f"{config.experiment_id}-{variant.policy}-{variant.ablation}-{partition}-{seed}"
-                root = (
-                    config.output_root
-                    / path_component(partition)
-                    / path_component(f"{variant.policy}-{variant.ablation}")
-                    / path_component(config.experiment_id)
-                    / f"seed-{seed}"
+            run_id = f"{config.experiment_id}-{variant.policy}-{variant.ablation}-{partition}"
+            root = (
+                config.output_root
+                / path_component(partition)
+                / path_component(f"{variant.policy}-{variant.ablation}")
+                / path_component(config.experiment_id)
+            )
+            agent = deepcopy(agent_template)
+            task = deepcopy(task_template)
+            task.update(
+                run_id=run_id, frozen_config_hash=variant.freeze_hash
+            )
+            agent["task"] = task
+            agent["ablations"] = {
+                k: False
+                for k in (
+                    "disable_memory",
+                    "disable_detector",
+                    "disable_history",
+                    "disable_compaction",
                 )
-                agent = deepcopy(agent_template)
-                task = deepcopy(task_template)
-                task.update(
-                    run_id=run_id, seed=seed, frozen_config_hash=variant.freeze_hash
-                )
-                agent["task"] = task
-                agent["policy"]["seed"] = seed
-                agent["ablations"] = {
-                    k: False
-                    for k in (
-                        "disable_memory",
-                        "disable_detector",
-                        "disable_history",
-                        "disable_compaction",
-                    )
+            }
+            agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
+            launch = deepcopy(launch_template)
+            launch.update(
+                split_role="agent_test",
+                freeze_inventory=str(variant.frozen_inventory),
+                expected_freeze_hash=variant.freeze_hash,
+            )
+            for role in launch["roles"].values():
+                role["cwd"] = role["code_root"]
+                role.setdefault("env", {})["PYTHONHASHSEED"] = str(SEED)
+            agent_role = launch["roles"]["agent"]
+            # receipt directory is administrator-owned; only the basename changes.
+            agent_role["public_receipt"] = str(
+                Path(agent_role["public_receipt"]).with_name(run_id + ".json")
+            )
+            task["public_freeze_receipt"] = agent_role["public_receipt"]
+            agent_role["argv"] = [
+                str(config.python),
+                "-s",
+                "-m",
+                "main",
+                "agent",
+                "--config",
+                str(root / "config.yaml"),
+                "--output",
+                str(root / "traces"),
+            ]
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "partition": partition,
+                    "policy": variant.policy,
+                    "ablation": variant.ablation,
+                    "root": str(root),
+                    "agent": agent,
+                    "launch": launch,
+                    "argv": [
+                        str(config.python),
+                        "-I",
+                        str(config.launcher),
+                        "--config",
+                        str(root / "logs/launch.json"),
+                        "--role",
+                        "agent",
+                    ],
                 }
-                agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
-                launch = deepcopy(launch_template)
-                launch.update(
-                    split_role="agent_test",
-                    freeze_inventory=str(variant.frozen_inventory),
-                    expected_freeze_hash=variant.freeze_hash,
-                )
-                for role in launch["roles"].values():
-                    role["cwd"] = role["code_root"]
-                    role.setdefault("env", {})["PYTHONHASHSEED"] = str(seed)
-                agent_role = launch["roles"]["agent"]
-                # receipt directory is administrator-owned; only the basename changes.
-                agent_role["public_receipt"] = str(
-                    Path(agent_role["public_receipt"]).with_name(run_id + ".json")
-                )
-                task["public_freeze_receipt"] = agent_role["public_receipt"]
-                agent_role["argv"] = [
-                    str(config.python),
-                    "-s",
-                    "-m",
-                    "main",
-                    "agent",
-                    "--config",
-                    str(root / "config.yaml"),
-                    "--output",
-                    str(root / "traces"),
-                ]
-                rows.append(
-                    {
-                        "run_id": run_id,
-                        "partition": partition,
-                        "seed": seed,
-                        "policy": variant.policy,
-                        "ablation": variant.ablation,
-                        "root": str(root),
-                        "agent": agent,
-                        "launch": launch,
-                        "argv": [
-                            str(config.python),
-                            "-I",
-                            str(config.launcher),
-                            "--config",
-                            str(root / "logs/launch.json"),
-                            "--role",
-                            "agent",
-                        ],
-                    }
-                )
+            )
     body = {
         "config_hash": digest(config.model_dump(mode="json")),
         "inputs": inputs,
         "runs": rows,
     }
     return {**body, "plan_hash": digest(body)}
-
-
-AGENT_ABLATIONS = {
-    "full": {},
-    "no_memory": {"disable_memory": True},
-    "no_detector": {"disable_detector": True},
-    "no_history": {"disable_history": True},
-    "no_compaction": {"disable_compaction": True},
-}
 
 
 # 输入：settings：本次已解析并冻结的运行设置。

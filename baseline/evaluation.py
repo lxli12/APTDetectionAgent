@@ -8,16 +8,17 @@ from pathlib import Path
 
 from evaluation.ground_truth import load_ground_truth
 from evaluation.detection_metrics import node_metrics
-from storage import atomic_json, file_hash
+from storage import atomic_json, file_hash, project_paths
 
 
 def labels(base, dataset):
-    source = Path(base) / "data/evaluation/source-metadata"
+    configured = project_paths(data_root=base)["data"]
+    source = configured["evaluation_source_metadata"]
     attacks, _ = load_ground_truth(
         source, dataset, json.loads((source / "source_manifest.json").read_text())
     )
     ref = json.loads(
-        (Path(base) / "data/evaluation/universes" / f"{dataset}.json").read_text()
+        (configured["evaluation_universes"] / f"{dataset}.json").read_text()
     )
     if file_hash(ref["path"]) != ref["hash"]:
         raise ValueError("Evaluation universe changed")
@@ -134,7 +135,7 @@ def main(argv=None):
     )
     reference = json.loads(
         (
-            args.data_root / "data/evaluation/universes" / f"{args.dataset}.json"
+            project_paths(data_root=args.data_root)["data"]["evaluation_universes"] / f"{args.dataset}.json"
         ).read_text()
     )
     calibration = json.loads((args.output / "scores/calibration.json").read_text())

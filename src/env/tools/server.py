@@ -34,7 +34,7 @@ from env.tools.feedback import (
     is_contract_error,
     public_validation_error,
 )
-from env.tools.registry import default_registry
+from env.tools.registry import configure_investigation, default_registry
 from runtime_metrics import measured
 from storage import canonical, digest, verify_input_manifest
 
@@ -518,9 +518,7 @@ class RemoteEnvironment:
     # 返回：None；具体状态／文件更新见下方执行步骤。
     # 状态：更新实例字段 ablations, registry, memory_reader。
     def configure_investigation(self, ablations, memory_reader=None):
-        self.ablations = dict(ablations)
-        self.registry = self.registry.for_investigation(ablations)
-        self.memory_reader = memory_reader
+        configure_investigation(self, ablations, memory_reader)
 
     # 输入：已执行反馈、原动作和展示上限；工具端只签发原查询续页，不执行调查动作。
     # 返回：用于 Context 的结果副本，原始反馈仍用于审计。

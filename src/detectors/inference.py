@@ -188,13 +188,12 @@ class NormalReference:
 #       seed：实验随机种子。
 #       feature_distributions：正常训练窗口中各统计特征的分布。
 # 返回：字典（profile_hash）。
-def reference_profile(profile, source, seed, feature_distributions):
+def reference_profile(profile, source, feature_distributions):
     body = {
         "profile_kind": "auxiliary_outgoing_entity_window_statistics",
         "partition": profile["partition"],
         "fit_split": "train",
         "interval_ns": profile["interval_ns"],
-        "seed": seed,
         "source": source,
         "profile": profile,
         "features": {
@@ -205,7 +204,6 @@ def reference_profile(profile, source, seed, feature_distributions):
                     "split": "train",
                     "sampling_unit": "active source entity / fixed window",
                     "snapshot_id": source["snapshot_id"],
-                    "dump_hash": source["dump_hash"],
                 },
             }
             for name, values in feature_distributions.items()

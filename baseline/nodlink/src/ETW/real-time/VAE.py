@@ -69,12 +69,12 @@ class AnomalyScore(object):
         self.anomaly_weight = json.load(open('../' + dataset + '/stability-embedding.json'))
         # self.id2process = json.load(open(p'../' + dataset + '/id2process.json'))
         self.mean_anomaly_weight = np.mean(list(self.anomaly_weight.values()))
-        
+
     # def VAETrain(self,feature_z_dim = 32,batch_size = 256,lr = 0.001,w_d = 1e-5,epochs = 20):
 
     #     train_file = self.dataset+'/process_embedding-train-no.json'
     #     train_set = Train_Loader(train_file)
-        
+
     #     train_ = torch.utils.data.DataLoader(
     #         train_set,
     #         batch_size=batch_size,
@@ -113,13 +113,13 @@ class AnomalyScore(object):
     #     print('[System Complete: {}]'.format(timedelta(seconds=end-start)))
     #     torch.save(model,self.dataset + '/AE.model')
     #     return model
-        
+
     def VAEInfer(self,process_node,nodes):
         if self.model == None:
             self.model = self.VAETrain()
         loss_dict = defaultdict(float)
         # test_set = Test_Loader(process_node)
-        
+
         # test_ = torch.utils.data.DataLoader(
         #     t_set,
         #     batch_size=batch_size,

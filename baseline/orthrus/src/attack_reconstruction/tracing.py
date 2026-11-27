@@ -1,7 +1,7 @@
 from config import *
 from provnet_utils import *
 from collections import defaultdict
-import wandb
+
 import os
 import torch
 
@@ -125,8 +125,7 @@ def main(cfg):
             stats_traced["tracing_" + k] = v
         log("==" * 20)
 
-        # wandb.log(best_stats)
-        wandb.log(stats_traced)
+        pass
 
 
 if __name__ == "__main__":

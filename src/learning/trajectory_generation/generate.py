@@ -11,7 +11,6 @@ import argparse
 import fcntl
 import json
 
-import yaml
 
 from apt_agent.factory import api_policy_identity, get_agent, get_environment, get_model
 from apt_agent.loop import AgentRunner
@@ -31,7 +30,7 @@ from learning.trajectory_generation.filter import (
     version_inventory,
 )
 from preprocessing.datasets import source_TRAIN as TRAIN
-from storage import atomic_json, canonical, digest, file_hash
+from storage import atomic_json, canonical, digest, file_hash, load_yaml, resolve_root_paths
 
 # 提供教师轨迹生成、批处理、语料筛选和 SFT 导出命令。
 
@@ -378,7 +377,7 @@ def plan_batch(protocol, episodes, output):
                 provider["max_tokens"] = context_options["max_output_tokens"]
             if provider["model"] != generator_TEACHERS[teacher] or "seed" in provider:
                 raise ValueError("provider identity/seed must follow task protocol")
-            policy_hash = api_policy_identity({**provider, "seed": task.seed})
+            policy_hash = api_policy_identity(provider)
             run_id = (
                 "teacher-"
                 + digest(
@@ -458,7 +457,7 @@ def run_attempt(config, output, resume=False):
     family_for(config)  # 同时校验单次尝试的任务族身份。
     runtime = {
         **config,
-        "policy": {**config["provider"], "kind": "api", "seed": task.seed},
+        "policy": {**config["provider"], "kind": "api"},
         "artifacts": {"retain_checkpoints": True},
     }
     policy, builder = get_model(runtime)
@@ -669,7 +668,6 @@ def main():
         default="human",
     )
     select.add_argument("--review-count", type=int, default=32)
-    select.add_argument("--review-seed", type=int, default=11)
     select.add_argument("--review-receipt")
     select.add_argument("--evaluator-socket", required=True)
     select.add_argument("--evaluator-uid", type=int, required=True)
@@ -691,11 +689,11 @@ def main():
         required=True,
     )
     construct.add_argument("--output", required=True)
-    args = parser.parse_args()
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args())))
     # 处理批次计划与配对教师执行命令。
     if args.command == "batch":
 
-        protocol = yaml.safe_load(Path(args.protocol).read_text())
+        protocol = load_yaml(Path(args.protocol))
         episodes = json.loads(Path(args.episodes).read_text())
         plan = plan_batch(protocol, episodes, args.output)
         if not args.execute:
@@ -742,7 +740,7 @@ def main():
     # 分派单次生成、语料选择、审阅与 SFT 导出。
     if args.command == "generate":
 
-        cfg = yaml.safe_load(Path(args.config).read_text())
+        cfg = load_yaml(Path(args.config))
         run_attempt(cfg, out, resume=args.resume)
     else:
         candidates = [
@@ -764,7 +762,6 @@ def main():
                             else "all"
                         ),
                         "reviewer_type": args.reviewer_type,
-                        "seed": args.review_seed,
                     },
                 }
             ),
@@ -781,7 +778,6 @@ def main():
             accepted,
             manifest,
             args.review_count,
-            args.review_seed,
             args.reviewer_type,
         )
         atomic_json(out / "review-packet.json", packet)

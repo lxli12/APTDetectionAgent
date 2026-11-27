@@ -4,21 +4,21 @@
 
 from __future__ import annotations
 
+from storage import SEED
 from collections import defaultdict
 from pathlib import Path
-import argparse
 import json
 import math
 import random
 import time
 
-import yaml
 
 from learning.sft_dataset import tokenize_target
 from learning.training_state import (
     optimizer_options,
     prepare_training,
     publish_checkpoint,
+    run_training_cli,
     training_identity,
     validate_final_checkpoint,
 )
@@ -117,9 +117,9 @@ def train(config):
             "this SFT trainer does not implement validation dataset evaluation"
         )
     # 初始化随机数状态；目标为 random。
-    random.seed(config["seed"])
+    random.seed(SEED)
     # 设置张量采样种子；目标为 torch。
-    torch.manual_seed(config["seed"])
+    torch.manual_seed(SEED)
     # 在创建模型之前验证全部输入身份与训练数据。
     samples = _load_training_samples(config)
 
@@ -192,7 +192,6 @@ def train(config):
             "warmup_steps": config.get("warmup_steps", 0),
             "world_size": 1,
             "gradient_accumulation": batch,
-            "seed": config["seed"],
             "dataset_hash": file_hash(config["dataset"]),
             "corpus_manifest_hash": file_hash(config["corpus_manifest"]),
             "checkpoint_selection": "last",
@@ -277,7 +276,7 @@ def train(config):
     model.train()
     # 按配置轮数平衡采样训练，并在更新后保存恢复状态。
     for epoch in range(config["epochs"]):
-        order = balanced_order(eligible, config["seed"] + epoch)
+        order = balanced_order(eligible, SEED + epoch)
         for begin in range(0, len(order), batch):
             if step < resume_step:
                 step += 1
@@ -357,11 +356,7 @@ def train(config):
 # 输入：无显式参数；使用本模块声明的配置或进程参数。
 # 返回：None；具体状态／文件更新见下方执行步骤。
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--config", required=True)
-    a = p.parse_args()
-
-    train(yaml.safe_load(Path(a.config).read_text()))
+    run_training_cli(train)
 
 
 if __name__ == "__main__":

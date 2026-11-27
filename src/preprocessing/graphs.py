@@ -53,7 +53,7 @@ class IndexedEvent:
 def compute_indexid2msg(cfg):
     """Compute mapping from node index IDs to node types and feature labels.
 
-    Queries PostgreSQL database for all nodes (netflow, subject/process, file) and
+    Queries the Parquet dataset for all nodes (netflow, subject/process, file) and
     extracts their attributes to create feature labels based on configuration.
 
     Args:

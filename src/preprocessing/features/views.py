@@ -19,6 +19,7 @@ from preprocessing.datasets import (
     Visibility,
     date_bounds,
     make_source_identity,
+    source_relations,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
     validate_public_manifest,
@@ -71,7 +72,7 @@ def export_views(config):
     """Export exact public source dates; large artifacts stay under output."""
 
     public = validate_public_manifest(
-        config["public_source_manifest"], config["public_source_manifest_hash"]
+        config["public_source_manifest"]
     )
     matches = [p for p in public["partitions"] if p["partition"] == config["partition"]]
     if len(matches) != 1:
@@ -100,17 +101,12 @@ def export_views(config):
     window = config["window_ns"]
     if not isinstance(window, int) or window <= 0:
         raise ValueError("positive preregistered feature window required")
-    database = config["database"]
+    snapshot_id = config["snapshot_id"]
     root = Path(config["output"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     source_identity = make_source_identity(
-        PartitionSource(
-            snapshot_id=database["snapshot_id"],
-            dump_hash=database["dump_hash"],
-            source_config_hash=config["source_config_hash"],
-        ),
+        PartitionSource(snapshot_id=snapshot_id),
         config["public_source_manifest"],
-        config["public_source_manifest_hash"],
     )
     if window != 900_000_000_000:
         raise ValueError("source views require fixed UTC 900s windows")
@@ -128,12 +124,10 @@ def export_views(config):
     }
     with Progress(total=1, desc="Loading source metadata", unit="stage") as progress:
         adapter = DatasetAdapter(
-            os.environ[database["dsn_env"]],
             config["partition"],
             [pair for group in intervals.values() for pair in group],
-            database["relations"],
-            database["snapshot_id"],
-            database["dump_hash"],
+            config["relations"],
+            snapshot_id,
         )
         progress.update(1)
     try:
@@ -200,7 +194,7 @@ def export_views(config):
                             "input_edge_ids": [e.edge_id for e in raw],
                             "frozen_config_hash": freeze_hash,
                             "source_snapshot_hash": source_hash,
-                            "relation_vocabulary": sorted(database["relations"]),
+                            "relation_vocabulary": sorted(config["relations"]),
                             "nodes": nodes,
                             "edges": [row.model_dump() for row in selected],
                         }
@@ -280,17 +274,13 @@ def validate_index(path, partition, expected_hash=None, source=None):
         or set(identity)
         != {
             "snapshot_id",
-            "dump_hash",
-            "source_config_hash",
             "public_source_manifest",
-            "public_source_manifest_hash",
         }
     ):
         raise ValueError("source index is missing source_identity")
     expected_identity = make_source_identity(
         source,
         identity["public_source_manifest"],
-        identity["public_source_manifest_hash"],
     )
     if identity != expected_identity or index["source_snapshot_hash"] != digest(
         identity
@@ -300,7 +290,9 @@ def validate_index(path, partition, expected_hash=None, source=None):
         )
     inputs = {
         "index": file_hash(path),
-        "public_manifest": identity["public_source_manifest_hash"],
+        "public_manifest": validate_public_manifest(
+            identity["public_source_manifest"]
+        ),
     }
     for role, entries in index["views"].items():
         if not entries:
@@ -343,18 +335,16 @@ def input_identity(params, partition, source):
         )
         return inputs
     cfg = SourceExport.model_validate(params["source_export"])
-    make_source_identity(
-        source, cfg.public_source_manifest, cfg.public_source_manifest_hash
-    )
+    source_identity = make_source_identity(source, cfg.public_source_manifest)
     return {
-        "public_manifest": cfg.public_source_manifest_hash,
+        "public_manifest": validate_public_manifest(cfg.public_source_manifest),
         "export_config": digest(
             {
                 **cfg.model_dump(mode="json"),
                 "graph_mode": params.get("graph_mode", "fixed"),
             }
         ),
-        "source": digest(source.model_dump(mode="json")),
+        "source": digest(source_identity),
     }
 
 
@@ -396,13 +386,8 @@ def prepare_source(params, partition, source, config, work):
                     "public_source_manifest": str(cfg.public_source_manifest),
                     "window_ns": cfg.window_ns,
                     "graph_mode": params.get("graph_mode", "fixed"),
-                    "source_config_hash": source.source_config_hash,
-                    "public_source_manifest_hash": cfg.public_source_manifest_hash,
-                    "database": {
-                        **cfg.database.model_dump(),
-                        "snapshot_id": source.snapshot_id,
-                        "dump_hash": source.dump_hash,
-                    },
+                    "snapshot_id": source.snapshot_id,
+                    "relations": source_relations(partition),
                     "output": str(temporary),
                     "frozen_inventory": config.frozen_inventory,
                     "frozen_config_hash": config.frozen_config_hash,

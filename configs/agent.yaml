@@ -9,12 +9,10 @@ defaults:
     refresh_seconds: 15
     # terminal_refresh_seconds：交互终端进度刷新间隔，单位秒。
     terminal_refresh_seconds: 0.5
-  # data_root：数据盘根目录。
-  data_root: /root/autodl-tmp
   # detectors：运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
   detectors: [velox, orthrus, ocr_apt, nodlink]
-  # detector_workers：检测器执行工作进程数；1 表示按顺序运行。
-  detector_workers: 1
+  # detector_workers：同一已释放窗口并行计算的 detector 数量。
+  detector_workers: 4
   # detector_prefetch：是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
   detector_prefetch: true
   # normal_profiles：正常训练参考产物路径；null 表示未提供比较参考。
@@ -67,8 +65,6 @@ defaults:
     estimated_reply_overhead_tokens: 3
     # context_window_tokens：运行总容量上限；默认 32768，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
     context_window_tokens: 32768
-    # compaction_max_output_tokens：历史压缩单次生成上限（含 thinking），用于请求和容量预留；非固定词数。
-    compaction_max_output_tokens: 2048
     # max_input_tokens：模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: 23552
     # max_output_tokens：单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。

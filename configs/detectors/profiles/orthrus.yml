@@ -38,8 +38,6 @@ featurization:
   epochs: 50
   # training_split：训练特征表示使用的数据划分；train 为训练集，all 为全部已配置划分。
   training_split: all
-  # seed：随机种子；正式运行需记录并保持可复现。
-  seed: 0
   # used_method：当前处理环节选择的方法；none 表示禁用。
   used_method: word2vec
   word2vec:
@@ -97,8 +95,6 @@ batching:
 training:
   # used_method：当前处理环节选择的方法；none 表示禁用。
   used_method: default
-  # seed：随机种子；正式运行需记录并保持可复现。
-  seed: 0
   # deterministic：是否启用确定性训练算子。
   deterministic: false
   # num_epochs：最大训练轮数。

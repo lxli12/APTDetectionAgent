@@ -2,6 +2,7 @@
 
 # 模块关系：训练链路：任务／轨迹输入 → 本模块的生成、筛选、分词或优化 → 可恢复训练产物；复用同一调查接口，标签评价与模型输入分开。
 
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -13,7 +14,16 @@ import uuid
 
 import yaml
 
-from storage import atomic_json, digest, file_hash
+from storage import atomic_json, digest, file_hash, load_yaml
+
+
+def run_training_cli(train):
+    """SFT 与 RL 共用配置读取入口，算法各自实现。"""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True, type=Path)
+    args = parser.parse_args()
+    config = load_yaml(args.config)
+    train(config)
 
 
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。

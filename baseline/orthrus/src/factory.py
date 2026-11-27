@@ -21,11 +21,11 @@ def build_model(data_sample, device, cfg, max_node_num):
         num_nodes=max_node_num,
         device=device,
     )
-    
+
     encoder = encoder_factory(cfg, msg_dim=msg_dim, in_dim=in_dim, edge_dim=edge_dim, graph_reindexer=graph_reindexer, device=device, max_node_num=max_node_num)
     decoder = decoder_factory(cfg, in_dim=in_dim, device=device, max_node_num=max_node_num)
     model = model_factory(encoder, decoder, cfg, in_dim=in_dim, graph_reindexer=graph_reindexer, device=device, max_node_num=max_node_num)
-    
+
     return model
 
 def model_factory(encoder, decoders, cfg, in_dim, graph_reindexer, device, max_node_num):
@@ -44,7 +44,7 @@ def encoder_factory(cfg, msg_dim, in_dim, edge_dim, graph_reindexer, device, max
     node_hid_dim = cfg.detection.gnn_training.node_hid_dim
     node_out_dim = cfg.detection.gnn_training.node_out_dim
     temporal_dim = cfg.detection.gnn_training.encoder.temporal_dim
-    
+
     # If edge features are used, we set them here
     edge_dim = 0
     edge_features = list(map(lambda x: x.strip(), cfg.detection.gnn_training.encoder.edge_features.split(",")))
@@ -60,7 +60,7 @@ def encoder_factory(cfg, msg_dim, in_dim, edge_dim, graph_reindexer, device, max
 
     original_in_dim = in_dim
     in_dim = temporal_dim
-    
+
     encoder = GraphTransformer(
         in_dim=in_dim,
         hid_dim=node_hid_dim,
@@ -102,7 +102,7 @@ def decoder_factory(cfg, in_dim, device, max_node_num):
 
             loss_fn = cross_entropy
             activation = activation_fn_factory(cfg.detection.gnn_training.decoder.predict_edge_type.custom.activation)
-            
+
             decoder = EdgeTypeDecoder(
                 in_dim=node_out_dim,
                 num_edge_types=cfg.dataset.num_edge_types,
@@ -112,15 +112,15 @@ def decoder_factory(cfg, in_dim, device, max_node_num):
                 activation=activation,
             )
             decoders.append(decoder)
-        
+
         else:
             raise ValueError(f"Invalid decoder {method}")
-        
+
     return decoders
 
 def batch_loader_factory(cfg, data, graph_reindexer):
     return custom_temporal_data_loader(data, batch_size=cfg.detection.gnn_training.encoder.batch_size)
-    
+
     data = graph_reindexer.reindex_graph(data)
     return [data]
 
@@ -145,5 +145,5 @@ def get_dimensions_from_data_sample(data):
     msg_dim = data.msg.shape[1]
     edge_dim = data.edge_feats.shape[1] if hasattr(data, "edge_feats") else None
     in_dim = data.x_src.shape[1]
-    
+
     return msg_dim, edge_dim, in_dim

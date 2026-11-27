@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 
 import torch
-import wandb
+
 
 from pidsmaker.config import (
     get_runtime_required_args,
@@ -26,7 +26,6 @@ from pidsmaker.experiments.uncertainty import (
     fuse_hyperparameter_metrics,
     max_metrics,
     min_metrics,
-    push_best_files_to_wandb,
     update_cfg_for_uncertainty_exp,
 )
 from pidsmaker.featurization import (
@@ -137,8 +136,8 @@ def main(cfg, project=None, exp=None, sweep_id=None, **kwargs):
         if cfg.experiment.used_method == "none":
             log("Running pipeline in 'Standard' mode.")
             metrics, times = run_pipeline(cfg)
-            wandb.log(metrics)
-            wandb.log(times)
+            pass
+            pass
 
         elif cfg.experiment.used_method == "uncertainty":
             log("Running pipeline in 'Uncertainty' mode.")
@@ -179,7 +178,7 @@ def main(cfg, project=None, exp=None, sweep_id=None, **kwargs):
                 else:
                     if method == "deep_ensemble":
                         new_tag = f"from_{cfg.experiment.uncertainty.deep_ensemble.restart_from}"
-                        wandb.run.tags = list(wandb.run.tags) + [str(new_tag)]
+                        pass
 
                     for i in range(iterations):
                         log(f"[@iteration {i}]", pre_return_line=True)
@@ -198,17 +197,17 @@ def main(cfg, project=None, exp=None, sweep_id=None, **kwargs):
             os.makedirs(out_dir, exist_ok=True)
             method_to_metrics_path = os.path.join(out_dir, "method_to_metrics.pkl")
             torch.save(method_to_metrics, method_to_metrics_path)
-            wandb.save(method_to_metrics_path, out_dir)
+            pass
 
             averaged_metrics = avg_std_metrics(method_to_metrics)
             minimum_metrics = min_metrics(method_to_metrics)
             maximum_metrics = max_metrics(method_to_metrics)
 
-            wandb.log(averaged_metrics)
-            wandb.log(minimum_metrics)
-            wandb.log(maximum_metrics)
+            pass
+            pass
+            pass
 
-            push_best_files_to_wandb(method_to_metrics, cfg)
+            pass
 
         else:
             raise ValueError(f"Invalid experiment {cfg.experiment.used_method}")
@@ -219,26 +218,7 @@ def main(cfg, project=None, exp=None, sweep_id=None, **kwargs):
 
     # Sweep  mode
     else:
-        log("Running pipeline in 'Tuning' mode.")
-        sweep_config = get_tuning_sweep_cfg(cfg)
-        if not sweep_id:
-            sweep_config["name"] = exp
-            sweep_id = wandb.sweep(sweep_config, project=project)
-            print(f"Sweep ID: YOUR_ORG/{project}/{sweep_id}")
-
-        def run_pipeline_from_sweep(cfg):
-            with wandb.init(name=exp):
-                sweep_cfg = wandb.config
-                cfg = fuse_cfg_with_sweep_cfg(cfg, sweep_cfg)
-
-                wandb.run.name = exp
-                wandb.run.save()
-                wandb.log({"dataset": cfg.dataset.name, "exp": exp})
-
-                run_pipeline_with_experiments(cfg)
-
-        count = sweep_config["count"] if "count" in sweep_config else None
-        wandb.agent(sweep_id, lambda: run_pipeline_from_sweep(cfg), count=count)
+        raise ValueError("Sweep tuning is not supported; configure one run explicitly.")
 
     log("==" * 30)
     log("Run finished.")
@@ -260,22 +240,17 @@ if __name__ == "__main__":
     else:
         project = "PIDSMaker"
 
-    wandb.init(
-        mode="online" if (args.wandb and args.tuning_mode == "none") else "disabled",
-        project=project,
-        name=exp_name,
-        tags=tags,
-    )
+    pass
 
     if len(unknown_args) > 0:
         raise argparse.ArgumentTypeError(f"Unknown args {unknown_args}")
 
     cfg = get_yml_cfg(args)
-    wandb.config.update(clean_cfg_for_log(cfg))
+    pass
 
     main(cfg, project=project, exp=exp_name, sweep_id=args.sweep_id)
 
-    wandb.finish()
+    pass
 
     # If it's a one-time run, we delete the files as we can't leverage them in future
     if cfg._restart_from_scratch:

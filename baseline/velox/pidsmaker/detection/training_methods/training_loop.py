@@ -4,7 +4,7 @@ from time import perf_counter as timer
 
 import numpy as np
 import torch
-import wandb
+
 
 from pidsmaker.detection.graph_preprocessing import get_preprocessed_graphs
 from pidsmaker.factory import (
@@ -208,16 +208,7 @@ def main(cfg):
             )
             all_test_stats.append(test_stats)
 
-            wandb.log(
-                {
-                    "epoch": epoch,
-                    "train_epoch": epoch,
-                    "train_loss": round(tot_loss, 4),
-                    "val_score": round(test_stats["val_score"], 4),
-                    "val_loss": round(test_stats["val_loss"], 4),
-                    "test_loss": round(test_stats["test_loss"], 4),
-                }
-            )
+            pass
 
     # After training
     if best_epoch_mode:
@@ -231,24 +222,7 @@ def main(cfg):
             split="test",
         )
 
-    wandb.log(
-        {
-            "best_epoch": best_epoch,
-            "train_epoch_time": round(np.mean(epoch_times), 2),
-            "val_score": round(best_val_score, 5),
-            "peak_train_cpu_memory": round(peak_train_cpu_mem, 3),
-            "peak_train_gpu_memory": round(peak_train_gpu_mem, 3),
-            "peak_inference_cpu_memory": round(
-                np.max([d["peak_inference_cpu_memory"] for d in all_test_stats]), 3
-            ),
-            "peak_inference_gpu_memory": round(
-                np.max([d["peak_inference_gpu_memory"] for d in all_test_stats]), 3
-            ),
-            "time_per_batch_inference": round(
-                np.mean([d["time_per_batch_inference"] for d in all_test_stats]), 3
-            ),
-        }
-    )
+    pass
 
     return best_val_score
 

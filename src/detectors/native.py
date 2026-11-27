@@ -2,6 +2,7 @@
 
 # 模块关系：原生工作进程协议 → 时序／重构适配 → 特征和状态序列化；供在线检测复用原生算法，保持随机状态、依赖事件和时间边界。
 
+from storage import SEED
 from collections import defaultdict
 from contextlib import redirect_stdout, redirect_stderr
 from copy import deepcopy
@@ -47,7 +48,7 @@ from storage import resource_root
 #       seed：实验随机种子。
 #       options：当前组件的参数映射。
 # 返回：字典（kind, method, training_root, source_root, graph_store, seed）。
-def runtime_descriptor(method, root, source, store, seed, options):
+def runtime_descriptor(method, root, source, store, options):
     """推理资源来自已训练目录，设备和等待预算由配置给出。"""
     options = {**options, "python": options.get("python") or sys.executable}
     return {
@@ -56,7 +57,6 @@ def runtime_descriptor(method, root, source, store, seed, options):
         "training_root": str(root),
         "source_root": str(source),
         "graph_store": str(store),
-        "seed": seed,
         **options,
     }
 
@@ -214,9 +214,9 @@ def _worker(connection, descriptor):
         try:
             offline_nltk()
             torch.set_num_threads(descriptor["cpu_threads"])
-            random.seed(descriptor["seed"])
-            np.random.seed(descriptor["seed"])
-            torch.manual_seed(descriptor["seed"])
+            random.seed(SEED)
+            np.random.seed(SEED)
+            torch.manual_seed(SEED)
             if descriptor["device"].startswith("cuda"):
                 torch.cuda.set_device(torch.device(descriptor["device"]))
             original_load = torch.load
@@ -749,7 +749,7 @@ class NativeNodlink:
         self.module = import_module("ProvGraph")
         original = self.module.RandomBinaryProjections
         self.module.RandomBinaryProjections = lambda name, count: original(
-            name, count, rand_seed=descriptor["seed"]
+            name, count, rand_seed=SEED
         )
         os.chdir(Path(descriptor["training_root"]) / "native/Sysdig/real-time")
         self.initial = None

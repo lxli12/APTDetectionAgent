@@ -56,7 +56,7 @@ dist/
 /experiments-result/
 /sft-checkpoints/
 
-# Data, databases, caches, and model weights belong on /root/autodl-tmp
+# Large files belong on the configured data disk
 /data/
 /datasets/
 /raw-datasets/
@@ -99,9 +99,22 @@ dist/
 /apt-agent/episodes/
 /apt-agent/manifests/
 
-# Maintained public contract checks live in checks/; old private probes stay excluded.
+# Project checks are local-only; they are not part of the public source.
 # Private stage verification and monitoring, excluded from public releases
 /tests/
 
 # Private design documents are local only.
 /docs/
+
+# Unified per-project runtime state and private checks
+/.runtime/
+/checks/
+
+# Machine-specific deployment helpers stay local.
+/ops/
+
+# Superseded environment files and helpers remain local if recreated.
+/constraints.txt
+/requirements.lock.txt
+/scripts/activate_env.sh
+/scripts/_runtime.sh

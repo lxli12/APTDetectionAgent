@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import random
 
+from storage import SEED
+
 import nltk
 import numpy as np
 import torch
@@ -32,16 +34,14 @@ def get_device(cfg):
 
 # 用途：统一设置 Python、NumPy 和 Torch 随机种子。
 # 输入：cfg：本模块使用的已解析配置；字段约束由对应配置模型校验；默认 None。
-#       seed：实验随机种子；默认 None。
 # 返回：None；具体状态／文件更新见下方执行步骤。
-def set_seed(cfg=None, seed=None):
+def set_seed(cfg=None):
 
-    seed = cfg.training.seed if seed is None else seed
-    random.seed(seed)
-    np.random.seed(seed)
+    random.seed(SEED)
+    np.random.seed(SEED)
 
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    torch.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 

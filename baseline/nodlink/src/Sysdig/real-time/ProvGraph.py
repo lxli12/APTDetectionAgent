@@ -114,7 +114,7 @@ class ProvGraph(object):
         r = np.mean(tmp,axis=0)
         return r.tolist()
     # def Gettfidf(self,node_attr_vec):
-        
+
     #     cos = cosine_similarity([node_attr_vec],list(self.tfidf.values()))
     #     sim_list = []
     #     for i in cos[0]:
@@ -174,7 +174,7 @@ class ProvGraph(object):
             # if attr == "cron" or attr == "bash" or attr == "sh" or attr == "sshd":
             # if attr == "cron":
             #     cron_list.append(node)
-        
+
         self.G = nx.DiGraph(self.G)
         # cron_process = set()
         # reserved_process = dict()
@@ -215,7 +215,7 @@ class ProvGraph(object):
 
 
         print('update_list ', len(update_node_list))
-        
+
         self.filtered |= set(update_node_list)
 
         # node_centrality = nx.eigenvector_centrality(self.G,max_iter=200,tol = 1e-2)
@@ -227,9 +227,9 @@ class ProvGraph(object):
         self.update_cache(connected_graph_list,topK)
         print('update finished')
         self.thread_lock.release()
-    
 
-    def merge_nodes(self,g,nodes, new_node,remove_nodes_list): 
+
+    def merge_nodes(self,g,nodes, new_node,remove_nodes_list):
         edge = list(g.edges(nodes,data=True))
         edge.extend(list(g.in_edges(nodes,data=True)))
         for n1,n2,data in edge:
@@ -242,7 +242,7 @@ class ProvGraph(object):
                 g.add_edge(new_node,n2,e_type = data['e_type'])
             elif n2 in nodes:
                 g.add_edge(n1,new_node,e_type = data['e_type'])
-    
+
         self.nodes[new_node]['score'] = max(max([self.GetNodeScore(i) for i in nodes]),self.nodes[new_node]['score'])
         for i in nodes:
             self.taylor_map[i] = new_node
@@ -273,7 +273,7 @@ class ProvGraph(object):
                 continue
             merge_node = defaultdict(list)
             rbp = RandomBinaryProjections('rbp', 10)
-            engine = Engine(256, lshashes=[rbp])            
+            engine = Engine(256, lshashes=[rbp])
 
             for i in g.successors(node):
                 if i in remove_nodes_list:
@@ -298,14 +298,14 @@ class ProvGraph(object):
                     g = self.merge_nodes(g,merge_node[i][1:],merge_node[i][0],remove_nodes_list)
                     remove_nodes_list |= set(merge_node[i][1:])
             rbp = RandomBinaryProjections('rbp', 10)
-            engine = Engine(256, lshashes=[rbp])                    
+            engine = Engine(256, lshashes=[rbp])
             merge_node = defaultdict(list)
             for i in g.predecessors(node):
                 if i in remove_nodes_list:
                     continue
                 name = self.GetNodeNewName(i)
                 if name == -1:
-                    continue                              
+                    continue
                 v = np.array([])
                 if self.GetNodeType(i) == APTLOG_NODE_TYPE.PROCESS:
                     v = self.GetEmbedding(name.split('/'), self.c2v)
@@ -318,7 +318,7 @@ class ProvGraph(object):
                     c = name
                     engine.store_vector(np.array(v), name)
 
-                merge_node[c].append(i)                
+                merge_node[c].append(i)
 
                 for i in merge_node:
                     if len(merge_node[i]) >= 5:
@@ -339,7 +339,7 @@ class ProvGraph(object):
                 if g.degree(node) < 2 or node in remove_nodes_list:
                     continue
                 rbp = RandomBinaryProjections('rbp', 10)
-                engine = Engine(256, lshashes=[rbp])   
+                engine = Engine(256, lshashes=[rbp])
                 merge_node = defaultdict(list)
                 for i in g.successors(node):
                     if i in remove_nodes_list:
@@ -371,13 +371,13 @@ class ProvGraph(object):
                 # if name in merge_node:
                 #     merge_node[name].append(i)
                 #     continue
-                    merge_node[c].append(i)     
+                    merge_node[c].append(i)
                 for i in merge_node:
                     if len(merge_node[i]) >= 2:
                         g = self.merge_nodes(g,merge_node[i][1:],merge_node[i][0],remove_nodes_list)
                         remove_nodes_list |= set(merge_node[i][1:])
                 rbp = RandomBinaryProjections('rbp', 10)
-                engine = Engine(256, lshashes=[rbp])   
+                engine = Engine(256, lshashes=[rbp])
                 merge_node = defaultdict(list)
                 for i in g.predecessors(node):
                     if i in remove_nodes_list:
@@ -438,7 +438,7 @@ class ProvGraph(object):
         if len(need_to_caculate) == 0:
             return -1
         node_feature = defaultdict(list)
-        
+
         for node in need_to_caculate.keys():
             flag = False
             cmdline = self.GetNodeName(node)
@@ -505,7 +505,7 @@ class ProvGraph(object):
         attr_list = {}
         for i in self.G.predecessors(node):
             score[i] = (self.GetNodeScore(i),self.G.out_degree(i)/ (self.G.in_degree(i) + 1))
-        
+
         new_score = sorted(score.items(), key=lambda d: (d[1][0],d[1][1]), reverse=True)[:10]
         node_list = [i[0] for i in new_score]
         for i in node_list:
@@ -517,7 +517,7 @@ class ProvGraph(object):
             subgraph |= x
 
         return subgraph
-        
+
     def GetforeSubgraph(self, node, depth,sense):
         subgraph = set()
         if depth == 0:
@@ -525,7 +525,7 @@ class ProvGraph(object):
         # score = {}
         # for i in self.G.successors(node):
         #     score[i] = self.G.out_degree(i)/self.G.in_degree(i)
-        
+
         # score = sorted(score.items(), key=lambda d: d[1], reverse=True)[:5]
         # node_list = [i[0] for i in score]
         # score = {}
@@ -541,7 +541,7 @@ class ProvGraph(object):
         #         attr_list[name] = i
         #         score[i] = self.G.out_degree(i)/(self.G.in_degree(i) + 1) + self.GetNodeScore(i)/10
         # new_score = {k:score[k] for k in list(attr_list.values())}
-        
+
         # new_score = sorted(new_score.items(), key=lambda d: d[1], reverse=True)[:5]
         # node_list = [i[0] for i in new_score]
 
@@ -549,7 +549,7 @@ class ProvGraph(object):
         attr_list = {}
         for i in self.G.successors(node):
             score[i] = (self.GetNodeScore(i),self.G.out_degree(i)/ (self.G.in_degree(i) + 1))
-        
+
         new_score = sorted(score.items(), key=lambda d: (d[1][0],d[1][1]), reverse=True)[:10]
         node_list = [i[0] for i in new_score]
 
@@ -562,7 +562,7 @@ class ProvGraph(object):
             subgraph |= x
 
         return subgraph
-        
+
     def propagation(self,update_node_list, f_depth = 5, b_depth = 5, alg = 'sum'):
         if alg == 'sum':
             subgraph_node = set(update_node_list)
@@ -584,7 +584,7 @@ class ProvGraph(object):
                 # assert(nx.is_weakly_connected(g))
                 g.graph['score'] = np.sum([self.GetNodeScore(i) for i in g.nodes()])
                 connected_graph.append(g)
-            
+
             return connected_graph
 
     def GetSubset(self,mmap,x,y):
@@ -604,7 +604,7 @@ class ProvGraph(object):
                 result += self.GetSubset(mmap,i,y)
 
         return result
-    
+
     def MergeGraph(self,graph_cache,graph_list):
         connection_map = np.zeros((len(graph_cache), len(graph_list)), dtype=int)
         for i,g1 in enumerate(graph_cache):
@@ -630,7 +630,7 @@ class ProvGraph(object):
                 # g.graph['score'] = np.sum([self.GetNodeScore(node) for node in g.nodes])
                 cache_graph = CacheGraph(graph_list[y])
                 merged_graph_list.append(cache_graph)
-         
+
         Merged_graph = []
         while not np.all(connection_map == 0):
             start_x, start_y = 0, 0
@@ -644,7 +644,7 @@ class ProvGraph(object):
                         break
                 if find:
                     break
-            
+
             r = self.GetSubset(connection_map,start_x,start_y)
             r.append(start_x)
             r.append(start_y + connection_map.shape[0])
@@ -664,20 +664,20 @@ class ProvGraph(object):
             # assert(nx.is_weakly_connected(G))
             G.graph['score'] = np.sum([self.nodes[node]['score'] for node in G.nodes])
             merged_graph_list.append(CacheGraph(G))
-        
-        return merged_graph_list    
-        
-            
+
+        return merged_graph_list
+
+
     def update_cache(self,graph_list,topK):
         merged_graph_list = self.MergeGraph(self.graph_cache,graph_list)
         merged_graph_list = [g for g in merged_graph_list if g.GetGraphScore() > 0 and g.graph.number_of_nodes() > 10]
         score = [x.GetGraphScore() for x in merged_graph_list]
         if len(score) == 0:
-            return 
+            return
         print(score)
         # if len(score) < 3:
         #     self.graph_cache = merged_graph_list[:topK]
-        #     return 
+        #     return
         # cov = EllipticEnvelope(random_state=0).fit_predict(score)
         # clf = OneClassSVM(kernel="rbf",gamma='auto').fit(score)
         # cov = clf.predict(score)
@@ -697,10 +697,10 @@ class ProvGraph(object):
             # node_l = {i:self.GetNodeScore(i) for i in g.nodes()}
             # sorted_l = sorted(node_l.items(), key=lambda d: d[1], reverse=True)
         merged_graph_list.sort(key = lambda x: x.GetGraphScore(),reverse = True)
-        
-        
+
+
         self.graph_cache = merged_graph_list[:topK]
-        
+
     def attack_node(self,node_list):
         result = []
         for node in node_list:

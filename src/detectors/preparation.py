@@ -28,7 +28,7 @@ import yaml
 from artifacts import ArtifactStore, ResultStore, update_run
 from baseline.common import build_graph_store
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
-from baseline.native_io import verify_upstream
+from baseline.native_io import upstream_source
 from config import load_config, resource_root
 from detectors.artifacts import (
     detector_result_root,
@@ -56,7 +56,6 @@ from preprocessing.datasets import (
     date_bounds,
     get_rel2id,
     public_dataset,
-    source_PIN as PIN,
     source_TEST as TEST,
     source_TRAIN as TRAIN,
 )
@@ -69,6 +68,8 @@ from preprocessing.features.text import fit_nodlink_text, nodlink_features
 from preprocessing.features.views import input_identity, prepare_source
 from runtime_metrics import Progress, log_tqdm, record_run
 from storage import (
+    SEED,
+    load_yaml,
     atomic_json,
     digest,
     file_hash,
@@ -155,7 +156,7 @@ def implementation_identity(spec):
 # 用途：按启用检测器、分区和随机种子展开准备任务及依赖身份。
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
 #       split：数据划分或当前处理角色；与模型聊天消息 role 无关。
-# 返回：迭代产出：(spec, partition, seed, digest(identity), identity)。
+# 返回：迭代产出：(spec, partition, digest(identity), identity)。
 def jobs(config, split):
     allowed = set(TRAIN if split == "agent_train" else TEST)
     # 展开已启用检测器的分区和随机种子任务。
@@ -169,31 +170,28 @@ def jobs(config, split):
                     inputs = plugin.input_identity(
                         spec, partition, config.partitions[partition]
                     )
-                    for seed in spec.seeds:
-                        body = spec.model_dump(
-                            mode="json",
-                            exclude={
-                                "supported_partitions",
-                                "seeds",
-                                "enabled",
-                                "partition_parameters",
-                            },
-                        )
-                        body["partition_parameters"] = spec.partition_parameters.get(
-                            partition, {}
-                        )
-                        identity = {
-                            "detector": body,
-                            "offline_scoring": config.offline_scoring,
-                            "implementation": implementation,
-                            "inputs": inputs,
-                            "partition": partition,
-                            "seed": seed,
-                            "source": config.partitions[partition].model_dump(
-                                mode="json"
-                            ),
-                        }
-                        yield spec, partition, seed, digest(identity), identity
+                    body = spec.model_dump(
+                        mode="json",
+                        exclude={
+                            "supported_partitions",
+                            "enabled",
+                            "partition_parameters",
+                        },
+                    )
+                    body["partition_parameters"] = spec.partition_parameters.get(
+                        partition, {}
+                    )
+                    identity = {
+                        "detector": body,
+                        "offline_scoring": config.offline_scoring,
+                        "implementation": implementation,
+                        "inputs": inputs,
+                        "partition": partition,
+                        "source": config.partitions[partition].model_dump(
+                            mode="json"
+                        ),
+                    }
+                    yield spec, partition, digest(identity), identity
 
 
 # 用途：检查请求的数据划分与准备配置是否允许进入本阶段。
@@ -227,14 +225,12 @@ def gate(config, split):
 #       verify：读取状态时是否同步执行完整性验证；默认 False。
 # 返回：字典（template_id, partition, seed, split_role, key, status, error, manifest）。
 def state(config, job, verify=False):
-    spec, partition, seed, key, identity = job
+    spec, partition, key, identity = job
     root = detector_result_root(
-        config.data_root,
+        config.output_root,
         partition,
         spec.template_id,
-        seed,
         config.experiment,
-        result_root=config.output_root,
     )
     path = root / "run.json"
     status, error = "MISSING", None
@@ -261,11 +257,10 @@ def state(config, job, verify=False):
                 if status in {"RUNNING", "BUILDING"}:
                     status = "FAILED"
     if verify and status != "COMPLETE":
-        raise ValueError(f"{spec.template_id}/{partition}/{seed}: {status}")
+        raise ValueError(f"{spec.template_id}/{partition}: {status}")
     return {
         "template_id": spec.template_id,
         "partition": partition,
-        "seed": seed,
         "split_role": "agent_train" if partition in TRAIN else "agent_test",
         "key": key,
         "status": status,
@@ -279,16 +274,14 @@ def state(config, job, verify=False):
 # 返回：state(config, job, verify=True)。
 def prepare_one(config, job):
     """准备一次实验；大文件由 ResultStore 直接写入最终职责目录。"""
-    spec, partition, seed, key, identity = job
+    spec, partition, key, identity = job
     module, name = spec.adapter.split(":")
     plugin = getattr(importlib.import_module(module), name)
     root = detector_result_root(
-        config.data_root,
+        config.output_root,
         partition,
         spec.template_id,
-        seed,
         config.experiment,
-        result_root=config.output_root,
     )
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".prepare.lock").open("a") as lock:
@@ -328,7 +321,6 @@ def prepare_one(config, job):
                 artifact = plugin().prepare(
                     spec,
                     partition,
-                    seed,
                     config.partitions[partition],
                     config,
                     Path(scratch),
@@ -336,8 +328,7 @@ def prepare_one(config, job):
                 if (
                     artifact["partition"],
                     artifact["template_id"],
-                    artifact["seed"],
-                ) != (partition, spec.template_id, seed):
+                ) != (partition, spec.template_id):
                     raise ValueError("adapter output identity mismatch")
                 if implementation_identity(spec) != identity["implementation"]:
                     raise ValueError("implementation changed during preparation")
@@ -437,7 +428,7 @@ class CoreAdapter:
     #       work：当前阶段的工作目录。
     # 返回：字典（partition, template_id, seed, threshold, fit_split, calibration_split,
     # production_data, upstream_commit, stage, runtime_backend, source_identity…。
-    def prepare(self, spec, partition, seed, source, config, work):
+    def prepare(self, spec, partition, source, config, work):
         params = _parameters(spec, partition, source)
         index_path = prepare_source(params, partition, source, config, work)
         index = json.loads(index_path.read_text())
@@ -447,14 +438,12 @@ class CoreAdapter:
             "orthrus": "orthrus",
             "nodlink": "nodlink",
         }[spec.template_id]
-        settings = yaml.safe_load(
-            (resource_root() / params["method_config"]).read_text()
-        )[method]
+        settings = load_yaml(resource_root() / params["method_config"])[method]
         settings = {**settings, **params.get("method", {})}
         native_source = (
             resource_root() / "baseline" / settings.get("source_directory", method)
         )
-        identity = verify_upstream(native_source, settings["source_revision"])
+        identity = upstream_source(native_source)
         shared = (
             Path(config.artifact_store)
             / "public_graphs"
@@ -489,7 +478,6 @@ class CoreAdapter:
             {
                 "system": method,
                 "dataset": partition,
-                "seed": seed,
                 "store": str(graph_store),
                 "output": str(root),
                 "source_root": str(native_source),
@@ -501,7 +489,10 @@ class CoreAdapter:
                 "cpu_threads": settings["cpu_threads"],
             },
         )
-        environment = dict(os.environ, PYTHONHASHSEED=str(seed), WANDB_MODE="disabled")
+        environment = dict(
+            os.environ,
+            PYTHONHASHSEED=str(SEED),
+        )
         if settings.get("blas_coretype"):
             environment["OPENBLAS_CORETYPE"] = settings["blas_coretype"]
         subprocess.run(
@@ -531,12 +522,11 @@ class CoreAdapter:
             **stream,
             "partition": partition,
             "template_id": spec.template_id,
-            "seed": seed,
             "threshold": calibration["threshold"],
             "fit_split": "train",
             "calibration_split": "validation",
             "production_data": True,
-            "upstream_commit": settings["source_revision"],
+            "upstream_repository": identity["repository"],
             "stage": "native_score" if config.offline_scoring else "runtime_ready",
             "resource_files": [
                 *json.loads((root / "training/model-selection.json").read_text())[
@@ -557,7 +547,6 @@ class CoreAdapter:
                 root,
                 native_source,
                 graph_store,
-                seed,
                 {
                     **runtime,
                     "partition": partition,
@@ -593,12 +582,11 @@ class ReconstructionPreparation:
     #       work：当前阶段的工作目录。
     # 返回：prepare_reconstruction_detector({**params, 'profile': spec.fit, 'template':
     # spec.template_id, 'seed': seed, 'artifact_store': str(config.artifact_s…。
-    def prepare(self, spec, partition, seed, source, config, work):
+    def prepare(self, spec, partition, source, config, work):
         params = _parameters(spec, partition, source)
+        params.setdefault("implementation_root", str(resource_root() / "src"))
         if spec.template_id == "ocr_apt":
-            defaults = yaml.safe_load(
-                (resource_root() / "configs/baselines.yaml").read_text()
-            )["ocr_apt"]["subgraphs"]
+            defaults = load_yaml(resource_root() / "configs/baselines.yaml")["ocr_apt"]["subgraphs"]
             params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
         allowed = {
             "source_index",
@@ -626,16 +614,13 @@ class ReconstructionPreparation:
                     **params,
                     "profile": spec.fit,
                     "template": spec.template_id,
-                    "seed": seed,
                     "artifact_store": str(config.artifact_store),
                     "result_run": str(
                         detector_result_root(
-                            config.data_root,
+                            config.output_root,
                             partition,
                             spec.template_id,
-                            seed,
                             config.experiment,
-                            result_root=config.output_root,
                         )
                     ),
                     "output": str(work),
@@ -652,8 +637,7 @@ class ReconstructionPreparation:
 
 # 用途：从配置生成去除攻击标签的公开数据源描述。
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
-# 返回：字典（partition, snapshot_id, dump_hash, upstream_commit, public_metadata_hash,
-# source_config_hash, dates, relations, frozen_config_hash）。
+# 返回：字典（partition, snapshot_id, dates, relations, frozen_config_hash）。
 def public_source(config):
     partition = config["partition"]
     metadata = public_dataset(partition)
@@ -675,15 +659,11 @@ def public_source(config):
             ("test", "test_dates"),
         ]
     }
-    if not config["snapshot_id"] or not config["dump_hash"].startswith("sha256:"):
-        raise ValueError("source snapshot identity required")
+    if not config["snapshot_id"]:
+        raise ValueError("source snapshot required")
     return {
         "partition": partition,
         "snapshot_id": config["snapshot_id"],
-        "dump_hash": config["dump_hash"],
-        "upstream_commit": PIN,
-        "public_metadata_hash": digest(metadata),
-        "source_config_hash": config.get("source_config_hash"),
         "dates": dates,
         "relations": relations,
         "frozen_config_hash": config.get("frozen_config_hash"),
@@ -722,17 +702,15 @@ def iter_windows(adapter, dates, interval_ns, page_size=10000):
 # 输入：config：本模块使用的已解析配置；字段约束由对应配置模型校验。
 #       source：来源对象／源实体与目标实体，具体结构由调用点决定。
 #       splits：允许处理的数据划分、日期或时间区间集合。
-# 返回：DatasetAdapter(os.environ[config['dsn_env']], source['partition'], bounds,
-# source['relations'], source['snapshot_id'], source['dump_hash'])。
+# 返回：DatasetAdapter(source['partition'], bounds, source['relations'],
+# source['snapshot_id'])。
 def source_adapter(config, source, splits):
     bounds = [date_bounds(date) for split in splits for date in source["dates"][split]]
     return DatasetAdapter(
-        os.environ[config["dsn_env"]],
         source["partition"],
         bounds,
         source["relations"],
         source["snapshot_id"],
-        source["dump_hash"],
     )
 
 
@@ -767,7 +745,7 @@ def prepare_normal_reference(config, output, adapter=None):
         ) as scratch:
             profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
         normal = reference_profile(
-            profile.profile, source, int(config["seed"]), profile.feature_distributions
+            profile.profile, source, profile.feature_distributions
         )
         atomic_json(output, normal)
         return normal["profile_hash"]
@@ -835,13 +813,13 @@ def prepare_reconstruction_detector(config):
         vocabulary = next(iter(vocabularies))
         profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
         adapter = OCRAPTTrainer(
-            config["implementation_root"], partition, profile, config["seed"], **freeze
+            config["implementation_root"], partition, profile, **freeze
         )
         combine = Batch.from_data_list
     elif template == "nodlink":
 
         adapter = NODLINKTrainer(
-            config["implementation_root"], partition, profile, config["seed"], **freeze
+            config["implementation_root"], partition, profile, **freeze
         )
         combine = Batch.from_data_list
     else:
@@ -874,7 +852,6 @@ def prepare_reconstruction_detector(config):
             }
         ),
         "pipeline_code": file_hash(__file__),
-        "seed": config["seed"],
         "feature_view": config.get("feature_view"),
         "source_identity": config.get("source_identity"),
     }
@@ -915,7 +892,7 @@ def prepare_reconstruction_detector(config):
             lambda path: fit_nodlink_text(
                 views["train"],
                 path,
-                config["seed"],
+                SEED,
                 config["embedding_epochs"],
                 config.get("embedding_workers", 1),
             ),
@@ -1053,7 +1030,7 @@ def prepare_reconstruction_detector(config):
     # 输入：path：待读取、写入或核验的路径。
     # 返回：None；具体状态／文件更新见下方执行步骤。
     def calibrate(path):
-        torch.manual_seed(adapter.seed)
+        torch.manual_seed(SEED)
         data, metadata = combined(calibration_split)
         result = adapter.calibrate(data, metadata)
         atomic_json(
@@ -1075,7 +1052,7 @@ def prepare_reconstruction_detector(config):
     # 输入：path：待读取、写入或核验的路径。
     # 返回：None；具体状态／文件更新见下方执行步骤。
     def score(path):
-        torch.manual_seed(adapter.seed)
+        torch.manual_seed(SEED)
 
         # 用途：逐项生成未经后处理聚合的原始评分记录，供外层发布阶段消费。
         # 输入：无显式参数；读取当前实例状态或外层闭包依赖。
@@ -1093,9 +1070,7 @@ def prepare_reconstruction_detector(config):
         def group_rows():
             settings = (
                 config.get("subgraphs")
-                or yaml.safe_load(
-                    (resource_root() / "configs/baselines.yaml").read_text()
-                )["ocr_apt"]["subgraphs"]
+                or load_yaml(resource_root() / "configs/baselines.yaml")["ocr_apt"]["subgraphs"]
             )
             windows = groupby(
                 iter_visible_rows(raw, 2**63 - 1), key=lambda row: row["available_ns"]
@@ -1118,7 +1093,7 @@ def prepare_reconstruction_detector(config):
                     metadata,
                     view["edges"],
                     settings,
-                    config["seed"],
+                    SEED,
                     adapter.threshold,
                     adapter.benign_scores,
                 )
@@ -1142,7 +1117,6 @@ def prepare_reconstruction_detector(config):
                     "stage": "node_candidates",
                     "fit_split": "train",
                     "calibration_split": calibration_split,
-                    "seed": config["seed"],
                 },
             )
         shards = write_score_shards(
@@ -1170,7 +1144,6 @@ def prepare_reconstruction_detector(config):
                     if template == "ocr_apt"
                     else "node_threshold"
                 ),
-                "seed": config["seed"],
                 "profile": profile,
                 "weights_hash": file_hash(weights_path / "weights.pt"),
                 "calibration_hash": file_hash(calibration_path / "calibration.json"),
@@ -1203,7 +1176,6 @@ def prepare_reconstruction_detector(config):
             "artifact_kind": "runtime_resources",
             "partition": partition,
             "template_id": template,
-            "seed": config["seed"],
             "threshold": adapter.threshold,
             "fit_split": "train",
             "calibration_split": calibration_split,
@@ -1239,7 +1211,6 @@ def prepare_reconstruction_detector(config):
         "template_id": template,
         "partition": partition,
         "profile": profile,
-        "seed": config["seed"],
         "window_ns": index["window_ns"],
         "graph_mode": index.get("graph_mode", "fixed"),
         "test_dates": index.get("test_dates", []),
@@ -1250,7 +1221,7 @@ def prepare_reconstruction_detector(config):
         "update_order": "score_before_update",
         "time_bounds": time_bounds,
         "subgraphs": config.get("subgraphs")
-        or yaml.safe_load((resource_root() / "configs/baselines.yaml").read_text())[
+        or load_yaml(resource_root() / "configs/baselines.yaml")[
             "ocr_apt"
         ]["subgraphs"],
     }

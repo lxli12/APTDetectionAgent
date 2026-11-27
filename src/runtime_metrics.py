@@ -136,7 +136,7 @@ def record_run(output, config, *, stage, identity, resolved=None):
         path,
         {
             "stage": stage,
-            "seed": config["seed"],
+
             "config": public(config),
             "resolved": public(resolved or {}),
             "identity": public(identity),

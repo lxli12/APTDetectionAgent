@@ -12,7 +12,7 @@ import json
 import multiprocessing
 
 from config import DetectorConfig, load_config as detectorctl_load_config
-from storage import atomic_json
+from storage import atomic_json, resolve_root_paths
 
 
 # 用途：解析检测器准备、状态或核验命令并调用准备流水线。
@@ -28,7 +28,7 @@ def detectorctl_main(argv=None):
         "--split", choices=["agent_train", "agent_test"], default="agent_train"
     )
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args(argv)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     if args.command == "schema":
         print(json.dumps(DetectorConfig.model_json_schema(), indent=2))
         return 0
@@ -38,8 +38,8 @@ def detectorctl_main(argv=None):
     from detectors.preparation import execute, gate, jobs, prepare_one
 
     config = detectorctl_load_config(args.config)
-    if args.output and config.data_root.resolve() not in args.output.resolve().parents:
-        parser.error("output must remain on configured data root")
+    if args.output and config.result_root.resolve() not in args.output.resolve().parents:
+        parser.error("output must remain below configured result root")
     # 并发属于命令调用层；模型准备函数只执行一个独立任务。
     if args.command == "prepare" and config.workers > 1:
         gate(config, args.split)

@@ -19,6 +19,7 @@ from storage import (
     digest,
     read_json,
     require_test_inputs,
+    resolve_root_paths,
     resource_inventory,
     verify_input_manifest,
 )
@@ -65,7 +66,7 @@ def control_main(argv=None):
     reference.add_argument("--output", type=Path, required=True)
     schemas = sub.add_parser("tool-registry")
     schemas.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
+    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     # 分派公开数据准备、预检和输入管理命令。
     if args.command == "split":
 
@@ -75,8 +76,6 @@ def control_main(argv=None):
         atomic_json(
             args.public_output,
             {
-                "upstream_commit": manifest["upstream_commit"],
-                "source_config_hash": manifest["source_config_hash"],
                 "partitions": [
                     public_partition(partition) for partition in manifest["partitions"]
                 ],
@@ -84,7 +83,7 @@ def control_main(argv=None):
         )
         print("Wrote separate private and public source manifests.")
     elif args.command == "preflight":
-        env, task = control_build_environment(read_json(args.config))
+        env, task = control_build_environment(resolve_root_paths(read_json(args.config)))
         try:
             result = data_preflight(env, task, args.universe_output)
             atomic_json(args.output, result)
@@ -104,7 +103,7 @@ def control_main(argv=None):
             "split_role": "agent_test",
             "resources": {
                 name: resource_inventory(path)
-                for name, path in read_json(args.resources).items()
+                for name, path in resolve_root_paths(read_json(args.resources)).items()
             },
         }
         manifest = {**body, "freeze_hash": digest(body)}
@@ -117,7 +116,7 @@ def control_main(argv=None):
     elif args.command == "prepare-reference":
         from detectors.preparation import prepare_normal_reference
 
-        print(prepare_normal_reference(read_json(args.config), args.output))
+        print(prepare_normal_reference(resolve_root_paths(read_json(args.config)), args.output))
     elif args.command == "tool-registry":
 
         registry = default_registry()

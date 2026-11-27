@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from storage import SEED
 from detectors.artifacts import verify_prepared_artifact
 
 from baseline.ocr_apt.subgraphs import score_window_subgraphs
@@ -1079,7 +1080,7 @@ class FrozenReconstructionBackend:
         self.threshold = calibration["threshold"]
         # 构造模型也会消耗随机数；不污染其他检测器的随机流。
         with _RECONSTRUCTION_RNG_LOCK, torch.random.fork_rng():
-            torch.manual_seed(descriptor["seed"])
+            torch.manual_seed(SEED)
             self.model = load_reconstruction_model(descriptor)
         self.device = (
             self.model.device
@@ -1115,11 +1116,11 @@ class FrozenReconstructionBackend:
         if self.graph_buffer is not None:
             self.graph_buffer.reset()
         self.cpu_rng = (
-            torch.Generator().manual_seed(self.descriptor["seed"]).get_state()
+            torch.Generator().manual_seed(SEED).get_state()
         )
         self.cuda_rng = (
             torch.Generator(device=self.device)
-            .manual_seed(self.descriptor["seed"])
+            .manual_seed(SEED)
             .get_state()
             if str(self.device).startswith("cuda")
             else None
@@ -1288,7 +1289,7 @@ class FrozenReconstructionBackend:
                 features[1],
                 features[2],
                 self.descriptor["subgraphs"],
-                self.descriptor["seed"],
+                SEED,
                 self.threshold,
                 self.calibration,
             )

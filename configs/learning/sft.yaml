@@ -1,18 +1,16 @@
-# Server only. LoRA/warmup/seed choices must be preregistered before fitting.
+# Server only. LoRA/warmup choices must be preregistered before fitting.
 # base_model：基础模型标识。
-base_model: Qwen/Qwen3-8B
+base_model: Qwen/Qwen3.5-9B
 # model_path：本地训练模型目录。
-model_path: /root/autodl-tmp/llm-models/Qwen3-8B
+model_path: '@model_root/llm-models/Qwen3.5-9B'
 # dataset：训练数据路径。
-dataset: /root/autodl-tmp/data/sft/v1/decisions.jsonl
+dataset: '@data.sft_dataset'
 # corpus_manifest：训练语料来源与筛选清单路径。
-corpus_manifest: /root/autodl-tmp/data/sft/v1/corpus_manifest.json
+corpus_manifest: '@data.sft_corpus_manifest'
 # output：本次训练输出目录。
-output: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0
+output: '@result.sft/EXPERIMENT'
 # device：执行设备，例如 cuda、cuda:0 或 cpu。
 device: cuda
-# seed：随机种子；正式运行需记录并保持可复现。
-seed: 0
 # epochs：训练轮数。
 epochs: 2
 # learning_rate：优化器学习率。
@@ -31,7 +29,6 @@ target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 warmup_steps: 0
 # checkpoint_interval：每隔多少优化步保存一次训练检查点。
 checkpoint_interval: 100
-# resume_from: /root/autodl-tmp/result/learning/sft/EXPERIMENT/seed-0/recovery.json
 
 # length_quantile：用训练样本长度分布确定截断长度的分位数。
 length_quantile: 0.99
