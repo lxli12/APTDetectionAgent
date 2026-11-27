@@ -3,7 +3,7 @@
 # 模块关系：夹具与模拟输入 → 调用真实实现 → 核验状态、边界和返回合同；通过检查不代表真实攻击检测效果。
 from copy import deepcopy
 
-from apt_agent.context import model_view
+from apt_detection_agent.agent.context import model_view
 
 
 # 用途：验证重复成员包装去重后完整页与原记录均保留。
@@ -77,7 +77,7 @@ def test_record_wrapper_preserves_members_missing_from_detail_page():
 # 输入：无外部参数，使用函数内明确构造的测试数据。
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_shared_attributes_roundtrip_preserves_all_25_scored_entities():
-    from apt_agent.context import share_entity_attributes
+    from apt_detection_agent.agent.context import share_entity_attributes
 
     attrs = {
         "cmd": "firefox -contentproc " + "long-option|" * 180,
@@ -128,7 +128,7 @@ def test_shared_attributes_roundtrip_preserves_all_25_scored_entities():
 # 输入：无外部参数，使用函数内明确构造的测试数据。
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_unique_attributes_and_non_entity_mappings_unchanged():
-    from apt_agent.context import share_entity_attributes
+    from apt_detection_agent.agent.context import share_entity_attributes
 
     view = {
         "entities": [
@@ -149,7 +149,7 @@ def test_unique_attributes_and_non_entity_mappings_unchanged():
 # 返回：None；断言失败抛 AssertionError，缺少声明的依赖时由 pytest 跳过。
 def test_formatter_preserves_duplicate_attributes_as_complete_references():
     import json
-    from apt_agent.context import JSONFormatter
+    from apt_detection_agent.agent.context import JSONFormatter
 
     attrs = {"cmd": "long " * 400}
     context = {

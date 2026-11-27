@@ -15,7 +15,7 @@ import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from detectors.models.ocr_apt import OCRAPTModel
+from apt_detection_agent.detectors.models.ocr_apt import OCRAPTModel
 from storage import atomic_json
 
 

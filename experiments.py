@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
 from config import merge
-from env.schemas import task_inputs
-from preprocessing.datasets import source_TEST as TEST
+from apt_detection_agent.environment.schemas import task_inputs
+from apt_detection_agent.preprocessing.datasets import source_TEST as TEST
 from storage import (
     SEED,
     agent_defaults,
@@ -270,7 +270,7 @@ def plan(config, selected=None):
                 str(config.python),
                 "-s",
                 "-m",
-                "main",
+                "apt_detection_agent",
                 "agent",
                 "--config",
                 str(root / "config.yaml"),

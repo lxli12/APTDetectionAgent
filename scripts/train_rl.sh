@@ -8,6 +8,5 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
 export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
-export PYTHONPATH="$PROJECT_ROOT"
 cd "$PROJECT_ROOT"
-exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m learning.rl "${DEFAULT_ARGS[@]}" "$@"
+exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m apt_detection_agent.learning.rl "${DEFAULT_ARGS[@]}" "$@"

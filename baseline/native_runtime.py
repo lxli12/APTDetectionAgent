@@ -20,9 +20,9 @@ import pandas as pd
 import torch
 
 from baseline.common import readonly_store
-from detectors.artifacts import write_score_shards
-from preprocessing.datasets import get_rel2id
-from preprocessing.runtime import offline_nltk
+from apt_detection_agent.detectors.artifacts import write_score_shards
+from apt_detection_agent.preprocessing.datasets import get_rel2id
+from apt_detection_agent.preprocessing.runtime import offline_nltk
 from runtime_metrics import log_tqdm
 from storage import atomic_json, file_hash
 

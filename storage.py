@@ -209,7 +209,7 @@ def load_tensor_artifact(*args, **kwargs):
                 }
                 and name == "CollatableTemporalData"
             ):
-                from preprocessing.graph_data import CollatableTemporalData
+                from apt_detection_agent.preprocessing.graph_data import CollatableTemporalData
 
                 return CollatableTemporalData
             if (

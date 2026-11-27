@@ -17,7 +17,7 @@ import scipy.sparse.linalg
 from gensim.models import FastText
 import torch
 
-from detectors.artifacts import write_score_shards
+from apt_detection_agent.detectors.artifacts import write_score_shards
 from runtime_metrics import embedding_progress, log, log_tqdm
 
 from baseline.native_io import native_nodes

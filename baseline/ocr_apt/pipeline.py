@@ -18,7 +18,7 @@ from baseline.common import baseline_root, prepare_shared_store
 from baseline.ocr_apt.training import seed_all, train_models
 from baseline.ocr_apt.subgraphs import SubgraphDetector
 from baseline.evaluation import labels, evaluate
-from evaluation.detection_metrics import node_metrics
+from apt_detection_agent.evaluation.detection_metrics import node_metrics
 from storage import atomic_json
 
 

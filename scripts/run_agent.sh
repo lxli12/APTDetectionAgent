@@ -18,14 +18,13 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
 export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
-export PYTHONPATH="$PROJECT_ROOT"
 cd "$PROJECT_ROOT"
 # 帮助必须先于默认占位参数解析，否则未配置的数字 UID 会阻止 --help。
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m main agent-jobs prepare "$@"
+    exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m apt_detection_agent agent-jobs prepare "$@"
 fi
 if [[ $# -eq 0 || "$1" == -* ]]; then
     set -- "$DEFAULT_COMMAND" "${DEFAULT_ARGS[@]}" "$@"
 fi
 # 显式 prepare/evaluate/inspect 或其他子命令保留原有完整 CLI 用法。
-exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m main agent-jobs "$@"
+exec "${PYTHON:-$PROJECT_ROOT/.venv/bin/python}" -m apt_detection_agent agent-jobs "$@"

@@ -7,7 +7,7 @@ import hashlib
 from baseline.common import SPLITS, readonly_store
 from runtime_metrics import log_tqdm
 
-from preprocessing.features.text import project_event
+from apt_detection_agent.preprocessing.features.text import project_event
 
 
 def projected_events(store, role, nodes, coverage, aliases):

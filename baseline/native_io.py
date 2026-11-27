@@ -111,8 +111,8 @@ def materialize_graphs(
     import networkx as nx
     import torch
 
-    from env.schemas import Edge
-    from preprocessing.datasets import fuse_window
+    from apt_detection_agent.environment.schemas import Edge
+    from apt_detection_agent.preprocessing.datasets import fuse_window
 
     destination = Path(destination)
     nodes = native_nodes(store)

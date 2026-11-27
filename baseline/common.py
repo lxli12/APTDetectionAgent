@@ -48,7 +48,7 @@ def source_index(run_path, partition):
 
 
 def iter_source_views(index_path):
-    from preprocessing.features.views import validate_view
+    from apt_detection_agent.preprocessing.features.views import validate_view
 
     index_path = Path(index_path)
     index = json.loads(index_path.read_text())

@@ -168,7 +168,7 @@ After placing the private metadata and labels, generate the split manifests
 with the existing `control split` command, specifying those configured paths:
 
 ```bash
-python -m main control split --help
+python -m apt_detection_agent control split --help
 ```
 
 ## Prepare detectors and run the Agent
@@ -193,7 +193,7 @@ constant; they are not experiment configuration choices.
 Display CLI usage without model API calls:
 
 ```bash
-python -m main --help
+python -m apt_detection_agent --help
 ```
 
 A real investigation requires prepared graphs, detector weights and model credentials; the commands below use those inputs. Debugging fixtures are not an experiment dependency.
@@ -221,14 +221,14 @@ For a fresh experiment, use a new `experiment` name and processed-artifact direc
 After preparing the dataset, export the shared evaluation population. The source receipt identifies the dataset snapshot. This command reads public provenance events, not attack labels.
 
 ```bash
-python -m preprocessing.source_cli \
+python -m apt_detection_agent.preprocessing.source_cli \
   --source /path/to/verified-source-receipt.json
 ```
 
 Prepare one configured task:
 
 ```bash
-apt-detector prepare --config /path/to/task.yaml --split agent_train
+python -m apt_detection_agent detector prepare --config /path/to/task.yaml --split agent_train
 ```
 
 Run the same public command through the shell entry point:
@@ -241,13 +241,13 @@ Select methods, datasets and `workers` in the detector YAML. All methods use the
 
 Default preparation publishes preprocessing resources, selected model weights, benign-validation calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
-For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `apt-detector prepare`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
+For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `python -m apt_detection_agent detector prepare`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
 
 ```bash
-apt-agent evaluate-detectors --base /root/APTDetectionAgent --runs /path/to/detector/run --workers 8
+python -m apt_detection_agent evaluate-detectors --base /root/APTDetectionAgent --runs /path/to/detector/run --workers 8
 ```
 
-Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Default preparation stops after calibration. Only explicit offline scoring traverses the complete test input; only the independent evaluator reads attack labels. `apt-agent qualify-detectors --config /path/to/qualification.json --private-report /path/to/private-report.json` is a separate developer evaluation command.
+Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Default preparation stops after calibration. Only explicit offline scoring traverses the complete test input; only the independent evaluator reads attack labels. `python -m apt_detection_agent qualify-detectors --config /path/to/qualification.json --private-report /path/to/private-report.json` is a separate developer evaluation command.
 
 The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Native inference resources, devices, timeouts, concurrency, prefetching and tool page limits are configured in the detector and Agent YAML files. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
 
@@ -258,7 +258,7 @@ Long stages show timestamped progress bars. Interactive terminals update in plac
 Prepare the auxiliary normal reference from the same dataset before starting an investigation. Its JSON configuration specifies `partition`, `snapshot_id`, `relations` and `interval_ns`; the random seed is fixed at 42. Choose a reference interval that divides the 900-second Agent window. This command reads only the public normal training dates, writes one reference JSON and removes temporary fit summaries; it does not train or calibrate a fifth detector.
 
 ```bash
-apt-control prepare-reference --config /path/to/normal-reference-config.json \
+python -m apt_detection_agent control prepare-reference --config /path/to/normal-reference-config.json \
   --output /path/to/normal_profiles.json
 ```
 
@@ -272,7 +272,7 @@ bash scripts/run_agent.sh prepare --partition cadets_e3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with an explicitly configured deployment launcher; deployment helpers are local-only and are not part of the public source. The prepare command does not launch an investigation. A directly configured Agent entry is `apt-agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated tool configuration and Agent configuration are separate. Start them with an explicitly configured deployment launcher; deployment helpers are local-only and are not part of the public source. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -319,7 +319,7 @@ The Agent configuration enables Qwen thinking through `context.tokenizer.chat_te
 ### Teacher generation, SFT and RL
 
 ```bash
-apt-trajectories --help
+python -m apt_detection_agent.learning.trajectory_generation.generate --help
 bash scripts/train_sft.sh --config configs/learning/sft.yaml
 bash scripts/train_rl.sh --config configs/learning/rl.yaml
 ```

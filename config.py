@@ -9,8 +9,8 @@ import copy
 
 from pydantic import Field, field_validator
 
-from env.schemas import Strict
-from preprocessing.datasets import (
+from apt_detection_agent.environment.schemas import Strict
+from apt_detection_agent.preprocessing.datasets import (
     public_dataset,
     source_TEST as TEST,
     source_TRAIN as TRAIN,

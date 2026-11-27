@@ -1,7 +1,7 @@
 """作者 VELOX 1.0.0：原始训练/验证时序与评分，独立导出末轮模型。"""
 
 from storage import SEED
-from detectors.training import fit_native_velox
+from apt_detection_agent.detectors.training import fit_native_velox
 from runtime_metrics import embedding_progress, log_tqdm, log
 
 from pathlib import Path

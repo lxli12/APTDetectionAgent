@@ -6,8 +6,8 @@ import json
 import math
 from pathlib import Path
 
-from evaluation.ground_truth import load_ground_truth
-from evaluation.detection_metrics import node_metrics
+from apt_detection_agent.evaluation.ground_truth import load_ground_truth
+from apt_detection_agent.evaluation.detection_metrics import node_metrics
 from storage import atomic_json, file_hash, project_paths
 
 

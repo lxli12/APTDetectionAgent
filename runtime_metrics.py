@@ -25,7 +25,7 @@ import time
 
 from tqdm import tqdm
 
-from env.schemas import AGENT_WINDOW_NS as WINDOW_NS
+from apt_detection_agent.environment.schemas import AGENT_WINDOW_NS as WINDOW_NS
 from storage import agent_defaults, atomic_json, digest, file_hash
 
 # 来源：pidsmaker/utils/utils.py
@@ -86,14 +86,14 @@ def record_run(output, config, *, stage, identity, resolved=None):
     root = source_root.parent
     source_files = list(source_root.glob("*.py"))
     for package in (
-        "apt_agent",
-        "env",
+        "agent",
+        "environment",
         "detectors",
         "preprocessing",
         "learning",
         "evaluation",
     ):
-        source_files.extend((source_root / package).rglob("*.py"))
+        source_files.extend((source_root / "apt_detection_agent" / package).rglob("*.py"))
     source_files.extend((root / "scripts").rglob("*.sh"))
     sources = {str(p.relative_to(root)): file_hash(p) for p in sorted(source_files)}
     commit = subprocess.run(
@@ -335,7 +335,7 @@ def verify_timing_evidence(
         raise ValueError("timing coverage requires ordered aligned full 900s windows")
     # 正式准入额外要求生产来源与完整公开窗口证据。
     if require_production:
-        from preprocessing.datasets import SourceCalendar
+        from apt_detection_agent.preprocessing.datasets import SourceCalendar
 
         calendar = SourceCalendar.for_partition(partition)
         expected = [

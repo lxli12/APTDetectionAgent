@@ -1,0 +1,335 @@
+"""检测器评分数据合同、部署加载与结果路径。"""
+
+
+from __future__ import annotations
+
+from math import isfinite
+from pathlib import Path
+import json
+
+from artifacts import ResultStore
+from apt_detection_agent.environment.schemas import AGENT_WINDOW_NS
+from storage import atomic_json, canonical, digest, file_hash, path_component
+
+
+def detector_result_root(
+    detector_output_root, dataset, method, experiment="default"
+):
+    """数据盘根目录下的真实实验目录，不创建别名或软链接。"""
+    return (
+        Path(detector_output_root)
+        / path_component(dataset)
+        / path_component(method)
+        / path_component(experiment)
+    )
+
+
+# AGENT_WINDOW_NS - 1) // AGENT_WINDOW_NS * AGENT_WINDOW_NS)。
+def score_release_end(row):
+    """First closed Agent window in which all scorer inputs are available."""
+
+    event = row.get("score_event_time", row["event_ns"])
+    event_max = row.get("event_time_max", event)
+    return max(
+        (event_max // AGENT_WINDOW_NS + 1) * AGENT_WINDOW_NS,
+        ((row["available_ns"] + AGENT_WINDOW_NS - 1) // AGENT_WINDOW_NS)
+        * AGENT_WINDOW_NS,
+    )
+
+
+def compact_score_rows(rows, inputs=None):
+    """Use the same content-addressed input references as on-disk score shards.
+
+    Runtime rows may share a large immutable native graph input list. Hash each
+    shared list once per traversal, without serializing it once per score row.
+    Optional inputs makes a diagnostic self-contained without duplicating lists.
+    """
+    references = {}
+    for original in rows:
+        row = dict(original)
+        if "required_edge_ids" in row:
+            required = row.pop("required_edge_ids")
+            identity = id(required)
+            if identity not in references:
+                references[identity] = (required, digest(required))
+            ref = references[identity][1]
+            row["required_input_ref"] = ref
+            if inputs is not None:
+                inputs.setdefault(ref, required)
+        yield row
+
+
+def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
+    if shard_by not in {"rows", "event_day"}:
+        raise ValueError("invalid shard policy")
+    if max_rows < 1:
+        raise ValueError("positive shard size required")
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    shards = []
+    buffer = []
+    previous = None
+    inputs = {}
+    last_input = None
+    shard_inputs = {}
+
+    def flush():
+        if not buffer:
+            return
+        path = root / f"scores-{len(shards):06}.jsonl"
+        with path.open("w") as f:
+            for row in buffer:
+                f.write(canonical(row) + "\n")
+        shards.append(
+            {
+                "path": path.name,
+                "checksum": file_hash(path),
+                "count": len(buffer),
+                "min_available_ns": min(r["available_ns"] for r in buffer),
+                "max_available_ns": max(r["available_ns"] for r in buffer),
+                "input_refs": dict(shard_inputs),
+            }
+        )
+        buffer.clear()
+        shard_inputs.clear()
+
+    # 逐行归一化共享输入并按窗口累积评分分片。
+    for original in rows:
+        if previous is not None and original["available_ns"] < previous:
+            raise ValueError("scores must be stream ordered")
+        if (
+            shard_by == "event_day"
+            and previous is not None
+            and original["available_ns"] // 86400000000000 != previous // 86400000000000
+        ):
+            flush()
+        row = dict(original)
+        required = row.pop("required_edge_ids")
+        cached = last_input
+        if cached is not None and cached[0] is required:
+            ref = cached[1]
+        else:
+            ref = digest(required)
+            last_input = (required, ref)
+        if ref not in inputs:
+            path = root / "inputs" / (ref[7:] + ".json")
+            atomic_json(path, required)
+            inputs[ref] = {
+                "path": str(path.relative_to(root)),
+                "checksum": file_hash(path),
+                "count": len(required),
+            }
+        row["required_input_ref"] = ref
+        shard_inputs[ref] = inputs[ref]
+        previous = row["available_ns"]
+        buffer.append(row)
+        if len(buffer) >= max_rows:
+            flush()
+    flush()
+    atomic_json(
+        root / "score_index.json", {"shards": shards, "index_hash": digest(shards)}
+    )
+    return {"score_root": str(root), "shards": shards, "score_hash": digest(shards)}
+
+
+def read_score_stream(path):
+    """评分目录相对索引文件定位，支持阶段产物的原子目录发布。"""
+    path = Path(path)
+    artifact = json.loads(path.read_text())
+    artifact["score_root"] = str((path.parent / artifact["score_root"]).resolve())
+    return artifact
+
+
+def iter_visible_rows(artifact, visible_until_exclusive):
+    if artifact.get("artifact_kind") == "runtime_resources":
+        raise ValueError("runtime resources require window inference, not score replay")
+    if "rows" in artifact:
+        yield from artifact["rows"]
+        return
+    root = Path(artifact["score_root"]).resolve()
+    inputs = {}
+    if artifact["score_hash"] != digest(artifact["shards"]):
+        raise ValueError("score shard index changed")
+    # 按可见时间选择分片并校验内容后流式读取。
+    for shard in artifact["shards"]:
+        if shard["min_available_ns"] > visible_until_exclusive:
+            continue
+        path = (root / shard["path"]).resolve()
+        if root not in path.parents or file_hash(path) != shard["checksum"]:
+            raise ValueError("score shard corrupt")
+        with path.open() as f:
+            for line in f:
+                row = json.loads(line)
+                if row["available_ns"] > visible_until_exclusive:
+                    continue
+                if "required_input_ref" in row:
+                    ref = row.pop("required_input_ref")
+                    descriptor = shard["input_refs"][ref]
+                    if ref not in inputs:
+                        source = (root / descriptor["path"]).resolve()
+                        if (
+                            root not in source.parents
+                            or file_hash(source) != descriptor["checksum"]
+                        ):
+                            raise ValueError("scorer input corrupt")
+                        values = json.loads(source.read_text())
+                        if (
+                            not isinstance(values, list)
+                            or len(values) != descriptor["count"]
+                            or digest(values) != ref
+                        ):
+                            raise ValueError("scorer input identity mismatch")
+                        inputs.clear()  # retain only the current native window
+                        inputs[ref] = values
+                    row["required_edge_ids"] = inputs[ref]
+                yield row
+
+
+def verify_score_artifact(artifact):
+    if artifact.get("artifact_kind") == "runtime_resources":
+        raise ValueError(
+            "offline scores unavailable; prepare a separate experiment with offline_scoring=true"
+        )
+    if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
+        raise ValueError("score index checksum mismatch")
+    if (
+        artifact.get("fit_split") != "train"
+        or artifact.get("calibration_split") != "validation"
+    ):
+        raise ValueError("detector fit/calibration split mismatch")
+    thresholds = artifact["threshold"]
+    if not all(
+        isfinite(value)
+        for value in (
+            thresholds.values() if isinstance(thresholds, dict) else [thresholds]
+        )
+    ):
+        raise ValueError("non-finite threshold")
+    previous, count = None, 0
+    required_object, required_set = None, None
+    # 逐行核验全部评分及其共享输入关联。
+    for row in iter_visible_rows(artifact, 2**63 - 1):
+        # The shard reader owns each checksummed input list and never mutates it.
+        # Keep only the current window, while checking lineage for every score.
+        required = row["required_edge_ids"]
+        if required is not required_object:
+            required_object, required_set = required, set(required)
+        if (
+            not isinstance(row["event_ns"], int)
+            or not isinstance(row["available_ns"], int)
+            or row["available_ns"] < row["event_ns"]
+            or previous is not None
+            and row["available_ns"] < previous
+            or not isfinite(row["score"])
+            or row["percentile"] is not None
+            and not 0 <= row["percentile"] <= 1
+            or not row["node_uuids"]
+            or not all(n.startswith("node:") for n in row["node_uuids"])
+            or not row["required_edge_ids"]
+            or not set(row["edge_ids"]) <= required_set
+        ):
+            raise ValueError("score UUID/input/time/card lineage invalid")
+        previous = row["available_ns"]
+        count += 1
+    return {
+        "row_count": count,
+        "score_hash": artifact["score_hash"],
+        "time_gate_verified": True,
+    }
+
+
+def verify_prepared_artifact(artifact):
+    if artifact.get("artifact_kind") != "runtime_resources":
+        return verify_score_artifact(artifact)
+    if (
+        artifact.get("fit_split") != "train"
+        or artifact.get("calibration_split") != "validation"
+    ):
+        raise ValueError("detector fit/calibration split mismatch")
+    if any(key in artifact for key in ("rows", "shards", "score_hash", "score_root")):
+        raise ValueError("runtime resources must not contain offline scores")
+    if not artifact.get("runtime_backend") or not artifact.get("resource_files"):
+        raise ValueError("runtime resources require a backend and frozen files")
+    threshold = artifact["threshold"]
+    if not all(
+        isfinite(v)
+        for v in (threshold.values() if isinstance(threshold, dict) else [threshold])
+    ):
+        raise ValueError("non-finite threshold")
+    for reference in artifact["resource_files"]:
+        if file_hash(reference["path"]) != reference["hash"]:
+            raise ValueError("prepared runtime resource changed: " + reference["path"])
+    return {
+        "artifact_kind": "runtime_resources",
+        "resource_hash": digest(artifact["resource_files"]),
+    }
+
+
+def load_deployment(path, expected_hash=None):
+    path = Path(path)
+    if path.name == "run.json":
+        run = json.loads(path.read_text())
+        manifest = run.get("deployment")
+        if not manifest:
+            raise FileNotFoundError("detector preparation is incomplete")
+        body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
+        if (
+            digest(body) != manifest.get("deployment_hash")
+            or digest(manifest["identity"]) != manifest["job_key"]
+        ):
+            raise ValueError("deployment identity changed")
+        if expected_hash and expected_hash != manifest["deployment_hash"]:
+            raise ValueError("deployment differs from pinned resource")
+        artifact = manifest["artifact"]
+        if verify_prepared_artifact(artifact) != manifest["verification"]:
+            raise ValueError("deployment score stream changed")
+        # 权重与特征复用前也校验；不能只验证小型 run.json。
+        store = ResultStore(
+            manifest["artifact_store"], path.parent, artifact["partition"]
+        )
+        for key in manifest.get("parents", {}).values():
+            store.read(key)
+        return artifact, manifest
+    if any(
+        (path.parent / name).is_symlink()
+        for name in (
+            "manifest.json",
+            "READY",
+            "cards-index.json",
+            "score_artifact.json",
+        )
+    ):
+        raise ValueError("deployment files must be regular immutable files")
+    if not (path.parent / "READY").is_file():
+        raise FileNotFoundError("deployment not ready")
+    manifest = json.loads(path.read_text())
+    body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
+    if manifest.get("status") != "COMPLETE" or digest(body) != manifest.get(
+        "deployment_hash"
+    ):
+        raise ValueError("deployment identity changed")
+    if digest(manifest["identity"]) != manifest["job_key"]:
+        raise ValueError("deployment job key differs from source/code identity")
+    if expected_hash and expected_hash != manifest["deployment_hash"]:
+        raise ValueError("deployment differs from pinned resource")
+    if (path.parent / "READY").read_text().strip() != manifest["deployment_hash"]:
+        raise ValueError("deployment READY identity differs")
+    if file_hash(path.parent / "cards-index.json") != manifest["cards_index_hash"]:
+        raise ValueError("cards index changed")
+    artifact_path = path.parent / "score_artifact.json"
+    if file_hash(artifact_path) != manifest["artifact_file_hash"]:
+        raise ValueError("deployment artifact changed")
+    artifact = json.loads(artifact_path.read_text())
+    verification = verify_score_artifact(artifact)
+    if verification != manifest["verification"] or verification != json.loads(
+        (path.parent / "cards-index.json").read_text()
+    ):
+        raise ValueError("deployment verification summary differs from score stream")
+    if manifest["parents"] != artifact.get("dependency_hashes", {}):
+        raise ValueError("deployment dependency identity differs")
+    if (
+        artifact.get("shards") is not None
+        and sum(s["count"] for s in artifact["shards"]) != verification["row_count"]
+    ):
+        raise ValueError("deployment score row count differs from shard index")
+    return artifact, manifest

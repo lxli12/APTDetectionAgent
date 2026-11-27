@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 
-from preprocessing.datasets import source_TRAIN, source_TEST
+from apt_detection_agent.preprocessing.datasets import source_TRAIN, source_TEST
 from storage import load_yaml, project_paths, resolve_root_paths
 
 
