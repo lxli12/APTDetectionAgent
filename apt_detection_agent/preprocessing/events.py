@@ -22,59 +22,32 @@ from apt_detection_agent.utils.storage import (
 )
 
 # 类型编号沿用原方法；来源与许可证见 THIRD_PARTY_NOTICES.md 和 licenses/。
-rel2id_darpa_tc = {
-    1: "EVENT_CONNECT",
-    "EVENT_CONNECT": 1,
-    2: "EVENT_EXECUTE",
-    "EVENT_EXECUTE": 2,
-    3: "EVENT_OPEN",
-    "EVENT_OPEN": 3,
-    4: "EVENT_READ",
-    "EVENT_READ": 4,
-    5: "EVENT_RECVFROM",
-    "EVENT_RECVFROM": 5,
-    6: "EVENT_RECVMSG",
-    "EVENT_RECVMSG": 6,
-    7: "EVENT_SENDMSG",
-    "EVENT_SENDMSG": 7,
-    8: "EVENT_SENDTO",
-    "EVENT_SENDTO": 8,
-    9: "EVENT_WRITE",
-    "EVENT_WRITE": 9,
-    10: "EVENT_CLONE",
-    "EVENT_CLONE": 10,
-}
-rel2id_optc = {
-    1: "OPEN",
-    "OPEN": 1,
-    2: "READ",
-    "READ": 2,
-    3: "CREATE",
-    "CREATE": 3,
-    4: "MESSAGE",
-    "MESSAGE": 4,
-    5: "MODIFY",
-    "MODIFY": 5,
-    6: "START",
-    "START": 6,
-    7: "RENAME",
-    "RENAME": 7,
-    8: "DELETE",
-    "DELETE": 8,
-    9: "TERMINATE",
-    "TERMINATE": 9,
-    10: "WRITE",
-    "WRITE": 10,
-}
-ntype2id = {
-    1: "subject",
-    "subject": 1,
-    2: "file",
-    "file": 2,
-    3: "netflow",
-    "netflow": 3,
-}
-possible_events_darpa_tc = {
+DARPA_RELATIONS = (
+    "EVENT_CONNECT",
+    "EVENT_EXECUTE",
+    "EVENT_OPEN",
+    "EVENT_READ",
+    "EVENT_RECVFROM",
+    "EVENT_RECVMSG",
+    "EVENT_SENDMSG",
+    "EVENT_SENDTO",
+    "EVENT_WRITE",
+    "EVENT_CLONE",
+)
+OPTC_RELATIONS = (
+    "OPEN",
+    "READ",
+    "CREATE",
+    "MESSAGE",
+    "MODIFY",
+    "START",
+    "RENAME",
+    "DELETE",
+    "TERMINATE",
+    "WRITE",
+)
+NODE_TYPES = ("subject", "file", "netflow")
+DARPA_EVENTS = {
     ("subject", "subject"): [
         "EVENT_READ",
         "EVENT_WRITE",
@@ -116,12 +89,8 @@ possible_events_darpa_tc = {
 
 
 # OpTC 词表保留全部节点类型对与关系组合，不凭空添加端点限制。
-possible_events_optc = {
-    (src_type, dst_type): [event for event in rel2id_optc if isinstance(event, str)]
-    for src_type in ntype2id
-    if isinstance(src_type, str)
-    for dst_type in ntype2id
-    if isinstance(dst_type, str)
+OPTC_EVENTS = {
+    (source, target): OPTC_RELATIONS for source in NODE_TYPES for target in NODE_TYPES
 }
 
 
@@ -397,8 +366,8 @@ def input_identity(params, partition, source):
 def source_relations(partition):
     """使用固定关系白名单，不读取另一份Python源码。"""
     dataset.public_dataset(partition)
-    relations = rel2id_optc if partition.startswith("optc_") else rel2id_darpa_tc
-    return sorted(k for k in relations if isinstance(k, str))
+    relations = OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS
+    return sorted(relations)
 
 
 def validate_public_manifest(path):

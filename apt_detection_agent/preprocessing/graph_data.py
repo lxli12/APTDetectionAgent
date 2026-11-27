@@ -597,24 +597,18 @@ def compute_tgn_graphs(
 
 
 def get_node_map(from_zero=False):
-    """返回原方法的双向节点类型编号。"""
-    if from_zero:
-        return decrement_dict(events.ntype2id)
-    return events.ntype2id
+    """按公共节点类型顺序生成双向类别编号。"""
+    return type_indices(events.NODE_TYPES, from_zero)
 
 
 def get_rel2id(cfg, from_zero=False):
-    """按分区类别选择原方法关系编号，可转换为从零开始的类别索引。"""
-    dataset_name = cfg.dataset.name.lower()
-
-    if dataset_name.startswith("optc_"):
-        return decrement_dict(events.rel2id_optc) if from_zero else events.rel2id_optc
-    else:
-        return (
-            decrement_dict(events.rel2id_darpa_tc)
-            if from_zero
-            else events.rel2id_darpa_tc
-        )
+    """按分区类别和原始关系顺序生成双向类别编号。"""
+    vocabulary = (
+        events.OPTC_RELATIONS
+        if cfg.dataset.name.lower().startswith("optc_")
+        else events.DARPA_RELATIONS
+    )
+    return type_indices(vocabulary, from_zero)
 
 
 def get_num_edge_type(cfg):
@@ -627,15 +621,16 @@ def get_num_edge_type(cfg):
 def get_possible_events(cfg):
     """按数据集类别取得节点类型对允许的关系编码。"""
     if cfg.dataset.name.lower().startswith("optc_"):
-        return events.possible_events_optc
-    return events.possible_events_darpa_tc
+        return events.OPTC_EVENTS
+    return events.DARPA_EVENTS
 
 
-def decrement_dict(d):
-    """将双向类型字典中的整数编号统一改为从零开始。"""
+def type_indices(vocabulary, from_zero=False):
+    """从唯一有序词表派生名称与整数的双向映射。"""
     return {
-        k - 1 if isinstance(k, int) else k: v - 1 if isinstance(v, int) else v
-        for k, v in d.items()
+        key: value
+        for index, name in enumerate(vocabulary, start=0 if from_zero else 1)
+        for key, value in ((index, name), (name, index))
     }
 
 
