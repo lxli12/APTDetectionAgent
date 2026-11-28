@@ -969,26 +969,35 @@ def prepare_ocr(config):
             "hash": file_hash(calibration_path / "calibration.json"),
         },
     }
-    artifact["runtime_backend"] = {
-        "kind": "ocr_apt",
-        "device": load_yaml(resource_root() / "configs/execution.yaml")[
-            "detector_inference"
-        ]["devices"][template],
-        "template_id": template,
-        "partition": partition,
-        "profile": profile,
-        "window_ns": index["window_ns"],
-        "graph_mode": index.get("graph_mode", "fixed"),
-        "test_dates": index.get("test_dates", []),
-        "relation_vocabulary": list(vocabulary),
-        "source_snapshot_hash": index["source_snapshot_hash"],
-        "frozen_config_hash": index.get("frozen_config_hash"),
-        "resources": resources,
-        "update_order": "score_before_update",
-        "time_bounds": time_bounds,
-        "subgraphs": config.get("subgraphs")
-        or load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")["subgraphs"],
-    }
+    runtime = load_yaml(resource_root() / "configs/execution.yaml")[
+        "detector_inference"
+    ]
+    runtime["device"] = runtime.pop("devices")[template]
+    artifact["runtime_backend"] = runtime_descriptor(
+        template,
+        config["result_run"],
+        None,
+        {
+            **runtime,
+            "log_path": str(Path(config["result_run"]) / "logs/native-inference.log"),
+            "template_id": template,
+            "partition": partition,
+            "profile": profile,
+            "window_ns": index["window_ns"],
+            "graph_mode": index.get("graph_mode", "fixed"),
+            "test_dates": index.get("test_dates", []),
+            "relation_vocabulary": list(vocabulary),
+            "source_snapshot_hash": index["source_snapshot_hash"],
+            "frozen_config_hash": index.get("frozen_config_hash"),
+            "resources": resources,
+            "update_order": "score_before_update",
+            "time_bounds": time_bounds,
+            "subgraphs": config.get("subgraphs")
+            or load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
+                "subgraphs"
+            ],
+        },
+    )
     artifact["resource_files"] = [
         {"path": value["path"], "hash": value["hash"]}
         for value in resources.values()

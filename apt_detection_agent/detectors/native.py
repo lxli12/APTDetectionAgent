@@ -6,13 +6,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
 from io import BytesIO
+from itertools import groupby
 import json
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
 import random
-import resource
 import sqlite3
 import subprocess
 import sys
@@ -28,24 +28,34 @@ import yaml
 
 from apt_detection_agent.detectors.features import orthrus as features
 from apt_detection_agent.detectors.features.nodlink import project_event, project_node
+from apt_detection_agent.detectors.features.ocr_apt import ocr_features
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
-from apt_detection_agent.detectors.interface import WindowResult
+from apt_detection_agent.detectors.interface import BatchedDetector, WindowResult
+from apt_detection_agent.detectors.inference import (
+    load_ocr_model,
+    ocr_score_rows,
+    ocr_scores,
+)
 from apt_detection_agent.detectors.models import orthrus as model
 from apt_detection_agent.detectors.models.nodlink import (
     NodlinkGraph,
     VariationalAutoencoder,
 )
 from apt_detection_agent.detectors.models.velox import VeloxModel
+from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.preprocessing.events import Edge
+from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
 from apt_detection_agent.utils.configuration import SEED, resource_root
 from apt_detection_agent.utils.runtime import (
-    gpu_memory_usage,
+    measure_resources,
     log_tqdm,
     release_gpu_cache,
 )
+
+from apt_detection_agent.utils.storage import digest, file_hash
 
 
 def runtime_descriptor(method, root, store, options):
@@ -55,18 +65,19 @@ def runtime_descriptor(method, root, store, options):
         "kind": "native",
         "method": method,
         "training_root": str(root),
-        "graph_store": str(store),
+        **({"graph_store": str(store)} if store is not None else {}),
         **options,
     }
 
 
-class FrozenNativeBackend:
+class DetectorWorker:
     """通过常驻本地进程推进冻结检测器，避免逐窗重载模型。"""
 
     uses_precomputed_scores = False
 
     def __init__(self, descriptor, dataset):
         """启动配置指定设备上的常驻进程，并等待冻结资源装载完成。"""
+        began = time.perf_counter()
         self.descriptor = deepcopy(descriptor)
         self.dataset = dataset
         parent, child = Pipe()
@@ -100,7 +111,8 @@ class FrozenNativeBackend:
         child.close()
         self.connection.send(descriptor)
         try:
-            self._receive(descriptor["startup_timeout_seconds"])
+            self.loading = self._receive(descriptor["startup_timeout_seconds"])
+            self.loading["startup_seconds"] = time.perf_counter() - began
         except BaseException:
             self.close()
             raise
@@ -200,29 +212,28 @@ def _worker(connection, descriptor):
             torch.manual_seed(SEED)
             if descriptor["device"].startswith("cuda"):
                 torch.cuda.set_device(torch.device(descriptor["device"]))
-            model = {
-                "nodlink": NodlinkRuntime,
-                "orthrus": OrthrusRuntime,
-                "velox": VeloxRuntime,
-            }[descriptor["method"]](descriptor)
-            connection.send({"result": {"pid": os.getpid()}})
+            with measure_resources(descriptor["device"]) as loading:
+                model = {
+                    "nodlink": NodlinkRuntime,
+                    "orthrus": OrthrusRuntime,
+                    "velox": VeloxRuntime,
+                    "ocr_apt": OCRRuntime,
+                }[descriptor["method"]](descriptor)
+            connection.send({"result": {**loading, "worker_pid": os.getpid()}})
             while True:
                 operation, value = connection.recv()
                 if operation == "close":
                     break
                 try:
                     if operation == "window":
-                        rows = model.advance_window(*value)
+                        with measure_resources(descriptor["device"]) as cost:
+                            rows = model.advance_window(*value)
                         result = {
                             "rows": rows,
                             "metrics": {
                                 "worker_pid": os.getpid(),
                                 "resource_scope": "dedicated_detector_process",
-                                "peak_cpu_rss_bytes": resource.getrusage(
-                                    resource.RUSAGE_SELF
-                                ).ru_maxrss
-                                * (1 if sys.platform == "darwin" else 1024),
-                                **gpu_memory_usage(descriptor["device"]),
+                                **cost,
                                 "input_coverage": model.coverage,
                             },
                         }
@@ -242,6 +253,188 @@ def _worker(connection, descriptor):
             connection.send({"error": traceback.format_exc()})
         finally:
             connection.close()
+
+
+class OCRRuntime(BatchedDetector):
+    """由当前已释放事件构图，执行冻结 OCR-APT 类型网络与子图关联。"""
+
+    uses_precomputed_scores = False
+    update_order = "score_before_update"
+
+    def __init__(self, descriptor):
+        """校验并装载冻结模型、校准及构图资源，建立独立随机状态。"""
+        self.descriptor = deepcopy(descriptor)
+        self.identity = digest(descriptor)
+        self.nodes = {}
+        self.interval = descriptor["window_ns"]
+        for name, entry in descriptor["resources"].items():
+            if name == "text":
+                for filename, checksum in entry["files"].items():
+                    if file_hash(Path(entry["path"]) / filename) != checksum:
+                        raise ValueError("frozen text entry changed")
+            elif file_hash(entry["path"]) != entry["hash"]:
+                raise ValueError("frozen model/calibration changed")
+        calibration = json.loads(
+            Path(descriptor["resources"]["calibration"]["path"]).read_text()
+        )
+        self.calibration = calibration["sorted_benign_scores"]
+        self.threshold = calibration["threshold"]
+        with torch.random.fork_rng():
+            torch.manual_seed(SEED)
+            self.model = load_ocr_model(descriptor)
+        self.device = self.model.device
+        self.graph_buffer = None
+        if descriptor.get("graph_mode") == "pidsmaker":
+            self.graph_buffer = NativeGraphBuffer(
+                SimpleNamespace(
+                    time_window_size=self.interval / 60000000000, fuse_edge=True
+                ),
+                descriptor["test_dates"],
+            )
+        self.reset()
+
+    def reset(self):
+        """恢复图缓冲、时间进度及固定种子的随机状态。"""
+        self.end = None
+        if self.graph_buffer is not None:
+            self.graph_buffer.reset()
+        self.cpu_rng = torch.Generator().manual_seed(SEED).get_state()
+        self.cuda_rng = (
+            torch.Generator(device=self.device).manual_seed(SEED).get_state()
+            if str(self.device).startswith("cuda")
+            else None
+        )
+
+    def snapshot(self):
+        """保存当前窗口、图缓冲进度及独立随机状态。"""
+        return _serialize(
+            {
+                "identity": self.identity,
+                "end": self.end,
+                "completed_windows": (
+                    self.graph_buffer.completed if self.graph_buffer else 0
+                ),
+                "cpu_rng": self.cpu_rng.tolist(),
+                "cuda_rng": (
+                    self.cuda_rng.tolist() if self.cuda_rng is not None else None
+                ),
+            }
+        )
+
+    def restore(self, state):
+        """验证冻结资源身份并恢复窗口处理状态。"""
+        state = _deserialize(state)
+        if state["identity"] != self.identity:
+            raise ValueError("OCR snapshot identity differs")
+        self.end = state["end"]
+        if self.graph_buffer is not None:
+            self.graph_buffer.completed = state["completed_windows"]
+        self.cpu_rng = torch.tensor(state["cpu_rng"], dtype=torch.uint8)
+        self.cuda_rng = (
+            torch.tensor(state["cuda_rng"], dtype=torch.uint8)
+            if state["cuda_rng"] is not None
+            else None
+        )
+
+    def synchronize(self):
+        """等待本后端 CUDA 操作完成以获得准确阶段耗时。"""
+        if str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
+
+    def advance_window(self, start, end, edges, nodes):
+        """在独立进程内处理完整窗口，并记录原始事件覆盖量。"""
+        self.nodes = nodes
+        self.coverage = {"input_events": len(edges)}
+        return (
+            super()
+            .advance_window(start, end, [Edge.model_validate(edge) for edge in edges])
+            .rows
+        )
+
+    def native_batches(self, start, end, edges):
+        """按冻结构图规则生成当前完整窗口的原生批次。"""
+        if (
+            start % self.interval
+            or end % self.interval
+            or end <= start
+            or (self.end is not None and start < self.end)
+        ):
+            raise ValueError("ordered complete feature windows required")
+        edges = tuple(edges)
+        if any((not start <= e.event_ns < end for e in edges)):
+            raise ValueError("future/outside-window event")
+        if list(edges) != sorted(edges, key=lambda e: (e.event_ns, e.edge_id)):
+            raise ValueError("unordered OCR input")
+        if len({e.edge_id for e in edges}) != len(edges):
+            raise ValueError("duplicate OCR input")
+        if self.graph_buffer is not None:
+            for selected, raw in self.graph_buffer.advance(start, end, edges):
+                yield (start, end, tuple(selected), end, [e.edge_id for e in raw])
+        else:
+            for bucket, rows in groupby(
+                edges, key=lambda e: e.event_ns // self.interval
+            ):
+                rows = tuple(rows)
+                yield (
+                    bucket * self.interval,
+                    (bucket + 1) * self.interval,
+                    rows,
+                    (bucket + 1) * self.interval,
+                    [e.edge_id for e in rows],
+                )
+        self.end = end
+
+    def feature_update(self, batch):
+        """将可见事件和节点转换为训练词表对应的 OCR 特征。"""
+        start, end, edges, release_end, required = batch
+        nodes = [
+            self.nodes[uuid]
+            for uuid in sorted({n for e in edges for n in (e.src_uuid, e.dst_uuid)})
+        ]
+        view = {
+            "partition": self.descriptor["partition"],
+            "split": "test",
+            "start_ns": start,
+            "end_ns": end,
+            "available_ns": release_end,
+            "input_edge_ids": required,
+            "source_snapshot_hash": self.descriptor["source_snapshot_hash"],
+            "frozen_config_hash": self.descriptor.get("frozen_config_hash"),
+            "relation_vocabulary": self.descriptor["relation_vocabulary"],
+            "nodes": nodes,
+            "edges": [e.model_dump() for e in edges],
+        }
+        data, metadata = ocr_features(view, self.descriptor["time_bounds"])
+        return (data, metadata, view["edges"])
+
+    def infer(self, features):
+        """在独立随机状态下执行冻结网络，随后保存本后端随机进度。"""
+        devices = [torch.device(self.device)] if self.cuda_rng is not None else []
+        with torch.random.fork_rng(devices=devices):
+            torch.set_rng_state(self.cpu_rng)
+            if self.cuda_rng is not None:
+                torch.cuda.set_rng_state(self.cuda_rng, self.device)
+            scores = ocr_scores(self.model, features[0])
+            self.cpu_rng = torch.get_rng_state()
+            if self.cuda_rng is not None:
+                self.cuda_rng = torch.cuda.get_rng_state(self.device)
+        return scores
+
+    def update_state(self, features, scores):
+        """冻结网络不更新权重、中心或半径。"""
+        pass
+
+    def materialize_rows(self, features, scores):
+        """将节点分数转换为当前窗口异常子图与原始事件引用。"""
+        rows = ocr_score_rows(scores, features[1], self.calibration)
+        return score_window_subgraphs(
+            rows,
+            features[1],
+            features[2],
+            self.descriptor["subgraphs"],
+            self.threshold,
+            self.calibration,
+        )
 
 
 class VeloxRuntime:

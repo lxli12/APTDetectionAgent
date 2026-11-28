@@ -112,16 +112,33 @@ def evaluate_dataset(config, dataset):
                 },
             )
         replay = TimeGatedReplayEngine(adapter, task)
-        streams, timing = infer_windows(replay, manager, artifacts, outputs)
+        streams, timing, pipeline = infer_windows(replay, manager, artifacts, outputs)
+        loading_by_method = {
+            name: backend.loading for name, backend in backends.items()
+        }
         universe = replay.nodes
     finally:
         for backend in backends.values():
-            close = getattr(backend, "close", None)
-            if close:
-                close()
+            backend.close()
         adapter.close()
     # 测试标签只在冻结推理全部结束后读取，不参与模型、阈值或状态选择。
-    metadata = project_paths(config.data_root, config.result_root)["data"]["metadata"]
+    paths = project_paths(config.data_root, config.result_root)
+    shared_path = (
+        paths["result"]["evaluation"]
+        / "detectors"
+        / dataset
+        / config.experiment
+        / "runtime.json"
+    )
+    atomic_json(
+        shared_path,
+        {
+            "loading": loading,
+            "inference": pipeline,
+            "scope": "shared coordinator and detector children; CPU time and GPU counters belong to coordinator only",
+        },
+    )
+    metadata = paths["data"]["metadata"]
     attacks, starts = load_ground_truth(metadata, dataset)
     reports = {}
     for name, stream in streams.items():
@@ -140,7 +157,12 @@ def evaluate_dataset(config, dataset):
         result["campaign_recall"] = (
             len(result["campaign_hits"]) / len(attacks) if attacks else None
         )
-        result["runtime"] = {"loading": loading, **timing[name]}
+        result["runtime"] = {
+            "preparation_resources": str(roots[name] / "resources.json"),
+            "loading": loading_by_method[name],
+            **timing[name],
+            "shared_pipeline": str(shared_path),
+        }
         result["metadata"] = {
             "dataset": dataset,
             "method": name,
@@ -151,13 +173,14 @@ def evaluate_dataset(config, dataset):
         }
         write_effectiveness(outputs[name], result)
         reports[name] = str(outputs[name] / "metrics.json")
-    return {"dataset": dataset, "reports": reports}
+    return {"dataset": dataset, "reports": reports, "shared_runtime": str(shared_path)}
 
 
 def infer_windows(replay, manager, artifacts, outputs):
     """完整读取每个窗口，按环境并行发布结果并流式保存评分及计时。"""
     shards = {name: [] for name in artifacts}
     observations = {name: [] for name in artifacts}
+    parallel_windows = []
     with measure_resources() as total, Progress(
         total=len(replay.windows), desc="Detector test windows", unit="window"
     ) as progress:
@@ -165,6 +188,7 @@ def infer_windows(replay, manager, artifacts, outputs):
             telemetry = manager.advance_window(
                 window["window_start"], window["window_end"], replay.batch
             )
+            parallel_windows.append(telemetry["all_detectors_ms"] / 1000)
             required = [edge.edge_id for edge in replay.batch]
             for info in telemetry["detectors"]:
                 name = info["detector_id"]
@@ -172,7 +196,6 @@ def infer_windows(replay, manager, artifacts, outputs):
                     {
                         **info,
                         "window_end_ns": window["window_end"],
-                        "parallel_window_ms": telemetry["all_detectors_ms"],
                     }
                 )
                 target = outputs[name] / "scores" / f"window-{replay.sequence:06d}"
@@ -210,18 +233,19 @@ def infer_windows(replay, manager, artifacts, outputs):
         atomic_json(outputs[name] / "scores.json", streams[name])
         values = observations[name]
         reports[name] = {
-            "pipeline": total,
             "resource_scope": sorted(
                 {row.get("resource_scope", "unspecified") for row in values}
             ),
             "inference_scope": "complete detector window: visible-node lookup, feature transformation, frozen scoring, state update and IPC; excludes result persistence",
-            "memory_scope": "backend process lifetime peak; pipeline RSS includes children when child_rss_available is true",
+            "memory_scope": "per-window worker RSS sampled every 50 ms; CUDA allocator peaks reset per window; includes resident model",
             "inference_seconds": sum(row["total_ms"] for row in values) / 1000,
+            "worker_seconds": sum(row["wall_seconds"] for row in values),
+            "cpu_seconds": sum(row["cpu_seconds"] for row in values),
             "window_inference_seconds": distribution(
                 [row["total_ms"] / 1000 for row in values]
             ),
             "windows_over_15min": sum(
-                row["parallel_window_ms"] > WINDOW_NS / 1e6 for row in values
+                row["total_ms"] > WINDOW_NS / 1e6 for row in values
             ),
             "window_count": len(values),
             **{
@@ -230,6 +254,7 @@ def infer_windows(replay, manager, artifacts, outputs):
                     default=None,
                 )
                 for key in (
+                    "peak_cpu_percent",
                     "peak_cpu_rss_bytes",
                     "peak_gpu_allocated_bytes",
                     "peak_gpu_reserved_bytes",
@@ -237,7 +262,18 @@ def infer_windows(replay, manager, artifacts, outputs):
             },
         }
         atomic_json(outputs[name] / "windows.json", values)
-    return streams, reports
+    return (
+        streams,
+        reports,
+        {
+            **total,
+            "window_parallel_seconds": distribution(parallel_windows),
+            "windows_over_15min": sum(
+                value > WINDOW_NS / 1e9 for value in parallel_windows
+            ),
+            "window_count": len(parallel_windows),
+        },
+    )
 
 
 if __name__ == "__main__":

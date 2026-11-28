@@ -5,14 +5,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import heapq
-from itertools import groupby
 import json
 import math
 from pathlib import Path
 import re
-from threading import Lock
 import time
-from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -24,33 +21,23 @@ from apt_detection_agent.detectors.artifacts import (
     load_deployment,
     verify_prepared_artifact,
 )
-from apt_detection_agent.detectors.features.ocr_apt import ocr_features
 from apt_detection_agent.detectors.inference import (
-    load_ocr_model,
-    ocr_score_rows,
-    ocr_scores,
     score_is_anomalous,
 )
-from apt_detection_agent.detectors.interface import BatchedDetector, Detector
-from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
-from apt_detection_agent.detectors.native import FrozenNativeBackend
-from apt_detection_agent.environment.windows import Visibility, verify_timing_evidence
-from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
+from apt_detection_agent.detectors.interface import Detector
+from apt_detection_agent.detectors.native import DetectorWorker
+from apt_detection_agent.environment.windows import verify_timing_evidence
 from apt_detection_agent.utils.configuration import (
-    SEED,
     TEST_PARTITIONS,
     TRAIN_PARTITIONS,
     WINDOW_NS,
 )
 from apt_detection_agent.utils.runtime import (
-    gpu_memory_usage,
     measured,
     profile_identity,
     release_gpu_cache,
 )
-from apt_detection_agent.utils.storage import digest, file_hash
-
-_OCR_RNG_LOCK = Lock()
+from apt_detection_agent.utils.storage import digest
 
 
 class PublicMetadata(BaseModel):
@@ -434,22 +421,15 @@ def load_backends(descriptors, dataset):
     """只装载当前支持的冻结后端，不调用训练入口。"""
 
     result = {}
-    for detector_id, descriptor in descriptors.items():
-        if descriptor["kind"] == "native":
-            backend = FrozenNativeBackend(descriptor, dataset)
+    try:
+        for detector_id, descriptor in descriptors.items():
+            backend = DetectorWorker(descriptor, dataset)
             backend.descriptor_hash = digest(descriptor)
             result[detector_id] = backend
-            continue
-        if descriptor.get("update_order") != "score_before_update":
-            raise ValueError("frozen score-before-update descriptor required")
-        if descriptor["kind"] == "ocr_apt":
-            backend = FrozenOCRBackend(descriptor, dataset)
-        else:
-            raise ValueError(
-                "native cold backend is not implemented/admitted for this descriptor"
-            )
-        backend.descriptor_hash = digest(descriptor)
-        result[detector_id] = backend
+    except BaseException:
+        for backend in result.values():
+            backend.close()
+        raise
     return result
 
 
@@ -457,174 +437,3 @@ def measure_window(backend: Detector, detector_id: str, start: int, end: int, ed
     """执行一个冻结后端窗口并附加方法身份和耗时。"""
     result = backend.advance_window(start, end, edges)
     return result.rows, {"detector_id": detector_id, **result.metrics}
-
-
-class FrozenOCRBackend(BatchedDetector):
-    """由当前已释放事件构图，执行冻结 OCR-APT 类型网络与子图关联。"""
-
-    uses_precomputed_scores = False
-    update_order = "score_before_update"
-
-    def __init__(self, descriptor, dataset):
-        """校验并装载冻结模型、校准及构图资源，建立独立随机状态。"""
-        self.descriptor = deepcopy(descriptor)
-        self.identity = digest(descriptor)
-        self.dataset = dataset
-        self.interval = descriptor["window_ns"]
-        for name, entry in descriptor["resources"].items():
-            if name == "text":
-                for filename, checksum in entry["files"].items():
-                    if file_hash(Path(entry["path"]) / filename) != checksum:
-                        raise ValueError("frozen text entry changed")
-            elif file_hash(entry["path"]) != entry["hash"]:
-                raise ValueError("frozen model/calibration changed")
-        calibration = json.loads(
-            Path(descriptor["resources"]["calibration"]["path"]).read_text()
-        )
-        self.calibration = calibration["sorted_benign_scores"]
-        self.threshold = calibration["threshold"]
-        with _OCR_RNG_LOCK, torch.random.fork_rng():
-            torch.manual_seed(SEED)
-            self.model = load_ocr_model(descriptor)
-        self.device = self.model.device
-        self.graph_buffer = None
-        if descriptor.get("graph_mode") == "pidsmaker":
-            self.graph_buffer = NativeGraphBuffer(
-                SimpleNamespace(
-                    time_window_size=self.interval / 60000000000, fuse_edge=True
-                ),
-                descriptor["test_dates"],
-            )
-        self.reset()
-
-    def reset(self):
-        """恢复图缓冲、时间进度及固定种子的随机状态。"""
-        self.end = None
-        if self.graph_buffer is not None:
-            self.graph_buffer.reset()
-        self.cpu_rng = torch.Generator().manual_seed(SEED).get_state()
-        self.cuda_rng = (
-            torch.Generator(device=self.device).manual_seed(SEED).get_state()
-            if str(self.device).startswith("cuda")
-            else None
-        )
-
-    def snapshot(self):
-        """保存当前窗口、图缓冲进度及独立随机状态。"""
-        return {
-            "identity": self.identity,
-            "end": self.end,
-            "completed_windows": (
-                self.graph_buffer.completed if self.graph_buffer else 0
-            ),
-            "cpu_rng": self.cpu_rng.tolist(),
-            "cuda_rng": self.cuda_rng.tolist() if self.cuda_rng is not None else None,
-        }
-
-    def restore(self, state):
-        """验证冻结资源身份并恢复窗口处理状态。"""
-        if state["identity"] != self.identity:
-            raise ValueError("OCR snapshot identity differs")
-        self.end = state["end"]
-        if self.graph_buffer is not None:
-            self.graph_buffer.completed = state["completed_windows"]
-        self.cpu_rng = torch.tensor(state["cpu_rng"], dtype=torch.uint8)
-        self.cuda_rng = (
-            torch.tensor(state["cuda_rng"], dtype=torch.uint8)
-            if state["cuda_rng"] is not None
-            else None
-        )
-
-    def synchronize(self):
-        """等待本后端 CUDA 操作完成以获得准确阶段耗时。"""
-        if str(self.device).startswith("cuda"):
-            torch.cuda.synchronize(self.device)
-
-    def memory_usage(self):
-        """报告当前设备的显存使用量。"""
-        return gpu_memory_usage(self.device)
-
-    def native_batches(self, start, end, edges):
-        """按冻结构图规则生成当前完整窗口的原生批次。"""
-        if (
-            start % self.interval
-            or end % self.interval
-            or end <= start
-            or (self.end is not None and start < self.end)
-        ):
-            raise ValueError("ordered complete feature windows required")
-        edges = tuple(edges)
-        if any((not start <= e.event_ns < end for e in edges)):
-            raise ValueError("future/outside-window event")
-        if list(edges) != sorted(edges, key=lambda e: (e.event_ns, e.edge_id)):
-            raise ValueError("unordered OCR input")
-        if len({e.edge_id for e in edges}) != len(edges):
-            raise ValueError("duplicate OCR input")
-        if self.graph_buffer is not None:
-            for selected, raw in self.graph_buffer.advance(start, end, edges):
-                yield (start, end, tuple(selected), end, [e.edge_id for e in raw])
-        else:
-            for bucket, rows in groupby(
-                edges, key=lambda e: e.event_ns // self.interval
-            ):
-                rows = tuple(rows)
-                yield (
-                    bucket * self.interval,
-                    (bucket + 1) * self.interval,
-                    rows,
-                    (bucket + 1) * self.interval,
-                    [e.edge_id for e in rows],
-                )
-        self.end = end
-
-    def feature_update(self, batch):
-        """将可见事件和节点转换为训练词表对应的 OCR 特征。"""
-        start, end, edges, release_end, required = batch
-        nodes = [
-            self.dataset.node(uuid, Visibility(release_end)).model_dump()
-            for uuid in sorted({n for e in edges for n in (e.src_uuid, e.dst_uuid)})
-        ]
-        view = {
-            "partition": self.descriptor["partition"],
-            "split": "test",
-            "start_ns": start,
-            "end_ns": end,
-            "available_ns": release_end,
-            "input_edge_ids": required,
-            "source_snapshot_hash": self.descriptor["source_snapshot_hash"],
-            "frozen_config_hash": self.descriptor.get("frozen_config_hash"),
-            "relation_vocabulary": self.descriptor["relation_vocabulary"],
-            "nodes": nodes,
-            "edges": [e.model_dump() for e in edges],
-        }
-        data, metadata = ocr_features(view, self.descriptor["time_bounds"])
-        return (data, metadata, view["edges"])
-
-    def infer(self, features):
-        """在独立随机状态下执行冻结网络，随后保存本后端随机进度。"""
-        devices = [torch.device(self.device)] if self.cuda_rng is not None else []
-        with _OCR_RNG_LOCK, torch.random.fork_rng(devices=devices):
-            torch.set_rng_state(self.cpu_rng)
-            if self.cuda_rng is not None:
-                torch.cuda.set_rng_state(self.cuda_rng, self.device)
-            scores = ocr_scores(self.model, features[0])
-            self.cpu_rng = torch.get_rng_state()
-            if self.cuda_rng is not None:
-                self.cuda_rng = torch.cuda.get_rng_state(self.device)
-        return scores
-
-    def update_state(self, features, scores):
-        """冻结网络不更新权重、中心或半径。"""
-        pass
-
-    def materialize_rows(self, features, scores):
-        """将节点分数转换为当前窗口异常子图与原始事件引用。"""
-        rows = ocr_score_rows(scores, features[1], self.calibration)
-        return score_window_subgraphs(
-            rows,
-            features[1],
-            features[2],
-            self.descriptor["subgraphs"],
-            self.threshold,
-            self.calibration,
-        )
