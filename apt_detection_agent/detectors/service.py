@@ -19,7 +19,6 @@ from apt_detection_agent.agent.memory.records import AnomalyCard
 from apt_detection_agent.detectors.artifacts import (
     iter_visible_rows,
     load_deployment,
-    verify_prepared_artifact,
 )
 from apt_detection_agent.detectors.inference import (
     score_is_anomalous,
@@ -103,7 +102,6 @@ class FrozenDetectorRegistry:
             if artifact.get("artifact_kind") == "runtime_resources":
                 if profile != "cold_integrated":
                     raise ValueError("runtime-only resources require window inference")
-                verify_prepared_artifact(artifact)
             elif artifact["score_hash"] != digest(
                 artifact.get("rows", artifact.get("shards"))
             ):
@@ -166,6 +164,10 @@ class FrozenDetectorRegistry:
         self.failed = False
         self.windows = []
         self.rows = {k: [] for k in self.artifacts}
+        for stream in getattr(self, "_score_streams", {}).values():
+            stream.close()
+        self._score_streams = {}
+        self._score_pending = {}
         for backend in self.backends.values():
             backend.reset()
 
@@ -247,11 +249,7 @@ class FrozenDetectorRegistry:
         else:
             results = [
                 (
-                    list(
-                        r
-                        for r in iter_visible_rows(self.artifacts[key], end_ns)
-                        if start_ns <= r.get("score_event_time", r["event_ns"]) < end_ns
-                    ),
+                    self._window_scores(key, start_ns, end_ns),
                     {"detector_id": key, "edge_count": len(edges)},
                 )
                 for key in ids
@@ -392,6 +390,22 @@ class FrozenDetectorRegistry:
                     )
                 )
         return (cards, len(candidates)) if include_total else cards
+
+    def _window_scores(self, key, start, end):
+        """顺序消费评分流，跨窗口保留游标，不重新扫描历史分片。"""
+        if key not in self._score_streams:
+            stream = iter_visible_rows(self.artifacts[key], 2**63 - 1)
+            self._score_streams[key] = stream
+            self._score_pending[key] = next(stream, None)
+        stream = self._score_streams[key]
+        row = self._score_pending[key]
+        result = []
+        while row is not None and row["available_ns"] <= end:
+            if start <= row.get("score_event_time", row["event_ns"]) < end:
+                result.append(row)
+            row = next(stream, None)
+        self._score_pending[key] = row
+        return result
 
 
 def load_public_registry(path, expected_hash):

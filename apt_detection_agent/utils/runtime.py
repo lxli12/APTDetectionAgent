@@ -58,7 +58,8 @@ class Progress(tqdm):
         )
         kwargs.setdefault("leave", True)
         kwargs.setdefault("disable", settings["mode"] == "off")
-        super().__init__(iterable, desc=desc, **kwargs)
+        kwargs.setdefault("dynamic_ncols", not self.log_mode)
+        super().__init__(iterable, desc=f"{self.started_at} - {desc}", **kwargs)
 
     def display(self, msg=None, pos=None):
         """去重并限频输出进度，完成帧仅记录一次。"""
@@ -74,12 +75,10 @@ class Progress(tqdm):
             if text == self._last_logged_text:
                 return True
             self._last_logged_text = text
-            self.fp.write(f"{self.started_at} - {text}\n")
+            self.fp.write(f"{text}\n")
             self.fp.flush()
             return True
-        return super().display(
-            f"{self.started_at} - {str(self) if msg is None else msg}", pos
-        )
+        return super().display(msg, pos)
 
 
 class ResourceMeter:

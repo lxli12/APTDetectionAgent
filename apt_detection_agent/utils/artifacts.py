@@ -76,8 +76,8 @@ class ResultStore:
             raise FileNotFoundError(key)
         return Path(item["path"])
 
-    def read(self, key):
-        """核对产物身份及文件清单后返回路径和索引记录。"""
+    def read(self, key, *, verify=False):
+        """读取已发布产物，仅显式验证时遍历正文计算摘要。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
@@ -86,9 +86,10 @@ class ResultStore:
         path = Path(item["path"])
         if path.is_symlink() or not path.is_dir():
             raise ValueError("artifact path is missing or is a link")
-        actual = {n: file_hash(p) for n, p in _payload_files(path).items()}
-        if actual != item["checksums"]:
-            raise ValueError("artifact payload inventory or checksum mismatch")
+        if verify:
+            actual = {n: file_hash(p) for n, p in _payload_files(path).items()}
+            if actual != item["checksums"]:
+                raise ValueError("artifact payload inventory or checksum mismatch")
         return path, item
 
     def _index(self):

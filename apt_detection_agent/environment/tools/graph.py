@@ -4,7 +4,7 @@ from .feedback import ContractError
 from .interface import query_state, result_page
 
 from apt_detection_agent.agent.memory.records import EvidenceCard
-from apt_detection_agent.preprocessing.events import event_view
+from apt_detection_agent.preprocessing.events import Edge, event_view
 from apt_detection_agent.utils.storage import digest
 
 
@@ -15,13 +15,21 @@ def search_observed_entities(env, call, call_id):
     tr = a["time_range"]
     saved = query_state(env, a)
     if "entity_ids" not in saved:
-        saved["entity_ids"] = []
-        for uuid in sorted(env.observed_nodes):
-            node = env.adapter.node(uuid, visible)
-            if str(node.attributes.get(a["attribute_name"])) == a[
-                "attribute_value"
-            ] and env.adapter.query(visible, tr["start"], tr["end"], {uuid}, limit=1):
-                saved["entity_ids"].append(uuid)
+        candidates = {
+            uuid
+            for uuid in env.observed_nodes
+            if str(
+                env.adapter.node_attributes(uuid).attributes.get(a["attribute_name"])
+            )
+            == a["attribute_value"]
+        }
+        saved["entity_ids"] = (
+            sorted(
+                env.adapter.active_nodes(visible, tr["start"], tr["end"], candidates)
+            )
+            if candidates
+            else []
+        )
     offset = env._page_token(a)
     ids = saved["entity_ids"][offset : offset + a["matched_entities_per_page"]]
     nodes = [env.adapter.node(uuid, visible) for uuid in ids]
@@ -76,7 +84,7 @@ def read_event_ids(env, call, call_id):
     requested = a["event_ids"]
     offset = env._page_token(a)
     chosen = requested[offset : offset + a["audit_events_per_page"]]
-    rows = [env.adapter.edge(key, visible) for key in chosen]
+    rows = env.adapter.read_edges(chosen, visible)
     page = result_page(env, a, len(requested), offset, len(chosen), "events")
     if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
         raise ContractError("event_outside_visible_query_range")
@@ -86,7 +94,7 @@ def read_event_ids(env, call, call_id):
         call,
         call_id,
         {
-            "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
+            "entities": [env.adapter.node_attributes(n).model_dump() for n in nodes],
             "events": [event_view(e) for e in rows],
             "node_uuids": nodes,
             "edge_ids": [e.edge_id for e in rows],
@@ -127,7 +135,7 @@ def query_neighbors(env, call, call_id):
             )
             if neighbor not in groups:
                 groups[neighbor] = {
-                    "entity": env.adapter.node(neighbor, visible).model_dump(),
+                    "entity": env.adapter.node_attributes(neighbor).model_dump(),
                     "relations": {},
                     "first_seen": edge.event_ns,
                     "last_seen": edge.event_ns,
@@ -146,7 +154,7 @@ def query_neighbors(env, call, call_id):
             break
     if "neighbor_groups" not in saved:
         saved["neighbor_groups"] = {
-            key: {**group, "events": [edge.edge_id for edge in group["events"]]}
+            key: {**group, "events": [edge.model_dump() for edge in group["events"]]}
             for key, group in groups.items()
         }
     offset = env._page_token(a)
@@ -156,7 +164,7 @@ def query_neighbors(env, call, call_id):
         key: {
             **saved_groups[key],
             "events": [
-                env.adapter.edge(eid, visible) for eid in saved_groups[key]["events"]
+                Edge.model_construct(**edge) for edge in saved_groups[key]["events"]
             ],
         }
         for key in keys
@@ -179,7 +187,7 @@ def query_neighbors(env, call, call_id):
             "neighbors": neighbors,
             "node_uuids": nodes,
             "edge_ids": [e.edge_id for e in rows],
-            "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],
+            "entities": [env.adapter.node_attributes(n).model_dump() for n in nodes],
             "events": [event_view(e) for e in rows],
             "query_range": tr,
         },
@@ -252,7 +260,14 @@ def query_event_page(env, call, call_id):
             rows[-1].edge_id,
         )
     page = result_page(env, a, saved["total"], offset, len(rows), "events")
-    node_views = [env.adapter.node(n, visible).model_dump() for n in nodes]
+    node_views = [
+        (
+            env.adapter.node(n, visible).model_dump()
+            if n == node
+            else env.adapter.node_attributes(n).model_dump()
+        )
+        for n in nodes
+    ]
     payload = {
         "entities": node_views,
         "events": [event_view(e) for e in rows],

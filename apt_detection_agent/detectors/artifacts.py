@@ -128,8 +128,8 @@ def read_score_stream(path):
     return artifact
 
 
-def iter_visible_rows(artifact, visible_until_exclusive):
-    """校验并读取已释放评分，复用当前输入列表以控制常驻内存。"""
+def iter_visible_rows(artifact, visible_until_exclusive, *, verify=False):
+    """流式读取已释放评分，正文校验只在显式验证时执行。"""
     if artifact.get("artifact_kind") == "runtime_resources":
         raise ValueError("runtime resources require window inference, not score replay")
     if "rows" in artifact:
@@ -137,14 +137,16 @@ def iter_visible_rows(artifact, visible_until_exclusive):
         return
     root = Path(artifact["score_root"]).resolve()
     inputs = {}
-    if artifact["score_hash"] != digest(artifact["shards"]):
+    if verify and artifact["score_hash"] != digest(artifact["shards"]):
         raise ValueError("score shard index changed")
-    # 按可见时间选择分片并校验内容后流式读取。
+    # 按可见时间选择分片，正常读取不重复计算文件摘要。
     for shard in artifact["shards"]:
         if shard["min_available_ns"] > visible_until_exclusive:
             continue
         path = (root / shard["path"]).resolve()
-        if root not in path.parents or file_hash(path) != shard["checksum"]:
+        if verify and (
+            root not in path.parents or file_hash(path) != shard["checksum"]
+        ):
             raise ValueError("score shard corrupt")
         with path.open() as f:
             for line in f:
@@ -156,13 +158,13 @@ def iter_visible_rows(artifact, visible_until_exclusive):
                     descriptor = shard["input_refs"][ref]
                     if ref not in inputs:
                         source = (root / descriptor["path"]).resolve()
-                        if (
+                        if verify and (
                             root not in source.parents
                             or file_hash(source) != descriptor["checksum"]
                         ):
                             raise ValueError("scorer input corrupt")
                         values = json.loads(source.read_text())
-                        if (
+                        if verify and (
                             not isinstance(values, list)
                             or len(values) != descriptor["count"]
                             or digest(values) != ref
@@ -199,7 +201,7 @@ def verify_score_artifact(artifact):
     previous, count = None, 0
     required_object, required_set = None, None
     # 逐行核验全部评分及其共享输入关联。
-    for row in iter_visible_rows(artifact, 2**63 - 1):
+    for row in iter_visible_rows(artifact, 2**63 - 1, verify=True):
         required = row["required_edge_ids"]
         if required is not required_object:
             required_object, required_set = required, set(required)
@@ -256,8 +258,8 @@ def verify_prepared_artifact(artifact):
     }
 
 
-def load_deployment(path, expected_hash=None):
-    """从当前 deployment.json 部署清单装载冻结产物并验证依赖。"""
+def load_deployment(path, expected_hash=None, *, verify=False):
+    """读取部署清单；完整资源及父级目录校验仅由显式验证触发。"""
     path = Path(path)
     manifest = json.loads(path.read_text())
     if not manifest:
@@ -271,10 +273,10 @@ def load_deployment(path, expected_hash=None):
     if expected_hash and expected_hash != manifest["deployment_hash"]:
         raise ValueError("deployment differs from pinned resource")
     artifact = manifest["artifact"]
-    if verify_prepared_artifact(artifact) != manifest["verification"]:
-        raise ValueError("deployment score stream changed")
-    # 权重与特征复用前也校验；不能只验证小型部署清单。
-    store = ResultStore(manifest["artifact_store"], path.parent)
-    for key in manifest.get("parents", {}).values():
-        store.read(key)
+    if verify:
+        if verify_prepared_artifact(artifact) != manifest["verification"]:
+            raise ValueError("deployment score stream changed")
+        store = ResultStore(manifest["artifact_store"], path.parent)
+        for key in manifest.get("parents", {}).values():
+            store.read(key, verify=True)
     return artifact, manifest

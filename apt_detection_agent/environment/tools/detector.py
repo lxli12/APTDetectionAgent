@@ -29,7 +29,7 @@ def query_detector(env, call, call_id):
             c
             for c in cards
             if any(
-                env.adapter.node(n, visible).node_type in a["entity_types"]
+                env.adapter.node_attributes(n).node_type in a["entity_types"]
                 for n in c.node_uuids
             )
         ]
@@ -66,16 +66,20 @@ def anomaly_view(env, raw, offset, limit):
         raise ContractError("invalid_card_page")
     visible = env.query_visible
     if raw["edge_ids"]:
-        edges = [
-            event_view(env.adapter.edge(e, visible))
-            for e in raw["edge_ids"][offset : offset + limit]
-        ]
-        nodes = sorted({n for e in edges for n in (e["src_uuid"], e["dst_uuid"])})
-        # 孤立成员接在事件后分页；不截掉本页事件端点。
-        endpoints = set()
-        for key in raw["edge_ids"]:
-            event = env.adapter.edge(key, visible)
-            endpoints.update((event.src_uuid, event.dst_uuid))
+        cache = env.page_queries.setdefault(
+            "anomaly-members:" + digest([raw["record_id"], visible.event_ns]), {}
+        )
+        if "events" not in cache:
+            members = env.adapter.read_edges(raw["edge_ids"], visible)
+            cache["events"] = [event_view(event) for event in members]
+            cache["endpoints"] = sorted(
+                {node for event in members for node in (event.src_uuid, event.dst_uuid)}
+            )
+        edges = cache["events"][offset : offset + limit]
+        nodes = sorted(
+            {node for edge in edges for node in (edge["src_uuid"], edge["dst_uuid"])}
+        )
+        endpoints = set(cache["endpoints"])
         isolated = [n for n in raw["node_uuids"] if n not in endpoints]
         start = max(0, offset - len(raw["edge_ids"]))
         if len(edges) < limit:

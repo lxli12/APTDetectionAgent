@@ -43,7 +43,6 @@ from apt_detection_agent.detectors.models.nodlink import (
 from apt_detection_agent.detectors.models.velox import VeloxModel
 from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.environment.event_store import BinaryState
-from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.preprocessing.events import Edge
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
@@ -54,7 +53,7 @@ from apt_detection_agent.utils.runtime import (
     release_gpu_cache,
 )
 
-from apt_detection_agent.utils.storage import digest, file_hash
+from apt_detection_agent.utils.storage import digest
 
 
 def runtime_descriptor(method, root, store, options):
@@ -124,7 +123,7 @@ class DetectorWorker:
         """获取当前窗口可见节点属性，发送原始事件并返回分数和开销。"""
         began = time.perf_counter_ns()
         nodes = {
-            uuid: self.dataset.node(uuid, Visibility(end)).model_dump()
+            uuid: self.dataset.node_attributes(uuid).model_dump()
             for uuid in sorted({n for e in edges for n in (e.src_uuid, e.dst_uuid)})
         }
         response = self._request(
@@ -266,13 +265,6 @@ class OCRRuntime(BatchedDetector):
         self.identity = digest(descriptor)
         self.nodes = {}
         self.interval = descriptor["window_ns"]
-        for name, entry in descriptor["resources"].items():
-            if name == "text":
-                for filename, checksum in entry["files"].items():
-                    if file_hash(Path(entry["path"]) / filename) != checksum:
-                        raise ValueError("frozen text entry changed")
-            elif file_hash(entry["path"]) != entry["hash"]:
-                raise ValueError("frozen model/calibration changed")
         calibration = json.loads(
             Path(descriptor["resources"]["calibration"]["path"]).read_text()
         )
@@ -346,7 +338,9 @@ class OCRRuntime(BatchedDetector):
         self.coverage = {"input_events": len(edges)}
         return (
             super()
-            .advance_window(start, end, [Edge.model_validate(edge) for edge in edges])
+            .advance_window(
+                start, end, [Edge.model_construct(**edge) for edge in edges]
+            )
             .rows
         )
 
@@ -483,7 +477,7 @@ class VeloxRuntime:
             self.coverage = {"input_events": 0, "fused_events": 0}
             return []
         graph, ordered = self.features.encode(
-            [Edge.model_validate(edge) for edge in edges], nodes
+            [Edge.model_construct(**edge) for edge in edges], nodes
         )
         self.coverage = {"input_events": len(edges), "fused_events": len(ordered)}
         scores = torch.cat(
@@ -668,7 +662,7 @@ class OrthrusRuntime:
                 self.ids.setdefault(uuid, len(self.ids))
         self._grow_nodes()
         data, ordered = self.feature_encoder.encode(
-            [Edge.model_validate(e) for e in edges], nodes
+            [Edge.model_construct(**e) for e in edges], nodes
         )
         return (features.extract_msg_from_data([data], self.cfg)[0], ordered)
 

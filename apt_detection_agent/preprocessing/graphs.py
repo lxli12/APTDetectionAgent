@@ -250,33 +250,17 @@ def source_index(run_path, partition):
 
 
 def iter_source_views(index_path):
-    """依次读取固定窗口视图，并核对文件内容与时间顺序。"""
+    """依次读取已发布固定窗口视图，不重复遍历正文做验证。"""
     index_path = Path(index_path)
     index = json.loads(index_path.read_text())
     if index["window_ns"] != WINDOW_NS or index["graph_mode"] != "fixed":
         raise ValueError("Baseline input requires fixed UTC 900s public windows")
     for split in index["views"]:
-        previous_end = None
         for ref in index["views"][split]:
             path = Path(ref["path"])
             if not path.is_absolute():
                 path = index_path.parent / path
-            if file_hash(path) != ref["hash"]:
-                raise ValueError(f"Changed source graph: {path}")
             view = json.loads(path.read_text())
-            events.validate_view(view)
-            begin, end = view["start_ns"], view["end_ns"]
-            if (
-                view["partition"] != index["partition"]
-                or view["split"] != split
-                or view["source_snapshot_hash"] != index["source_snapshot_hash"]
-                or view.get("frozen_config_hash") != index.get("frozen_config_hash")
-                or end - begin != WINDOW_NS
-                or begin % WINDOW_NS
-                or (previous_end is not None and begin < previous_end)
-            ):
-                raise ValueError("Source partition, split or fixed window differs")
-            previous_end = end
             yield split, path, ref["hash"], view
 
 

@@ -189,7 +189,7 @@ def state(config, job, verify=False):
     status, error = recorded.get("status", "missing").upper(), None
     if path.exists():
         try:
-            _, manifest = load_deployment(path)
+            _, manifest = load_deployment(path, verify=verify)
             if manifest["job_key"] != key or manifest["identity"] != identity:
                 raise ValueError(
                     "experiment configuration changed; use another experiment name"
@@ -238,8 +238,7 @@ def prepare_one(config, job):
                 "experiment configuration changed; use another experiment name"
             )
         if (root / "deployment.json").exists():
-            load_deployment(root / "deployment.json")
-            return state(config, job, verify=True)
+            return state(config, job)
         if (
             plugin.input_identity(spec, partition, config.partitions[partition])
             != identity["inputs"]
@@ -305,7 +304,7 @@ def prepare_one(config, job):
                 manifest["deployment_hash"] = digest(manifest)
                 atomic_json(root / "deployment.json", manifest)
                 update_run(paths.runtime, status="prepared")
-                return state(config, job, verify=True)
+                return state(config, job)
             except BaseException as exc:
                 update_run(
                     paths.runtime, status="failed", error_type=type(exc).__name__

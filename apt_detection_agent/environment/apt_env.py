@@ -459,30 +459,11 @@ class TimeGatedReplayEngine:
             return None
         start, end = self.windows[self.sequence]
         skipped = self.calendar.gaps(self.window_end, start)
-        after, batch, seen = None, [], set()
-        # 读完当前完整窗口的全部内部页后再对外释放。
-        while True:
-            rows = self.adapter.scan(start, end, after, self.page_size)
-            if not rows:
-                break
-            for edge in rows:
-                key = edge.event_ns, edge.edge_id
-                if (
-                    not start <= edge.event_ns < end
-                    or after is not None
-                    and key <= after
-                    or edge.edge_id in seen
-                ):
-                    raise ValueError("source violates ordered half-open window lineage")
-                after = key
-                seen.add(edge.edge_id)
-                batch.append(edge)
-            if len(rows) < self.page_size:
-                break
+        batch = list(self.adapter.iter_scan(start, end, self.page_size))
         visible = Visibility(end)
         new_nodes = {n for e in batch for n in (e.src_uuid, e.dst_uuid)} - self.nodes
 
-        types = Counter(self.adapter.node(n, visible).node_type for n in new_nodes)
+        types = Counter(self.adapter.node_attributes(n).node_type for n in new_nodes)
         self.window_start, self.window_end = start, end
         self.visible = visible
         self.batch = batch
@@ -535,17 +516,12 @@ class TimeGatedReplayEngine:
         self.done, self.edge_count = state["done"], state["edge_count"]
         self.node_count = state["node_count"]
         self.batch = []
-        after = None
-        while sequence:
-            rows = self.adapter.scan(
-                self.window_start, self.window_end, after, self.page_size
+        if sequence:
+            self.batch = list(
+                self.adapter.iter_scan(
+                    self.window_start, self.window_end, self.page_size
+                )
             )
-            if not rows:
-                break
-            self.batch.extend(rows)
-            after = rows[-1].event_ns, rows[-1].edge_id
-            if len(rows) < self.page_size:
-                break
 
 
 class WindowPipeline:

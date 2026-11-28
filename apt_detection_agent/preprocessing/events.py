@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ from types import SimpleNamespace
 from pydantic import Field
 
 from apt_detection_agent.detectors.configuration import PartitionSource
-from apt_detection_agent.environment import windows
 from apt_detection_agent.preprocessing import dataset, graphs
 from apt_detection_agent.utils.artifacts import ResultStore
 from apt_detection_agent.utils.configuration import (
@@ -255,56 +255,62 @@ def export_views(config):
                         ],
                     )
                 step = 900_000_000_000 if native else window
-                for start in log_tqdm(
-                    range(begin, end, step),
-                    f"Exporting {role} audit windows",
-                    unit="window",
-                ):
-                    stop = min(start + step, end)
-                    rows, after = [], None
-                    while True:
-                        batch = adapter.scan(start, stop, after, 10000)
-                        if not batch:
-                            break
-                        rows.extend(batch)
-                        after = batch[-1].event_ns, batch[-1].edge_id
-                    batches = (
-                        list(buffer.advance(start, stop, rows))
-                        if native
-                        else [(rows, rows)]
-                    )
-                    if not batches or not rows:
-                        index["idle_windows"].append(
-                            {"split": role, "start_ns": start, "end_ns": stop}
+                with closing(adapter.iter_scan(begin, end)) as stream:
+                    pending = next(stream, None)
+                    for start in log_tqdm(
+                        range(begin, end, step),
+                        f"Exporting {role} audit windows",
+                        unit="window",
+                    ):
+                        stop = min(start + step, end)
+                        rows = []
+                        while pending is not None and pending.event_ns < stop:
+                            rows.append(pending)
+                            pending = next(stream, None)
+                        batches = (
+                            list(buffer.advance(start, stop, rows))
+                            if native
+                            else [(rows, rows)]
                         )
-                    for selected, raw in batches:
-                        if not selected:
-                            continue
-                        nodes = [
-                            adapter.node(uuid, windows.Visibility(stop)).model_dump()
-                            for uuid in sorted(
-                                {n for e in selected for n in (e.src_uuid, e.dst_uuid)}
+                        if not batches or not rows:
+                            index["idle_windows"].append(
+                                {"split": role, "start_ns": start, "end_ns": stop}
                             )
-                        ]
-                        view = {
-                            "partition": config["partition"],
-                            "split": role,
-                            "start_ns": start,
-                            "end_ns": stop,
-                            "available_ns": stop,
-                            "input_edge_ids": [e.edge_id for e in raw],
-                            "frozen_config_hash": freeze_hash,
-                            "source_snapshot_hash": source_hash,
-                            "relation_vocabulary": sorted(config["relations"]),
-                            "nodes": nodes,
-                            "edges": [row.model_dump() for row in selected],
-                        }
-                        validate_view(view)
-                        path = root / role / f"{view['start_ns']}-{view['end_ns']}.json"
-                        atomic_json(path, view)
-                        index["views"][role].append(
-                            {"path": str(path), "hash": file_hash(path)}
-                        )
+                        for selected, raw in batches:
+                            if not selected:
+                                continue
+                            nodes = [
+                                adapter.node_attributes(uuid).model_dump()
+                                for uuid in sorted(
+                                    {
+                                        n
+                                        for e in selected
+                                        for n in (e.src_uuid, e.dst_uuid)
+                                    }
+                                )
+                            ]
+                            view = {
+                                "partition": config["partition"],
+                                "split": role,
+                                "start_ns": start,
+                                "end_ns": stop,
+                                "available_ns": stop,
+                                "input_edge_ids": [e.edge_id for e in raw],
+                                "frozen_config_hash": freeze_hash,
+                                "source_snapshot_hash": source_hash,
+                                "relation_vocabulary": sorted(config["relations"]),
+                                "nodes": nodes,
+                                "edges": [row.model_dump() for row in selected],
+                            }
+                            path = (
+                                root
+                                / role
+                                / f"{view['start_ns']}-{view['end_ns']}.json"
+                            )
+                            atomic_json(path, view)
+                            index["views"][role].append(
+                                {"path": str(path), "hash": file_hash(path)}
+                            )
     finally:
         adapter.close()
     if any(not values for values in index["views"].values()):
@@ -354,6 +360,14 @@ def make_source_identity(source, partition):
         "snapshot_id": source.snapshot_id,
         "dataset_metadata": dataset.public_dataset(partition),
     }
+
+
+def view_records(view):
+    """将内部已生成的窗口记录转成模型，不重复执行逐项校验。"""
+    return (
+        [Node.model_construct(**row) for row in view["nodes"]],
+        [Edge.model_construct(**row) for row in view["edges"]],
+    )
 
 
 def validate_view(view):
@@ -413,8 +427,8 @@ def view_manifest(view, node_ids, extractor_hash):
     }
 
 
-def validate_index(path, partition, expected_hash=None, source=None):
-    """核对窗口索引的来源身份、划分与文件引用。"""
+def validate_index(path, partition, expected_hash=None, source=None, *, verify=False):
+    """核对来源索引，正文逐项验证仅在显式请求时执行。"""
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise ValueError("source index requires a regular file")
@@ -451,6 +465,8 @@ def validate_index(path, partition, expected_hash=None, source=None):
         "index": file_hash(path),
         "dataset_metadata": dataset.public_dataset(partition),
     }
+    if not verify:
+        return index, inputs
     for role, entries in index["views"].items():
         if not entries:
             raise ValueError("source index requires all nonempty splits")

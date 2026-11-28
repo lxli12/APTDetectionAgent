@@ -10,7 +10,7 @@ from sklearn.preprocessing import normalize
 import torch
 from torch_geometric.data import Data
 
-from apt_detection_agent.preprocessing.events import validate_view, view_manifest
+from apt_detection_agent.preprocessing.events import view_records, view_manifest
 from apt_detection_agent.utils.storage import digest, file_hash
 
 TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
@@ -20,7 +20,7 @@ NODE_TYPES = ("file", "netflow", "subject")
 def ocr_features(view, time_bounds):
     """固定关系列并复用训练时间范围，构建含反向关系的类型图张量。"""
 
-    nodes, edges = validate_view(view)
+    nodes, edges = view_records(view)
     frame = edge_frame(edges)
     columns = relation_columns(view["relation_vocabulary"])
     columns = [*columns, *TIME_COLUMNS]
@@ -80,7 +80,7 @@ def fit_time_bounds(views):
     """拟合正常训练窗口的时间列范围，供全部数据角色统一变换。"""
     bounds = {column: [float("inf"), float("-inf")] for column in TIME_COLUMNS}
     for view in views:
-        _, edges = validate_view(view)
+        _, edges = view_records(view)
         values = feature_statistics(
             edge_frame(edges), relation_columns(view["relation_vocabulary"])
         )

@@ -133,6 +133,7 @@ class DetectorWindowStore:
         self.identity = identity
         self.cache = OrderedDict()
         self.cache_lock = Lock()
+        self.window_bounds = {}
         manifest = self.root / "identity.json"
         if manifest.exists():
             saved = json.loads(manifest.read_text())
@@ -172,6 +173,10 @@ class DetectorWindowStore:
                 "end": window["manifest"]["window_end"],
             },
         )
+        self.window_bounds[sequence] = {
+            "start": window["manifest"]["window_start"],
+            "end": window["manifest"]["window_end"],
+        }
         latest = {"sequence": sequence, "state_ref": state_ref}
         durable_json(self.root / "latest.json", latest)
         previous = self.latest
@@ -220,8 +225,10 @@ class DetectorWindowStore:
         sequence = self.latest["sequence"] if self.latest else 0
         for index in range(1, sequence + 1):
             path = self.root / f"{index:08}.json"
-            # 窗口边界索引很小，评分正文按需加载。
-            meta = json.loads(path.read_text())
+            # 不可变窗口的边界只读取一次，评分正文按需加载。
+            if index not in self.window_bounds:
+                self.window_bounds[index] = json.loads(path.read_text())
+            meta = self.window_bounds[index]
             if meta["end"] > visible or meta["end"] <= start or meta["start"] >= end:
                 continue
             window = self.window(index)

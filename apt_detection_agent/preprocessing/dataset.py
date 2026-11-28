@@ -215,10 +215,47 @@ class DatasetAdapter:
             raise ValueError(
                 f"dataset {partition} is missing tables: {sorted(missing)}"
             )
+        self.connection._db.execute(f"CREATE TABLE nodes AS {self.NODE_SQL}")
+        self._nodes = {}
+        with self.connection.execute(
+            "SELECT node_uuid, index_id, kind, attrs FROM nodes"
+        ) as cursor:
+            for uuid, index_id, kind, attrs in cursor:
+                self._nodes["node:" + uuid] = (index_id, kind, json.loads(attrs))
+        self._first_seen = None
 
     def scan(self, start, end, after=None, limit=100):
         """扫描指定右开窗口的事件，供共享图构建与回放使用。"""
         return self._read(windows.Visibility(end), start, end, after=after, limit=limit)
+
+    def iter_scan(self, start, end, batch_size=10000):
+        """对整个时间范围只执行一次有序查询，分批产生事件。"""
+        return self._read(
+            windows.Visibility(end), start, end, stream=True, batch_size=batch_size
+        )
+
+    def active_nodes(self, visible, start, end, seeds):
+        """一次查询返回指定实体中在时间范围内活动的节点。"""
+        days = " OR ".join(self.SOURCE_DAY_SQL for _ in self.date_intervals)
+        sql = f"""WITH selected AS (
+            SELECT src_index_id, dst_index_id FROM event_table e
+            WHERE e.timestamp_rec >= ? AND e.timestamp_rec < ?
+              AND list_contains(?, e.operation) AND ({days})
+        ), endpoints AS (
+            SELECT src_index_id AS index_id FROM selected
+            UNION ALL SELECT dst_index_id FROM selected
+        ) SELECT DISTINCT n.node_uuid FROM endpoints e
+          JOIN nodes n ON n.index_id::text=e.index_id
+          WHERE list_contains(?, n.node_uuid)"""
+        params = [
+            start,
+            min(end, visible.event_ns),
+            list(self.relations),
+            *[x for pair in self.date_intervals for x in pair],
+            [uuid.removeprefix("node:") for uuid in seeds],
+        ]
+        with self.connection.execute(sql, params) as cursor:
+            return {"node:" + row[0] for row in cursor}
 
     def query(
         self,
@@ -276,52 +313,39 @@ class DatasetAdapter:
         )
 
     def node(self, uuid, visible):
-        """将已可见的节点属性转换为公开节点记录。"""
-        _, kind, attrs = self.node_record(uuid, visible)
-        return events.Node(node_uuid=uuid, node_type=kind, attributes=attrs)
-
-    def node_record(self, uuid, visible):
-        """仅通过已可见事件解析节点原始索引；多个可见索引对应同一 UUID 时拒绝歧义。"""
-        intervals = " OR ".join(self.SOURCE_DAY_SQL for _ in self.date_intervals)
-        branches = [
-            f"(SELECT 1 FROM event_table e WHERE e.{endpoint}=n.index_id::text AND e.timestamp_rec < ? AND list_contains(?, e.operation) AND ({intervals}) ORDER BY e.timestamp_rec LIMIT 1)"
-            for endpoint in ("src_index_id", "dst_index_id")
-        ]
-        parameters = [
-            visible.event_ns,
-            list(self.relations),
-            *[x for pair in self.date_intervals for x in pair],
-        ]
-        rows = self.connection.execute(
-            f"WITH nodes AS ({self.NODE_SQL}) SELECT n.index_id,n.kind,n.attrs FROM nodes n WHERE n.node_uuid=? AND EXISTS ({' UNION ALL '.join(branches)})",
-            [uuid.removeprefix("node:"), *parameters, *parameters],
-        ).fetchall()
-        if not rows:
+        """直接读取批量节点映射，用首次出现时间限制公开可见性。"""
+        if self._first_seen is None:
+            self._load_first_seen()
+        if self._first_seen.get(uuid, visible.event_ns) >= visible.event_ns:
             raise ValueError("entity is not visible")
-        if len(rows) != 1:
-            raise ValueError("ambiguous visible source UUID")
-        index_id, kind, attrs = rows[0]
-        return index_id, kind, json.loads(attrs)
+        return self.node_attributes(uuid)
+
+    def node_attributes(self, uuid):
+        """为已从当前事件获得的端点读取属性，不重复查询事件来源。"""
+        _, kind, attrs = self._nodes[uuid]
+        return events.Node.model_construct(
+            node_uuid=uuid, node_type=kind, attributes=attrs
+        )
 
     def edge(self, edge_id, visible):
-        """按事件主键定位记录，再验证来源范围、完整标识和时间可见性。"""
+        """按事件主键一次读取指定可见事件。"""
+        return self.read_edges([edge_id], visible)[0]
+
+    def read_edges(self, edge_ids, visible):
+        """批量读取指定事件，按请求顺序返回结果和缺失位置。"""
         try:
-            pk = int(edge_id.rsplit(":", 1)[1])
+            pks = [int(edge_id.rsplit(":", 1)[1]) for edge_id in edge_ids]
         except (ValueError, IndexError):
-            return None
-        row = self.connection.execute(
-            "SELECT timestamp_rec FROM event_table WHERE _id=?", (pk,)
-        ).fetchone()
-        if row is None:
-            return None
-        return next(
-            (
-                e
-                for e in self._read(visible, row[0], row[0] + 1, limit=1, source_pk=pk)
-                if e.edge_id == edge_id
-            ),
-            None,
+            return [None for _ in edge_ids]
+        rows = self._read(
+            visible,
+            min(lo for lo, _ in self.date_intervals),
+            visible.event_ns,
+            source_pks=pks,
+            limit=None,
         )
+        found = {edge.edge_id: edge for edge in rows}
+        return [found.get(edge_id) for edge_id in edge_ids]
 
     def close(self):
         """关闭当前分区的数据连接。"""
@@ -337,11 +361,13 @@ class DatasetAdapter:
         relations=(),
         after=None,
         limit=100,
-        source_pk=None,
+        source_pks=None,
         node_types=(),
         dst_addr=None,
         exclude_dst_ports=(),
         count_only=False,
+        stream=False,
+        batch_size=10000,
     ):
         """用同一组过滤条件执行稳定分页或精确计数。"""
         where = [
@@ -354,9 +380,9 @@ class DatasetAdapter:
         if relations and not set(relations) <= set(self.relations):
             raise ValueError("relation outside upstream graph whitelist")
         params = [start, min(end, visible.event_ns), list(relations or self.relations)]
-        if source_pk is not None:
-            where.append("e._id = ?")
-            params.append(source_pk)
+        if source_pks is not None:
+            where.append("list_contains(?, e._id)")
+            params.append(source_pks)
         where.append(
             "(" + " OR ".join(self.SOURCE_DAY_SQL for _ in self.date_intervals) + ")"
         )
@@ -399,18 +425,44 @@ class DatasetAdapter:
             where.append("(" + " OR ".join(endpoints) + ")")
 
         if count_only:
-            sql = f"WITH nodes AS ({self.NODE_SQL}) SELECT COUNT(*) FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)}"
-            return self.connection.execute(sql, params).fetchone()[0]
-        sql = f"WITH nodes AS ({self.NODE_SQL}) SELECT {key},s.node_uuid,d.node_uuid,e.operation,e.timestamp_rec,e._id FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)} ORDER BY e.timestamp_rec,{key} LIMIT ?"
-        rows = self.connection.execute(sql, params + [limit]).fetchall()
-        return [
-            events.Edge(
-                edge_id=r[0],
-                src_uuid="node:" + r[1],
-                dst_uuid="node:" + r[2],
-                relation=r[3],
-                event_ns=r[4],
-                source_row_key=str(r[5]),
-            )
-            for r in rows
+            sql = f"SELECT COUNT(*) FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)}"
+            with self.connection.execute(sql, params) as cursor:
+                return cursor.fetchone()[0]
+        sql = f"SELECT {key},s.node_uuid,d.node_uuid,e.operation,e.timestamp_rec,e._id FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)} ORDER BY e.timestamp_rec,{key}"
+        if limit is not None and not stream:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._iter_edges(sql, params, batch_size)
+        return rows if stream else list(rows)
+
+    def _iter_edges(self, sql, params, batch_size):
+        """在独立游标中流式转换事件，消费结束或提前关闭时释放查询。"""
+        with self.connection.execute(sql, params) as cursor:
+            cursor.itersize = batch_size
+            for r in cursor:
+                yield events.Edge.model_construct(
+                    edge_id=r[0],
+                    src_uuid="node:" + r[1],
+                    dst_uuid="node:" + r[2],
+                    relation=r[3],
+                    event_ns=r[4],
+                    source_row_key=str(r[5]),
+                )
+
+    def _load_first_seen(self):
+        """批量建立节点首次活动时间，供独立实体查询的时间过滤使用。"""
+        days = " OR ".join(self.SOURCE_DAY_SQL for _ in self.date_intervals)
+        sql = f"""WITH selected AS (
+            SELECT src_index_id, dst_index_id, timestamp_rec FROM event_table e
+            WHERE list_contains(?, e.operation) AND ({days})
+        ), endpoints AS (
+            SELECT src_index_id AS index_id, timestamp_rec FROM selected
+            UNION ALL SELECT dst_index_id, timestamp_rec FROM selected
+        ) SELECT n.node_uuid, min(e.timestamp_rec) FROM endpoints e
+          JOIN nodes n ON n.index_id::text=e.index_id GROUP BY n.node_uuid"""
+        params = [
+            list(self.relations),
+            *[x for pair in self.date_intervals for x in pair],
         ]
+        with self.connection.execute(sql, params) as cursor:
+            self._first_seen = {"node:" + uuid: timestamp for uuid, timestamp in cursor}
