@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, pstdev
 
 from apt_detection_agent.agent.trace import validate_trace
-from apt_detection_agent.evaluation import evaluation
+from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import maximum_weight_matching
 from apt_detection_agent.utils.storage import digest
@@ -100,7 +100,7 @@ def score_run(
     run_path: str | Path, metadata: str | Path, universe_path: str | Path
 ) -> dict:
     """仅对 Agent-Train 已完成轨迹计算训练信号。"""
-    run = evaluation.read_completed_run(Path(run_path))
+    run = read_completed_run(Path(run_path))
     task = run["manifest"]["task"]
     if task["split_role"] != "agent_train":
         raise ValueError("training reward requires an Agent-Train task")

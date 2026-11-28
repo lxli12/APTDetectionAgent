@@ -1,0 +1,238 @@
+"""装载冻结检测器，复用环境的十五分钟窗口推理并独立评估检测效果和开销。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import time
+from types import SimpleNamespace
+
+from apt_detection_agent.detectors.artifacts import (
+    detector_result_root,
+    load_deployment,
+    write_score_shards,
+)
+from apt_detection_agent.detectors.configuration import load_config
+from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends
+from apt_detection_agent.environment.apt_env import TimeGatedReplayEngine
+from apt_detection_agent.environment.windows import SourceCalendar, ToolExecution
+from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.metrics import (
+    distribution,
+    summarize_ranked_scores,
+    write_effectiveness,
+)
+from apt_detection_agent.preprocessing.dataset import DatasetAdapter
+from apt_detection_agent.preprocessing.events import source_relations
+from apt_detection_agent.utils.configuration import (
+    WINDOW_NS,
+    load_yaml,
+    project_paths,
+    resource_root,
+)
+from apt_detection_agent.utils.runtime import measure_resources
+from apt_detection_agent.utils.storage import atomic_json, digest
+
+
+def main(argv=None):
+    """按明确指定的数据集执行冻结检测器测试，不调用训练或语言模型。"""
+    parser = argparse.ArgumentParser(
+        description="Test frozen detectors on 15-minute environment windows"
+    )
+    parser.add_argument("--config", type=Path, default=Path("configs/detectors.yaml"))
+    parser.add_argument("--datasets_name", nargs="+", required=True)
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    if not set(args.datasets_name) <= config.partitions.keys():
+        parser.error("unknown dataset")
+    for dataset in dict.fromkeys(args.datasets_name):
+        print(
+            json.dumps(evaluate_dataset(config, dataset), ensure_ascii=False),
+            flush=True,
+        )
+
+
+def evaluate_dataset(config, dataset):
+    """先完成无标签推理并保存唯一评分流，再加载标签生成逐方法评估。"""
+    selected = {
+        spec.template_id: spec
+        for spec in config.detectors
+        if spec.enabled and dataset in spec.supported_partitions
+    }
+    if not selected:
+        raise ValueError("no enabled detector for selected dataset")
+    roots = {
+        name: detector_result_root(config.output_root, dataset, name, config.experiment)
+        for name in selected
+    }
+    artifacts = {
+        name: load_deployment(root / "run.json")[0] for name, root in roots.items()
+    }
+    outputs = {name: root / "evaluation" for name, root in roots.items()}
+    for output in outputs.values():
+        if output.exists():
+            raise FileExistsError(f"Evaluation already exists: {output}")
+    calendar = SourceCalendar.for_partition(dataset)
+    task = SimpleNamespace(
+        partition=dataset,
+        start_ns=calendar.intervals[0][0],
+        end_ns=calendar.intervals[-1][1],
+        tool_execution=ToolExecution(),
+    )
+    adapter = DatasetAdapter(
+        dataset,
+        list(calendar.intervals),
+        source_relations(dataset),
+        config.partitions[dataset].snapshot_id,
+    )
+    backends = {}
+    try:
+        with measure_resources() as loading:
+            backends = load_backends(
+                {
+                    name: artifact["runtime_backend"]
+                    for name, artifact in artifacts.items()
+                },
+                adapter,
+            )
+            execution = load_yaml(resource_root() / "configs/execution.yaml")[
+                "detector_inference"
+            ]
+            manager = FrozenDetectorRegistry(
+                dataset,
+                artifacts,
+                {name: spec.public_metadata() for name, spec in selected.items()},
+                profile="cold_integrated",
+                backends=backends,
+                measurement_mode=True,
+                concurrency_profile={
+                    "workers": execution["workers"],
+                    "order": list(selected),
+                },
+            )
+        replay = TimeGatedReplayEngine(adapter, task)
+        streams, timing = infer_windows(replay, manager, artifacts, outputs)
+        universe = replay.nodes
+    finally:
+        for backend in backends.values():
+            close = getattr(backend, "close", None)
+            if close:
+                close()
+        adapter.close()
+    # 测试标签只在冻结推理全部结束后读取，不参与模型、阈值或状态选择。
+    metadata = project_paths(config.data_root, config.result_root)["data"]["metadata"]
+    attacks, starts = load_ground_truth(metadata, dataset)
+    reports = {}
+    for name, stream in streams.items():
+        began = time.perf_counter()
+        result = summarize_ranked_scores(
+            [stream], universe, attacks, attack_starts=starts
+        )
+        result["detection_delay_seconds"] = {
+            campaign: (
+                (hit["window_end_ns"] - starts[campaign]) / 1e9
+                if hit is not None
+                else None
+            )
+            for campaign, hit in result["first_hit"].items()
+        }
+        result["campaign_recall"] = (
+            len(result["campaign_hits"]) / len(attacks) if attacks else None
+        )
+        result["runtime"] = {"loading": loading, **timing[name]}
+        result["metadata"] = {
+            "dataset": dataset,
+            "method": name,
+            "window_seconds": WINDOW_NS / 1e9,
+            "threshold_source": artifacts[name]["calibration_split"],
+            "delay_definition": "first anomalous window publication at or after attack start; undetected is null",
+            "evaluation_seconds": time.perf_counter() - began,
+        }
+        write_effectiveness(outputs[name], result)
+        reports[name] = str(outputs[name] / "metrics.json")
+    return {"dataset": dataset, "reports": reports}
+
+
+def infer_windows(replay, manager, artifacts, outputs):
+    """完整读取每个窗口，按环境并行发布结果并流式保存评分及计时。"""
+    shards = {name: [] for name in artifacts}
+    observations = {name: [] for name in artifacts}
+    with measure_resources() as total:
+        while (window := replay.advance()) is not None:
+            telemetry = manager.advance_window(
+                window["window_start"], window["window_end"], replay.batch
+            )
+            required = [edge.edge_id for edge in replay.batch]
+            for info in telemetry["detectors"]:
+                name = info["detector_id"]
+                observations[name].append(
+                    {
+                        **info,
+                        "window_end_ns": window["window_end"],
+                        "parallel_window_ms": telemetry["all_detectors_ms"],
+                    }
+                )
+                target = outputs[name] / "scores" / f"window-{replay.sequence:06d}"
+                rows = (
+                    {**row, "required_edge_ids": required} for row in manager.rows[name]
+                )
+                chunk = write_score_shards(target, rows)
+                for shard in chunk["shards"]:
+                    shard["path"] = str(Path(target.name) / shard["path"])
+                    shard["input_refs"] = {
+                        key: {**ref, "path": str(Path(target.name) / ref["path"])}
+                        for key, ref in shard["input_refs"].items()
+                    }
+                    shards[name].append(shard)
+    streams, reports = {}, {}
+    for name, artifact in artifacts.items():
+        streams[name] = {
+            **{
+                key: artifact[key]
+                for key in (
+                    "partition",
+                    "template_id",
+                    "threshold",
+                    "weights_hash",
+                    "calibration_hash",
+                    "fit_split",
+                    "calibration_split",
+                )
+            },
+            "score_root": str(outputs[name] / "scores"),
+            "shards": shards[name],
+            "score_hash": digest(shards[name]),
+        }
+        atomic_json(outputs[name] / "scores.json", streams[name])
+        values = observations[name]
+        reports[name] = {
+            "pipeline": total,
+            "inference_scope": "complete detector window: visible-node lookup, feature transformation, frozen scoring, state update and IPC; excludes result persistence",
+            "memory_scope": "backend process lifetime peak; pipeline RSS includes children when child_rss_available is true",
+            "inference_seconds": sum(row["total_ms"] for row in values) / 1000,
+            "window_inference_seconds": distribution(
+                [row["total_ms"] / 1000 for row in values]
+            ),
+            "windows_over_15min": sum(
+                row["parallel_window_ms"] > WINDOW_NS / 1e6 for row in values
+            ),
+            "window_count": len(values),
+            **{
+                key: max(
+                    (row[key] for row in values if row.get(key) is not None),
+                    default=None,
+                )
+                for key in (
+                    "peak_cpu_rss_bytes",
+                    "peak_gpu_allocated_bytes",
+                    "peak_gpu_reserved_bytes",
+                )
+            },
+        }
+        atomic_json(outputs[name] / "windows.json", values)
+    return streams, reports
+
+
+if __name__ == "__main__":
+    main()

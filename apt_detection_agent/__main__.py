@@ -9,10 +9,9 @@ COMMANDS = {
     "agent": ("apt_detection_agent.agent.commands", "app"),
     "export-trace": ("apt_detection_agent.agent.commands", "export_app"),
     "evaluate-detectors": (
-        "apt_detection_agent.evaluation.metrics",
-        "detector_evaluation_main",
+        "apt_detection_agent.evaluation.eval_det_base",
+        "main",
     ),
-    "measure": ("apt_detection_agent.evaluation.evaluation", "measure_main"),
     "agent-jobs": ("apt_detection_agent.agent.commands", "agent_jobs_main"),
     "detector": ("apt_detection_agent.detectors.commands", "detectorctl_main"),
     "control": ("apt_detection_agent.environment.commands", "control_main"),

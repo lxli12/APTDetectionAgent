@@ -283,6 +283,11 @@ def model_view(value):
     if not isinstance(value, dict):
         return value
     hidden = {
+        "dataset",
+        "partition",
+        "supported_partitions",
+        "run_id",
+        "affected_host",
         "content_hash",
         "raw_refs",
         "source_row_key",

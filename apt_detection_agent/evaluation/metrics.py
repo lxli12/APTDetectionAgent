@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
-import json
 from math import ceil, isfinite
-import os
 from pathlib import Path
 from statistics import median
 from threading import Lock
-import time
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -23,22 +19,11 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
-from apt_detection_agent.detectors.artifacts import (
-    iter_visible_rows,
-    load_deployment,
-    read_score_stream,
-    score_release_end,
-)
+from apt_detection_agent.detectors.artifacts import iter_visible_rows, score_release_end
 from apt_detection_agent.detectors.inference import score_is_anomalous
-from apt_detection_agent.evaluation.labels import load_ground_truth
-from apt_detection_agent.utils.artifacts import refresh_result_index, update_run
-from apt_detection_agent.utils.configuration import (
-    WINDOW_NS,
-    project_paths,
-    resolve_root_paths,
-)
+from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.runtime import log_tqdm
-from apt_detection_agent.utils.storage import atomic_json, canonical, digest, file_hash
+from apt_detection_agent.utils.storage import atomic_json, canonical, digest
 
 
 def maximum_weight_matching(weights):
@@ -463,7 +448,7 @@ def _rank_window(rows, executor):
 
 
 def summarize_ranked_scores(
-    artifacts, universe, attacks, *, include_curve=False, workers=1
+    artifacts, universe, attacks, *, include_curve=False, workers=1, attack_starts=None
 ):
     """按窗口排序完整异常卡，统计节点成本及首个攻击命中；不借助标签拆分卡片。"""
     by_window = defaultdict(list)
@@ -472,7 +457,7 @@ def summarize_ranked_scores(
     for artifact in artifacts:
         if artifact.get("artifact_kind") == "runtime_resources":
             raise ValueError(
-                "offline evaluation requires a separate preparation with offline_scoring=true"
+                "evaluate saved scores from the standalone window inference command"
             )
         if artifact["score_hash"] != digest(
             artifact.get("rows", artifact.get("shards"))
@@ -547,7 +532,10 @@ def summarize_ranked_scores(
                 predicted.update(new_nodes)
                 evidence_edges.update(row.get("edge_ids", []))
                 new_hits = {
-                    key for key, nodes in attacks.items() if nodes & predicted
+                    key
+                    for key, nodes in attacks.items()
+                    if nodes & set(row["node_uuids"])
+                    and (attack_starts is None or window >= attack_starts[key])
                 } - hits
                 point = {
                     "cards": card_count,
@@ -566,8 +554,11 @@ def summarize_ranked_scores(
                 hits.update(new_hits)
                 if include_curve:
                     curve.append(point)
+    effectiveness = evaluate_node_submission(universe, attacks, predicted)
     return {
-        "node_metrics": node_metrics(universe, truth, predicted),
+        "node_metrics": effectiveness["node"],
+        "attack": effectiveness["attack"],
+        "per_attack": effectiveness["per_attack"],
         "evaluation_scope": scope,
         "campaign_hits": sorted(hits),
         "first_hit": {key: first_hits.get(key) for key in sorted(attacks)},
@@ -593,83 +584,6 @@ def write_effectiveness(out, result):
         writer.writerows((node,) for node in result["false_positive_nodes"])
     atomic_json(out / "metrics.json", summary, indent=2)
     return summary
-
-
-def evaluate_prepared(base, runs, *, workers=1):
-    """独立读取标签并逐方法评估已冻结的完整离线评分。"""
-    evaluation_paths = project_paths(base)["data"]
-    source = evaluation_paths["metadata"]
-    manifest_path = source / "labels-manifest.json"
-    source_manifest = json.loads(manifest_path.read_text())
-    for run in runs:
-        artifact, manifest = load_deployment(run / "run.json")
-        partition = artifact["partition"]
-        ref_path = evaluation_paths["evaluation_universes"] / (partition + ".json")
-        ref = json.loads(ref_path.read_text())
-        if file_hash(ref["path"]) != ref["hash"]:
-            raise ValueError("evaluation universe changed")
-        universe = json.loads(Path(ref["path"]).read_text())
-        attacks, _ = load_ground_truth(source, partition, source_manifest)
-        out = run / "evaluation"
-        target = out / "metrics.json"
-        if target.exists():
-            raise FileExistsError(target)
-        start = time.perf_counter()
-        result = summarize_ranked_scores([artifact], universe, attacks, workers=workers)
-        if artifact.get("stages"):
-            stages = {"native_subgraphs": result["node_metrics"]}
-            for name, path in artifact["stages"].items():
-                stage = summarize_ranked_scores(
-                    [read_score_stream(path)], universe, attacks, workers=workers
-                )
-                write_effectiveness(out / "stages" / name, stage)
-                stages[name] = stage["node_metrics"]
-            result["stages"] = stages
-        write_effectiveness(out, result)
-        update_run(
-            run,
-            evaluation={
-                "effectiveness": "complete",
-                "partition": partition,
-                "method": artifact["template_id"],
-                "deployment_hash": manifest["deployment_hash"],
-                "universe_hash": ref["hash"],
-                "labels_hash": file_hash(manifest_path),
-                "report_generation_seconds": time.perf_counter() - start,
-                "workers": workers,
-                "implementation_hash": file_hash(__file__),
-            },
-        )
-        refresh_result_index(run.parents[4])
-        print(
-            json.dumps(
-                {
-                    "run": str(run),
-                    "metrics": {
-                        k: v
-                        for k, v in result.items()
-                        if k not in ("curve", "false_positive_nodes")
-                    },
-                }
-            ),
-            flush=True,
-        )
-
-
-def detector_evaluation_main(argv=None):
-    # 评价进程独立加载私有标签，不与策略进程共享输入。
-
-    """解析冻结评分评估参数并启动独立评估。"""
-    parser = argparse.ArgumentParser(description="Evaluate prepared detector scores")
-    parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--runs", type=Path, nargs="+", required=True)
-    parser.add_argument(
-        "--workers", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "1"))
-    )
-    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
-    if args.workers < 1:
-        parser.error("--workers must be positive")
-    return evaluate_prepared(args.base, args.runs, workers=args.workers)
 
 
 def distribution(values):
@@ -772,13 +686,9 @@ def summarize_usage(usage):
         "concurrency_profile": usage.get("concurrency_profile"),
         "agent_window_seconds": 900,
         "efficiency_table": (
-            "agent_train_diagnostic"
-            if usage.get("training_diagnostic")
-            else (
-                "main"
-                if profile == "cold_integrated"
-                else "extension" if profile == "warm_cached" else None
-            )
+            "main"
+            if profile == "cold_integrated"
+            else "extension" if profile == "warm_cached" else None
         ),
         "detector_window_timings": usage.get("detector_window_timings"),
     }

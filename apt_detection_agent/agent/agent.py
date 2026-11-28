@@ -776,8 +776,8 @@ class APTDetectionAgent:
                 {},
             ),
             detector_window_timings=state["detector_window_timings"],
-            training_diagnostic=state["detector_window_timings"][-1].get(
-                "training_diagnostic",
+            direct_inference=state["detector_window_timings"][-1].get(
+                "direct_inference",
                 False,
             ),
             context_seconds=totals["context_seconds"],

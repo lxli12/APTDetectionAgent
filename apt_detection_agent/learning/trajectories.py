@@ -20,7 +20,7 @@ from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import export_checkpoint, load_checkpoint
 from apt_detection_agent.environment.windows import EpisodeTask
-from apt_detection_agent.evaluation.evaluation import read_completed_run
+from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.dataset import (
     MINIMUM,
     QUOTAS,

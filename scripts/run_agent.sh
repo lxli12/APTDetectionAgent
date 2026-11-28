@@ -7,7 +7,7 @@ set -euo pipefail
 DEFAULT_COMMAND=prepare
 DEFAULT_ARGS=(
     --config configs/agent.yaml             # 统一 Agent 参数和模型配置。
-    --partition theia_e3                    # 本次调查数据集分区。
+    --datasets_name theia_e3                    # 本次调查数据集分区。
     --model local                           # configs/agent.yaml 中的模型配置名。
     --detector-run REPLACE_DETECTOR_RUN      # 已准备检测器产物的运行名称。
     --detector-config configs/detectors.yaml # 必须与已准备产物一致。

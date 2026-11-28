@@ -5,8 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from apt_detection_agent.evaluation.evaluation import (
-    measure_main,
+from apt_detection_agent.evaluation.eval_agent import (
     read_completed_run,
     report_main,
 )
@@ -32,7 +31,7 @@ def evaluate_main():
         description="Evaluate system performance, investigation outcomes and detection delays"
     )
     parser.add_argument("--upstream", type=Path, required=True)
-    parser.add_argument("--partition")
+    parser.add_argument("--datasets_name")
     parser.add_argument(
         "--universe",
         type=Path,
@@ -69,8 +68,8 @@ def evaluate_main():
         parser.error(
             "formal metric scoring requires --usage with execution profile identity"
         )
-    if not args.run and (not args.partition or not args.submission):
-        parser.error("metric scoring requires --partition and --submission")
+    if not args.run and (not args.datasets_name or not args.submission):
+        parser.error("metric scoring requires --datasets_name and --submission")
     if not args.run and not args.node_only and not args.alert_history:
         parser.error("alert scoring requires complete --alert-history")
     if args.run and (
@@ -81,9 +80,9 @@ def evaluate_main():
         )
     manifest = json.loads(args.expected_manifest.read_text())
     run = read_completed_run(args.run) if args.run else None
-    partition = run["manifest"]["task"]["partition"] if run else args.partition
-    if run and args.partition and partition != args.partition:
-        parser.error("run partition differs from --partition")
+    partition = run["manifest"]["task"]["partition"] if run else args.datasets_name
+    if run and args.datasets_name and partition != args.datasets_name:
+        parser.error("run partition differs from --datasets_name")
 
     freeze_hash = None
     if partition in TEST_PARTITIONS:
@@ -135,9 +134,7 @@ def evaluate_main():
 
 if __name__ == "__main__":
 
-    if sys.argv[1:2] == ["measure"]:
-        measure_main(sys.argv[2:])
-    elif sys.argv[1:2] == ["report"]:
+    if sys.argv[1:2] == ["report"]:
         report_main(sys.argv[2:])
     else:
         evaluate_main()

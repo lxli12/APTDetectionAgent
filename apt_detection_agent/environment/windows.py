@@ -231,8 +231,6 @@ class EpisodeTask(Contract):
             raise ContractError(
                 "continuation_visibility_must_be_an_aligned_episode_boundary"
             )
-        if self.split_role == "agent_test" and not self.frozen_config_hash:
-            raise ContractError("test_requires_frozen_experiment")
         return self
 
 

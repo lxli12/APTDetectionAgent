@@ -220,26 +220,30 @@ python -m apt_detection_agent export-universe \
 Prepare one configured task:
 
 ```bash
-python -m apt_detection_agent detector train --config /path/to/task.yaml --split agent_train
+python -m apt_detection_agent detector train --config /path/to/task.yaml --datasets_name cadets_e3
 ```
 
 Run the same public command through the shell entry point:
 
 ```bash
-bash scripts/run_detectors.sh train --config /path/to/detector-config.yaml
+bash scripts/run_detectors.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3
 ```
 
-Select methods in `configs/detectors.yaml`, their parameters in `configs/detectors/<method>.yaml`, and datasets in `configs/preprocessing.yaml`. Training `workers`, devices and thread counts belong to `configs/execution.yaml`. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
+Select methods in `configs/detectors.yaml`, their parameters in `configs/detectors/<method>.yaml`, and available data sources in `configs/preprocessing.yaml`; select actual datasets with `--datasets_name`. Training `workers`, devices and thread counts belong to `configs/execution.yaml`. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
 
 Default preparation publishes preprocessing resources, selected model weights, method-specific benign calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
-For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `python -m apt_detection_agent detector train`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
+Standalone detector testing loads the existing frozen artifacts and reuses the environment's complete 15-minute windows. It runs all enabled detectors concurrently, without an LLM or retraining. Labels are loaded only after inference finishes:
 
 ```bash
-python -m apt_detection_agent evaluate-detectors --base /root/APTDetectionAgent --runs /path/to/detector/run --workers 8
+bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3
 ```
 
-`detectors/training.py` is the shared training entry; each method supplies its feature and model implementation. VELOX and ORTHRUS use the configured final epoch and maximum benign-validation score threshold. NODLINK selects the minimum training-loss checkpoint and computes Q80 on weighted benign-training scores, using the same stability weights as online inference; the original JSON key mismatch is explicitly corrected in code. OCR-APT trains each type for the configured final epoch and uses type-specific benign-validation Q99.9 thresholds. These benign-only selection and calibration adaptations are recorded separately from the original model, feature and loss definitions. Test labels are read only by independent evaluation, never for checkpoint or threshold selection. Default preparation stops after calibration; explicit offline scoring is a separate experiment output.
+Each detector run has one `evaluation/` directory containing `metrics.json`, `false-positive-nodes.csv`, `windows.json` and the saved score stream. Results include node confusion counts, precision/recall/F1/MCC, per-attack node coverage and hits, first post-start detection delay, window inference time and peak resources. Undetected attacks have a null delay. Window timing includes visible-node lookup, feature transformation, frozen scoring, state update and IPC. Dataset names select execution inputs; the research train/test partition lists remain metadata and learning boundaries.
+
+`preprocessing/featurization.py` coordinates shared graph preparation and the four method feature pipelines; method-specific feature implementations remain in `detectors/features/`. Only benign train/validation events enter detector preparation. Both preparation and standalone testing read the existing `data/metadata/dataset_public.json`; no additional public date manifest is required. `resources.json` records preprocessing (including featurization) and training/calibration separately: wall time, CPU time, sampled peak RSS and CUDA allocated/reserved peaks where applicable. RSS is sampled every 50 ms; `child_rss_available` indicates whether child-process memory could be read, and unavailable GPU metrics remain null. Backend inference memory peaks include initialization, while total inference RSS includes child processes.
+
+`detectors/training.py` is the shared training entry; each method supplies its feature and model implementation. VELOX and ORTHRUS use the configured final epoch and maximum benign-validation score threshold. NODLINK selects the minimum training-loss checkpoint and computes Q80 on weighted benign-training scores, using the same stability weights as online inference; the original JSON key mismatch is explicitly corrected in code. OCR-APT trains each type for the configured final epoch and uses type-specific benign-validation Q99.9 thresholds. These benign-only selection and calibration adaptations are recorded separately from the original model, feature and loss definitions. Test labels are read only by independent evaluation, never for checkpoint or threshold selection. Training stops after calibration. Testing never changes model weights, feature resources or thresholds.
 
 The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Frozen inference devices, worker count and timeouts are configured in `configs/execution.yaml`; prefetching and tool page limits are Agent settings. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
 
@@ -257,7 +261,7 @@ python -m apt_detection_agent control prepare-reference --config /path/to/normal
 Prepare one run using a reusable model profile and existing detector artifacts:
 
 ```bash
-bash scripts/run_agent.sh prepare --partition cadets_e3 --model deepseek-v4-pro \
+bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --model deepseek-v4-pro \
   --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
   --job /path/to/job \
   --set normal_profiles=/path/to/normal_profiles.json \

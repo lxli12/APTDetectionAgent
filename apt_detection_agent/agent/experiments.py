@@ -14,6 +14,7 @@ from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.configuration import (
     SEED,
     TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
     agent_defaults,
     load_yaml,
     merge,
@@ -63,12 +64,12 @@ class ExperimentConfig(BaseModel):
     @model_validator(mode="after")
     def validate_grid(self):
         """检查实验组合唯一性及任务和路径对应关系。"""
-        if set(self.partitions) != set(TEST_PARTITIONS) or len(self.partitions) != len(
-            TEST_PARTITIONS
+        if (
+            not self.partitions
+            or len(set(self.partitions)) != len(self.partitions)
+            or not set(self.partitions) <= set((*TRAIN_PARTITIONS, *TEST_PARTITIONS))
         ):
-            raise ValueError(
-                "formal grid requires exactly the four held-out partitions"
-            )
+            raise ValueError("select unique registered datasets")
         identities = [(v.policy, v.ablation) for v in self.variants]
         if len(set(identities)) != len(identities):
             raise ValueError("duplicate experimental variant")
@@ -138,8 +139,8 @@ def resolve_settings(config, args):
     root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
     results = Path(settings["result_root"]).resolve()
     settings.update(
-        partition=args.partition,
-        run_id=args.run_id or f"{args.partition}-{args.model}",
+        partition=args.datasets_name,
+        run_id=args.run_id or f"{args.datasets_name}-{args.model}",
         data_root=str(root),
         result_root=str(results),
         model_profile=args.model,
@@ -149,7 +150,9 @@ def resolve_settings(config, args):
     data_paths = project_paths(data_root=root)["data"]
     settings["evaluation"] = {
         "source_metadata": str(data_paths["metadata"]),
-        "universe": str(data_paths["evaluation_universes"] / f"{args.partition}.json"),
+        "universe": str(
+            data_paths["evaluation_universes"] / f"{args.datasets_name}.json"
+        ),
     }
     path_component(settings["run_id"])
     return settings
@@ -181,10 +184,9 @@ def plan(config, selected=None):
             task_path = config.tasks[partition]
             inputs[str(task_path)] = file_hash(task_path)
             task_template = json.loads(task_path.read_text())
-            if (
-                task_template["partition"] != partition
-                or task_template["split_role"] != "agent_test"
-            ):
+            if task_template["partition"] != partition or task_template[
+                "split_role"
+            ] != ("agent_train" if partition in TRAIN_PARTITIONS else "agent_test"):
                 raise ValueError("task template partition/split mismatch")
             run_id = f"{config.experiment_id}-{variant.policy}-{variant.ablation}-{partition}"
             root = (
@@ -209,7 +211,7 @@ def plan(config, selected=None):
             agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
             launch = deepcopy(launch_template)
             launch.update(
-                split_role="agent_test",
+                split_role=task_template["split_role"],
                 freeze_inventory=str(variant.frozen_inventory),
                 expected_freeze_hash=variant.freeze_hash,
             )

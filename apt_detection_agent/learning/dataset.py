@@ -10,7 +10,7 @@ from pathlib import Path
 import yaml
 
 from apt_detection_agent.agent.trace import validate_trace
-from apt_detection_agent.evaluation.evaluation import read_completed_run
+from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root
 from apt_detection_agent.utils.storage import canonical, digest

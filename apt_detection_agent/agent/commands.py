@@ -27,9 +27,10 @@ from apt_detection_agent.agent.trace import iter_artifact_records
 from apt_detection_agent.environment.apt_env import prepare_agent_environment
 from apt_detection_agent.environment.event_store import export_readable
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
-from apt_detection_agent.evaluation.evaluation import evaluate_agent_output
+from apt_detection_agent.evaluation.eval_agent import evaluate_agent_output
 from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
+    TEST_PARTITIONS,
     load_yaml,
     project_paths,
     resolve_root_paths,
@@ -91,9 +92,21 @@ def agent_jobs_main(argv=None):
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--ablation", action="append", choices=sorted(AGENT_ABLATIONS))
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--datasets_name",
+        nargs="+",
+        choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)),
+    )
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     raw = load_yaml(args.config)
-    cfg = ExperimentConfig.model_validate(raw.get("test_grid", raw))
+    raw = raw.get("test_grid", raw)
+    if args.datasets_name:
+        raw = {
+            **raw,
+            "partitions": args.datasets_name,
+            "tasks": {name: raw["tasks"][name] for name in args.datasets_name},
+        }
+    cfg = ExperimentConfig.model_validate(raw)
     result = plan(cfg, args.ablation)
     if args.execute:
         dispatch_plan(result)
@@ -108,7 +121,9 @@ def agent_setup_main(argv=None):
     )
     parser.add_argument("command", choices=["prepare", "evaluate"])
     parser.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
-    parser.add_argument("--partition", choices=sorted(TRAIN_PARTITIONS))
+    parser.add_argument(
+        "--datasets_name", choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS))
+    )
     parser.add_argument("--model", help="Reusable model profile in configs/agent.yaml")
     parser.add_argument("--detector-run")
     parser.add_argument("--detector-config", type=Path)
@@ -129,18 +144,18 @@ def agent_setup_main(argv=None):
     output = (
         args.output
         or project_paths()["result"]["agent"]
-        / (args.run_id or f"{args.partition}-{args.model}")
+        / (args.run_id or f"{args.datasets_name}-{args.model}")
     ).resolve()
     if args.command == "prepare":
         required = (
-            "partition",
+            "datasets_name",
             "model",
             "detector_run",
             "detector_config",
             "job",
         )
         missing = [
-            "--" + key.replace("_", "-")
+            "--" + (key if key == "datasets_name" else key.replace("_", "-"))
             for key in required
             if getattr(args, key) is None
         ]
@@ -165,7 +180,7 @@ def agent_setup_main(argv=None):
             any(
                 getattr(args, key) is not None
                 for key in (
-                    "partition",
+                    "datasets_name",
                     "model",
                     "detector_run",
                     "detector_config",

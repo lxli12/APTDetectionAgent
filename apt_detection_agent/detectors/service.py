@@ -80,7 +80,7 @@ class FrozenDetectorRegistry:
         timing_evidence=None,
         backends=None,
         measurement_mode=False,
-        training_diagnostic=False,
+        direct_inference=False,
     ):
         """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
         if profile not in {"warm_cached", "cold_integrated"}:
@@ -105,16 +105,10 @@ class FrozenDetectorRegistry:
             k: a.get("runtime_backend") for k, a in artifacts.items()
         }
         self.measurement_mode = measurement_mode
-        self.training_diagnostic = training_diagnostic
-        if training_diagnostic:
-            if (
-                partition not in TRAIN_PARTITIONS
-                or profile != "cold_integrated"
-                or measurement_mode
-            ):
-                raise ValueError(
-                    "training diagnostic requires an Agent-Train native backend"
-                )
+        self.direct_inference = direct_inference
+        if direct_inference:
+            if profile != "cold_integrated" or measurement_mode:
+                raise ValueError("direct inference requires a native backend")
         self.artifact_hashes = {key: digest(value) for key, value in artifacts.items()}
         for key, artifact in self.artifacts.items():
             if key not in self.templates or artifact["partition"] != partition:
@@ -132,7 +126,7 @@ class FrozenDetectorRegistry:
                     raise FileNotFoundError(
                         "production artifact lacks verified deployment"
                     )
-                if training_diagnostic:
+                if direct_inference:
                     # 此次执行真实推理，不读取历史评分；权重、标定和特征由原生后端逐项校验。
                     run = json.loads(Path(artifact["deployment_manifest"]).read_text())
                     deployment = run["deployment"]
@@ -157,7 +151,7 @@ class FrozenDetectorRegistry:
         if (
             any(a.get("production_data") is True for a in artifacts.values())
             and not measurement_mode
-            and not training_diagnostic
+            and not direct_inference
         ):
             verify_timing_evidence(
                 timing_evidence,

@@ -87,7 +87,7 @@ def build_environment(config, task=None):
             hardware_profile=execution["hardware_profile"],
             concurrency_profile=execution["concurrency_profile"],
             timing_evidence=execution["timing_evidence"],
-            training_diagnostic=execution.get("training_diagnostic", False),
+            direct_inference=execution.get("direct_inference", False),
             backends=(
                 load_backends(descriptors, adapter)
                 if execution["profile"] == "cold_integrated"
@@ -117,8 +117,6 @@ def build_environment(config, task=None):
 def prepare_agent_environment(settings, job):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
     partition = settings["partition"]
-    if partition not in TRAIN_PARTITIONS:
-        raise ValueError("this entry is for Agent-Train only")
     artifacts, descriptors, templates = {}, {}, {}
     configuration = load_config(settings["detector_configuration"])
     root = configuration.output_root
@@ -158,7 +156,7 @@ def prepare_agent_environment(settings, job):
     execution = {
         "profile": "cold_integrated",
         "detector_prefetch": settings.get("detector_prefetch", True),
-        "training_diagnostic": True,
+        "direct_inference": True,
         "timing_evidence": None,
         "hardware_profile": {
             "gpu": gpu,
@@ -178,7 +176,7 @@ def prepare_agent_environment(settings, job):
         partition=partition,
         host=partition,
         platform=public_platform(partition),
-        split_role="agent_train",
+        split_role="agent_train" if partition in TRAIN_PARTITIONS else "agent_test",
         start_ns=min(a for a, b in intervals),
         end_ns=max(b for a, b in intervals),
         budgets=settings["budgets"],
@@ -244,20 +242,18 @@ def execution_resources(config, task):
     """在打开数据源前核对冻结检测器产物和运行资源配置。"""
 
     execution = dict(config["execution"])
-    diagnostic = execution.get("training_diagnostic", False)
+    diagnostic = execution.get("direct_inference", False)
     if type(diagnostic) is not bool:
-        raise ValueError("training_diagnostic must be boolean")
+        raise ValueError("direct_inference must be boolean")
     if diagnostic:
-        if task.split_role != "agent_train" or task.partition not in TRAIN_PARTITIONS:
-            raise ValueError("training diagnostic is restricted to Agent-Train")
         if (
             execution.get("profile") != "cold_integrated"
             or execution.get("timing_evidence") is not None
         ):
             raise ValueError(
-                "training diagnostic requires real inference and no prior timing evidence"
+                "direct inference requires real inference and no prior timing evidence"
             )
-    if set(execution) - {"training_diagnostic", "detector_prefetch"} != {
+    if set(execution) - {"direct_inference", "detector_prefetch"} != {
         "profile",
         "hardware_profile",
         "concurrency_profile",
