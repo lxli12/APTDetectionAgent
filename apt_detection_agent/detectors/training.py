@@ -86,25 +86,6 @@ from apt_detection_agent.utils.storage import (
     load_tensor_artifact,
 )
 
-METHOD_SOURCES = {
-    "velox": {
-        "repository": "https://github.com/ubc-provenance/PIDSMaker",
-        "revision": "91ba9a1ce20be8099dc9afea270b2031ce59607c",
-    },
-    "orthrus": {
-        "repository": "https://github.com/ubc-provenance/orthrus",
-        "revision": "e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543",
-    },
-    "nodlink": {
-        "repository": "https://github.com/httpsperanza/NODLINK",
-        "revision": "434dbe2d0be88bd034c4af0c819aed641d2b3758",
-    },
-    "ocr_apt": {
-        "repository": "https://github.com/CoDS-GCS/OCR-APT",
-        "revision": "d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3",
-    },
-}
-
 
 def train(config, datasets_name) -> list[dict]:
     """统一安排四种方法的训练、校准和冻结发布。"""
@@ -374,7 +355,6 @@ class GraphPreparation:
                 "detector_training"
             ],
         }
-        identity = METHOD_SOURCES[method].copy()
         with measure_resources("cpu") as preprocessing_cost:
             index_path = prepare_source(params, partition, source, config, work)
             graph_store = prepare_graph(index_path, config, partition)
@@ -414,7 +394,6 @@ class GraphPreparation:
             "fit_split": "train",
             "calibration_split": CALIBRATION_SPLITS[method],
             "production_data": True,
-            "upstream_repository": identity["repository"],
             "stage": "runtime_ready",
             "resource_files": [
                 *json.loads((root / "training/model-selection.json").read_text())[
@@ -441,7 +420,6 @@ class GraphPreparation:
                     "log_path": str(root / "logs/native-inference.log"),
                 },
             ),
-            "source_identity": identity,
             "weights_hash": file_hash(root / "training/model-selection.json"),
             "calibration_hash": file_hash(root / "scores/calibration.json"),
         }
@@ -873,7 +851,6 @@ def prepare_ocr(config):
     identity = {
         "template": template,
         "partition": partition,
-        "upstream_commit": METHOD_SOURCES[template]["revision"],
         "source_snapshot_hash": index["source_snapshot_hash"],
         "source_views": index["views"],
         "feature_code": digest(
@@ -980,7 +957,6 @@ def prepare_ocr(config):
         "production_data": True,
         "weights_hash": file_hash(weights_path / "weights.pt"),
         "calibration_hash": file_hash(calibration_path / "calibration.json"),
-        "upstream_commit": METHOD_SOURCES[template]["revision"],
         "dependency_hashes": {"weights": weights_key, "calibration": calibration_key},
     }
     resources = {

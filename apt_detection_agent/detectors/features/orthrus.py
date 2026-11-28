@@ -1,6 +1,5 @@
 """ORTHRUS 原生分词、Word2Vec 特征和边批次。
 
-来源：ubc-provenance/orthrus e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543，Apache-2.0。
 只在 benign train 拟合词向量；未知词用零向量，验证和测试不更新词表。
 """
 

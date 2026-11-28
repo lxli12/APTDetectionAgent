@@ -1,6 +1,5 @@
 """ORTHRUS 网络与时序邻居状态。
 
-来源：ubc-provenance/orthrus e7f25dfee1ddd182a955b88f8a90a8cbd4a8e543，Apache-2.0。
 保留网络、损失和邻居更新公式；显式导入，检查点只存权重和邻居张量。
 """
 

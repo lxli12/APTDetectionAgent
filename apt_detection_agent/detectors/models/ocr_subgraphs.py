@@ -1,6 +1,5 @@
 """OCR-APT 当前窗口的异常节点关联、子图扩展、分区与去重。
 
-来源：CoDS-GCS/OCR-APT d927daf6 detect_anomalous_subgraphs.py；
 原种子 0 按统一实验协议改为 42，其余采样权重和 Louvain 规则保持原实现。"""
 
 from types import SimpleNamespace

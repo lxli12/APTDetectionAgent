@@ -1,6 +1,5 @@
 """OCR-APT 分类型单类检测网络及原始关系卷积。
 
-计算实现对应 CoDS-GCS/OCR-APT 的 d927daf6057c80a46bdc5e44d7aa373d4a3ad5d3；
 来源和许可见 THIRD_PARTY_NOTICES.md 及 licenses/OCR-APT-Apache-2.0.txt。
 训练与正常验证阈值由 training.py 管理，测试标签不进入本模块。
 """

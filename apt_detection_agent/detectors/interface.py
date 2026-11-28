@@ -92,6 +92,7 @@ class BatchedDetector:
         telemetry = {
             **phases,
             "total_ms": total,
+            "resource_scope": "shared_host_process",
             "edge_count": len(edges),
             "peak_cpu_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             * (1 if platform.system() == "Darwin" else 1024),

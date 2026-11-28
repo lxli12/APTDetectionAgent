@@ -31,7 +31,7 @@ from apt_detection_agent.utils.configuration import (
     project_paths,
     resource_root,
 )
-from apt_detection_agent.utils.runtime import measure_resources
+from apt_detection_agent.utils.runtime import Progress, measure_resources
 from apt_detection_agent.utils.storage import atomic_json, digest
 
 
@@ -158,7 +158,9 @@ def infer_windows(replay, manager, artifacts, outputs):
     """完整读取每个窗口，按环境并行发布结果并流式保存评分及计时。"""
     shards = {name: [] for name in artifacts}
     observations = {name: [] for name in artifacts}
-    with measure_resources() as total:
+    with measure_resources() as total, Progress(
+        total=len(replay.windows), desc="Detector test windows", unit="window"
+    ) as progress:
         while (window := replay.advance()) is not None:
             telemetry = manager.advance_window(
                 window["window_start"], window["window_end"], replay.batch
@@ -185,6 +187,7 @@ def infer_windows(replay, manager, artifacts, outputs):
                         for key, ref in shard["input_refs"].items()
                     }
                     shards[name].append(shard)
+            progress.update(1)
     streams, reports = {}, {}
     for name, artifact in artifacts.items():
         streams[name] = {
@@ -208,6 +211,9 @@ def infer_windows(replay, manager, artifacts, outputs):
         values = observations[name]
         reports[name] = {
             "pipeline": total,
+            "resource_scope": sorted(
+                {row.get("resource_scope", "unspecified") for row in values}
+            ),
             "inference_scope": "complete detector window: visible-node lookup, feature transformation, frozen scoring, state update and IPC; excludes result persistence",
             "memory_scope": "backend process lifetime peak; pipeline RSS includes children when child_rss_available is true",
             "inference_seconds": sum(row["total_ms"] for row in values) / 1000,

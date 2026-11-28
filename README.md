@@ -377,3 +377,45 @@ The default total context cap is 32,768 tokens, and further bounded by actual mo
 `apt_detection_agent/prompts/agent.txt` separates mission and submission criteria, evidence gathering, node-level reporting, data visibility, memory continuation, and the action protocol. A confirmed attack must be represented by the supported process/file/netflow UUIDs in the alert's `nodes`; prose alone does not submit nodes. Alert updates replace the full node set. Unknown branches remain questions until supported or rejected.
 
 The organization draws on the explicit task/observation separation in [SWE-agent's configuration](https://github.com/SWE-agent/SWE-agent/blob/main/config/default.yaml) and task/context/output examples in [Agentless's prompts](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/repair.py). Domain criteria and tool contracts here are specific to provenance investigation. These references do not establish detection performance for this prompt.
+
+### 三个实验脚本：终端与产物
+
+以下路径按当前 `configs/paths.yaml`；`D` 是 `--datasets_name`，`M` 是方法名，`E` 是 `configs/detectors.yaml` 中的 `experiment`，`A` 是已有 Agent 运行目录。
+
+```bash
+bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3
+bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3
+bash scripts/eval_agent.sh --output /absolute/path/to/agent/run
+```
+
+前两条可加 `--config configs/detectors.yaml`，使用相同配置定位冻结产物。三个脚本均可用 `PYTHON=/path/to/python bash ...` 选择已安装依赖的解释器。Agent 评价从 `A/config.yaml` 读取保存配置，不接受新的数据集或模型覆盖参数。
+
+| 脚本 | 实时终端 | 完成时终端输出 |
+| --- | --- | --- |
+| run_detectors.sh | 来源窗口、共享图、词向量/特征、训练轮次与发布阶段进度；OCR 还显示训练 loss 和校准阈值。正常进度去 stderr，损失逐步落盘。 | JSON：`datasets_name`、各方法 `status`、`manifest` 等。复用已完成产物时跳过训练。 |
+| eval_det_base.sh | 后端初始化/预热；`Detector test windows` 显示当前完成窗口数；随后逐方法显示评分评估进度。 | 每个数据集一条 JSON：`dataset` 及方法到 `metrics.json` 的 `reports` 映射。 |
+| eval_agent.sh | 无训练或推理进度，只读已有调查及标签。 | 节点 TP/FP/TN/FN、Precision/Recall/F1/Accuracy/MCC 的 JSON。完整结果写回 `A/metrics.json`。 |
+
+进度由 `configs/agent.yaml` 的共享 `progress` 配置控制：交互终端原位刷新，重定向日志后限频记录。没有自动另存整段终端 stdout/stderr；原生 detector 子进程日志单独写入其运行目录。
+
+| 位置与格式 | 内容 |
+| --- | --- |
+| `data/processed/D/feature_source_views/<key>/feature_views.json`、`train/*.json`、`validation/*.json` | 正常窗口索引及节点、边、时间、输入事件身份。 |
+| `data/processed/public_graphs/<key>/graph.sqlite`、`source.json` | 三个原生图方法共用的正常图与来源索引。 |
+| `result/detectors/D/M/E/config.yaml` | 本次解析后的训练配置。 |
+| `result/detectors/D/M/E/run.json` | 状态、输入身份、冻结资源描述、权重/校准位置和装载参数。 |
+| `result/detectors/D/M/E/resources.json` | `preprocessing` 与 `training`：`wall_seconds`、`cpu_seconds`、`peak_cpu_rss_bytes`、`peak_cpu_percent`、`peak_gpu_allocated_bytes`、`peak_gpu_reserved_bytes`；含采样周期及子进程内存是否可读。训练项包括正常校准。 |
+| VELOX：`training/weights.pt`、`training/word2vec.model` | 网络权重与冻结词向量。 |
+| ORTHRUS：`training/model_epoch_<N>/state_dict.pkl`、`neighbors.pt`，`features/feature_word2vec.model`、`features/train/*.pt`、`features/val/*.pt` | 网络与邻居状态、词向量以及训练/正常验证时序张量；验证张量用于冻结装载预热。 |
+| NODLINK：`training/weights.pt`、`filepath-embedding.model`、`cmdline-embedding.model`、`tfidf.json`、`stability-embedding.json`、`inference-rng.pt` | VAE、双文本资源、文本统计/稳定性与校准后随机状态。以上均在 `training/` 下。 |
+| 上述三种方法：`training/model-selection.json`、`scores/calibration.json`、`native-config.yaml`、`metrics/history.jsonl` | 选模规则与资源清单、阈值及校准单位、算法参数、逐轮原始损失记录。 |
+| OCR：`model/weights/weights.pt`、`model/calibration/calibration.json`、`training/fit.json`、`training/metrics/history.jsonl`、`training/metadata/*.json` | 类型模型权重、类型阈值与正常分数参考、训练选择信息、逐类型逐轮损失及实际运行元数据。 |
+| `result/detectors/D/M/E/evaluation/metrics.json` | `node_metrics`、`attack`/`per_attack`、`campaign_hits`、`first_hit`、`detection_delay_seconds`、`runtime` 和评价范围；未检出的延迟为 null。 |
+| 同目录 `false-positive-nodes.csv` | 一列 `node_uuid`，每行一个误报节点。 |
+| 同目录 `windows.json` | JSON 数组，每窗口记录本方法 `total_ms`、事件数、进程内存峰值、显存峰值、`resource_scope`、窗口结束时刻及四路并行总耗时。 |
+| 同目录 `scores.json` 与 `scores/window-*/scores-*.jsonl`、`inputs/*.json`、`score_index.json` | 总评分索引、逐行节点/边/分数/发布时间/异常判定、共享输入事件引用及分片索引；没有测试标签。 |
+| `A/metrics.json` | Agent 评价更新原文件：`node`、`attack`、`alert_graph`、`per_attack`、`per_attack_ttd`、`agent_cost`、`streaming`、`diagnostics`，保留原运行 `runtime`、工具统计与 API 成本。评价不重新生成 detector 分数或调查轨迹。 |
+
+`15min` 表示事件时间区间 `[t,t+900s)`，计算尽快执行，没有等待 900 秒的逻辑。`windows_over_15min` 单独比较四路处理的实际墙钟时间是否超过 900 秒，不是窗口定义。Agent 默认 `detector_prefetch: true`：第 k 窗发布后后台计算 k+1，当前调查仅查询 k；每个方法的时间状态仍按窗口顺序推进。
+
+每种方法的耗时可分别测量。VELOX、ORTHRUS、NODLINK 的内存峰值来自各自常驻进程，`resource_scope=dedicated_detector_process`；OCR 当前在主进程中，`resource_scope=shared_host_process`，其 RSS 包含共享数据/调度开销，Agent 本地策略若也在同进程同设备上还会影响其显存峰值。PyTorch allocated/reserved 是当前进程的分配器峰值，不等同于整卡利用率、功耗或模型独占资源；各方法峰值不能相加作为同时峰值。全流程 RSS 来自 `runtime.pipeline` 的同时采样，子进程访问受限时用 `child_rss_available=false` 明示。严格独占的四模型资源归因需要 OCR 独立进程或另行隔离测量，当前不作该保证。

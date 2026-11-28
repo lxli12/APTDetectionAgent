@@ -1,6 +1,5 @@
 """VELOX 训练语料、冻结文本向量与窗口图批次；不依赖上游仓库路径。
 
-来源：ubc-provenance/PIDSMaker 91ba9a1ce20be8099dc9afea270b2031ce59607c，Apache-2.0。
 """
 
 from gensim.models import Word2Vec

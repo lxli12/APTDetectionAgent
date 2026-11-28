@@ -1,6 +1,5 @@
 """NODLINK 原始 Sysdig VAE、稳定性加权评分和连续观察图。
 
-来源：httpsperanza/NODLINK 434dbe2d0be88bd034c4af0c819aed641d2b3758。
 Copyright (c) 2024 PKU-OSLAB；Research-Only MIT，见 licenses/NODLINK-Research-Only-MIT.txt。
 """
 

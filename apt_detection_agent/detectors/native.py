@@ -217,6 +217,7 @@ def _worker(connection, descriptor):
                             "rows": rows,
                             "metrics": {
                                 "worker_pid": os.getpid(),
+                                "resource_scope": "dedicated_detector_process",
                                 "peak_cpu_rss_bytes": resource.getrusage(
                                     resource.RUSAGE_SELF
                                 ).ru_maxrss

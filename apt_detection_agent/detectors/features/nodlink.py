@@ -1,6 +1,5 @@
 """NODLINK 可见事件投影、正常行为语料和冻结双 FastText 特征。
 
-来源：httpsperanza/NODLINK 434dbe2d0be88bd034c4af0c819aed641d2b3758。
 Copyright (c) 2024 PKU-OSLAB；Research-Only MIT，见 licenses/NODLINK-Research-Only-MIT.txt。
 """
 
