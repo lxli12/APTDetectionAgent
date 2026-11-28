@@ -12,7 +12,12 @@ from apt_detection_agent.detectors.configuration import PartitionSource
 from apt_detection_agent.environment import windows
 from apt_detection_agent.preprocessing import dataset, graphs
 from apt_detection_agent.utils.artifacts import ResultStore
-from apt_detection_agent.utils.configuration import Contract, Strict
+from apt_detection_agent.utils.configuration import (
+    Contract,
+    Strict,
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
+)
 from apt_detection_agent.utils.runtime import Progress, log_tqdm
 from apt_detection_agent.utils.storage import (
     atomic_json,
@@ -372,18 +377,18 @@ def source_relations(partition):
 
 def validate_public_manifest(path):
     """核对来源清单的分区及日期与已有公开元数据一致。"""
-    TRAIN = dataset.source_TRAIN
-    TEST = dataset.source_TEST
 
     path = Path(path)
     manifest = json.loads(path.read_text())
     expected = []
-    for partition in [*TRAIN, *TEST]:
+    for partition in [*TRAIN_PARTITIONS, *TEST_PARTITIONS]:
         metadata = dataset.public_dataset(partition)
         expected.append(
             {
                 "partition": partition,
-                "split_role": "agent_train" if partition in TRAIN else "agent_test",
+                "split_role": (
+                    "agent_train" if partition in TRAIN_PARTITIONS else "agent_test"
+                ),
                 "train_dates": metadata["train_dates"],
                 "validation_dates": metadata["val_dates"],
                 "test_dates": metadata["test_dates"],
@@ -413,9 +418,9 @@ def make_source_identity(source, manifest_path):
 def validate_view(view):
     """检查窗口身份、端点完整性及事件时间，返回规范节点和边。"""
     if (
-        view["partition"] not in dataset.source_TRAIN
+        view["partition"] not in TRAIN_PARTITIONS
         and not (
-            view["partition"] in dataset.source_TEST and view.get("frozen_config_hash")
+            view["partition"] in TEST_PARTITIONS and view.get("frozen_config_hash")
         )
         or view["split"] not in {"train", "validation", "test"}
     ):

@@ -66,7 +66,7 @@ class Decoder(nn.Module):
 
 
 class VariationalAutoencoder(nn.Module):
-    """原始 Sysdig 进程行为 VAE，不混入旧 PIDSMaker 邻居聚合器。"""
+    """实现 Sysdig 进程行为的变分自编码器。"""
 
     def __init__(self, latent_dims, device):
         """依次初始化变分编码器和重构解码器。"""

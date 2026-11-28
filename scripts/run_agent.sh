@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 用途：默认准备 Agent 任务，生成配置；prepare 本身不会启动调查或部署服务器。
+# 默认准备 Agent 任务，生成配置；prepare 本身不会启动调查或部署服务器。
 # 首次使用：将下方 REPLACE_* 改为本次实验真实资源，之后可直接 bash scripts/run_agent.sh。
 # 输入：可选子命令／选项；仅传选项时覆盖默认标量参数，--set 等列表选项按 CLI 规则追加。
 # 输出：默认写入 paths.yaml 的 result.agent 目录；模型与工具参数由 YAML 管理。
@@ -15,8 +15,6 @@ DEFAULT_ARGS=(
 )
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
-if [[ "${HOME:-/}" == / ]]; then export HOME="$PROJECT_ROOT/.runtime/home"; fi
-export NLTK_DATA="${NLTK_DATA:-$PROJECT_ROOT/.runtime/nltk_data}"
 cd "$PROJECT_ROOT"
 # 帮助先于默认实验占位参数解析。
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then

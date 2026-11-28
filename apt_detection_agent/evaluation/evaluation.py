@@ -46,11 +46,9 @@ from apt_detection_agent.evaluation.metrics import (
     evaluate_run,
     ratio,
 )
-from apt_detection_agent.preprocessing.dataset import (
-    DatasetAdapter,
-    source_TRAIN as TRAIN,
-)
+from apt_detection_agent.preprocessing.dataset import DatasetAdapter
 from apt_detection_agent.utils.configuration import (
+    TRAIN_PARTITIONS,
     WINDOW_NS,
     load_yaml,
     project_paths,
@@ -459,7 +457,7 @@ def measurement_templates(cfg, partition):
     """读取训练测量配置或冻结注册表的公开方法能力。"""
 
     if "preparation_config" in cfg:
-        if partition not in TRAIN:
+        if partition not in TRAIN_PARTITIONS:
             raise PermissionError("private preparation measurement is Train-only")
         path = cfg["preparation_config"]
         if file_hash(path) != cfg["preparation_config_hash"]:
@@ -543,7 +541,7 @@ def measure_main(argv=None):
             profile="cold_integrated",
             hardware_profile=cfg["hardware_profile"],
             concurrency_profile=cfg["concurrency_profile"],
-            qualification_mode=True,
+            measurement_mode=True,
             backends=load_backends(
                 {k: v["runtime_backend"] for k, v in artifacts.items()}, adapter
             ),
@@ -675,7 +673,7 @@ def collect(
     stop_on_mismatch=False,
 ):
     """按完整十五分钟窗口比较冷推理与缓存评分，记录耗时及首个差异。"""
-    if manager.profile != "cold_integrated" or not manager.qualification_mode:
+    if manager.profile != "cold_integrated" or not manager.measurement_mode:
         raise ValueError("cold preparation registry required")
     if (
         not windows

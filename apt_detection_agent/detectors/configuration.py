@@ -8,8 +8,9 @@ from typing import Any, Literal
 from pydantic import Field, field_validator
 
 from apt_detection_agent.utils.configuration import (
-    EXPERIMENT,
     Strict,
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
     WINDOW_NS,
     load_yaml,
     project_paths,
@@ -17,8 +18,6 @@ from apt_detection_agent.utils.configuration import (
 )
 from apt_detection_agent.utils.storage import digest
 
-TRAIN = tuple(EXPERIMENT["train_partitions"])
-TEST = tuple(EXPERIMENT["test_partitions"])
 CALIBRATION_SPLITS = {
     "velox": "validation",
     "orthrus": "validation",
@@ -65,7 +64,9 @@ class DetectorSpec(Strict):
     @classmethod
     def partitions(cls, values):
         """确保分区没有重复且属于固定实验划分。"""
-        if len(set(values)) != len(values) or not set(values) <= set(TRAIN) | set(TEST):
+        if len(set(values)) != len(values) or not set(values) <= set(
+            TRAIN_PARTITIONS
+        ) | set(TEST_PARTITIONS):
             raise ValueError("unique official partitions required")
         return values
 
@@ -91,7 +92,6 @@ class DetectorConfig(Strict):
     partitions: dict[str, PartitionSource]
     frozen_inventory: Path | None = None
     frozen_config_hash: str | None = None
-    qualification: dict[str, Any] | None = None
 
     @property
     def registry_hash(self):

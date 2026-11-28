@@ -45,7 +45,6 @@ context:
 # 仅训练奖励读取标签；每个 episode 的 universe 指定完整评价节点集合。
 label_metadata: "@data.metadata"
 
-# 梯度范数裁剪阈值；同时写入训练运行记录。
 # 梯度全局范数裁剪阈值。
 max_grad_norm: 1.0
 optimizer:

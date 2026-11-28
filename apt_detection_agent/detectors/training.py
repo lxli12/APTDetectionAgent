@@ -63,8 +63,6 @@ from apt_detection_agent.preprocessing.dataset import (
     DatasetAdapter,
     date_bounds,
     public_dataset,
-    source_TEST as TEST,
-    source_TRAIN as TRAIN,
 )
 from apt_detection_agent.preprocessing.events import (
     DARPA_RELATIONS,
@@ -78,7 +76,13 @@ from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.artifacts import ArtifactStore, ResultStore, update_run
-from apt_detection_agent.utils.configuration import SEED, load_yaml, resource_root
+from apt_detection_agent.utils.configuration import (
+    SEED,
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
+    load_yaml,
+    resource_root,
+)
 from apt_detection_agent.utils.runtime import (
     Progress,
     append_metrics,
@@ -180,7 +184,7 @@ def prepare_normal_reference(config, output, adapter=None):
 
 def jobs(config, split):
     """按启用方法和指定 Agent 划分展开分区任务及输入身份。"""
-    allowed = set(TRAIN if split == "agent_train" else TEST)
+    allowed = set(TRAIN_PARTITIONS if split == "agent_train" else TEST_PARTITIONS)
     for spec in config.detectors:
         if spec.enabled:
             plugin = preparation_method(spec.template_id)
@@ -269,7 +273,7 @@ def state(config, job, verify=False):
     return {
         "template_id": spec.template_id,
         "partition": partition,
-        "split_role": "agent_train" if partition in TRAIN else "agent_test",
+        "split_role": "agent_train" if partition in TRAIN_PARTITIONS else "agent_test",
         "key": key,
         "status": status,
         "error": error,
@@ -342,7 +346,9 @@ def prepare_one(config, job):
                     "status": "COMPLETE",
                     "job_key": key,
                     "identity": identity,
-                    "split_role": "agent_train" if partition in TRAIN else "agent_test",
+                    "split_role": (
+                        "agent_train" if partition in TRAIN_PARTITIONS else "agent_test"
+                    ),
                     "registry_hash": config.registry_hash,
                     "artifact": artifact,
                     "artifact_store": str(config.artifact_store),
@@ -951,11 +957,11 @@ class OCRAPTTrainer:
         self, partition, profile, device, frozen_inventory=None, frozen_config_hash=None
     ):
         """检查实验划分，固定随机状态并构建按类型独立训练的 OCR 模型。"""
-        if partition in TEST:
+        if partition in TEST_PARTITIONS:
             if not frozen_inventory or not frozen_config_hash:
                 raise ValueError("test preparation requires verified frozen inputs")
             require_test_inputs(frozen_inventory, frozen_config_hash)
-        elif partition not in TRAIN:
+        elif partition not in TRAIN_PARTITIONS:
             raise ValueError("partition outside registered split")
         self.partition = partition
         set_seed()
@@ -1061,7 +1067,7 @@ class OCRAPTTrainer:
             "template_id": "ocr_apt",
             "rows": rows,
             "threshold": self.threshold,
-            "status": "qualification_candidate",
+            "status": "frozen_scores",
         }
 
     def score(self, features, manifest):
@@ -1074,7 +1080,7 @@ def prepare_ocr(config):
     index = json.loads(Path(config["source_index"]).read_text())
     partition, template = (index["partition"], config["template"])
     freeze = {}
-    if partition in TEST:
+    if partition in TEST_PARTITIONS:
         freeze = {
             "frozen_inventory": config["frozen_inventory"],
             "frozen_config_hash": index["frozen_config_hash"],
@@ -1085,10 +1091,8 @@ def prepare_ocr(config):
             Path(frozen["resources"]["detector_registry"]["path"]).read_text()
         )
         if template not in registry["templates"]:
-            raise ValueError(
-                "candidate was not admitted before the test input manifest"
-            )
-    elif partition not in TRAIN:
+            raise ValueError("detector is absent from the frozen test registry")
+    elif partition not in TRAIN_PARTITIONS:
         raise ValueError("candidate partition outside the fixed split")
     views = {}
     for role in ("train", "validation", "test"):
@@ -1228,7 +1232,7 @@ def prepare_ocr(config):
             organize_training_output(path, store.run)
 
     weights_key, weights_path = stage(
-        "candidate_weights",
+        "weights",
         {"profile": profile, "selection": "fixed_last_epoch"},
         {"features": features["train"][0]},
         fit,
@@ -1250,7 +1254,7 @@ def prepare_ocr(config):
         )
 
     calibration_key, calibration_path = stage(
-        "candidate_calibration",
+        "calibration",
         {"split": calibration_split},
         {"weights": weights_key, "features": features[calibration_split][0]},
         calibrate,
@@ -1328,17 +1332,13 @@ def prepare_ocr(config):
             shard_by=config.get("scoring", {}).get("shard_by", "rows"),
         )
         atomic_json(
-            path / "candidate_score_stream.json",
+            path / "score_stream.json",
             {
                 **shards,
                 "score_root": "scores",
                 "partition": partition,
                 "template_id": template,
-                "status": (
-                    "frozen_admitted_candidate"
-                    if partition in TEST
-                    else "qualification_candidate"
-                ),
+                "status": "frozen_scores",
                 "frozen_config_hash": index.get("frozen_config_hash"),
                 "threshold": adapter.threshold,
                 "selection": "native_subgraph_selection",
@@ -1353,7 +1353,7 @@ def prepare_ocr(config):
 
     if config.get("offline_scoring", False):
         score_key, score_path = stage(
-            "candidate_score_stream",
+            "scores",
             {"scoring": config.get("scoring", {})},
             {
                 "weights": weights_key,
@@ -1362,7 +1362,7 @@ def prepare_ocr(config):
             },
             score,
         )
-        artifact = json.loads((score_path / "candidate_score_stream.json").read_text())
+        artifact = json.loads((score_path / "score_stream.json").read_text())
         artifact["production_data"] = True
         artifact["score_root"] = str(score_path / "scores")
         artifact["stages"] = {
@@ -1458,13 +1458,13 @@ def organize_training_output(path, run):
 def check_features(manifest, partition, split):
     """检查特征所属分区、角色和原始节点来源，阻断跨划分混用。"""
     if (
-        partition not in TRAIN
-        and partition not in TEST
+        partition not in TRAIN_PARTITIONS
+        and partition not in TEST_PARTITIONS
         or manifest["partition"] != partition
         or manifest["split"] != split
     ):
         raise ValueError("candidate feature split violation")
-    if partition in TEST and not manifest.get("frozen_config_hash"):
+    if partition in TEST_PARTITIONS and not manifest.get("frozen_config_hash"):
         raise ValueError("sealed test FeatureView required")
     if (
         not manifest.get("feature_extractor_hash")
@@ -1493,9 +1493,9 @@ def public_source(config):
     """从公开元数据解析分区日期、关系集合和数据快照。"""
     partition = config["partition"]
     metadata = public_dataset(partition)
-    if partition in TEST:
+    if partition in TEST_PARTITIONS:
         require_test_inputs(config["frozen_inventory"], config["frozen_config_hash"])
-    elif partition not in TRAIN:
+    elif partition not in TRAIN_PARTITIONS:
         raise ValueError("partition outside fixed benchmark split")
     relations = sorted(
         k

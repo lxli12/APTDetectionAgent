@@ -11,9 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
 from apt_detection_agent.environment.windows import task_inputs
-from apt_detection_agent.preprocessing.dataset import source_TEST as TEST
 from apt_detection_agent.utils.configuration import (
     SEED,
+    TEST_PARTITIONS,
     agent_defaults,
     load_yaml,
     merge,
@@ -63,7 +63,9 @@ class ExperimentConfig(BaseModel):
     @model_validator(mode="after")
     def validate_grid(self):
         """检查实验组合唯一性及任务和路径对应关系。"""
-        if set(self.partitions) != set(TEST) or len(self.partitions) != len(TEST):
+        if set(self.partitions) != set(TEST_PARTITIONS) or len(self.partitions) != len(
+            TEST_PARTITIONS
+        ):
             raise ValueError(
                 "formal grid requires exactly the four held-out partitions"
             )

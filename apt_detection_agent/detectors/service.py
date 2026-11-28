@@ -35,12 +35,13 @@ from apt_detection_agent.detectors.interface import BatchedDetector, Detector
 from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.detectors.native import FrozenNativeBackend
 from apt_detection_agent.environment.windows import Visibility, verify_timing_evidence
-from apt_detection_agent.preprocessing.dataset import (
-    source_TEST as TEST,
-    source_TRAIN as TRAIN,
-)
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
-from apt_detection_agent.utils.configuration import SEED, WINDOW_NS
+from apt_detection_agent.utils.configuration import (
+    SEED,
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
+    WINDOW_NS,
+)
 from apt_detection_agent.utils.runtime import (
     gpu_memory_usage,
     measured,
@@ -78,7 +79,7 @@ class FrozenDetectorRegistry:
         concurrency_profile=None,
         timing_evidence=None,
         backends=None,
-        qualification_mode=False,
+        measurement_mode=False,
         training_diagnostic=False,
     ):
         """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
@@ -103,13 +104,13 @@ class FrozenDetectorRegistry:
         self.runtime_descriptors = runtime_descriptors or {
             k: a.get("runtime_backend") for k, a in artifacts.items()
         }
-        self.qualification_mode = qualification_mode
+        self.measurement_mode = measurement_mode
         self.training_diagnostic = training_diagnostic
         if training_diagnostic:
             if (
-                partition not in TRAIN
+                partition not in TRAIN_PARTITIONS
                 or profile != "cold_integrated"
-                or qualification_mode
+                or measurement_mode
             ):
                 raise ValueError(
                     "training diagnostic requires an Agent-Train native backend"
@@ -155,7 +156,7 @@ class FrozenDetectorRegistry:
                     raise ValueError("deployed artifact differs from runtime input")
         if (
             any(a.get("production_data") is True for a in artifacts.values())
-            and not qualification_mode
+            and not measurement_mode
             and not training_diagnostic
         ):
             verify_timing_evidence(
@@ -166,8 +167,8 @@ class FrozenDetectorRegistry:
                 self.concurrency_profile,
                 require_production=True,
             )
-        if qualification_mode and profile != "cold_integrated":
-            raise ValueError("qualification must execute cold inference")
+        if measurement_mode and profile != "cold_integrated":
+            raise ValueError("measurement must execute cold inference")
         if profile == "cold_integrated" and set(self.backends) != set(artifacts):
             raise ValueError("cold-integrated requires every frozen native backend")
         for key, backend in self.backends.items():
@@ -334,8 +335,8 @@ class FrozenDetectorRegistry:
         include_total=False,
     ):
         """从已发布评分中筛选时间范围和异常结果，再按分数生成告警卡。"""
-        if self.qualification_mode:
-            raise PermissionError("qualification worker cannot serve Agent queries")
+        if self.measurement_mode:
+            raise PermissionError("measurement worker cannot serve Agent queries")
         boundary = visible.event_ns
         if self.end is None or boundary > self.end or start >= end or end > boundary:
             raise ValueError("query outside completed detector prefix")
@@ -425,7 +426,7 @@ def load_public_registry(path, expected_hash):
         metadata = PublicMetadata.model_validate(value)
         if not metadata.supported_partitions or not set(
             metadata.supported_partitions
-        ) <= set(TRAIN) | set(TEST):
+        ) <= set(TRAIN_PARTITIONS) | set(TEST_PARTITIONS):
             raise ValueError("invalid public partitions")
     if (
         digest(templates) != body["registry_hash"]

@@ -561,11 +561,6 @@ class TokenLogprobs:
         self.values = []
         self.dtype = None
 
-    def _record(self, token):
-        """仅将选中 token 的对数概率标量传到 CPU。"""
-        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
-        self.pending = None
-
     def __call__(self, input_ids, scores):
         """记录上一步采样概率，暂存本步分数并保持模型采样分数不变。"""
         if self.pending is not None:
@@ -579,6 +574,11 @@ class TokenLogprobs:
         """补记末尾 token，返回完整行为策略概率序列。"""
         self._record(last_token)
         return self.values
+
+    def _record(self, token):
+        """仅将选中 token 的对数概率标量传到 CPU。"""
+        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
+        self.pending = None
 
 
 def parse_generation(text, *, thinking=False, limit_reached=False):

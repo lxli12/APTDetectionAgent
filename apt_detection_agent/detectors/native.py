@@ -39,7 +39,7 @@ from apt_detection_agent.detectors.models.velox import VeloxModel
 from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.preprocessing.events import Edge
-from apt_detection_agent.preprocessing.runtime import offline_nltk
+from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
 from apt_detection_agent.utils.configuration import SEED, resource_root
 from apt_detection_agent.utils.runtime import (
     gpu_memory_usage,
@@ -103,22 +103,6 @@ class FrozenNativeBackend:
             self.close()
             raise
 
-    def _receive(self, timeout):
-        """在指定时限内接收执行结果，并向调用方传播工作进程错误。"""
-        if not self.connection.poll(timeout):
-            raise TimeoutError(
-                f"Native detector {self.descriptor['method']} did not respond; pid={self.process.pid}"
-            )
-        response = self.connection.recv()
-        if "error" in response:
-            raise RuntimeError(response["error"])
-        return response["result"]
-
-    def _request(self, operation, value=None):
-        """发送一次状态或窗口操作，并等待其结果。"""
-        self.connection.send((operation, value))
-        return self._receive(self.descriptor["request_timeout_seconds"])
-
     def reset(self):
         """通知模型恢复初始推理状态。"""
         self._request("reset")
@@ -161,6 +145,22 @@ class FrozenNativeBackend:
                 self.process.wait()
         self.connection.close()
 
+    def _request(self, operation, value=None):
+        """发送一次状态或窗口操作，并等待其结果。"""
+        self.connection.send((operation, value))
+        return self._receive(self.descriptor["request_timeout_seconds"])
+
+    def _receive(self, timeout):
+        """在指定时限内接收执行结果，并向调用方传播工作进程错误。"""
+        if not self.connection.poll(timeout):
+            raise TimeoutError(
+                f"Native detector {self.descriptor['method']} did not respond; pid={self.process.pid}"
+            )
+        response = self.connection.recv()
+        if "error" in response:
+            raise RuntimeError(response["error"])
+        return response["result"]
+
 
 def capture_rng():
     """记录 Python、NumPy 和 PyTorch 的随机状态。"""
@@ -181,7 +181,6 @@ def restore_rng(state):
 
 
 def _worker(connection, descriptor):
-    # 上游的 config/model 等裸模块必须在独立进程中绑定。
     """装载一种冻结模型，循环处理窗口、重置与快照请求。"""
     log = Path(descriptor["log_path"])
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -191,7 +190,8 @@ def _worker(connection, descriptor):
         redirect_stderr(stream),
     ):
         try:
-            offline_nltk()
+            if descriptor["method"] in {"velox", "orthrus"}:
+                require_tokenizer_resources()
             torch.set_num_threads(descriptor["cpu_threads"])
             random.seed(SEED)
             np.random.seed(SEED)
@@ -393,45 +393,6 @@ class OrthrusRuntime:
         self._compact_history()
         self.initial = self.snapshot()
 
-    def _features(self, edges, nodes):
-        """使用冻结文本资源编码当前窗口，生成网络需要的端点消息。"""
-        data, ordered = self.feature_encoder.encode(
-            [Edge.model_validate(e) for e in edges], nodes
-        )
-        return (features.extract_msg_from_data([data], self.cfg)[0], ordered)
-
-    @torch.no_grad()
-    def _score(self, graph):
-        """按原批顺序评分并更新邻居，只保留仍被邻居引用的历史特征。"""
-        graph = graph.to(self.device)
-        loader = self.model.encoder.neighbor_loader
-        offset = loader.cur_e_id
-        ids = torch.arange(offset, offset + len(graph.src))
-        full = {
-            k: torch.cat((self.history[k], getattr(graph, k).cpu()))
-            for k in self.history
-        }
-        self.history_ids = torch.cat((self.history_ids, ids))
-        proxy = SimpleNamespace(
-            **{k: _IndexedColumn(self.history_ids, v) for k, v in full.items()}
-        )
-        scores = []
-        for batch in model.batch_loader_factory(
-            self.cfg, graph, self.model.graph_reindexer
-        ):
-            scores.append(self.model(batch, proxy, inference=True).cpu())
-        self.history = full
-        self._compact_history()
-        return torch.cat(scores).tolist()
-
-    def _compact_history(self):
-        """删除已不被任何有效邻居槽位引用的历史边特征。"""
-        needed = self.model.encoder.neighbor_loader.e_id.cpu().flatten().unique()
-        needed = needed[needed >= 0]
-        locations = torch.searchsorted(self.history_ids, needed)
-        self.history = {k: v[locations] for k, v in self.history.items()}
-        self.history_ids = needed
-
     def advance_window(self, start, end, edges, nodes):
         """评分当前窗口并将每个节点关联边的最大损失发布为节点分数。"""
         if not edges:
@@ -495,6 +456,45 @@ class OrthrusRuntime:
         active = saved["node_features"]["nodes"].to(self.device)
         cache.x_src_cache[active] = saved["node_features"]["source"].to(self.device)
         cache.x_dst_cache[active] = saved["node_features"]["target"].to(self.device)
+
+    def _features(self, edges, nodes):
+        """使用冻结文本资源编码当前窗口，生成网络需要的端点消息。"""
+        data, ordered = self.feature_encoder.encode(
+            [Edge.model_validate(e) for e in edges], nodes
+        )
+        return (features.extract_msg_from_data([data], self.cfg)[0], ordered)
+
+    @torch.no_grad()
+    def _score(self, graph):
+        """按原批顺序评分并更新邻居，只保留仍被邻居引用的历史特征。"""
+        graph = graph.to(self.device)
+        loader = self.model.encoder.neighbor_loader
+        offset = loader.cur_e_id
+        ids = torch.arange(offset, offset + len(graph.src))
+        full = {
+            k: torch.cat((self.history[k], getattr(graph, k).cpu()))
+            for k in self.history
+        }
+        self.history_ids = torch.cat((self.history_ids, ids))
+        proxy = SimpleNamespace(
+            **{k: _IndexedColumn(self.history_ids, v) for k, v in full.items()}
+        )
+        scores = []
+        for batch in model.batch_loader_factory(
+            self.cfg, graph, self.model.graph_reindexer
+        ):
+            scores.append(self.model(batch, proxy, inference=True).cpu())
+        self.history = full
+        self._compact_history()
+        return torch.cat(scores).tolist()
+
+    def _compact_history(self):
+        """删除已不被任何有效邻居槽位引用的历史边特征。"""
+        needed = self.model.encoder.neighbor_loader.e_id.cpu().flatten().unique()
+        needed = needed[needed >= 0]
+        locations = torch.searchsorted(self.history_ids, needed)
+        self.history = {k: v[locations] for k, v in self.history.items()}
+        self.history_ids = needed
 
 
 class _IndexedColumn:

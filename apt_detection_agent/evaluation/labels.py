@@ -16,12 +16,15 @@ from apt_detection_agent.preprocessing.dataset import (
     dataset_schema_text,
     date_bounds,
     public_dataset,
-    source_TEST as TEST,
-    source_TRAIN as TRAIN,
 )
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.artifacts import ArtifactStore
-from apt_detection_agent.utils.configuration import project_paths, resolve_root_paths
+from apt_detection_agent.utils.configuration import (
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
+    project_paths,
+    resolve_root_paths,
+)
 from apt_detection_agent.utils.storage import (
     atomic_json,
     file_hash,
@@ -70,7 +73,7 @@ def export_universe(source_path, store_root, data_root):
         raise ValueError("data-disk artifact root required")
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN or source.get("status") != "PARQUET_READY":
+    if partition not in TRAIN_PARTITIONS or source.get("status") != "PARQUET_READY":
         raise ValueError("ready Agent-Train source receipt required")
     dates = [date_bounds(d) for d in public_dataset(partition)["test_dates"]]
     relations = source_relations(partition)
@@ -158,8 +161,8 @@ def load_label_manifest(root: str | Path) -> dict:
     """读取已有标签清单，核对其分区角色与实验划分一致。"""
     manifest = json.loads((Path(root) / "labels-manifest.json").read_text())
     expected = {
-        **dict.fromkeys(TRAIN, "agent_train"),
-        **dict.fromkeys(TEST, "agent_test"),
+        **dict.fromkeys(TRAIN_PARTITIONS, "agent_train"),
+        **dict.fromkeys(TEST_PARTITIONS, "agent_test"),
     }
     actual = {p["partition"]: p["split_role"] for p in manifest["partitions"]}
     if actual != expected or len(actual) != len(manifest["partitions"]):
@@ -248,7 +251,7 @@ def coverage_report(
     """核对真实攻击节点在评估总体及来源审计中的覆盖范围。"""
     if split_role not in {"agent_train", "agent_test"}:
         raise ValueError("invalid split role")
-    required = TRAIN if split_role == "agent_train" else TEST
+    required = TRAIN_PARTITIONS if split_role == "agent_train" else TEST_PARTITIONS
     excluded = dict(excluded_partitions or {})
     if (
         not set(excluded) <= set(required)
@@ -373,7 +376,7 @@ def audit(source_path, upstream):
     """核对攻击 UUID 的原始节点映射及其在公开混合图中的可见性。"""
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN or source.get("status") != "PARQUET_READY":
+    if partition not in TRAIN_PARTITIONS or source.get("status") != "PARQUET_READY":
         raise ValueError("ready official training dataset receipt required")
     manifest = load_label_manifest(upstream)
     attacks, _ = load_ground_truth(upstream, partition, manifest)

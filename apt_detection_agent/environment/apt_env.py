@@ -50,13 +50,10 @@ from apt_detection_agent.environment.windows import (
     task_inputs,
     verify_timing_evidence,
 )
-from apt_detection_agent.preprocessing.dataset import (
-    DatasetAdapter,
-    public_platform,
-    source_TRAIN,
-)
+from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import (
+    TRAIN_PARTITIONS,
     WINDOW_NS,
     load_yaml,
     resource_root,
@@ -120,7 +117,7 @@ def build_environment(config, task=None):
 def prepare_agent_environment(settings, job):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
     partition = settings["partition"]
-    if partition not in source_TRAIN:
+    if partition not in TRAIN_PARTITIONS:
         raise ValueError("this entry is for Agent-Train only")
     artifacts, descriptors, templates = {}, {}, {}
     configuration = load_config(settings["detector_configuration"])
@@ -251,7 +248,7 @@ def execution_resources(config, task):
     if type(diagnostic) is not bool:
         raise ValueError("training_diagnostic must be boolean")
     if diagnostic:
-        if task.split_role != "agent_train" or task.partition not in source_TRAIN:
+        if task.split_role != "agent_train" or task.partition not in TRAIN_PARTITIONS:
             raise ValueError("training diagnostic is restricted to Agent-Train")
         if (
             execution.get("profile") != "cold_integrated"
@@ -314,7 +311,7 @@ def execution_resources(config, task):
         )
         if not expected <= {tuple(w) for w in timing["expected_windows"]}:
             raise ValueError(
-                "cold qualification evidence does not cover every episode window"
+                "cold measurement evidence does not cover every episode window"
             )
     identity = {
         **execution,

@@ -12,7 +12,6 @@ data:
   rl_episodes: data/rl/v1/train.json
 result:
   agent: result/agent
-  baseline: result/baseline
   detectors: result/detectors
   evaluation: result/evaluation
   learning: result/learning

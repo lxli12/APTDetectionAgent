@@ -1,25 +1,29 @@
 """评价、测量及奖励服务命令分派。"""
 
-import sys
 import argparse
 import json
 from pathlib import Path
+import sys
+
+from apt_detection_agent.evaluation.evaluation import (
+    measure_main,
+    read_completed_run,
+    report_main,
+)
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import (
-    summarize_usage,
     evaluate_node_submission,
     evaluate_run,
+    summarize_usage,
 )
 from apt_detection_agent.learning.reward import training_signals
-from apt_detection_agent.preprocessing.dataset import source_TEST as TEST
+from apt_detection_agent.utils.configuration import TEST_PARTITIONS
 from apt_detection_agent.utils.storage import (
-    require_test_inputs,
+    atomic_json,
     digest,
     file_hash,
-    atomic_json,
+    require_test_inputs,
 )
-from apt_detection_agent.evaluation.evaluation import report_main, read_completed_run
-from apt_detection_agent.evaluation.evaluation import measure_main
 
 
 def evaluate_main():
@@ -82,7 +86,7 @@ def evaluate_main():
         parser.error("run partition differs from --partition")
 
     freeze_hash = None
-    if partition in TEST:
+    if partition in TEST_PARTITIONS:
         if not args.frozen_inventory:
             parser.error("Agent-Test scoring requires the test input manifest")
 

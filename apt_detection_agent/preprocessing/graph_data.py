@@ -158,35 +158,6 @@ class GraphReindexer:
             self.cache[k] = v.to(device)
         return self
 
-    def _reindex_graph(
-        self, edge_index, x_src=None, x_dst=None, x_is_tuple=False, max_num_node=None
-    ):
-        """建立原始编号到连续编号的映射，再按需聚合端点特征。"""
-        if self.num_nodes is None:
-            raise ValueError("Graph reindexing requires `num_nodes`.")
-
-        if self.assoc is None:
-            self.assoc = torch.empty(
-                (self.num_nodes,), dtype=torch.long, device=self.device
-            )
-
-        n_id = edge_index.unique()
-        self.assoc[n_id] = torch.arange(n_id.size(0), device=self.assoc.device)
-        edge_index = self.assoc[edge_index]
-
-        if None not in [x_src, x_dst]:
-            x = self.node_features_reshape(
-                edge_index,
-                x_src,
-                x_dst,
-                x_is_tuple=x_is_tuple,
-                max_num_node=max_num_node,
-            )
-        else:
-            x = None
-
-        return x, edge_index, n_id
-
     def node_features_reshape(
         self, edge_index, x_src, x_dst, max_num_node=None, x_is_tuple=False
     ):
@@ -235,6 +206,35 @@ class GraphReindexer:
                 scatter(x_dst, edge_index[1], out=output, dim=0, reduce="mean")
 
             return output[:max_num_node]
+
+    def _reindex_graph(
+        self, edge_index, x_src=None, x_dst=None, x_is_tuple=False, max_num_node=None
+    ):
+        """建立原始编号到连续编号的映射，再按需聚合端点特征。"""
+        if self.num_nodes is None:
+            raise ValueError("Graph reindexing requires `num_nodes`.")
+
+        if self.assoc is None:
+            self.assoc = torch.empty(
+                (self.num_nodes,), dtype=torch.long, device=self.device
+            )
+
+        n_id = edge_index.unique()
+        self.assoc[n_id] = torch.arange(n_id.size(0), device=self.assoc.device)
+        edge_index = self.assoc[edge_index]
+
+        if None not in [x_src, x_dst]:
+            x = self.node_features_reshape(
+                edge_index,
+                x_src,
+                x_dst,
+                x_is_tuple=x_is_tuple,
+                max_num_node=max_num_node,
+            )
+        else:
+            x = None
+
+        return x, edge_index, n_id
 
 
 class LastNeighborLoader:

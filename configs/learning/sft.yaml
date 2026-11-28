@@ -35,7 +35,6 @@ length_quantile: 0.99
 # 训练序列允许的最大 token 数。
 max_sequence_length: 32768
 
-# 梯度范数裁剪阈值；同时写入训练运行记录。
 # 梯度全局范数裁剪阈值。
 max_grad_norm: 1.0
 optimizer:

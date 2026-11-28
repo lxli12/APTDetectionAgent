@@ -33,56 +33,6 @@ class ResultStore:
         self.dataset = path_component(dataset)
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def _index(self):
-        """读取共享产物路径索引。"""
-        path = self.root / "index.json"
-        return json.loads(path.read_text()) if path.exists() else {}
-
-    def path(self, key):
-        """按内容键查找已登记产物路径。"""
-        item = self._index().get(key)
-        if not item:
-            raise FileNotFoundError(key)
-        return Path(item["path"])
-
-    def read(self, key):
-        """核对产物身份及文件清单后返回路径和索引记录。"""
-        item = self._index().get(key)
-        if not item:
-            raise FileNotFoundError(key)
-        if digest(item["identity"]) != key:
-            raise ValueError("artifact identity mismatch")
-        path = Path(item["path"])
-        if path.is_symlink() or not path.is_dir():
-            raise ValueError("artifact path is missing or is a link")
-        actual = {n: file_hash(p) for n, p in _payload_files(path).items()}
-        if actual != item["checksums"]:
-            raise ValueError("artifact payload inventory or checksum mismatch")
-        return path, item
-
-    def _destination(self, kind, key):
-        """按产物职责选择实验内路径或共享预处理路径。"""
-        destinations = {
-            "fit": "model/weights",
-            "calibrate": "model/calibration",
-            "score": "scores",
-            "detector_weights": "model/weights",
-            "candidate_weights": "model/weights",
-            "normal_statistics": "model/weights",
-            "candidate_text_reference": "model/text",
-            "frozen_inference_resources": "model/inference",
-            "calibration": "model/calibration",
-            "candidate_calibration": "model/calibration",
-            "statistics_calibration": "model/calibration",
-            "score_stream": "scores",
-            "candidate_score_stream": "scores",
-            "statistics_scores": "scores",
-        }
-        if kind in destinations:
-            return self.run / destinations[kind]
-        # 特征包含 snapshot、参数与 seed 身份；只有键完全相同时才共享。
-        return self.root / self.dataset / kind / key[7:]
-
     def materialize(self, kind, config, upstream, builder):
         """持锁复用或构建产物，并登记当前实验的引用。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
@@ -127,6 +77,45 @@ class ResultStore:
             refs[key] = {"kind": kind, "path": str(path.resolve())}
             update_run(self.run, artifacts=refs)
             return key, path
+
+    def path(self, key):
+        """按内容键查找已登记产物路径。"""
+        item = self._index().get(key)
+        if not item:
+            raise FileNotFoundError(key)
+        return Path(item["path"])
+
+    def read(self, key):
+        """核对产物身份及文件清单后返回路径和索引记录。"""
+        item = self._index().get(key)
+        if not item:
+            raise FileNotFoundError(key)
+        if digest(item["identity"]) != key:
+            raise ValueError("artifact identity mismatch")
+        path = Path(item["path"])
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("artifact path is missing or is a link")
+        actual = {n: file_hash(p) for n, p in _payload_files(path).items()}
+        if actual != item["checksums"]:
+            raise ValueError("artifact payload inventory or checksum mismatch")
+        return path, item
+
+    def _index(self):
+        """读取共享产物路径索引。"""
+        path = self.root / "index.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def _destination(self, kind, key):
+        """按产物职责选择实验内路径或共享预处理路径。"""
+        destinations = {
+            "weights": "model/weights",
+            "calibration": "model/calibration",
+            "scores": "scores",
+        }
+        if kind in destinations:
+            return self.run / destinations[kind]
+        # 特征包含 snapshot、参数与 seed 身份；只有键完全相同时才共享。
+        return self.root / self.dataset / kind / key[7:]
 
 
 class ArtifactStore:

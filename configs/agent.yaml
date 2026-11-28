@@ -94,7 +94,7 @@ defaults:
     disable_detector: false
     # 不向模型提供历史动作/摘要；保留最新反馈与正式记忆。
     disable_history: false
-    # 不调用摘要模型；输入超限时明确停止，不静默丢弃必要上下文。
+    # 关闭历史摘要；仍允许按页展示，必要输入仍超限时明确停止。
     disable_compaction: false
   budgets:
     # 整次运行最多的策略决策次数，含失败决策。

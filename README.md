@@ -65,7 +65,8 @@ Repeat `source .venv/bin/activate` in each new terminal before running Python
 commands. A setup script run with `bash` cannot activate the parent terminal.
 Python dependencies and their download locations are declared in requirements.txt.
 These instructions do not require installing the project in editable mode.
-Launch scripts set the source import path themselves.
+Launch scripts switch to the repository root before invoking the package.
+Install the original tokenizer resources once with `python -m nltk.downloader punkt punkt_tab`; use `NLTK_DATA` when they live in a custom directory.
 
 The selected GPU build is PyTorch 2.8.0 with CUDA 12.6 wheels and matching PyG
 extensions. See the [PyTorch version instructions](https://pytorch.org/get-started/previous-versions/).
@@ -84,7 +85,7 @@ required.
 ```bash
 python -m pip install --upgrade huggingface_hub
 
-huggingface-cli download pidsmaker/datasets \
+hf download pidsmaker/datasets \
   --repo-type dataset \
   --include "cadets_e3/*" "theia_e3/*" \
   --local-dir data/datasets
@@ -106,15 +107,12 @@ data/datasets/theia_e3/
 ### 3. Configure API keys
 
 `api_key_env` in configs/agent.yaml names the environment
-variable holding the key. The current API Agent profile uses DEEPSEEK_API_KEY;
-the OCR-APT API profiles use CLOSEAI_API_KEY. Set only the keys needed by the
-selected profile, and configure its provider URL/model in the corresponding YAML.
-A fully local model does not need the API Agent's key.
+variable holding the key. Set the key for the selected Agent or teacher profile;
+frozen detector inference does not call an LLM API. A fully local policy does
+not require an API key.
 
 ```bash
 export DEEPSEEK_API_KEY='YOUR_API_KEY'
-# Only for the corresponding OCR-APT API profile:
-export CLOSEAI_API_KEY='YOUR_API_KEY'
 ```
 
 For reuse across terminals, put these assignments in a private, Git-ignored
@@ -177,7 +175,7 @@ bash scripts/run_agent.sh
 ```
 
 The current Agent script prepares a job, not a complete unattended deployment:
-it still requires a real detector run, job directory and tool UID. Follow the
+it still requires a real detector run and job directory. Follow the
 Agent section for launching that prepared job. SFT and RL are later stages.
 All random operations use the fixed constant 42. There are no seed directories
 or cross-seed report axes. Internal third-party RNG arguments receive that
@@ -215,7 +213,7 @@ For a fresh experiment, use a new `experiment` name and processed-artifact direc
 After preparing the dataset, export the shared evaluation population. The source receipt identifies the dataset snapshot. This command reads public provenance events, not attack labels.
 
 ```bash
-python -m apt_detection_agent.preprocessing.source_cli \
+python -m apt_detection_agent export-universe \
   --source /path/to/verified-source-receipt.json
 ```
 
@@ -231,9 +229,9 @@ Run the same public command through the shell entry point:
 bash scripts/run_detectors.sh train --config /path/to/detector-config.yaml
 ```
 
-Select methods, datasets and `workers` in the detector YAML. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
+Select methods in `configs/detectors.yaml`, their parameters in `configs/detectors/<method>.yaml`, and datasets in `configs/preprocessing.yaml`. Training `workers`, devices and thread counts belong to `configs/execution.yaml`. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
 
-Default preparation publishes preprocessing resources, selected model weights, benign-validation calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
+Default preparation publishes preprocessing resources, selected model weights, method-specific benign calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
 For explicit development validation, set `offline_scoring: true` in a **separate experiment configuration/output directory**, run `python -m apt_detection_agent detector train`, then evaluate those saved scores without retraining. The explicit cold/cache equivalence measurement also requires these offline scores; normal Agent execution does not:
 
@@ -241,9 +239,9 @@ For explicit development validation, set `offline_scoring: true` in a **separate
 python -m apt_detection_agent evaluate-detectors --base /root/APTDetectionAgent --runs /path/to/detector/run --workers 8
 ```
 
-Each detector owns its model training, normal validation, model selection and threshold calculation. VELOX and ORTHRUS use the configured final training epoch and a maximum benign-validation score threshold. NODLINK keeps native minimum-training-loss selection and benign-validation Q90. OCR-APT trains type-specific networks independently, retains benign-validation TNR early stopping, and sets each final type threshold to benign-validation Q99.9. Final OCR calibration uses validation node-window score records; early stopping uses per-UUID maxima. Default preparation stops after calibration. Only explicit offline scoring traverses the complete test input; only the independent evaluator reads attack labels. `python -m apt_detection_agent qualify-detectors --config /path/to/qualification.json --private-report /path/to/private-report.json` is a separate developer evaluation command.
+`detectors/training.py` is the shared training entry; each method supplies its feature and model implementation. VELOX and ORTHRUS use the configured final epoch and maximum benign-validation score threshold. NODLINK selects the minimum training-loss checkpoint and computes Q80 on weighted benign-training scores, using the same stability weights as online inference; the original JSON key mismatch is explicitly corrected in code. OCR-APT trains each type for the configured final epoch and uses type-specific benign-validation Q99.9 thresholds. These benign-only selection and calibration adaptations are recorded separately from the original model, feature and loss definitions. Test labels are read only by independent evaluation, never for checkpoint or threshold selection. Default preparation stops after calibration; explicit offline scoring is a separate experiment output.
 
-The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Native inference resources, devices, timeouts, concurrency, prefetching and tool page limits are configured in the detector and Agent YAML files. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
+The Agent uses the same frozen detectors on newly released UTC 900-second windows; it does not invoke full-system baselines or read their final predictions. Frozen inference devices, worker count and timeouts are configured in `configs/execution.yaml`; prefetching and tool page limits are Agent settings. Detector window results and necessary state are committed independently from Agent investigation state, allowing next-window prefetch and replay of an interrupted Agent window without repeating committed detector updates.
 
 Long stages show timestamped progress bars. Interactive terminals update in place; background logs retain periodic completed/total progress. Configure `defaults.progress` in `configs/agent.yaml` for display mode, timezone and refresh intervals. Failures remain visible with their actual traceback. Keep foreground and background launches on the same public CLI; use `tmux` or `nohup` to preserve a run after disconnecting.
 
@@ -266,7 +264,7 @@ bash scripts/run_agent.sh prepare --partition cadets_e3 --model deepseek-v4-pro 
   --output /path/to/result
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated Agent configuration embeds its environment configuration. Tools execute directly in that environment; a tool server or separate UID is not required. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `execution.detector_prefetch` enables one-window lookahead and `execution.detector_workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated Agent configuration embeds its environment configuration. Tools execute directly in that environment; a tool server or separate UID is not required. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `defaults.detector_prefetch` enables one-window lookahead, and `configs/execution.yaml` → `detector_inference.workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
@@ -311,13 +309,13 @@ bash scripts/train_sft.sh --config configs/learning/sft.yaml
 bash scripts/train_rl.sh --config configs/learning/rl.yaml
 ```
 
-Teacher generation uses the shared Agent loop; filtering precedes SFT conversion. SFT and RL inputs and outputs are resolved from `configs/paths.yaml`. Ground truth is evaluated by an independent process and is not supplied to policy or tool inputs.
+Teacher generation uses the shared Agent loop; filtering precedes SFT conversion. SFT and RL inputs and outputs are resolved from `configs/paths.yaml`. Ground truth is read only by the evaluation and training-reward code and is not supplied to policy or tool inputs. Local model loading and training initialize seed 42 once; RL candidates continue the random stream rather than resetting it for every episode.
 
 ## Source conventions
 
-Public commands are implemented in `` and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
+Public commands are dispatched by `apt_detection_agent/__main__.py` to the responsible module and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
-Design documents remain local and are excluded from source releases. Implementation comments may be Chinese; runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
+Design documents remain local and are excluded from source releases. Every Python module, class and function has a concise Chinese docstring; ordinary code comments are Chinese. Imports stay at the top, followed by definitions, public workflows and their helpers. Original source attribution and license text are retained. Runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
 
 
 ## Run artifacts
@@ -333,7 +331,7 @@ Keep one run directory per configuration/source identity. Do not copy an existin
 
 Context projection and summaries are model input views; they never replace raw tool evidence. Human progress logs do not establish a committed decision. Checkpoint retention defaults to latest-only; original immutable evidence remains referenced rather than copied into parallel report directories. Historical experiments stay with their exact source/configuration and are not rewritten by source cleanup.
 
-Model capacity discovery and tokenizer-specific counting are assembled in `apt_agent.factory`; `ContextBuilder` consumes the supplied budget and counter without loading model backends. Current model code imports concrete `detectors.models.temporal`, `ocr_apt` and `nodlink` modules. Full-object checkpoints referencing former package-level classes require the corresponding archived source; the current package does not redirect historical class paths.
+Model capacity discovery and tokenizer-specific counting are assembled in `apt_detection_agent.agent.factory`; `ContextBuilder` consumes the supplied budget and counter without loading model backends. Current model code imports concrete `detectors/models/velox.py`, `orthrus.py`, `ocr_apt.py` and `nodlink.py` modules. Full-object checkpoints referencing former package-level classes require the corresponding archived source; the current package does not redirect historical class paths.
 
 ## Implementation notes
 
@@ -368,10 +366,10 @@ Memory contains cases, notes/hypotheses, tasks, links and alerts. Tasks point to
 
 `ablations.disable_memory`, `disable_detector`, `disable_history`, and `disable_compaction` control cross-window memory, detector access, historical input and summarization. Disabling compaction prevents history summarization; paging remains available, and input that still cannot fit stops explicitly. Memory replacement uses `get_agent(..., memory_factory=...)`; training and evaluation share model/context interfaces.
 
-The default total context cap is 32,768 tokens, and further bounded by actual model metadata. With 4,096 output tokens and a 1,024-token margin, input allowance is 27,648. These are configurable allocations. Thinking shares the output allowance. History compaction records a deterministic action range and consumes no model tokens.
+The default total context cap is 32,768 tokens, and further bounded by actual model metadata. The defaults allocate 23,552 input tokens, 8,192 output tokens and a 1,024-token margin. These are configurable allocations. Thinking shares the output allowance. History compaction records a deterministic action range and consumes no model tokens.
 
 ## Investigation prompt
 
-`prompts/agent.txt` separates mission and submission criteria, evidence gathering, node-level reporting, data visibility, memory continuation, and the action protocol. A confirmed attack must be represented by the supported process/file/netflow UUIDs in the alert's `nodes`; prose alone does not submit nodes. Alert updates replace the full node set. Unknown branches remain questions until supported or rejected.
+`apt_detection_agent/prompts/agent.txt` separates mission and submission criteria, evidence gathering, node-level reporting, data visibility, memory continuation, and the action protocol. A confirmed attack must be represented by the supported process/file/netflow UUIDs in the alert's `nodes`; prose alone does not submit nodes. Alert updates replace the full node set. Unknown branches remain questions until supported or rejected.
 
 The organization draws on the explicit task/observation separation in [SWE-agent's configuration](https://github.com/SWE-agent/SWE-agent/blob/main/config/default.yaml) and task/context/output examples in [Agentless's prompts](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/repair.py). Domain criteria and tool contracts here are specific to provenance investigation. These references do not establish detection performance for this prompt.

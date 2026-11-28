@@ -477,9 +477,9 @@ def summarize_ranked_scores(
         if artifact["score_hash"] != digest(
             artifact.get("rows", artifact.get("shards"))
         ):
-            raise ValueError("qualification score checksum mismatch")
+            raise ValueError("frozen score checksum mismatch")
         if not artifact.get("weights_hash") or not artifact.get("calibration_hash"):
-            raise ValueError("qualification requires trained and calibrated artifacts")
+            raise ValueError("evaluation requires trained and calibrated artifacts")
         thresholds = artifact["threshold"]
         if not all(
             isfinite(value)

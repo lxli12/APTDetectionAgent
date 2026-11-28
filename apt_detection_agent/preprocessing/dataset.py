@@ -13,15 +13,16 @@ import duckdb
 
 from apt_detection_agent.environment import windows
 from apt_detection_agent.preprocessing import events
-from apt_detection_agent.utils.configuration import EXPERIMENT, project_paths
-
-source_TRAIN = tuple(EXPERIMENT["train_partitions"])
-source_TEST = tuple(EXPERIMENT["test_partitions"])
+from apt_detection_agent.utils.configuration import (
+    TEST_PARTITIONS,
+    TRAIN_PARTITIONS,
+    project_paths,
+)
 
 
 def public_dataset(partition):
     """读取既定实验分区的公开日期与数据属性，不读取标签。"""
-    if partition not in source_TRAIN and partition not in source_TEST:
+    if partition not in TRAIN_PARTITIONS and partition not in TEST_PARTITIONS:
         raise ValueError("partition is outside the frozen v3 split")
     path = Path(project_paths()["data"]["metadata"]) / "dataset_public.json"
     metadata = json.loads(path.read_text())
@@ -30,7 +31,7 @@ def public_dataset(partition):
 
 def public_platform(partition):
     """根据 PIDSMaker 数据集类别返回公开的宿主操作系统。"""
-    if partition not in source_TRAIN and partition not in source_TEST:
+    if partition not in TRAIN_PARTITIONS and partition not in TEST_PARTITIONS:
         raise ValueError("partition is outside the frozen v3 split")
     systems = {
         "cadets": "FreeBSD",

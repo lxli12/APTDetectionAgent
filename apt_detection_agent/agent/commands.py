@@ -28,8 +28,8 @@ from apt_detection_agent.environment.apt_env import prepare_agent_environment
 from apt_detection_agent.environment.event_store import export_readable
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
 from apt_detection_agent.evaluation.evaluation import evaluate_agent_output
-from apt_detection_agent.preprocessing.dataset import source_TRAIN
 from apt_detection_agent.utils.configuration import (
+    TRAIN_PARTITIONS,
     load_yaml,
     project_paths,
     resolve_root_paths,
@@ -108,7 +108,7 @@ def agent_setup_main(argv=None):
     )
     parser.add_argument("command", choices=["prepare", "evaluate"])
     parser.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
-    parser.add_argument("--partition", choices=sorted(source_TRAIN))
+    parser.add_argument("--partition", choices=sorted(TRAIN_PARTITIONS))
     parser.add_argument("--model", help="Reusable model profile in configs/agent.yaml")
     parser.add_argument("--detector-run")
     parser.add_argument("--detector-config", type=Path)

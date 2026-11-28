@@ -1,9 +1,9 @@
-# Runtime dependencies. Install with python -m pip install -r requirements.txt.
+# 运行依赖；使用 python -m pip install -r requirements.txt 安装。
 --index-url https://pypi.org/simple
 --extra-index-url https://download.pytorch.org/whl/cu126
 --find-links https://data.pyg.org/whl/torch-2.8.0+cu126.html
 
-# Project
+# 配置、数据读取及公共工具
 typer==0.28.0
 pyyaml==6.0.3
 pydantic==2.14.3
@@ -15,7 +15,7 @@ matplotlib==3.11.2
 tqdm==4.70.1
 typing-extensions==4.16.0
 
-# Detectors and native baselines
+# 四个检测器的模型与原生特征依赖
 torch==2.8.0+cu126
 torch-geometric==2.8.1
 torch-scatter==2.1.2+pt28cu126
@@ -23,26 +23,14 @@ torch-sparse==0.6.18+pt28cu126
 gensim==4.3.3
 networkx==3.4.2
 nltk==3.10.4
-pytz==2026.6
 pandas==2.3.3
 scikit-learn==1.9.1
 yacs==0.1.8
-psycopg2-binary==2.9.13
-igraph==0.11.9
-wget==3.2
 nearpy==1.0.0
 nostril @ git+https://github.com/casics/nostril.git@fbc0c91249283a9fbc9036206391ce1138826fd3
-seaborn==0.13.2
-xxhash==4.0.2
 threadpoolctl==3.8.0
-# Agent and training
+# Agent 策略及训练
 transformers==5.20.2
 accelerate==1.15.0
 peft==0.18.1
 tiktoken==0.14.0
-
-# OCR-APT investigation
-openai==1.107.1
-llama-index-core==0.14.25
-llama-index-llms-openai==0.5.6
-llama-index-embeddings-openai==0.5.2

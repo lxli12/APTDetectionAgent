@@ -66,10 +66,6 @@ class LoopControl:
             self._reset_rejections()
         return None
 
-    def _reset_rejections(self):
-        """重置当前纠错周期的连续拒绝计数。"""
-        self.consecutive_rejection_count = 0
-
     def begin_submission(self):
         """进入模型主动请求的窗口提交阶段。"""
         if self.submission_reason is None:
@@ -102,3 +98,7 @@ class LoopControl:
                 else {}
             ),
         }
+
+    def _reset_rejections(self):
+        """重置当前纠错周期的连续拒绝计数。"""
+        self.consecutive_rejection_count = 0

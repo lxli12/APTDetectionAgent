@@ -32,8 +32,8 @@ from apt_detection_agent.learning.dataset import (
     verify_corpus_review,
     version_inventory,
 )
-from apt_detection_agent.preprocessing.dataset import source_TRAIN as TRAIN
 from apt_detection_agent.utils.configuration import (
+    TRAIN_PARTITIONS,
     WINDOW_NS,
     load_yaml,
     resolve_root_paths,
@@ -218,7 +218,7 @@ def run_attempt(config, output, resume=False):
     """核验尝试身份，执行或恢复教师调查并发布候选轨迹。"""
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])
-    if task.split_role != "agent_train" or task.partition not in TRAIN:
+    if task.split_role != "agent_train" or task.partition not in TRAIN_PARTITIONS:
         raise ValueError("teacher attempt requires Agent-Train")
     if (
         config["teacher"] not in TEACHERS
@@ -317,7 +317,7 @@ def run_attempt(config, output, resume=False):
 
 def generate(task, teacher, provider, agent, *, source_checkpoint=None, resume=False):
     """驱动工厂装配的教师 Agent，调查循环与正式运行相同。"""
-    if task.partition not in TRAIN or task.split_role != "agent_train":
+    if task.partition not in TRAIN_PARTITIONS or task.split_role != "agent_train":
         agent.close()
         raise ValueError("teacher generation cannot run Agent-Test")
     if teacher not in TEACHERS or provider["model"] != TEACHERS[teacher]:
@@ -347,7 +347,7 @@ def calendar_tasks(
 ):
     """按固定日历切分任务，后续片段必须提供真实热启动检查点。"""
     if (
-        partition not in TRAIN
+        partition not in TRAIN_PARTITIONS
         or length_ns <= 0
         or start_ns >= end_ns
         or any(v % WINDOW_NS for v in (start_ns, end_ns, length_ns))
@@ -419,7 +419,7 @@ def continuation(checkpoint_path, constructor, run_id=None, end_ns=None):
     state = bundle["state"]
     task = dict(state["environment"]["task"])
     memory = state["memory"]
-    if task["partition"] not in TRAIN:
+    if task["partition"] not in TRAIN_PARTITIONS:
         raise ValueError("teacher continuation cannot use Agent-Test")
     visible = state["visible_until_exclusive"]
     if end_ns is not None:
@@ -455,7 +455,7 @@ def continuation(checkpoint_path, constructor, run_id=None, end_ns=None):
 def family_for(config):
     """核验训练任务及初始状态并返回唯一任务族标识。"""
     task = EpisodeTask.model_validate(config["task"])
-    if task.partition not in TRAIN or task.split_role != "agent_train":
+    if task.partition not in TRAIN_PARTITIONS or task.split_role != "agent_train":
         raise ValueError("teacher batch cannot access Agent-Test")
     checkpoint = config.get("source_checkpoint")
     if task.source_checkpoint_hash:
@@ -514,7 +514,7 @@ def task_family(
     memory_hash,
 ):
     """根据公开时间范围和起始状态确定任务族身份。"""
-    if partition not in TRAIN:
+    if partition not in TRAIN_PARTITIONS:
         raise ValueError("teacher tasks restricted to Agent-Train")
     return (
         "TF-"

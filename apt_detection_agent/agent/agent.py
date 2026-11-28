@@ -146,7 +146,7 @@ class APTDetectionAgent:
             raise ValueError("choose resume or source_checkpoint, not both")
         if not resume and any(
             (Path(self.output) / name).exists()
-            for name in ("events.jsonl", "trace.json", "spans.jsonl")
+            for name in ("events.jsonl", "trace.json")
         ):
             raise ValueError("run output exists; use resume")
         memory = self.memory_factory(task.run_id, task.partition)

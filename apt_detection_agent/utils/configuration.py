@@ -12,6 +12,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 EXPERIMENT = yaml.safe_load((ROOT / "configs/experiment.yaml").read_text())
 SEED = EXPERIMENT["seed"]
+TRAIN_PARTITIONS = tuple(EXPERIMENT["train_partitions"])
+TEST_PARTITIONS = tuple(EXPERIMENT["test_partitions"])
 WINDOW_NS = EXPERIMENT["window_minutes"] * 60 * 1_000_000_000
 
 
