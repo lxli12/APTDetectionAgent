@@ -49,6 +49,7 @@ class RunState:
     resumed: bool
     window_summary: str = "No model assessment for this window yet."
     printed_window: int | None = None
+    compaction_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
 
 
@@ -326,6 +327,7 @@ class APTDetectionAgent:
             "loop_control": run.loop_control.observation(task.budgets),
         }
         started = time.perf_counter()
+        compaction_before = run.compaction_seconds
         try:
             context = self.builder.build(
                 observation, memory, env.registry, result_presenter=env.present_result
@@ -343,6 +345,8 @@ class APTDetectionAgent:
                 except ContextBudgetExceeded:
                     continue
             else:
+                if env.done:
+                    return
                 try:
                     context = self.builder.build(
                         observation,
@@ -354,7 +358,9 @@ class APTDetectionAgent:
                 except ContextBudgetExceeded:
                     env.stop("context_budget", "token")
                     return
-        context_seconds = time.perf_counter() - started
+        context_seconds = (
+            time.perf_counter() - started - (run.compaction_seconds - compaction_before)
+        )
         if not env.invocation():
             return
         parent = recorder.append(
@@ -490,31 +496,103 @@ class APTDetectionAgent:
         )
 
     def _summarize_context(self, run):
-        """压缩较早连续轨迹；原动作、反馈和正式记忆均不覆盖。"""
+        """调用模型摘要连续历史，原动作、反馈和正式记忆均不覆盖。"""
         if self.builder.disable_compaction or self.builder.disable_history:
             return False
         memory = run.memory
-        end = len(memory.queries) - 1
-        if end <= memory.summaries.get("history", {}).get("count", 0):
+        prepared = self.builder.build_compaction(
+            {
+                **run.observation,
+                "loop_control": run.loop_control.observation(self.task.budgets),
+            },
+            memory,
+            self.env.registry,
+            result_presenter=self.env.present_result,
+        )
+        if prepared is None:
             return False
-        first = memory.queries[0]["decision_id"]
+        context, end, first_index = prepared
+        first = memory.queries[first_index]["decision_id"]
         last = memory.queries[end - 1]["decision_id"]
-        text = f"{end} earlier actions ({first} through {last}); consult stored records for evidence."
         provenance = {
             "source_hash": digest(memory.queries[:end]),
             "first_decision_id": first,
             "last_decision_id": last,
+            "start_index": first_index,
+            "window_start": (
+                (run.observation.get("window") or {}).get(
+                    "window_start", run.observation["visible_until_exclusive"]
+                )
+                if self.builder.disable_memory
+                else None
+            ),
         }
-        run.recorder.append(
-            "context_compaction",
-            {
-                **provenance,
-                "accepted": True,
-                "response": {"summary": text},
-            },
-        )
-        memory.summaries["history"] = {**provenance, "count": end, "text": text}
-        return True
+        for attempt in range(2):
+            if (
+                context["serialized_token_count"] > self.builder.token_budget
+                or context["serialized_token_count"]
+                > self.env.remaining()["input_tokens"]
+            ):
+                return False
+            started = time.perf_counter()
+            try:
+                output = self.policy.act(context)
+            except Exception as exc:
+                elapsed = time.perf_counter() - started
+                run.compaction_seconds += elapsed
+                run.recorder.append(
+                    "context_compaction",
+                    {
+                        **provenance,
+                        "context": context,
+                        "accepted": False,
+                        "response": None,
+                        "error": str(exc),
+                        "raw_response": getattr(self.policy, "last_raw_response", None),
+                        "policy_seconds": elapsed,
+                    },
+                )
+                self._error_observation("policy_error", exc)
+                return False
+            elapsed = time.perf_counter() - started
+            run.compaction_seconds += elapsed
+            response = output.decision
+            accepted = (
+                isinstance(response, dict)
+                and set(response) == {"summary"}
+                and isinstance(response["summary"], str)
+            )
+            error = None if accepted else 'Expected exactly {"summary": string}.'
+            run.recorder.append(
+                "context_compaction",
+                {
+                    **provenance,
+                    "context": context,
+                    "accepted": accepted,
+                    "response": response,
+                    "error": error,
+                    "raw_response": output.raw_response,
+                    "usage": output.usage,
+                    "provider_metadata": output.provider_metadata,
+                    "token_trace": output.token_trace,
+                    "policy_seconds": elapsed,
+                },
+            )
+            budget_ok = self.env.record_input_tokens(
+                output.usage.get("input_tokens", context["serialized_token_count"])
+            )
+            if accepted:
+                memory.summaries["history"] = {
+                    **provenance,
+                    "count": end,
+                    "text": response["summary"],
+                }
+                return budget_ok
+            if not budget_ok:
+                return False
+            if attempt == 0:
+                context = self.builder.compaction_retry(context, error)
+        return False
 
     def _error_observation(self, reason, original):
         """尝试保存终止状态；清理失败时保留原始异常，不伪造检查点。"""
@@ -825,7 +903,7 @@ class APTDetectionAgent:
 
     @staticmethod
     def _event_totals(events):
-        """从事件序列累计策略用量和工具耗时，不重复计入压缩事件。"""
+        """从事件序列累计调查与摘要生成用量及工具耗时。"""
         totals = {
             "usage": {"output_tokens": 0, "cached_input_tokens": 0},
             "memory_write_operations": 0,
@@ -835,9 +913,11 @@ class APTDetectionAgent:
         }
         for event in events:
             payload, kind = event["payload"], event["kind"]
-            if kind == "llm":
+            if kind in {"llm", "context_compaction"}:
                 for key in totals["usage"]:
                     totals["usage"][key] += payload.get("usage", {}).get(key, 0)
+                if kind == "context_compaction" and "policy_seconds" in payload:
+                    totals["policy_seconds"].append(payload["policy_seconds"])
             elif kind == "memory_transaction":
                 totals["memory_write_operations"] += len(payload["operations"])
             elif kind == "decision_end":

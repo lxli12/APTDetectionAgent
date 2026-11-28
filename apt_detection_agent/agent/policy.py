@@ -455,7 +455,8 @@ class LocalPolicy(StatelessPolicy):
             "temperature": self.temperature,
             "policy_hash": self.policy_hash,
         }
-        self.calls.append(record)
+        if context.get("purpose") != "history_compaction":
+            self.calls.append(record)
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
         del generated, inputs, tokens, old, cache
         release_gpu_cache(torch)

@@ -257,6 +257,14 @@ class MemoryController:
         memory.queries = [
             q for q in memory.queries if q["visible_until_exclusive"] > start
         ]
+        summary = self.summaries.get("history")
+        if summary and summary.get("window_start") == start:
+            count = summary["count"] - summary["start_index"]
+            memory.summaries["history"] = {
+                **summary,
+                "count": count,
+                "source_hash": digest(memory.queries[:count]),
+            }
         return memory
 
     def case_record(self, case_id):

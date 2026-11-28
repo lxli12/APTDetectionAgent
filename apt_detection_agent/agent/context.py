@@ -87,6 +87,7 @@ class ContextBuilder:
         result_presenter=None,
         allow_paging=False,
         page_limit=None,
+        omit_history=False,
     ):
         # 1. 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
         """依次选择工具、调查内容、历史及分页；只有完整输入满足预算才返回展示回执。"""
@@ -302,7 +303,9 @@ class ContextBuilder:
             ]
         # 旧结果不再伪装成新卡；按真实动作顺序恢复历史，并复用原工具产物。
         # 4. 已覆盖前缀用带来源哈希的摘要，未覆盖动作按真实顺序保留；最新结果不再重复复制。
-        body["investigation"].update(history_view(memory, last, self.disable_history))
+        body["investigation"].update(
+            history_view(memory, last, self.disable_history or omit_history)
+        )
         body["investigation"]["open_questions"] = [
             {
                 k: copy.deepcopy(t[k])
@@ -398,7 +401,7 @@ class ContextBuilder:
                         "next_page_token": sliced.get("next_page_token"),
                     }
         system = (
-            load_prompt("agent")
+            load_prompt("system")
             + "\nDecision schema: "
             + canonical(compact_schema(model_schema(tools, prompt_view=True)))
         )
@@ -435,6 +438,7 @@ class ContextBuilder:
                     result_presenter=result_presenter,
                     allow_paging=True,
                     page_limit=max(1, current // 2),
+                    omit_history=omit_history,
                 )
             raise ContextBudgetExceeded(
                 "current investigation state and complete result page exceed input budget; reduce configured tool page size"
@@ -505,6 +509,86 @@ class ContextBuilder:
                 }
                 for k, c in memory.anomalies.items()
             },
+        }
+        context["context_hash"] = digest(context)
+        return context
+
+    def build_compaction(self, observation, memory, registry, *, result_presenter=None):
+        """为尚未摘要的连续历史前缀组装有界输入，保留最新动作供正常决策。"""
+        source = memory
+        if self.disable_memory:
+            start = (observation.get("window") or {}).get(
+                "window_start", observation["visible_until_exclusive"]
+            )
+            source = memory.context_view(start)
+        offset = len(memory.queries) - len(source.queries)
+        covered = source.summaries.get("history", {}).get("count", 0)
+        end = len(source.queries) - 1
+        if end <= covered:
+            return None
+        try:
+            retained = self.build(
+                observation,
+                memory,
+                registry,
+                result_presenter=result_presenter,
+                allow_paging=True,
+                omit_history=True,
+            )["body"]
+        except ContextBudgetExceeded:
+            return None
+        retained["investigation"].pop("history", None)
+        retained["investigation"].pop("history_summary", None)
+        actions = history_view(source, None, False)["history"][:-1]
+        count = len(actions)
+        while count:
+            context = self._compaction_input(
+                {
+                    "previous_summary": source.summaries.get("history", {}).get(
+                        "text", ""
+                    ),
+                    "actions": actions[:count],
+                    "retained_context": retained,
+                }
+            )
+            if context["serialized_token_count"] <= self.token_budget:
+                return context, offset + covered + count, offset
+            count //= 2
+        return None
+
+    def compaction_retry(self, context, error):
+        """使用恢复模板的重试部分反馈单次摘要格式错误。"""
+        _, _, retry = load_prompt("history_compaction").partition("--- RETRY ---")
+        return self._compaction_input(
+            context["body"], retry.replace("{{error}}", error).strip()
+        )
+
+    def _compaction_input(self, body, feedback=None):
+        """使用同一分词计数器和生成预算格式化摘要请求。"""
+        system, _, _ = load_prompt("history_compaction").partition("--- RETRY ---")
+        messages = self.formatter.format(body, [], system.strip())
+        if feedback:
+            messages.append({"role": "user", "content": feedback})
+        actual = (
+            self.message_counter(messages)
+            if self.message_counter
+            else self.count(canonical(messages))
+        )
+        context = {
+            "purpose": "history_compaction",
+            "decision_schema": {
+                "type": "object",
+                "properties": {"summary": {"type": "string"}},
+                "required": ["summary"],
+                "additionalProperties": False,
+            },
+            "body": body,
+            "messages": messages,
+            "serialized_token_count": actual,
+            "token_budget": self.token_budget,
+            "max_output_tokens": self.model_context.get(
+                "max_output_tokens", agent_defaults()["context"]["max_output_tokens"]
+            ),
         }
         context["context_hash"] = digest(context)
         return context
