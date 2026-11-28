@@ -2,11 +2,9 @@
 # 本地基础模型路径；运行前必须指定真实路径。
 base_model_path: '@model_root/llm-models/Qwen3.5-9B'
 # 强化学习初始化使用的 SFT 检查点路径。
-sft_checkpoint: '@result.sft/EXPERIMENT/checkpoints/step-REPLACE'
+sft_checkpoint: '@outputs/DATASET/EXPERIMENT/artifacts/sft/checkpoints/step-REPLACE'
 # 强化学习任务清单路径。
 episode_manifest: '@data.rl_episodes'
-# 本次训练输出目录。
-output: '@result.rl/EXPERIMENT'
 # 执行设备，例如 cuda、cuda:0 或 cpu。
 device: cuda
 # 训练轮数。

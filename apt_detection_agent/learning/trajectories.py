@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import json
+import yaml
 from pathlib import Path
 
 from apt_detection_agent.agent.factory import (
@@ -18,7 +19,12 @@ from apt_detection_agent.agent.factory import (
 from apt_detection_agent.agent.memory.memory import MemoryController
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.trace import export_checkpoint, load_checkpoint
+from apt_detection_agent.agent.trace import (
+    export_checkpoint,
+    load_checkpoint,
+    trace_path,
+    run_metadata_path,
+)
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.dataset import (
@@ -34,6 +40,8 @@ from apt_detection_agent.learning.dataset import (
 )
 from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
+    MethodPaths,
+    experiment_root,
     WINDOW_NS,
     load_yaml,
     resolve_root_paths,
@@ -119,7 +127,7 @@ def plan_batch(protocol, episodes, output):
             jobs.append(
                 {
                     "run_id": run_id,
-                    "root": str(root / run_id),
+                    "root": str(root / "runtime/teacher/attempts" / run_id),
                     "policy_hash": policy_hash,
                     "config": config,
                     "config_hash": digest(config),
@@ -140,18 +148,19 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
     if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
         raise ValueError("positive maximum attempts required")
     root = Path(output).resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    batch_paths = MethodPaths(root, "teacher")
+    batch_paths.runtime.mkdir(parents=True, exist_ok=True)
     for job in plan["jobs"]:
         if (
-            Path(job["root"]).parent != root
+            Path(job["root"]).parent != root / "runtime/teacher/attempts"
             or job["config_hash"] != digest(job["config"])
             or job["run_id"] != job["config"]["task"]["run_id"]
         ):
             raise ValueError("batch job identity/path changed")
     # 在批次锁内核验并执行任务，保留续跑及失败记录。
-    with (root / ".batch.lock").open("a") as lock:
+    with (batch_paths.runtime / ".batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        saved = root / "batch-plan.json"
+        saved = batch_paths.runtime / "batch-plan.json"
         if saved.exists():
             if not resume or json.loads(saved.read_text()) != plan:
                 raise ValueError("resume requires the same frozen batch plan")
@@ -160,7 +169,9 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
         for job in plan["jobs"]:
             target = Path(job["root"])
             # 续跑时重新读取已完成候选，核实其内容与当前批次计划一致。
-            already_complete = (target / "candidate.json").exists()
+            already_complete = (
+                MethodPaths(target, "agent").results / "candidate.json"
+            ).exists()
             if (
                 not already_complete
                 and max_attempts is not None
@@ -172,7 +183,9 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
                 attempted += 1
             try:
                 result = run_attempt(job["config"], target, resume=resume)
-                paths.append(str(target / "candidate.json"))
+                paths.append(
+                    str(MethodPaths(target, "agent").results / "candidate.json")
+                )
                 states.append(
                     {
                         "run_id": job["run_id"],
@@ -193,7 +206,7 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
                     }
                 )
             atomic_json(
-                root / "batch-progress.json",
+                batch_paths.runtime / "batch-progress.json",
                 {
                     "plan_hash": plan["plan_hash"],
                     "jobs": states,
@@ -201,7 +214,7 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
                     "accepted_corpus": False,
                 },
             )
-            atomic_json(root / "candidates.json", paths)
+            atomic_json(batch_paths.results / "candidates.json", paths)
         report = {
             "plan_hash": plan["plan_hash"],
             "jobs": states,
@@ -209,8 +222,8 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
             "accepted_corpus": False,
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
-        atomic_json(root / "batch-progress.json", report)
-        atomic_json(root / "candidates.json", paths)
+        atomic_json(batch_paths.runtime / "batch-progress.json", report)
+        atomic_json(batch_paths.results / "candidates.json", paths)
         return report
 
 
@@ -248,15 +261,23 @@ def run_attempt(config, output, resume=False):
         "task": task.model_dump(),
         "policy_hash": policy.policy_hash,
     }
-    stamp = root / "attempt.json"
+    stamp = MethodPaths(root, "agent").runtime / "attempt.json"
     if stamp.exists():
         if not resume or json.loads(stamp.read_text()) != identity:
             raise ValueError("existing attempt requires resume with unchanged inputs")
     else:
-        if any(root.iterdir()):
+        if (
+            MethodPaths(root, "agent").runtime.exists()
+            or MethodPaths(root, "agent").traces.exists()
+        ):
             raise ValueError("attempt directory is not empty")
         atomic_json(stamp, identity)
-    if (root / "run.json").exists():
+    configuration_path = MethodPaths(root, "agent").results / "config.yaml"
+    configuration_path.parent.mkdir(parents=True, exist_ok=True)
+    configuration_path.write_text(
+        yaml.safe_dump(runtime, allow_unicode=True, sort_keys=False)
+    )
+    if run_metadata_path(root).exists():
         run = read_completed_run(root)
         manifest, spans = run["manifest"], run["spans"]
         if (
@@ -267,8 +288,8 @@ def run_attempt(config, output, resume=False):
     else:
         if (
             resume
-            and ((root / "events.jsonl").exists() or (root / "trace.json").exists())
-            and not (root / "state/checkpoint.json").exists()
+            and trace_path(root).exists()
+            and not (MethodPaths(root, "agent").runtime / "checkpoint.json").exists()
         ):
             raise ValueError(
                 "incomplete first decision lacks a durable checkpoint; preserve and inspect"
@@ -311,7 +332,7 @@ def run_attempt(config, output, resume=False):
         "programmatic_quality": quality,
         "version_inventory": version_inventory(spans),
     }
-    atomic_json(root / "candidate.json", candidate)
+    atomic_json(MethodPaths(root, "agent").results / "candidate.json", candidate)
     return candidate
 
 
@@ -537,12 +558,14 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     generate = sub.add_parser("generate")
     generate.add_argument("--config", required=True)
-    generate.add_argument("--output", required=True)
+    generate.add_argument("--datasets_name", required=True)
+    generate.add_argument("--exp_name", required=True)
     generate.add_argument("--resume", action="store_true")
     batch = sub.add_parser("batch")
     batch.add_argument("--protocol", required=True)
     batch.add_argument("--episodes", required=True)
-    batch.add_argument("--output", required=True)
+    batch.add_argument("--datasets_name", required=True)
+    batch.add_argument("--exp_name", required=True)
     batch.add_argument("--execute", action="store_true")
     batch.add_argument("--resume", action="store_true")
     batch.add_argument("--max-attempts", type=int)
@@ -582,10 +605,16 @@ def main():
     )
     construct.add_argument("--output", required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args())))
+    if args.command in {"generate", "batch"}:
+        args.output = experiment_root(args.datasets_name, args.exp_name)
     # 处理批次计划与配对教师执行命令。
     if args.command == "batch":
         protocol = load_yaml(Path(args.protocol))
-        episodes = json.loads(Path(args.episodes).read_text())
+        episodes = [
+            episode
+            for episode in json.loads(Path(args.episodes).read_text())
+            if episode["task"]["partition"] == args.datasets_name
+        ]
         plan = plan_batch(protocol, episodes, args.output)
         if not args.execute:
             print(json.dumps(plan, indent=2))
@@ -628,6 +657,8 @@ def main():
     # 分派单次生成、语料选择、审阅与 SFT 导出。
     if args.command == "generate":
         cfg = load_yaml(Path(args.config))
+        if cfg["task"]["partition"] != args.datasets_name:
+            parser.error("teacher task differs from selected dataset")
         run_attempt(cfg, out, resume=args.resume)
     else:
         candidates = [

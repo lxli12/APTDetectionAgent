@@ -14,18 +14,7 @@ from apt_detection_agent.utils.storage import (
     canonical,
     digest,
     file_hash,
-    path_component,
 )
-
-
-def detector_result_root(detector_output_root, dataset, method, experiment="default"):
-    """数据盘根目录下的真实实验目录，不创建别名或软链接。"""
-    return (
-        Path(detector_output_root)
-        / path_component(dataset)
-        / path_component(method)
-        / path_component(experiment)
-    )
 
 
 def score_release_end(row):
@@ -268,10 +257,9 @@ def verify_prepared_artifact(artifact):
 
 
 def load_deployment(path, expected_hash=None):
-    """从当前 run.json 部署清单装载冻结产物并验证依赖。"""
+    """从当前 deployment.json 部署清单装载冻结产物并验证依赖。"""
     path = Path(path)
-    run = json.loads(path.read_text())
-    manifest = run.get("deployment")
+    manifest = json.loads(path.read_text())
     if not manifest:
         raise FileNotFoundError("detector preparation is incomplete")
     body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
@@ -285,8 +273,8 @@ def load_deployment(path, expected_hash=None):
     artifact = manifest["artifact"]
     if verify_prepared_artifact(artifact) != manifest["verification"]:
         raise ValueError("deployment score stream changed")
-    # 权重与特征复用前也校验；不能只验证小型 run.json。
-    store = ResultStore(manifest["artifact_store"], path.parent, artifact["partition"])
+    # 权重与特征复用前也校验；不能只验证小型部署清单。
+    store = ResultStore(manifest["artifact_store"], path.parent)
     for key in manifest.get("parents", {}).values():
         store.read(key)
     return artifact, manifest

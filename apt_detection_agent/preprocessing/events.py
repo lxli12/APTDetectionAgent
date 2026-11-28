@@ -143,7 +143,7 @@ def prepare_source(params, partition, source, config, work):
         origin = Path(params["source_index"]).parent
     else:
         cfg = SourceExport.model_validate(params["source_export"])
-        store = ResultStore(config.artifact_store, work.parent, partition)
+        store = ResultStore(config.paths(partition, "shared").artifacts, work.parent)
         stage_config = {
             "inputs": identity,
             "partition": partition,

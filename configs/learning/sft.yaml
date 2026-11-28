@@ -7,8 +7,6 @@ model_path: '@model_root/llm-models/Qwen3.5-9B'
 dataset: '@data.sft_dataset'
 # 训练语料来源与筛选清单路径。
 corpus_manifest: '@data.sft_corpus_manifest'
-# 本次训练输出目录。
-output: '@result.sft/EXPERIMENT'
 # 执行设备，例如 cuda、cuda:0 或 cpu。
 device: cuda
 # 训练轮数。

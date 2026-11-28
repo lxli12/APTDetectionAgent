@@ -24,7 +24,6 @@ from gensim.models import Word2Vec
 import numpy as np
 import torch
 from yacs.config import CfgNode
-import yaml
 
 from apt_detection_agent.detectors.features import orthrus as features
 from apt_detection_agent.detectors.features.nodlink import project_event, project_node
@@ -445,12 +444,12 @@ class VeloxRuntime:
         self.d = descriptor
         root = Path(descriptor["training_root"])
         self.device = torch.device(descriptor["device"])
-        cfg = yaml.safe_load((root / "native-config.yaml").read_text())
+        cfg = descriptor["algorithm"]
         self.features = VeloxFeatures(
             cfg,
             _native_ids(descriptor["graph_store"]),
             descriptor["partition"],
-            Word2Vec.load(str(root / "training/word2vec.model")),
+            Word2Vec.load(str(root / "features/word2vec.model")),
         )
         self.model = VeloxModel(
             cfg["text"]["dimensions"] + len(self.features.node_types),
@@ -460,7 +459,7 @@ class VeloxRuntime:
         ).to(self.device)
         self.model.load_state_dict(
             torch.load(
-                root / "training/weights.pt",
+                root / "model/weights.pt",
                 map_location=self.device,
                 weights_only=True,
             )
@@ -534,11 +533,11 @@ class OrthrusRuntime:
         self.d = descriptor
         self.root = Path(descriptor["training_root"])
         self.device = torch.device(descriptor["device"])
-        cfg_values = yaml.safe_load((self.root / "native-config.yaml").read_text())
+        cfg_values = descriptor["algorithm"]
         self.cfg = CfgNode(cfg_values)
         self.ids = _native_ids(descriptor["graph_store"])
         self.capacity = len(self.ids)
-        selected = json.loads((self.root / "training/model-selection.json").read_text())
+        selected = json.loads((self.root / "model/model-selection.json").read_text())
         self.checkpoint = Path(
             next(
                 (
@@ -768,15 +767,15 @@ class NodlinkRuntime:
         """装载原始 Sysdig 方法的冻结权重、双文本资源和训练结束随机状态。"""
         self.d = descriptor
         root = Path(descriptor["training_root"])
-        self.resources = root / "training"
-        cfg = yaml.safe_load((root / "native-config.yaml").read_text())
+        self.resources = root / "features"
+        cfg = descriptor["algorithm"]
         device = torch.device(descriptor["device"])
         self.model = VariationalAutoencoder(cfg["model"]["latent_dim"], device).to(
             device
         )
         self.model.load_state_dict(
             torch.load(
-                self.resources / "weights.pt", map_location=device, weights_only=True
+                root / "model/weights.pt", map_location=device, weights_only=True
             )
         )
         self.model.eval()
@@ -785,7 +784,7 @@ class NodlinkRuntime:
         )
         restore_rng(
             torch.load(
-                self.resources / "inference-rng.pt",
+                root / "model/inference-rng.pt",
                 weights_only=False,
                 map_location="cpu",
             )

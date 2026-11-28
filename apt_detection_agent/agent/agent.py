@@ -23,6 +23,7 @@ from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.trace import load_checkpoint
 from apt_detection_agent.environment.event_store import EventRecorder, store_payload
+from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.environment.tools.feedback import (
     is_contract_error,
     public_validation_error,
@@ -68,6 +69,7 @@ class APTDetectionAgent:
     ):
         """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
         self.env, self.policy, self.output = env, policy, output
+        self.paths = MethodPaths(Path(output), "agent")
         self.memory_factory = memory_factory
         self.validator = validator
         self.memory_config = memory_config or {}
@@ -139,13 +141,13 @@ class APTDetectionAgent:
 
     def _initialize_run(self, task, resume, source_checkpoint):
         """按新运行、原地恢复或独立续跑装配状态，并绑定记忆读取接口。"""
-        checkpoint = Path(self.output) / "state/checkpoint.json"
+        checkpoint = self.paths.runtime / "checkpoint.json"
         if resume and not checkpoint.is_file():
             raise FileNotFoundError("resume requires an existing checkpoint.json")
         if resume and source_checkpoint:
             raise ValueError("choose resume or source_checkpoint, not both")
         if not resume and any(
-            (Path(self.output) / name).exists()
+            (self.paths.traces / name).exists()
             for name in ("events.jsonl", "trace.json")
         ):
             raise ValueError("run output exists; use resume")
@@ -164,13 +166,13 @@ class APTDetectionAgent:
             self._validate_resume(state, task, settings)
         meter = ResourceMeter()
         env = self.env
-        env.configure_storage(Path(self.output) / "state/detector")
+        env.configure_storage(Path(self.output) / "runtime/environment/windows")
         observation = env.reset(task, defer_window=bool(resume or source_checkpoint))
         meter.window_started = env.window_started_monotonic
         env.configure_investigation(self.ablations)
         recover_sequence = state["trace_sequence"] if resume else None
         recorder = EventRecorder(
-            self.output,
+            self.paths.traces,
             task.run_id,
             {
                 **task.resource_hashes,
@@ -467,7 +469,7 @@ class APTDetectionAgent:
             env.observe()["visible_until_exclusive"],
             requested=response,
             result_ref=(
-                store_payload(Path(self.output), "tool", result.model_dump())[
+                store_payload(self.paths.traces, "tool", result.model_dump())[
                     "$artifact"
                 ]
                 if result
@@ -662,14 +664,14 @@ class APTDetectionAgent:
         }
 
         for name in ("observations", "responses", "records", "contexts"):
-            folder = Path(self.output) / name
+            folder = self.paths.traces / name
             if folder.is_dir():
                 sync_directory(folder)
         # 检查点是已提交事实边界；推进下一窗口必须晚于此处成功返回。
-        durable_json(Path(self.output) / "state/checkpoint.json", state)
+        durable_json(self.paths.runtime / "checkpoint.json", state)
         if self.retain_checkpoints:
             durable_json(
-                Path(self.output) / "state/checkpoints" / (digest(state)[7:] + ".json"),
+                self.paths.runtime / "checkpoints" / (digest(state)[7:] + ".json"),
                 state,
             )
 
@@ -804,7 +806,7 @@ class APTDetectionAgent:
         return {
             "investigation.json": investigation,
             "run.json": summary,
-            "metrics.json": metrics,
+            "resources.json": metrics,
         }, result
 
     def _finish_run(self, task, run):
@@ -813,10 +815,14 @@ class APTDetectionAgent:
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
         for name, report in reports.items():
-            run.recorder.write(name, report)
+            directory = {
+                "investigation.json": self.paths.predictions,
+                "run.json": self.paths.runtime,
+                "resources.json": self.paths.results,
+            }[name]
+            durable_json(directory / name, report)
         return result
 
-    # 的汇总映射。
     @staticmethod
     def _event_totals(events):
         """从事件序列累计策略用量和工具耗时，不重复计入压缩事件。"""

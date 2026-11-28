@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from functools import lru_cache
 from pathlib import Path
+from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
 import yaml
@@ -29,26 +30,94 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+@dataclass(frozen=True)
+class MethodPaths:
+    """从实验根目录派生一种方法的唯一分类目录。"""
+
+    root: Path
+    method: str
+
+    @classmethod
+    def from_method_directory(cls, directory):
+        """从已分类的方法目录定位同一实验的其他类别。"""
+        directory = Path(directory)
+        return cls(directory.parent.parent, directory.name)
+
+    def __post_init__(self):
+        """限制方法名为单个目录，确保分类路径不被覆盖。"""
+        if (
+            not self.method
+            or self.method in {".", ".."}
+            or Path(self.method).name != self.method
+        ):
+            raise ValueError("method must be a nonempty directory name")
+
+    def directory(self, category):
+        """按产物类别定位方法目录，不创建副本或兼容路径。"""
+        return Path(self.root) / category / self.method
+
+    @property
+    def artifacts(self):
+        """定位冻结资源。"""
+        return self.directory("artifacts")
+
+    @property
+    def results(self):
+        """定位实际配置和独立评估结果。"""
+        return self.directory("results")
+
+    @property
+    def runtime(self):
+        """定位任务状态与恢复检查点。"""
+        return self.directory("runtime")
+
+    @property
+    def logs(self):
+        """定位训练及执行日志。"""
+        return self.directory("logs")
+
+    @property
+    def predictions(self):
+        """定位无标签推理结果。"""
+        return self.directory("predictions")
+
+    @property
+    def traces(self):
+        """定位交互事件及其引用正文。"""
+        return self.directory("traces")
+
+
 def resource_root():
     """源码与可编辑安装均直接使用当前仓库的运行资源。"""
     return ROOT
 
 
-def project_paths(data_root=None, result_root=None):
-    """按数据与结果根目录解析各阶段使用的路径。"""
+def project_paths(data_root=None):
+    """解析数据输入、模型、输出及解释器的唯一基础路径。"""
     settings = _path_settings()
     project = _resolve_path_tree(settings["root"], ROOT)
     data_base = _resolve_path_tree(data_root or ".", project)
-    result_base = _resolve_path_tree(result_root or ".", project)
     return {
         "project_root": project,
         "data_root": data_base,
-        "result_root": result_base,
         "model_root": _resolve_path_tree(settings["model_root"], project),
         "data": _resolve_path_tree(settings["data"], data_base),
-        "result": _resolve_path_tree(settings["result"], result_base),
+        "outputs": _resolve_path_tree(settings["outputs"], project),
         "runtime": _resolve_path_tree(settings["runtime"], project),
     }
+
+
+def experiment_root(dataset, exp_name):
+    """用必填数据集与实验名定位输出，拒绝路径逃逸。"""
+    for value in (dataset, exp_name):
+        if (
+            not value
+            or value in {".", ".."}
+            or Path(value).name != value
+            or "\\" in value
+        ):
+            raise ValueError("dataset and exp_name must be nonempty directory names")
+    return project_paths()["outputs"] / dataset / exp_name
 
 
 def resolve_root_paths(value):
@@ -56,13 +125,15 @@ def resolve_root_paths(value):
     paths = project_paths()
     aliases = {
         "data": paths["data"],
-        "result": paths["result"],
+        "outputs": paths["outputs"],
         "runtime": paths["runtime"],
         "model_root": paths["model_root"],
     }
 
     def alias(value):
         """展开显式路径引用，普通文本保持原值。"""
+        if value.startswith("@outputs/"):
+            return str(paths["outputs"] / value[len("@outputs/") :])
         if value.startswith("@model_root/"):
             return str(paths["model_root"] / value[len("@model_root/") :])
         for namespace, tree in aliases.items():
@@ -104,7 +175,6 @@ def agent_defaults():
     """返回独立副本；运行配置仍须冻结并记录实际覆盖值。"""
     return {
         "data_root": str(project_paths()["data_root"]),
-        "result_root": str(project_paths()["result_root"]),
         **resolve_root_paths(copy.deepcopy(_agent_defaults())),
     }
 

@@ -9,6 +9,8 @@ from pydantic import Field, field_validator
 
 from apt_detection_agent.utils.configuration import (
     Strict,
+    MethodPaths,
+    experiment_root,
     TEST_PARTITIONS,
     TRAIN_PARTITIONS,
     WINDOW_NS,
@@ -73,12 +75,13 @@ class DetectorConfig(Strict):
     """统一持有方法清单、路径、分区及测试输入冻结信息。"""
 
     data_root: Path
-    result_root: Path
-    experiment: str = "default"
-    artifact_store: Path
-    output_root: Path
+    exp_name: str = Field(min_length=1)
     detectors: list[DetectorSpec] = Field(min_length=1)
     partitions: dict[str, PartitionSource]
+
+    def paths(self, dataset, method):
+        """按本次必填实验名定位指定数据集和方法。"""
+        return MethodPaths(experiment_root(dataset, self.exp_name), method)
 
     @property
     def registry_hash(self):
@@ -86,15 +89,17 @@ class DetectorConfig(Strict):
         return digest([x.model_dump(mode="json") for x in self.detectors if x.enabled])
 
 
-def load_config(path):
+def load_config(path, exp_name):
     """分别读取方法、预处理和资源配置，再按唯一来源组装训练入口。"""
     settings = load_yaml(Path(path))
-    paths = project_paths(settings.get("data_root"), settings.get("result_root"))
+    if "exp_name" in settings:
+        raise ValueError(
+            "exp_name must be supplied on the command line, not in method configuration"
+        )
+    paths = project_paths(settings.get("data_root"))
     defaults = {
         "data_root": paths["data_root"],
-        "result_root": paths["result_root"],
-        "artifact_store": paths["data"]["processed"],
-        "output_root": paths["result"]["detectors"],
+        "exp_name": exp_name,
     }
     source = load_yaml(resource_root() / "configs/preprocessing.yaml")
     execution = load_yaml(resource_root() / "configs/execution.yaml")

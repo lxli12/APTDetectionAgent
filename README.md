@@ -147,7 +147,7 @@ export XDG_CACHE_HOME="$PWD/.cache"
 
 This redirects compatible tools' caches; it is not a substitute for correcting
 the container user's home directory. The virtual environment remains in .venv.
-Dataset/result/model paths are configured in configs/paths.yaml.
+Dataset/output/model paths are configured in configs/paths.yaml.
 
 ## Labels and splits
 
@@ -198,7 +198,7 @@ bash scripts/run_agent.sh prepare --help
 bash scripts/run_detectors.sh --help
 ```
 
-The four launch scripts keep editable defaults at the top. After binding real paths and resource identities, use `bash scripts/run_agent.sh`, `bash scripts/run_detectors.sh`, `bash scripts/train_sft.sh`, or `bash scripts/train_rl.sh` without repeating arguments. Agent defaults prepare a task; they do not start an investigation. Replace the `REPLACE_*` entries before use. Detector defaults prepare the `agent_train` split. Passing options only extends the defaults (for example, `bash scripts/train_sft.sh --config /path/to/sft.yaml`); explicit Agent/detector subcommands retain the full CLI usage below. Scalar options supplied last override defaults; repeatable options such as `--set` accumulate. All four scripts resolve relative paths from the repository root. `PYTHON=/path/to/python` selects the interpreter.
+The launch scripts select the method configuration; every experiment requires explicit `--datasets_name` and `--exp_name`. Agent preparation does not start an investigation: use the separate `run` command. Scripts resolve relative paths from the repository root, and `PYTHON=/path/to/python` selects the interpreter.
 
 Configure `configs/agent.yaml`, `configs/detectors.yaml` and the relevant method profiles. `configs/paths.yaml` sets the shared root for relative paths. Replace path/snapshot placeholders with actual prepared inputs. Credentials belong in environment variables or protected server files, never committed YAML.
 
@@ -220,13 +220,13 @@ python -m apt_detection_agent export-universe \
 Prepare one configured task:
 
 ```bash
-python -m apt_detection_agent detector train --config /path/to/task.yaml --datasets_name cadets_e3
+python -m apt_detection_agent detector train --config /path/to/task.yaml --datasets_name cadets_e3 --exp_name baseline_v1
 ```
 
 Run the same public command through the shell entry point:
 
 ```bash
-bash scripts/run_detectors.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3
+bash scripts/run_detectors.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 ```
 
 Select methods in `configs/detectors.yaml`, their parameters in `configs/detectors/<method>.yaml`, and available data sources in `configs/preprocessing.yaml`; select actual datasets with `--datasets_name`. Training `workers`, devices and thread counts belong to `configs/execution.yaml`. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
@@ -236,12 +236,12 @@ Default preparation publishes preprocessing resources, selected model weights, m
 Standalone detector testing loads the existing frozen artifacts and reuses the environment's complete 15-minute windows. It runs all enabled detectors concurrently, without an LLM or retraining. Labels are loaded only after inference finishes:
 
 ```bash
-bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3
+bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 ```
 
-Each detector run has one `evaluation/` directory containing `metrics.json`, `false-positive-nodes.csv`, `windows.json` and the saved score stream. Results include node confusion counts, precision/recall/F1/MCC, per-attack node coverage and hits, first post-start detection delay, window inference time and peak resources. Undetected attacks have a null delay. Window timing includes visible-node lookup, feature transformation, frozen scoring, state update and IPC. Dataset names select execution inputs; the research train/test partition lists remain metadata and learning boundaries.
+Each experiment uses `outputs/<datasets_name>/<exp_name>/`. Evaluation writes metrics, false positives, window measurements and resource summaries to `results/<method>/`; scores have one copy under `predictions/<method>/`. `--exp_name` is required and has no default. Results include node confusion counts, precision/recall/F1/MCC, per-attack node coverage and hits, first post-start detection delay, window inference time and peak resources. Undetected attacks have a null delay. Window timing includes visible-node lookup, feature transformation, frozen scoring, state update and IPC. Dataset names select execution inputs; the research train/test partition lists remain metadata and learning boundaries.
 
-`preprocessing/featurization.py` coordinates shared graph preparation and the four method feature pipelines; method-specific feature implementations remain in `detectors/features/`. Only benign train/validation events enter detector preparation. Both preparation and standalone testing read the existing `data/metadata/dataset_public.json`; no additional public date manifest is required. `resources.json` records preprocessing (including featurization) and training/calibration separately: wall time, CPU time, sampled peak RSS and CUDA allocated/reserved peaks where applicable. RSS is sampled every 50 ms; `child_rss_available` indicates whether child-process memory could be read, and unavailable GPU metrics remain null. Backend inference memory peaks include initialization, while total inference RSS includes child processes.
+`preprocessing/featurization.py` coordinates shared graph preparation and the four method feature pipelines; method-specific feature implementations remain in `detectors/features/`. Only benign train/validation events enter detector preparation. Both preparation and standalone testing read the existing `data/metadata/dataset_public.json`; no additional public date manifest is required. `resources.json` records preprocessing (including featurization) and training/calibration separately: wall time, CPU time, sampled peak RSS and CUDA allocated/reserved peaks where applicable. RSS is sampled every 50 ms; `child_rss_available` indicates whether child-process memory could be read, and unavailable GPU metrics remain null. Each of the four models runs in its own persistent process. Inference peaks reset per window and include the resident model; shared pipeline RSS includes children when accessible.
 
 `detectors/training.py` is the shared training entry; each method supplies its feature and model implementation. VELOX and ORTHRUS use the configured final epoch and maximum benign-validation score threshold. NODLINK selects the minimum training-loss checkpoint and computes Q80 on weighted benign-training scores, using the same stability weights as online inference; the original JSON key mismatch is explicitly corrected in code. OCR-APT trains each type for the configured final epoch and uses type-specific benign-validation Q99.9 thresholds. These benign-only selection and calibration adaptations are recorded separately from the original model, feature and loss definitions. Test labels are read only by independent evaluation, never for checkpoint or threshold selection. Training stops after calibration. Testing never changes model weights, feature resources or thresholds.
 
@@ -255,25 +255,25 @@ Prepare the auxiliary normal reference from the same dataset before starting an 
 
 ```bash
 python -m apt_detection_agent control prepare-reference --config /path/to/normal-reference-config.json \
-  --output /path/to/normal_profiles.json
+  --datasets_name cadets_e3 --exp_name baseline_v1
 ```
 
 Prepare one run using a reusable model profile and existing detector artifacts:
 
 ```bash
-bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --model deepseek-v4-pro \
-  --detector-run RUN_NAME --detector-config /path/to/detectors.yaml \
-  --job /path/to/job \
-  --set normal_profiles=/path/to/normal_profiles.json \
-  --output /path/to/result
+bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --exp_name baseline_v1 \
+  --model deepseek-v4-pro --detector-config configs/detectors.yaml \
+  --set normal_profiles=outputs/cadets_e3/baseline_v1/artifacts/shared/normal_profiles.json
+
+bash scripts/run_agent.sh run --datasets_name cadets_e3 --exp_name baseline_v1
 ```
 
-Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated Agent configuration embeds its environment configuration. Tools execute directly in that environment; a tool server or separate UID is not required. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config /path/to/agent.yaml --output /path/to/result`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `defaults.detector_prefetch` enables one-window lookahead, and `configs/execution.yaml` → `detector_inference.workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
+Use `--set dotted.key=value` for existing settings. Tool execution settings are frozen in `task.tool_execution`: `--set tool_execution.neighbor_query_events_per_read=1000` limits the events fetched per source read during neighbor aggregation, while `--set tool_execution.neighbor_event_example_limit=3` controls examples per neighbor; neither changes full-range relation counts. `tool_limits.query_entity_events.entity_events_per_page` / `neighbors_per_page` controls the returned page size. Memory ranking and snippet sizes are configured under `memory.retrieval`. These settings are not model-authored tool arguments. All maintained configuration templates under `configs/` include Chinese field explanations. The generated Agent configuration embeds its environment configuration. Tools execute directly in that environment; a tool server or separate UID is not required. The prepare command does not launch an investigation. A directly configured Agent entry is `python -m apt_detection_agent agent --config outputs/cadets_e3/baseline_v1/results/agent/config.yaml --datasets_name cadets_e3 --exp_name baseline_v1`, with `--resume` only for a compatible saved run. Recovery restarts the unfinished Agent window from the last completed-window checkpoint and reuses already committed detector windows. Agent and detector progress are stored separately; `defaults.detector_prefetch` enables one-window lookahead, and `configs/execution.yaml` → `detector_inference.workers` controls concurrency within a window. Old window-protocol artifacts require rebuilding and retraining; implementation-identity bypasses are not supported.
 
 Evaluate a completed run using its saved configuration:
 
 ```bash
-bash scripts/run_agent.sh evaluate --output /path/to/result
+bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 ```
 
 ### Local upstream references
@@ -309,8 +309,8 @@ The Agent configuration enables Qwen thinking through `context.tokenizer.chat_te
 
 ```bash
 python -m apt_detection_agent.learning.trajectories --help
-bash scripts/train_sft.sh --config configs/learning/sft.yaml
-bash scripts/train_rl.sh --config configs/learning/rl.yaml
+bash scripts/train_sft.sh --config configs/learning/sft.yaml --datasets_name cadets_e3 --exp_name sft_v1
+bash scripts/train_rl.sh --config configs/learning/rl.yaml --datasets_name cadets_e3 --exp_name rl_v1
 ```
 
 Teacher generation uses the shared Agent loop; filtering precedes SFT conversion. SFT and RL inputs and outputs are resolved from `configs/paths.yaml`. Ground truth is read only by the evaluation and training-reward code and is not supplied to policy or tool inputs. Local model loading and training initialize seed 42 once; RL candidates continue the random stream rather than resetting it for every episode.
@@ -326,12 +326,12 @@ Design documents remain local and are excluded from source releases. Every Pytho
 
 Keep one run directory per configuration/source identity. Do not copy an existing run into a new output path to change its identity.
 
-| Path within a run | Purpose | Consumer |
+| Path within an experiment | Purpose | Consumer |
 | --- | --- | --- |
-| `events.jsonl` and referenced content-addressed objects | Append-only actual inputs, model outputs, tool feedback, transactions and compression audit | Replay, trace audit, independent evaluation |
-| `state/checkpoint.json` | Latest completed-window state and committed trace boundary | Resume only |
-| `state/detector/` | Committed detector windows and their content-addressed state | Detector continuation and window reuse |
-| `investigation.json`, `run.json`, `metrics.json` | Final investigation projection, run identity/status and measured usage | Human inspection and downstream evaluation |
+| `traces/agent/events.jsonl` and referenced content-addressed objects | Append-only actual inputs, model outputs, tool feedback, transactions and compression audit | Replay, trace audit, independent evaluation |
+| `runtime/agent/checkpoint.json` | Latest completed-window state and committed trace boundary | Resume only |
+| `runtime/environment/windows/` | Committed detector windows and their content-addressed state | Detector continuation and window reuse |
+| `predictions/agent/investigation.json`, `runtime/agent/run.json`, `results/agent/resources.json` | Final investigation, run status and measured usage | Human inspection and independent evaluation |
 
 Context projection and summaries are model input views; they never replace raw tool evidence. Human progress logs do not establish a committed decision. Checkpoint retention defaults to latest-only; original immutable evidence remains referenced rather than copied into parallel report directories. Historical experiments stay with their exact source/configuration and are not rewritten by source cleanup.
 
@@ -378,46 +378,45 @@ The default total context cap is 32,768 tokens, and further bounded by actual mo
 
 The organization draws on the explicit task/observation separation in [SWE-agent's configuration](https://github.com/SWE-agent/SWE-agent/blob/main/config/default.yaml) and task/context/output examples in [Agentless's prompts](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/repair.py). Domain criteria and tool contracts here are specific to provenance investigation. These references do not establish detection performance for this prompt.
 
-### 三个实验脚本：终端与产物
+### 实验入口与产物
 
-以下路径按当前 `configs/paths.yaml`；`D` 是 `--datasets_name`，`M` 是方法名，`E` 是 `configs/detectors.yaml` 中的 `experiment`，`A` 是已有 Agent 运行目录。
+`--datasets_name` 指定实际数据集，`--exp_name` 必填且没有默认值；`--config` 选择方法配置。路径仅在 `configs/paths.yaml` 定义，所有新产物位于 `outputs/<datasets_name>/<exp_name>/`。同一数据集的不同参数或消融使用不同实验名，已有冻结资源按原配置复用，不自动选择最新实验。
 
 ```bash
-bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3
-bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3
-bash scripts/eval_agent.sh --output /absolute/path/to/agent/run
+bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --exp_name baseline_v1 --model local
+bash scripts/run_agent.sh run --datasets_name cadets_e3 --exp_name baseline_v1
+bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 ```
 
-前两条可加 `--config configs/detectors.yaml`，使用相同配置定位冻结产物。三个脚本均可用 `PYTHON=/path/to/python bash ...` 选择已安装依赖的解释器。Agent 评价从 `A/config.yaml` 读取保存配置，不接受新的数据集或模型覆盖参数。
+脚本均可用 `PYTHON=/path/to/python bash ...` 选择解释器。训练显示来源、构图、特征与训练进度；独立测试显示已完成窗口和评估进度；Agent 评价只读已保存调查。普通终端输出不自动复制到文件；训练损失和检测工作进程日志有各自持久文件。
 
-| 脚本 | 实时终端 | 完成时终端输出 |
-| --- | --- | --- |
-| run_detectors.sh | 来源窗口、共享图、词向量/特征、训练轮次与发布阶段进度；OCR 还显示训练 loss 和校准阈值。正常进度去 stderr，损失逐步落盘。 | JSON：`datasets_name`、各方法 `status`、`manifest` 等。复用已完成产物时跳过训练。 |
-| eval_det_base.sh | 后端初始化/预热；`Detector test windows` 显示当前完成窗口数；随后逐方法显示评分评估进度。 | 每个数据集一条 JSON：`dataset` 、方法到 `metrics.json` 的 `reports` 映射及 `shared_runtime` 路径。 |
-| eval_agent.sh | 无训练或推理进度，只读已有调查及标签。 | 节点 TP/FP/TN/FN、Precision/Recall/F1/Accuracy/MCC 的 JSON。完整结果写回 `A/metrics.json`。 |
+以下路径均相对当前实验根目录，`M` 为 velox、orthrus、nodlink、ocr_apt 或 agent。
 
-进度由 `configs/agent.yaml` 的共享 `progress` 配置控制：交互终端原位刷新，重定向日志后限频记录。没有自动另存整段终端 stdout/stderr；四个 detector 的子进程日志单独写入其运行目录。
-
-| 位置与格式 | 内容 |
+| 路径 | 内容 |
 | --- | --- |
-| `data/processed/D/feature_source_views/<key>/feature_views.json`、`train/*.json`、`validation/*.json` | 正常窗口索引及节点、边、时间、输入事件身份。 |
-| `data/processed/public_graphs/<key>/graph.sqlite`、`source.json` | VELOX、ORTHRUS、NODLINK 共用的正常图与来源索引。 |
-| `result/detectors/D/M/E/config.yaml` | 本次解析后的训练配置。 |
-| `result/detectors/D/M/E/run.json` | 状态、输入身份、冻结资源描述、权重/校准位置和装载参数。 |
-| `result/detectors/D/M/E/resources.json` | `preprocessing` 与 `training`：`wall_seconds`、`cpu_seconds`、`peak_cpu_rss_bytes`、`peak_cpu_percent`、`peak_gpu_allocated_bytes`、`peak_gpu_reserved_bytes`；含采样周期及子进程内存是否可读。训练项包括正常校准。 |
-| VELOX：`training/weights.pt`、`training/word2vec.model` | 网络权重与冻结词向量。 |
-| ORTHRUS：`training/model_epoch_<N>/state_dict.pkl`、`neighbors.pt`，`features/feature_word2vec.model`、`features/train/*.pt`、`features/val/*.pt` | 网络与邻居状态、词向量以及训练/正常验证时序张量；验证张量用于冻结装载预热。 |
-| NODLINK：`training/weights.pt`、`filepath-embedding.model`、`cmdline-embedding.model`、`tfidf.json`、`stability-embedding.json`、`inference-rng.pt` | VAE、双文本资源、文本统计/稳定性与校准后随机状态。以上均在 `training/` 下。 |
-| 上述三种方法：`training/model-selection.json`、`scores/calibration.json`、`native-config.yaml`、`metrics/history.jsonl` | 选模规则与资源清单、阈值及校准单位、算法参数、逐轮原始损失记录。 |
-| OCR：`model/weights/weights.pt`、`model/calibration/calibration.json`、`training/fit.json`、`training/metrics/history.jsonl`、`training/metadata/*.json` | 类型模型权重、类型阈值与正常分数参考、训练选择信息、逐类型逐轮损失及实际运行元数据。 |
-| `result/detectors/D/M/E/evaluation/metrics.json` | `node_metrics`、`attack`/`per_attack`、`campaign_hits`、`first_hit`、`detection_delay_seconds`、`runtime` 和评价范围；未检出的延迟为 null。 |
-| 同目录 `false-positive-nodes.csv` | 一列 `node_uuid`，每行一个误报节点。 |
-| 同目录 `windows.json` | JSON 数组，每窗口记录本方法 `total_ms`、事件数、进程内存峰值、显存峰值、`resource_scope`、窗口结束时刻、工作进程 PID、CPU 时间与工作进程耗时。 |
-| 同目录 `scores.json` 与 `scores/window-*/scores-*.jsonl`、`inputs/*.json`、`score_index.json` | 总评分索引、逐行节点/边/分数/发布时间/异常判定、共享输入事件引用及分片索引；没有测试标签。 |
-| `A/metrics.json` | Agent 评价更新原文件：`node`、`attack`、`alert_graph`、`per_attack`、`per_attack_ttd`、`agent_cost`、`streaming`、`diagnostics`，保留原运行 `runtime`、工具统计与 API 成本。评价不重新生成 detector 分数或调查轨迹。 |
+| `artifacts/shared/events/` | 正常训练/验证窗口视图及来源索引 |
+| `artifacts/shared/graphs/` | 共享正常图 `graph.sqlite` 与来源信息 |
+| `artifacts/M/features/` | 冻结词向量、词表、正常特征等方法资源 |
+| `artifacts/M/model/` | 冻结权重、模型选择说明；OCR 包含权重与校准资源 |
+| `artifacts/M/calibration.json` | VELOX、ORTHRUS、NODLINK 的正常校准结果 |
+| `artifacts/M/deployment.json` | 唯一冻结装载清单与实际推理参数 |
+| `predictions/M/scores.json`、`windows/<序号>/` | 无标签评分流索引、评分分片及输入引用 |
+| `predictions/agent/investigation.json` | 最终案件、活动告警和告警版本历史 |
+| `traces/agent/events.jsonl` 及引用正文 | 实际模型输入、输出、工具反馈和已提交调查事件 |
+| `runtime/M/run.json` | 执行状态；Agent 恢复检查点也在本目录 |
+| `runtime/environment/` | 环境准备资源和已提交的检测器窗口状态 |
+| `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
+| `results/M/config.yaml` | 本方法实际参数快照；不是第二份默认配置 |
+| `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
+| `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
+| `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |
+| `results/M/false-positive-nodes.csv` | 每行一个误报节点 UUID |
+| `runtime/resources.json` | 整组装载、并行窗口耗时及同时采样 RSS，单独保存一次 |
 
-`15min` 表示事件时间区间 `[t,t+900s)`，计算尽快执行，没有等待 900 秒的逻辑。逐方法 `windows_over_15min` 比较该方法实际窗口耗时是否超过 900 秒；共享报告中的同名字段比较整组并行耗时，不是窗口定义。Agent 默认 `detector_prefetch: true`：第 k 窗发布后后台计算 k+1，当前调查仅查询 k；每个方法的时间状态仍按窗口顺序推进。
+四个 detector 各自在常驻进程中执行，同窗并行、跨窗有序。Agent 在第 k 窗调查时，环境可预取第 k+1 窗，未来评分不进入当前可见数据。15min 是事件时间区间 `[t,t+900s)`，没有等待 900 秒的逻辑。
 
-四种方法均在各自常驻进程执行，`resource_scope=dedicated_detector_process`。逐方法 `metrics.json` 的 `runtime.loading` 记录本方法装载/预热耗时和峰值；`startup_seconds` 另含解释器启动及通信等待。`inference_seconds` 包含本方法可见节点读取、特征转换、评分、状态更新及通信，`worker_seconds` 仅统计工作进程内执行，`cpu_seconds` 为工作进程 CPU 时间。`preparation_resources` 指向本方法训练时生成的 `resources.json`，其中预处理含特征化，训练含校准；评估不会重新执行这些阶段。共享准备资源若已存在，预处理计时记录本次实际读取/复用开销，不虚构一次重建耗时。
+各方法资源统计包含墙钟耗时、CPU 时间、50 ms 采样峰值 RSS、CPU 使用率峰值和 PyTorch 显存 allocated/reserved 峰值。推理耗时包含节点读取、特征变换、评分、状态更新与通信，另报工作进程内执行耗时。显存峰值每窗重置并包含驻留模型；它不是整卡利用率或功耗。CPU 运行的 GPU 指标为 null，各方法峰值不能相加充当同时峰值。
 
-每窗口独立采样 RSS（50 ms）并重置 PyTorch 显存峰值，峰值仍包含驻留模型。allocated/reserved 是当前进程分配器峰值，不代表整卡利用率、功耗或独占 GPU；同一卡可以同时承载多个独立进程。各方法峰值不能相加作为同时峰值。`result/evaluation/detectors/D/E/runtime.json` 只保存一次整组装载和窗口流水线统计，包含并行窗口耗时及同时采样 RSS；子进程内存不可读时 `child_rss_available=false`。其中 CPU 时间属于协调主进程，各方法 CPU 时间应读取逐方法报告。
+SFT/RL 同样要求 `--datasets_name` 和 `--exp_name`，分别使用方法目录 sft、rl；配置与摘要在 results，曲线在 logs，模型检查点在 artifacts，恢复指针和未完成 rollout 在 runtime。教师批次的尝试与调度状态位于 runtime/teacher，候选索引位于 results/teacher。内部 rollout 使用相同 Agent 事件、恢复和评价合同。

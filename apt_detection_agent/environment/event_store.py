@@ -93,10 +93,6 @@ class EventRecorder:
         """读取当前持久事件；新运行返回空序列。"""
         return read_events(self.path) if self.path.exists() else []
 
-    def write(self, name, value):
-        """原子写入运行目录内的辅助 JSON。"""
-        atomic_json(self.root / name, value)
-
     def close(self):
         """释放事件写入锁，可重复关闭。"""
         if getattr(self, "_lock", None) is not None:
@@ -398,23 +394,6 @@ class BlockStore:
         stats["logical_bytes"] += len(raw)
         stats["blocks"] += 1
         return ref
-
-
-def seed_events(root, events):
-    """校验后的新合同前缀导入独立分支，保留原身份和原始观察。"""
-    root = Path(root)
-    if (root / "events.jsonl").exists():
-        raise ValueError("seed requires a fresh episode")
-    with (root / "events.jsonl").open("xb") as handle:
-        for row in events:
-            stored = {
-                **row,
-                "payload": store_payload(root, row["kind"], row["payload"]),
-            }
-            handle.write((canonical(stored) + "\n").encode())
-        handle.flush()
-        os.fsync(handle.fileno())
-    read_events(root / "events.jsonl")
 
 
 def read_events(path):

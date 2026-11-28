@@ -12,7 +12,11 @@ import uuid
 
 import yaml
 
-from apt_detection_agent.utils.configuration import load_yaml
+from apt_detection_agent.utils.configuration import (
+    MethodPaths,
+    experiment_root,
+    load_yaml,
+)
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
@@ -30,19 +34,28 @@ class TrainingPreparation:
     resume_manifest: dict | None
 
 
-def run_training_cli(train):
+def run_training_cli(train, method):
     """SFT 与 RL 共用配置读取入口，算法各自实现。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--datasets_name", required=True)
+    parser.add_argument("--exp_name", required=True)
     args = parser.parse_args()
     config = load_yaml(args.config)
+    config.update(
+        datasets_name=args.datasets_name, exp_name=args.exp_name, method=method
+    )
     train(config)
 
 
 def prepare_training(config, identity) -> TrainingPreparation:
     """绑定训练输出，保存配置，并验证恢复身份和最新已提交代际。"""
-    output = bind_output(config["output"], identity, bool(config.get("resume_from")))
-    (output / "config.yaml").write_text(
+    paths = MethodPaths(
+        experiment_root(config["datasets_name"], config["exp_name"]), config["method"]
+    )
+    output = bind_output(paths.runtime, identity, bool(config.get("resume_from")))
+    paths.results.mkdir(parents=True, exist_ok=True)
+    (paths.results / "config.yaml").write_text(
         yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
     )
     entry = (
@@ -61,7 +74,7 @@ def prepare_training(config, identity) -> TrainingPreparation:
 def publish_checkpoint(output, step, identity, save):
     """完整保存模型和优化器后原子发布检查点及恢复指针。"""
     root = Path(output).resolve()
-    directory = root / "checkpoints"
+    directory = MethodPaths.from_method_directory(root).artifacts / "checkpoints"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"step-{step:08d}"
     # 复用已校验代际，或在临时目录完整保存后发布新代际。
@@ -129,7 +142,7 @@ def archive_incomplete_group(output, run_ids, policy_hash):
 
 
 def validate_final_checkpoint(checkpoint):
-    """检查选中检查点；实际路径由 training/summary.json 记录，不另建 final。"""
+    """检查选中检查点；实际路径由 results/<method>/summary.json 记录，不另建 final。"""
     if checkpoint is None or not Path(checkpoint).is_dir():
         raise ValueError("training did not produce a checkpoint")
 
@@ -165,7 +178,7 @@ def optimizer_options(config):
 
 def training_identity(config, files=(), trees=()):
     """固定恢复时不得改变的训练参数与输入资源。"""
-    fixed = {k: v for k, v in config.items() if k not in {"resume_from", "output"}}
+    fixed = {k: v for k, v in config.items() if k != "resume_from"}
     return {
         "config_hash": digest(fixed),
         "files": {key: file_hash(config[key]) for key in files},
@@ -196,7 +209,11 @@ def bind_output(output, identity, resuming):
     if not resuming and (
         (root / "recovery.json").exists()
         or (root / "rollouts").exists()
-        or any((root / "checkpoints").glob("step-*/READY"))
+        or any(
+            (MethodPaths.from_method_directory(root).artifacts / "checkpoints").glob(
+                "step-*/READY"
+            )
+        )
     ):
         raise ValueError(
             "existing training requires an explicit verified resume checkpoint"
@@ -239,7 +256,9 @@ def require_latest_generation(output, entry, identity):
     """拒绝从早于已提交输出的代际继续训练。"""
     if entry is None:
         return
-    for candidate in (Path(output) / "checkpoints").glob("step-*"):
+    for candidate in (
+        MethodPaths.from_method_directory(output).artifacts / "checkpoints"
+    ).glob("step-*"):
         if (candidate / "READY").is_file():
             _, manifest = verify_checkpoint(candidate, identity)
             if manifest["step"] > entry[1]["step"]:

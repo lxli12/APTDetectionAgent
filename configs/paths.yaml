@@ -3,19 +3,10 @@ root: .
 model_root: ..
 data:
   datasets: data/datasets
-  processed: data/processed
   metadata: data/metadata
-  evaluation_universes: data/evaluation/universes
   sft_dataset: data/sft/v1/decisions.jsonl
   sft_corpus_manifest: data/sft/v1/corpus_manifest.json
   rl_episodes: data/rl/v1/train.json
-result:
-  agent: result/agent
-  detectors: result/detectors
-  evaluation: result/evaluation
-  learning: result/learning
-  sft: result/learning/sft
-  rl: result/learning/rl
-  jobs: result/jobs
+outputs: outputs
 runtime:
   python: .venv/bin/python

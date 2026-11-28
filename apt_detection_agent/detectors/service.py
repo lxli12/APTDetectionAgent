@@ -115,8 +115,9 @@ class FrozenDetectorRegistry:
                     )
                 if direct_inference:
                     # 此次执行真实推理，不读取历史评分；权重、标定和特征由原生后端逐项校验。
-                    run = json.loads(Path(artifact["deployment_manifest"]).read_text())
-                    deployment = run["deployment"]
+                    deployment = json.loads(
+                        Path(artifact["deployment_manifest"]).read_text()
+                    )
                     if (
                         digest(
                             {

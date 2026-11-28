@@ -16,7 +16,11 @@ from apt_detection_agent.evaluation.metrics import (
     summarize_usage,
 )
 from apt_detection_agent.learning.reward import training_signals
-from apt_detection_agent.utils.configuration import TEST_PARTITIONS
+from apt_detection_agent.utils.configuration import (
+    MethodPaths,
+    TEST_PARTITIONS,
+    experiment_root,
+)
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
@@ -31,7 +35,9 @@ def evaluate_main():
         description="Evaluate system performance, investigation outcomes and detection delays"
     )
     parser.add_argument("--upstream", type=Path, required=True)
-    parser.add_argument("--datasets_name")
+    parser.add_argument("--datasets_name", required=True)
+    parser.add_argument("--exp_name", required=True)
+    parser.add_argument("--method", required=True)
     parser.add_argument(
         "--universe",
         type=Path,
@@ -62,7 +68,6 @@ def evaluate_main():
     )
     parser.add_argument("--node-only", action="store_true")
     parser.add_argument("--frozen-inventory", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not args.run and not args.usage:
         parser.error(
@@ -129,7 +134,17 @@ def evaluate_main():
             "universe_hash": file_hash(args.universe),
             "submission_hash": file_hash(args.submission),
         }
-    atomic_json(args.output, result)
+    destination = MethodPaths(
+        experiment_root(partition, args.exp_name), args.method
+    ).results
+    atomic_json(destination / "metrics.json", result)
+    atomic_json(
+        destination / "config.yaml",
+        {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+        },
+    )
 
 
 if __name__ == "__main__":

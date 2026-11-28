@@ -13,6 +13,7 @@ from apt_detection_agent.agent.validation import ActionValidator
 from apt_detection_agent.environment.event_store import read_events
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.utils.storage import atomic_json, digest
+from apt_detection_agent.utils.configuration import MethodPaths
 
 
 def investigation_completed(metadata):
@@ -26,12 +27,12 @@ def investigation_completed(metadata):
 
 def trace_path(root):
     """定位追加式执行事件文件。"""
-    return Path(root) / "events.jsonl"
+    return MethodPaths(Path(root), "agent").traces / "events.jsonl"
 
 
 def run_metadata_path(root):
     """定位运行元数据文件。"""
-    return Path(root) / "run.json"
+    return MethodPaths(Path(root), "agent").runtime / "run.json"
 
 
 def read_trace_document(path):
@@ -80,7 +81,11 @@ def iter_artifact_records(path, record=None):
 
 def read_investigation(root):
     """读取最终调查报告。"""
-    return json.loads((Path(root) / "investigation.json").read_text())
+    return json.loads(
+        (
+            MethodPaths(Path(root), "agent").predictions / "investigation.json"
+        ).read_text()
+    )
 
 
 def public_identity(environment, memory):
@@ -103,10 +108,14 @@ def export_checkpoint(run_root, state_hash, output):
         or any(c not in "0123456789abcdef" for c in state_hash[7:])
     ):
         raise ValueError("invalid checkpoint hash")
-    latest = root / "state/checkpoint.json"
+    latest = MethodPaths(root, "agent").runtime / "checkpoint.json"
     state = json.loads(latest.read_text()) if latest.exists() else None
     if state is None or digest(state) != state_hash:
-        archive = root / "state/checkpoints" / (state_hash[7:] + ".json")
+        archive = (
+            MethodPaths(root, "agent").runtime
+            / "checkpoints"
+            / (state_hash[7:] + ".json")
+        )
         state = json.loads(archive.read_text())
     if digest(state) != state_hash:
         raise ValueError("checkpoint content changed")

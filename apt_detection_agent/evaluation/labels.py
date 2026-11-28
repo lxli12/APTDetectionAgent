@@ -22,7 +22,7 @@ from apt_detection_agent.utils.artifacts import ArtifactStore
 from apt_detection_agent.utils.configuration import (
     TEST_PARTITIONS,
     TRAIN_PARTITIONS,
-    project_paths,
+    experiment_root,
     resolve_root_paths,
 )
 from apt_detection_agent.utils.storage import (
@@ -40,23 +40,16 @@ def universe_main(argv=None):
     parser.add_argument(
         "--source", type=Path, required=True, help="Ready source receipt"
     )
-    parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--artifact-store", type=Path)
-    parser.add_argument(
-        "--output", type=Path, help="Evaluation universe reference JSON"
-    )
+    parser.add_argument("--datasets_name", required=True)
+    parser.add_argument("--exp_name", required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
-    paths = project_paths(data_root=args.data_root)
-    data_root = paths["data_root"]
-    artifact_store = args.artifact_store or paths["data"]["processed"]
     receipt = json.loads(args.source.read_text())
-    output = (
-        args.output
-        or paths["data"]["evaluation_universes"] / f"{receipt['partition']}.json"
-    )
-    if data_root.resolve() not in output.resolve().parents or output.is_symlink():
-        parser.error("--output must be a regular reference file below data_root")
-    reference = export_universe(args.source, artifact_store, data_root)
+    if receipt["partition"] != args.datasets_name:
+        parser.error("source receipt differs from selected dataset")
+    shared = experiment_root(args.datasets_name, args.exp_name) / "artifacts/shared"
+    artifact_store = shared / "evaluation_universe"
+    output = shared / "universe.json"
+    reference = export_universe(args.source, artifact_store)
     if output.exists() and json.loads(output.read_text()) != reference:
         raise ValueError(
             "Existing evaluation universe differs; choose a fresh output path"
@@ -65,16 +58,16 @@ def universe_main(argv=None):
     print(json.dumps(reference))
 
 
-def export_universe(source_path, store_root, data_root):
+def export_universe(source_path, store_root):
     """构建不依赖攻击标签的完整节点集合，供独立评估确定节点总体。"""
-    root = Path(data_root).resolve()
     store_root = Path(store_root).resolve()
-    if root not in store_root.parents:
-        raise ValueError("data-disk artifact root required")
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN_PARTITIONS or source.get("status") != "PARQUET_READY":
-        raise ValueError("ready Agent-Train source receipt required")
+    if (
+        partition not in (*TRAIN_PARTITIONS, *TEST_PARTITIONS)
+        or source.get("status") != "PARQUET_READY"
+    ):
+        raise ValueError("ready registered dataset source receipt required")
     dates = [date_bounds(d) for d in public_dataset(partition)["test_dates"]]
     relations = source_relations(partition)
     identity = {
@@ -376,7 +369,10 @@ def audit(source_path, upstream):
     """核对攻击 UUID 的原始节点映射及其在公开混合图中的可见性。"""
     source = json.loads(Path(source_path).read_text())
     partition = source["partition"]
-    if partition not in TRAIN_PARTITIONS or source.get("status") != "PARQUET_READY":
+    if (
+        partition not in (*TRAIN_PARTITIONS, *TEST_PARTITIONS)
+        or source.get("status") != "PARQUET_READY"
+    ):
         raise ValueError("ready official training dataset receipt required")
     manifest = load_label_manifest(upstream)
     attacks, _ = load_ground_truth(upstream, partition, manifest)

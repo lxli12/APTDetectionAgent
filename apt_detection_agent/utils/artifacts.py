@@ -10,12 +10,11 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from apt_detection_agent.utils.configuration import project_paths
+from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
     file_hash,
-    path_component,
     sync_directory,
 )
 
@@ -23,22 +22,21 @@ from apt_detection_agent.utils.storage import (
 class ResultStore:
     """以可读路径保存实体；内容键只用于索引和验证，不再建立缓存副本。
 
-    共享预处理保存在 data/processed，权重和评分保存在所属实验。
-    index.json 记录完整性与复用关系；每个实验的 run.json 提供直接路径。
+    共享预处理、冻结权重均保存在当前实验的 artifacts 分类。
+    index.json 记录完整性与复用关系；deployment.json 提供冻结装载路径。
     """
 
-    def __init__(self, root, run, dataset):
-        """绑定共享预处理根目录、当前实验和分区。"""
+    def __init__(self, root, run):
+        """绑定当前实验的共享预处理与方法冻结目录。"""
         self.root, self.run = Path(root).resolve(), Path(run).resolve()
-        self.dataset = path_component(dataset)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def materialize(self, kind, config, upstream, builder):
         """持锁复用或构建产物，并登记当前实验的引用。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
         key = digest(identity)
-        locks = self.root / ".locks"
-        locks.mkdir(exist_ok=True)
+        locks = MethodPaths.from_method_directory(self.root).runtime / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
         with (locks / key[7:]).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -69,13 +67,6 @@ class ResultStore:
                         atomic_json(self.root / "index.json", catalog, indent=2)
                 finally:
                     shutil.rmtree(temporary, ignore_errors=True)
-            refs = (
-                json.loads((self.run / "run.json").read_text()).get("artifacts", {})
-                if (self.run / "run.json").exists()
-                else {}
-            )
-            refs[key] = {"kind": kind, "path": str(path.resolve())}
-            update_run(self.run, artifacts=refs)
             return key, path
 
     def path(self, key):
@@ -115,7 +106,9 @@ class ResultStore:
         if kind in destinations:
             return self.run / destinations[kind]
         # 特征包含 snapshot、参数与 seed 身份；只有键完全相同时才共享。
-        return self.root / self.dataset / kind / key[7:]
+        return (
+            self.root / ("events" if kind == "feature_source_views" else kind) / key[7:]
+        )
 
 
 class ArtifactStore:
@@ -263,41 +256,6 @@ def update_run(root, **fields):
     body.update(fields)
     atomic_json(path, body, indent=2)
     return body
-
-
-def refresh_result_index(detector_root):
-    """汇总已准备检测器产物的路径和评价状态。"""
-    root = Path(detector_root)
-    results = []
-    for path in sorted(root.glob("detectors/*/*/*/run.json")):
-        run = json.loads(path.read_text())
-        if run.get("status") != "prepared":
-            continue
-        results.append(
-            {
-                "path": str(path.parent.relative_to(root)),
-                "effectiveness": run.get("evaluation", {}).get(
-                    "effectiveness", "not_measured"
-                ),
-                "inference_and_realtime": run.get("performance", {}).get(
-                    "status", "not_measured"
-                ),
-            }
-        )
-    atomic_json(
-        root / "index.json",
-        {
-            "prepared_count": len(results),
-            "effectiveness_complete_count": sum(
-                r["effectiveness"] == "complete" for r in results
-            ),
-            "queue_status": str(
-                project_paths()["result"]["jobs"] / "detectors/status.json"
-            ),
-            "results": results,
-        },
-        indent=2,
-    )
 
 
 def pending_publication_state(path):

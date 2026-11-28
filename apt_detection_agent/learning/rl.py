@@ -25,7 +25,7 @@ from apt_detection_agent.learning.checkpoint import (
     validate_final_checkpoint,
 )
 from apt_detection_agent.learning.reward import advantages, score_run, trace_credit
-from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.configuration import MethodPaths, SEED
 from apt_detection_agent.utils.runtime import (
     append_metrics,
     finite_loss,
@@ -72,7 +72,11 @@ def train(config):
         trees=("base_model_path", "sft_checkpoint"),
     )
     # 在创建模型之前验证全部输入身份与训练数据。
-    episodes = _load_training_episodes(config)
+    episodes = [
+        episode
+        for episode in _load_training_episodes(config)
+        if episode["task"]["partition"] == config["datasets_name"]
+    ]
     identity["source_checkpoints"] = {
         e["source_checkpoint"]: file_hash(e["source_checkpoint"])
         for e in episodes
@@ -80,6 +84,7 @@ def train(config):
     }
     prepared = prepare_training(config, identity)
     output = prepared.output
+    paths = MethodPaths.from_method_directory(output)
     resume_path = prepared.resume_path
     tokenizer = AutoTokenizer.from_pretrained(
         config["base_model_path"],
@@ -118,9 +123,8 @@ def train(config):
     if any(e["task"]["split_role"] != "agent_train" for e in episodes):
         raise ValueError("RL cannot use Agent-Test")
     atomic_json(
-        output / "frozen_training_config.json",
+        paths.results / "training_plan.json",
         {
-            **config,
             "world_size": 1,
             "total_episode_instances": config["epochs"] * len(episodes),
             "total_rollouts": config["epochs"]
@@ -148,7 +152,7 @@ def train(config):
             torch.cuda.set_rng_state_all(saved["cuda_rng"])
 
     record_run(
-        output / "training",
+        paths.results,
         config,
         stage="dec_grpo",
         identity=identity,
@@ -164,7 +168,7 @@ def train(config):
         },
     )
     if resume_path is not None:
-        resume_metrics(output / "training", resume_version)
+        resume_metrics(paths.logs, resume_version)
 
     def save_generation(step):
         """保存当前策略更新代际及训练曲线。"""
@@ -187,7 +191,7 @@ def train(config):
                 path / "optimizer_state.pt",
             )
 
-        plot_metrics(output / "training")
+        plot_metrics(paths.logs)
         return publish_checkpoint(output, step, identity, save)
 
     if resume_path is None:
@@ -328,7 +332,7 @@ def train(config):
             optimizer.step()
             version += 1
             append_metrics(
-                output / "training",
+                paths.logs,
                 {
                     "algorithm": "dec_grpo",
                     "epoch": epoch,
@@ -352,7 +356,7 @@ def train(config):
             )
             final_checkpoint = save_generation(version)
             atomic_json(
-                output / "training/state.json",
+                output / "state.json",
                 {
                     "epoch": epoch,
                     "episode_index": episode_index,
@@ -360,10 +364,10 @@ def train(config):
                     "optimizer_steps": version,
                 },
             )
-    plot_metrics(output / "training")
+    plot_metrics(paths.logs)
     validate_final_checkpoint(final_checkpoint)
     atomic_json(
-        output / "training/summary.json",
+        paths.results / "summary.json",
         {
             "completed_epochs": config["epochs"],
             "checkpoint_selection": "last",
@@ -424,7 +428,7 @@ def _load_training_episodes(config):
 
 def main():
     """解析配置并启动强化学习。"""
-    run_training_cli(train)
+    run_training_cli(train, "rl")
 
 
 if __name__ == "__main__":

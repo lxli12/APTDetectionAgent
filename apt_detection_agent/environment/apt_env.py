@@ -54,6 +54,8 @@ from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_pla
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
+    MethodPaths,
+    experiment_root,
     WINDOW_NS,
     load_yaml,
     resource_root,
@@ -118,8 +120,9 @@ def prepare_agent_environment(settings, job):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
-    configuration = load_config(settings["detector_configuration"])
-    root = configuration.output_root
+    configuration = load_config(
+        settings["detector_configuration"], settings["exp_name"]
+    )
     specifications = {
         spec.template_id: spec for spec in configuration.detectors if spec.enabled
     }
@@ -132,16 +135,22 @@ def prepare_agent_environment(settings, job):
     ):
         raise ValueError("detectors must list unique enabled registry IDs")
     for detector_id in selected:
-        path = root / partition / detector_id / settings["detector_run"] / "run.json"
+        path = Path(
+            settings["detector_artifacts"].get(
+                detector_id,
+                configuration.paths(partition, detector_id).artifacts
+                / "deployment.json",
+            )
+        )
         body = json.loads(path.read_text())
-        artifact = body["deployment"]["artifact"]
+        artifact = body["artifact"]
         if artifact["partition"] != partition or artifact["template_id"] != detector_id:
             raise ValueError("detector identity differs from requested run")
         artifacts[detector_id] = str(path)
         descriptors[detector_id] = copy.deepcopy(artifact["runtime_backend"])
         if descriptors[detector_id]["kind"] == "native":
             descriptors[detector_id]["log_path"] = str(
-                job / "tool/logs" / f"{detector_id}.log"
+                configuration.paths(partition, detector_id).logs / "agent-inference.log"
             )
         templates[detector_id] = specifications[detector_id].public_metadata()
     intervals = list(SourceCalendar.for_partition(partition).intervals)
@@ -214,7 +223,6 @@ def prepare_agent_environment(settings, job):
             "snapshot_id": source.snapshot_id,
         },
     }
-    atomic_json(job / "environment.json", env, indent=2)
     agent = {
         "task": task.model_dump(),
         "environment": env,
@@ -222,7 +230,8 @@ def prepare_agent_environment(settings, job):
             k: settings[k]
             for k in (
                 "data_root",
-                "result_root",
+                "exp_name",
+                "evaluation",
                 "policy",
                 "context",
                 "artifacts",
@@ -232,9 +241,16 @@ def prepare_agent_environment(settings, job):
             if k in settings
         },
     }
-    (job / "agent.yaml").write_text(
-        yaml.safe_dump(agent, allow_unicode=True, sort_keys=False)
+    destination = (
+        MethodPaths(experiment_root(partition, settings["exp_name"]), "agent").results
+        / "config.yaml"
     )
+    if destination.exists() and task_inputs(
+        yaml.safe_load(destination.read_text())
+    ) != task_inputs(agent):
+        raise ValueError("experiment already contains a different Agent configuration")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(yaml.safe_dump(agent, allow_unicode=True, sort_keys=False))
     return task
 
 
@@ -277,7 +293,7 @@ def execution_resources(config, task):
         raise ValueError("every admitted partition detector must be deployed")
     artifacts = {}
     for key, path in config["detector_artifacts"].items():
-        deployment = read_json(path)["deployment"]
+        deployment = read_json(path)
         body = deployment["artifact"]
         if Path(body["deployment_manifest"]).resolve() != Path(path).resolve():
             raise ValueError("detector run points to a different deployment")

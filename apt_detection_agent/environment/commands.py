@@ -9,7 +9,12 @@ from pathlib import Path
 from apt_detection_agent.detectors.training import prepare_normal_reference
 from apt_detection_agent.environment.apt_env import build_environment, data_preflight
 from apt_detection_agent.environment.tools.registry import default_registry
-from apt_detection_agent.utils.configuration import resolve_root_paths
+from apt_detection_agent.utils.configuration import (
+    MethodPaths,
+    experiment_root,
+    load_yaml,
+    resolve_root_paths,
+)
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
@@ -27,8 +32,8 @@ def control_main(argv=None):
     )
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser("preflight")
-    command.add_argument("--config", type=Path, required=True)
-    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--datasets_name", required=True)
+    command.add_argument("--exp_name", required=True)
     command.add_argument(
         "--universe-output",
         type=Path,
@@ -48,16 +53,19 @@ def control_main(argv=None):
         help="fit auxiliary reference from normal training windows only",
     )
     reference.add_argument("--config", type=Path, required=True)
-    reference.add_argument("--output", type=Path, required=True)
+    reference.add_argument("--datasets_name", required=True)
+    reference.add_argument("--exp_name", required=True)
     schemas = sub.add_parser("tool-registry")
     schemas.add_argument("--output", type=Path, required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     # 分派公开数据准备、预检和输入管理命令。
     if args.command == "preflight":
-        env, task = build_environment(resolve_root_paths(read_json(args.config)))
+        root = experiment_root(args.datasets_name, args.exp_name)
+        config = load_yaml(MethodPaths(root, "agent").results / "config.yaml")
+        env, task = build_environment(config["environment"])
         try:
             result = data_preflight(env, task, args.universe_output)
-            atomic_json(args.output, result)
+            atomic_json(root / "runtime/environment/preflight.json", result)
             print(
                 json.dumps(
                     {key: value for key, value in result.items() if key != "results"}
@@ -83,11 +91,14 @@ def control_main(argv=None):
     elif args.command == "check-inputs":
         print(require_test_inputs(args.inventory))
     elif args.command == "prepare-reference":
-        print(
-            prepare_normal_reference(
-                resolve_root_paths(read_json(args.config)), args.output
-            )
+        config = load_yaml(args.config)
+        if config["partition"] != args.datasets_name:
+            parser.error("normal reference differs from selected dataset")
+        output = (
+            experiment_root(args.datasets_name, args.exp_name)
+            / "artifacts/shared/normal_profiles.json"
         )
+        print(prepare_normal_reference(config, output))
     elif args.command == "tool-registry":
         registry = default_registry()
         atomic_json(

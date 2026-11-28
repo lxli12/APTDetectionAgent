@@ -11,10 +11,8 @@ import math
 from multiprocessing import get_context
 from pathlib import Path
 import platform
-import resource
 import shutil
 import tempfile
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,7 +21,6 @@ from torch_geometric.data import Batch
 import yaml
 
 from apt_detection_agent.detectors.artifacts import (
-    detector_result_root,
     load_deployment,
     verify_prepared_artifact,
 )
@@ -63,6 +60,7 @@ from apt_detection_agent.preprocessing.featurization import (
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.artifacts import ResultStore, update_run
 from apt_detection_agent.utils.configuration import (
+    MethodPaths,
     SEED,
     TEST_PARTITIONS,
     TRAIN_PARTITIONS,
@@ -183,14 +181,12 @@ def jobs(config, datasets_name):
 def state(config, job, verify=False):
     """读取任务发布状态，按需核验已准备产物及其依赖。"""
     spec, partition, key, identity = job
-    root = detector_result_root(
-        config.output_root,
-        partition,
-        spec.template_id,
-        config.experiment,
-    )
-    path = root / "run.json"
-    status, error = "MISSING", None
+    paths = config.paths(partition, spec.template_id)
+    root = paths.artifacts
+    path = root / "deployment.json"
+    status_file = paths.runtime / "run.json"
+    recorded = json.loads(status_file.read_text()) if status_file.exists() else {}
+    status, error = recorded.get("status", "missing").upper(), None
     if path.exists():
         try:
             _, manifest = load_deployment(path)
@@ -199,12 +195,10 @@ def state(config, job, verify=False):
                     "experiment configuration changed; use another experiment name"
                 )
             status = "COMPLETE"
-        except FileNotFoundError:
-            status = json.loads(path.read_text()).get("status", "MISSING").upper()
         except (ValueError, OSError, KeyError):
             status, error = "FAILED", "integrity_check_failed"
-    if status != "COMPLETE" and (root / ".prepare.lock").exists():
-        with (root / ".prepare.lock").open("a") as lock:
+    if status != "COMPLETE" and (paths.runtime / ".prepare.lock").exists():
+        with (paths.runtime / ".prepare.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -230,43 +224,50 @@ def prepare_one(config, job):
     """锁定单个方法与分区任务，执行准备、验证并发布运行记录。"""
     spec, partition, key, identity = job
     plugin = preparation_method(spec.template_id)
-    root = detector_result_root(
-        config.output_root,
-        partition,
-        spec.template_id,
-        config.experiment,
-    )
+    paths = config.paths(partition, spec.template_id)
+    root = paths.artifacts
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".prepare.lock").open("a") as lock:
+    paths.runtime.mkdir(parents=True, exist_ok=True)
+    paths.results.mkdir(parents=True, exist_ok=True)
+    with (paths.runtime / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        run_path = root / "run.json"
+        run_path = paths.runtime / "run.json"
         previous = json.loads(run_path.read_text()) if run_path.exists() else {}
         if previous.get("job_key") not in (None, key):
             raise ValueError(
                 "experiment configuration changed; use another experiment name"
             )
-        if previous.get("deployment"):
-            load_deployment(run_path)
+        if (root / "deployment.json").exists():
+            load_deployment(root / "deployment.json")
             return state(config, job, verify=True)
         if (
             plugin.input_identity(spec, partition, config.partitions[partition])
             != identity["inputs"]
         ):
             raise ValueError("plugin inputs changed after job selection")
-        (root / "config.yaml").write_text(
+        (paths.results / "config.yaml").write_text(
             yaml.safe_dump(
-                config.model_dump(mode="json"), allow_unicode=True, sort_keys=False
+                {
+                    "datasets_name": partition,
+                    "exp_name": config.exp_name,
+                    "detector": spec.model_dump(mode="json"),
+                    "source": config.partitions[partition].model_dump(mode="json"),
+                    "execution": load_yaml(ROOT / "configs/execution.yaml"),
+                },
+                allow_unicode=True,
+                sort_keys=False,
             )
         )
         update_run(
-            root,
+            paths.runtime,
             status="running",
             job_key=key,
             identity=identity,
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
-        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=root) as scratch:
-            started = time.perf_counter()
+        with tempfile.TemporaryDirectory(
+            prefix=".prepare-", dir=paths.runtime
+        ) as scratch:
             try:
                 artifact = plugin().prepare(
                     spec,
@@ -285,7 +286,7 @@ def prepare_one(config, job):
                     != identity["inputs"]
                 ):
                     raise ValueError("plugin inputs changed during preparation")
-                artifact["deployment_manifest"] = str(run_path)
+                artifact["deployment_manifest"] = str(root / "deployment.json")
                 verification = verify_prepared_artifact(artifact)
                 manifest = {
                     "status": "COMPLETE",
@@ -296,25 +297,19 @@ def prepare_one(config, job):
                     ),
                     "registry_hash": config.registry_hash,
                     "artifact": artifact,
-                    "artifact_store": str(config.artifact_store),
+                    "artifact_store": str(config.paths(partition, "shared").artifacts),
                     "parents": artifact.get("dependency_hashes", {}),
                     "runtime": runtime_versions(),
-                    "preparation_cost": {
-                        "wall_seconds": time.perf_counter() - started,
-                        "process_peak_rss_bytes": resource.getrusage(
-                            resource.RUSAGE_SELF
-                        ).ru_maxrss
-                        * (1 if platform.system() == "Darwin" else 1024),
-                        "gpu_seconds": None,
-                        "peak_vram_bytes": None,
-                    },
                     "verification": verification,
                 }
                 manifest["deployment_hash"] = digest(manifest)
-                update_run(root, status="prepared", deployment=manifest)
+                atomic_json(root / "deployment.json", manifest)
+                update_run(paths.runtime, status="prepared")
                 return state(config, job, verify=True)
             except BaseException as exc:
-                update_run(root, status="failed", error_type=type(exc).__name__)
+                update_run(
+                    paths.runtime, status="failed", error_type=type(exc).__name__
+                )
                 raise
 
 
@@ -345,7 +340,7 @@ class GraphPreparation:
     def prepare(self, spec, partition, source, config, work):
         """准备共享图，执行所选方法训练，再发布冻结装载描述。"""
         params = _parameters(spec, partition, source)
-        root = work.parent
+        root = config.paths(partition, spec.template_id).artifacts
         method = spec.template_id
         settings = {
             **load_yaml(resource_root() / f"configs/detectors/{method}.yaml")[
@@ -370,21 +365,27 @@ class GraphPreparation:
                 method
             ](prepared, root, settings)
         atomic_json(
-            root / "resources.json",
+            config.paths(partition, method).results / "resources.json",
             {"preprocessing": preprocessing_cost, "training": training_cost},
         )
-        calibration = json.loads((root / "scores/calibration.json").read_text())
+        calibration = json.loads((root / "calibration.json").read_text())
         runtime = load_yaml(resource_root() / "configs/execution.yaml")[
             "detector_inference"
         ]
         runtime["device"] = runtime.pop("devices")[method]
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
-            runtime.update(load_yaml(root / "native-config.yaml")["stream"])
+            runtime.update(
+                load_yaml(
+                    MethodPaths.from_method_directory(root).results / "config.yaml"
+                )["algorithm"]["stream"]
+            )
         elif method == "orthrus":
             runtime["fuse_edges"] = settings["fuse_edges"]
         else:
-            native = yaml.safe_load((root / "native-config.yaml").read_text())
+            native = load_yaml(
+                MethodPaths.from_method_directory(root).results / "config.yaml"
+            )["algorithm"]
             runtime["fuse_edges"] = native["fuse_edges"]
         return {
             "artifact_kind": "runtime_resources",
@@ -396,15 +397,12 @@ class GraphPreparation:
             "production_data": True,
             "stage": "runtime_ready",
             "resource_files": [
-                *json.loads((root / "training/model-selection.json").read_text())[
-                    "files"
-                ],
+                *json.loads((root / "model/model-selection.json").read_text())["files"],
                 *[
                     {"path": str(path), "hash": file_hash(path)}
                     for path in (
-                        root / "training/model-selection.json",
-                        root / "scores/calibration.json",
-                        root / "native-config.yaml",
+                        root / "model/model-selection.json",
+                        root / "calibration.json",
                     )
                     if path.is_file()
                 ],
@@ -415,13 +413,18 @@ class GraphPreparation:
                 graph_store,
                 {
                     **runtime,
+                    "algorithm": load_yaml(
+                        MethodPaths.from_method_directory(root).results / "config.yaml"
+                    )["algorithm"],
                     "partition": partition,
                     "threshold": calibration["threshold"],
-                    "log_path": str(root / "logs/native-inference.log"),
+                    "log_path": str(
+                        config.paths(partition, method).logs / "inference.log"
+                    ),
                 },
             ),
-            "weights_hash": file_hash(root / "training/model-selection.json"),
-            "calibration_hash": file_hash(root / "scores/calibration.json"),
+            "weights_hash": file_hash(root / "model/model-selection.json"),
+            "calibration_hash": file_hash(root / "calibration.json"),
         }
 
 
@@ -464,15 +467,10 @@ class OCRPreparation:
                 "profile": spec.fit,
                 "source_cost": source_cost,
                 "template": spec.template_id,
-                "artifact_store": str(config.artifact_store),
-                "result_run": str(
-                    detector_result_root(
-                        config.output_root,
-                        partition,
-                        spec.template_id,
-                        config.experiment,
-                    )
-                ),
+                "artifact_store": str(config.paths(partition, "shared").artifacts),
+                "results_dir": str(config.paths(partition, spec.template_id).results),
+                "logs_dir": str(config.paths(partition, spec.template_id).logs),
+                "result_run": str(config.paths(partition, spec.template_id).artifacts),
                 "output": str(work),
                 "feature_view": spec.feature_view,
                 "source_identity": source.model_dump(
@@ -510,7 +508,7 @@ def train_velox(prepared, output, settings):
                 loss.backward()
                 optimizer.step()
         append_metrics(
-            output,
+            MethodPaths.from_method_directory(output).logs,
             {
                 "algorithm": "detector",
                 "epoch": epoch + 1,
@@ -518,7 +516,9 @@ def train_velox(prepared, output, settings):
                 "loss": float(np.mean(losses)),
             },
         )
-    checkpoint = directory / "weights.pt"
+    model_dir = output / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = model_dir / "weights.pt"
     torch.save(network.state_dict(), checkpoint)
     network.eval()
     with torch.no_grad():
@@ -528,7 +528,7 @@ def train_velox(prepared, output, settings):
             for batch in features.batches(graph, device)
         )
     atomic_json(
-        output / "scores/calibration.json",
+        output / "calibration.json",
         {
             "threshold": maximum,
             "source": "benign_validation",
@@ -538,7 +538,7 @@ def train_velox(prepared, output, settings):
         },
     )
     atomic_json(
-        directory / "model-selection.json",
+        model_dir / "model-selection.json",
         {
             "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
@@ -548,7 +548,7 @@ def train_velox(prepared, output, settings):
                     "hash": file_hash(path),
                     "bytes": path.stat().st_size,
                 }
-                for path in sorted(directory.glob("*"))
+                for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
                 if path.is_file()
             ],
         },
@@ -589,7 +589,7 @@ def train_orthrus(prepared, output, settings):
             graph.to("cpu")
             losses.append(float(np.mean(graph_losses)))
         append_metrics(
-            output,
+            MethodPaths.from_method_directory(output).logs,
             {
                 "algorithm": "detector",
                 "epoch": epoch + 1,
@@ -597,7 +597,7 @@ def train_orthrus(prepared, output, settings):
                 "loss": float(np.mean(losses)),
             },
         )
-    checkpoint = output / "training" / f"model_epoch_{epoch + 1}"
+    checkpoint = output / "model" / f"model_epoch_{epoch + 1}"
     orthrus.save_model(model, checkpoint)
     # 与部署一致：重载权重和邻居后，仅播放正常验证窗口。
     model = orthrus.load_model(
@@ -614,7 +614,7 @@ def train_orthrus(prepared, output, settings):
                 maximum = max(maximum, model(batch, full, inference=True).max().item())
             graph.to("cpu")
     atomic_json(
-        output / "scores/calibration.json",
+        output / "calibration.json",
         {
             "threshold": maximum,
             "source": "benign_validation",
@@ -625,7 +625,7 @@ def train_orthrus(prepared, output, settings):
     )
     resources = [*checkpoint.glob("*"), text_path, *feature_dir.glob("*/*.pt")]
     atomic_json(
-        output / "training/model-selection.json",
+        output / "model/model-selection.json",
         {
             "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
@@ -659,7 +659,9 @@ def train_nodlink(prepared, output, settings):
     )
     # 保留原码的初始选模上界；没有合格检查点时明确失败，不用测试结果替代选模。
     best_loss, selected_epoch = 100, None
-    checkpoint = directory / "weights.pt"
+    model_dir = output / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = model_dir / "weights.pt"
     model.train()
     for epoch in log_tqdm(range(optimization["epochs"]), "NODLINK training"):
         total = 0.0
@@ -676,7 +678,7 @@ def train_nodlink(prepared, output, settings):
             total += finite_loss(loss)
         mean = total / len(data)
         append_metrics(
-            output,
+            MethodPaths.from_method_directory(output).logs,
             {
                 "algorithm": "detector",
                 "epoch": epoch + 1,
@@ -705,9 +707,9 @@ def train_nodlink(prepared, output, settings):
     )
     if not math.isfinite(threshold):
         raise ValueError("NODLINK produced a nonfinite training threshold")
-    torch.save(capture_rng(), directory / "inference-rng.pt")
+    torch.save(capture_rng(), model_dir / "inference-rng.pt")
     atomic_json(
-        output / "scores/calibration.json",
+        output / "calibration.json",
         {
             "threshold": threshold,
             "source": "benign_train",
@@ -717,7 +719,7 @@ def train_nodlink(prepared, output, settings):
         },
     )
     atomic_json(
-        directory / "model-selection.json",
+        model_dir / "model-selection.json",
         {
             "selection_rule": "native_min_training_loss",
             "selected_epoch": selected_epoch,
@@ -727,7 +729,7 @@ def train_nodlink(prepared, output, settings):
                     "hash": file_hash(path),
                     "bytes": path.stat().st_size,
                 }
-                for path in sorted(directory.glob("*"))
+                for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
                 if path.is_file()
             ],
         },
@@ -847,7 +849,7 @@ def prepare_ocr(config):
         preprocessing_cost[key] += source_cost[key]
     for key in ("peak_cpu_rss_bytes", "peak_cpu_percent"):
         preprocessing_cost[key] = max(preprocessing_cost[key], source_cost[key])
-    store = ResultStore(config["artifact_store"], config["result_run"], partition)
+    store = ResultStore(config["artifact_store"], config["result_run"])
     identity = {
         "template": template,
         "partition": partition,
@@ -944,7 +946,7 @@ def prepare_ocr(config):
         adapter.benign_scores = calibration["sorted_benign_scores"]
 
     atomic_json(
-        Path(config["result_run"]) / "resources.json",
+        Path(config["results_dir"]) / "resources.json",
         {"preprocessing": preprocessing_cost, "training": training_cost},
     )
     artifact = {
@@ -979,7 +981,7 @@ def prepare_ocr(config):
         None,
         {
             **runtime,
-            "log_path": str(Path(config["result_run"]) / "logs/native-inference.log"),
+            "log_path": str(Path(config["logs_dir"]) / "inference.log"),
             "template_id": template,
             "partition": partition,
             "profile": profile,
@@ -1021,16 +1023,21 @@ def materialize_stage(store, kind, parameters, dependencies, builder):
 def organize_training_output(path, run):
     """发布权重前将训练记录归入实验目录，清除已恢复的最佳权重暂存。"""
     path, run = Path(path), Path(run)
-    training = run / "training"
+    training = MethodPaths.from_method_directory(run).logs
     training.mkdir(parents=True, exist_ok=True)
     for name in ("metrics", "figures", "metadata", "fit.json", "early-stopping.json"):
         source = path / name
         if source.exists():
-            target = training / name
+            target = (
+                MethodPaths.from_method_directory(run).results
+                if name in {"metadata", "fit.json"}
+                else training
+            ) / name
             if target.is_dir():
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
             source.rename(target)
     if (path / "weights.pt").exists():
         (path / "best_validation.pt").unlink(missing_ok=True)

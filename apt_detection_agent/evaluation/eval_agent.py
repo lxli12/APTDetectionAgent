@@ -14,6 +14,7 @@ from apt_detection_agent.agent.trace import (
     read_investigation,
     read_trace_document,
     run_metadata_path,
+    trace_path,
 )
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import (
@@ -23,6 +24,7 @@ from apt_detection_agent.evaluation.metrics import (
     ratio,
 )
 from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
+from apt_detection_agent.utils.configuration import MethodPaths
 
 
 def build_report(config):
@@ -146,12 +148,18 @@ def report_main(argv=None):
 def read_completed_run(path):
     """核验当前格式的完整训练轨迹并重建决策和临时案件快照。"""
     root = Path(path)
-    names = ("run.json", "events.jsonl", "investigation.json")
+    paths = MethodPaths(root, "agent")
+    files = {
+        "run.json": paths.runtime / "run.json",
+        "events.jsonl": paths.traces / "events.jsonl",
+        "investigation.json": paths.predictions / "investigation.json",
+    }
+    names = tuple(files)
     for name in names:
-        source = root / name
+        source = files[name]
         if source.is_symlink() or not source.is_file():
             raise ValueError("run requires regular completed artifacts")
-    hashes = {name: file_hash(root / name) for name in names}
+    hashes = {name: file_hash(files[name]) for name in names}
     manifest = json.loads(run_metadata_path(root).read_text())
     task = manifest["task"]
     if manifest.get("status") == "failed":
@@ -184,8 +192,7 @@ def read_completed_run(path):
     pending = None
     context = None
     # 顺序验证跨度链并重建实际执行的状态和卡片来源。
-    trace_path = root / "events.jsonl"
-    for row in read_trace_document(trace_path)["events"]:
+    for row in read_trace_document(trace_path(root))["events"]:
         body = {key: value for key, value in row.items() if key != "span_hash"}
         if (
             row["sequence_id"] != len(spans) + 1
@@ -272,7 +279,7 @@ def read_completed_run(path):
     ):
         raise ValueError("final alerts differ from executed version history")
     if any(
-        file_hash(root / name) != expected_hash
+        file_hash(files[name]) != expected_hash
         for name, expected_hash in hashes.items()
     ):
         raise ValueError("run changed during post-rollout evaluation")
@@ -349,7 +356,7 @@ def evaluate_agent_output(settings, output):
 
     """读取独立标签评估已保存调查，保留原始运行用量。"""
     attacks, starts = load_ground_truth(
-        settings["evaluation"]["source_metadata"], settings["partition"]
+        settings["evaluation"]["source_metadata"], settings["task"]["partition"]
     )
     universe = json.loads(Path(settings["evaluation"]["universe"]).read_text())
     if isinstance(universe, dict):
@@ -357,11 +364,8 @@ def evaluate_agent_output(settings, output):
             raise ValueError("evaluation universe changed")
         universe = json.loads(Path(universe["path"]).read_text())
     investigation = read_investigation(output)
-    current = (
-        json.loads((output / "metrics.json").read_text())
-        if (output / "metrics.json").exists()
-        else {}
-    )
+    results = MethodPaths(Path(output), "agent").results
+    current = json.loads((results / "resources.json").read_text())
     usage = current["runtime"]
     result = evaluate_run(
         universe,
@@ -373,18 +377,11 @@ def evaluate_agent_output(settings, output):
     )
     manifest = json.loads(run_metadata_path(output).read_text())
     result["metadata"] = {
-        "partition": settings["partition"],
+        "partition": settings["task"]["partition"],
         "run_status": manifest["status"],
         "purpose": "agent_evaluation",
         "evaluation_period": "full_fixed_test_graph_population",
     }
-    result.update(
-        {
-            key: current[key]
-            for key in ("runtime", "tools", "api_cost_usd", "cost_note")
-            if key in current
-        }
-    )
     result["evaluation_status"] = "complete"
-    atomic_json(output / "metrics.json", result, indent=2)
+    atomic_json(results / "metrics.json", result, indent=2)
     return result["node"]

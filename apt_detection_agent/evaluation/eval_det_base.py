@@ -9,7 +9,6 @@ import time
 from types import SimpleNamespace
 
 from apt_detection_agent.detectors.artifacts import (
-    detector_result_root,
     load_deployment,
     write_score_shards,
 )
@@ -42,8 +41,9 @@ def main(argv=None):
     )
     parser.add_argument("--config", type=Path, default=Path("configs/detectors.yaml"))
     parser.add_argument("--datasets_name", nargs="+", required=True)
+    parser.add_argument("--exp_name", required=True)
     args = parser.parse_args(argv)
-    config = load_config(args.config)
+    config = load_config(args.config, args.exp_name)
     if not set(args.datasets_name) <= config.partitions.keys():
         parser.error("unknown dataset")
     for dataset in dict.fromkeys(args.datasets_name):
@@ -62,16 +62,15 @@ def evaluate_dataset(config, dataset):
     }
     if not selected:
         raise ValueError("no enabled detector for selected dataset")
-    roots = {
-        name: detector_result_root(config.output_root, dataset, name, config.experiment)
-        for name in selected
-    }
+    paths = {name: config.paths(dataset, name) for name in selected}
     artifacts = {
-        name: load_deployment(root / "run.json")[0] for name, root in roots.items()
+        name: load_deployment(path.artifacts / "deployment.json")[0]
+        for name, path in paths.items()
     }
-    outputs = {name: root / "evaluation" for name, root in roots.items()}
-    for output in outputs.values():
-        if output.exists():
+    outputs = {name: path.results for name, path in paths.items()}
+    predictions = {name: path.predictions for name, path in paths.items()}
+    for name, output in outputs.items():
+        if (output / "metrics.json").exists() or predictions[name].exists():
             raise FileExistsError(f"Evaluation already exists: {output}")
     calendar = SourceCalendar.for_partition(dataset)
     task = SimpleNamespace(
@@ -112,7 +111,9 @@ def evaluate_dataset(config, dataset):
                 },
             )
         replay = TimeGatedReplayEngine(adapter, task)
-        streams, timing, pipeline = infer_windows(replay, manager, artifacts, outputs)
+        streams, timing, pipeline = infer_windows(
+            replay, manager, artifacts, outputs, predictions
+        )
         loading_by_method = {
             name: backend.loading for name, backend in backends.items()
         }
@@ -122,14 +123,7 @@ def evaluate_dataset(config, dataset):
             backend.close()
         adapter.close()
     # 测试标签只在冻结推理全部结束后读取，不参与模型、阈值或状态选择。
-    paths = project_paths(config.data_root, config.result_root)
-    shared_path = (
-        paths["result"]["evaluation"]
-        / "detectors"
-        / dataset
-        / config.experiment
-        / "runtime.json"
-    )
+    shared_path = config.paths(dataset, "shared").root / "runtime/resources.json"
     atomic_json(
         shared_path,
         {
@@ -138,7 +132,7 @@ def evaluate_dataset(config, dataset):
             "scope": "shared coordinator and detector children; CPU time and GPU counters belong to coordinator only",
         },
     )
-    metadata = paths["data"]["metadata"]
+    metadata = project_paths(config.data_root)["data"]["metadata"]
     attacks, starts = load_ground_truth(metadata, dataset)
     reports = {}
     for name, stream in streams.items():
@@ -157,12 +151,16 @@ def evaluate_dataset(config, dataset):
         result["campaign_recall"] = (
             len(result["campaign_hits"]) / len(attacks) if attacks else None
         )
-        result["runtime"] = {
-            "preparation_resources": str(roots[name] / "resources.json"),
-            "loading": loading_by_method[name],
-            **timing[name],
-            "shared_pipeline": str(shared_path),
-        }
+        resources_path = outputs[name] / "resources.json"
+        preparation = json.loads(resources_path.read_text())
+        atomic_json(
+            resources_path,
+            {
+                **preparation,
+                "loading": loading_by_method[name],
+                "inference": timing[name],
+            },
+        )
         result["metadata"] = {
             "dataset": dataset,
             "method": name,
@@ -176,7 +174,7 @@ def evaluate_dataset(config, dataset):
     return {"dataset": dataset, "reports": reports, "shared_runtime": str(shared_path)}
 
 
-def infer_windows(replay, manager, artifacts, outputs):
+def infer_windows(replay, manager, artifacts, outputs, predictions):
     """完整读取每个窗口，按环境并行发布结果并流式保存评分及计时。"""
     shards = {name: [] for name in artifacts}
     observations = {name: [] for name in artifacts}
@@ -198,7 +196,7 @@ def infer_windows(replay, manager, artifacts, outputs):
                         "window_end_ns": window["window_end"],
                     }
                 )
-                target = outputs[name] / "scores" / f"window-{replay.sequence:06d}"
+                target = predictions[name] / "windows" / f"{replay.sequence:06d}"
                 rows = (
                     {**row, "required_edge_ids": required} for row in manager.rows[name]
                 )
@@ -226,11 +224,11 @@ def infer_windows(replay, manager, artifacts, outputs):
                     "calibration_split",
                 )
             },
-            "score_root": str(outputs[name] / "scores"),
+            "score_root": str(predictions[name] / "windows"),
             "shards": shards[name],
             "score_hash": digest(shards[name]),
         }
-        atomic_json(outputs[name] / "scores.json", streams[name])
+        atomic_json(predictions[name] / "scores.json", streams[name])
         values = observations[name]
         reports[name] = {
             "resource_scope": sorted(

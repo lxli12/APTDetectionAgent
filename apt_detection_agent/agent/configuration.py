@@ -1,6 +1,5 @@
 """运行配置的分层合并、严格边界校验与最终快照。"""
 
-import json
 import logging
 from pathlib import Path
 
@@ -11,11 +10,11 @@ from apt_detection_agent.agent.factory import MemorySettings
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
 from apt_detection_agent.utils.configuration import (
     agent_defaults,
+    MethodPaths,
     load_yaml,
     merge,
     resolve_root_paths,
 )
-from apt_detection_agent.utils.storage import atomic_json
 
 
 class Artifacts(BaseModel):
@@ -30,7 +29,8 @@ class RuntimeConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     data_root: Path
-    result_root: Path
+    exp_name: str
+    evaluation: dict = Field(default_factory=dict)
     task: EpisodeTask
     environment: dict
     policy: dict
@@ -64,10 +64,11 @@ def load_runtime(paths, overrides=()):
 
 def freeze_runtime(config, output, resume=False):
     """保存最终运行配置，恢复仅允许执行额度变化。"""
-    path = Path(output) / "effective_config.json"
+    paths = MethodPaths(Path(output), "agent")
+    path = paths.results / "config.yaml"
     value = config.model_dump(mode="json")
-    if path.exists():
-        saved = json.loads(path.read_text())
+    if resume:
+        saved = yaml.safe_load(path.read_text())
         previous = {**saved, "task": task_inputs(saved["task"])}
         current = {**value, "task": task_inputs(value["task"])}
         if not resume or previous != current:
@@ -80,5 +81,6 @@ def freeze_runtime(config, output, resume=False):
                 saved["task"]["budgets"],
                 value["task"]["budgets"],
             )
-    atomic_json(path, value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(value, allow_unicode=True, sort_keys=False))
     return config.model_dump(mode="python")

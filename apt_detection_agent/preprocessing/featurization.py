@@ -28,7 +28,7 @@ from apt_detection_agent.preprocessing.events import (
 )
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
-from apt_detection_agent.utils.configuration import load_yaml
+from apt_detection_agent.utils.configuration import MethodPaths, load_yaml
 from apt_detection_agent.utils.runtime import log_tqdm
 from apt_detection_agent.utils.storage import ROOT, atomic_json, digest, file_hash
 
@@ -37,8 +37,8 @@ def prepare_graph(index_path, config, partition):
     """复用已准备的正常窗口图；缺失时一次构建共享 SQLite 图存储。"""
     index = json.loads(Path(index_path).read_text())
     shared = (
-        Path(config.artifact_store)
-        / "public_graphs"
+        config.paths(partition, "shared").artifacts
+        / "graphs"
         / digest(
             {
                 "snapshot": index["source_snapshot_hash"],
@@ -49,7 +49,9 @@ def prepare_graph(index_path, config, partition):
     )
     shared.mkdir(parents=True, exist_ok=True)
     graph_store = shared / "graph.sqlite"
-    with (shared / ".build.lock").open("a") as lock:
+    locks = config.paths(partition, "shared").runtime
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / (shared.name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not graph_store.exists():
             temporary = shared / "graph.building.sqlite"
@@ -76,8 +78,8 @@ def featurize_velox(store, output, settings, partition):
     cfg["relation_vocabulary"] = list(
         OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS
     )
-    (output / "native-config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    directory = output / "training"
+    save_algorithm_config(output, cfg)
+    directory = output / "features"
     directory.mkdir(parents=True, exist_ok=True)
     with readonly_store(store) as db:
         records, ids, nodes = graph_nodes(db)
@@ -112,7 +114,7 @@ def featurize_orthrus(store, output, settings):
     feature_dir = output / "features"
     feature_dir.mkdir(parents=True, exist_ok=True)
     cfg.edge_featurization.embed_edges._edge_embeds_dir = str(feature_dir.resolve())
-    (output / "native-config.yaml").write_text(cfg.dump())
+    save_algorithm_config(output, yaml.safe_load(cfg.dump()))
     with readonly_store(store) as db:
         records, ids, nodes = graph_nodes(db)
         features = OrthrusFeatures(cfg, ids, fuse=settings["fuse_edges"])
@@ -146,8 +148,8 @@ def featurize_nodlink(store, output, settings):
     torch.set_num_threads(settings["cpu_threads"])
     output = Path(output)
     cfg = load_yaml(ROOT / "configs/detectors/nodlink.yaml")["algorithm"]
-    (output / "native-config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    directory = output / "training"
+    save_algorithm_config(output, cfg)
+    directory = output / "features"
     features = NodlinkFeatures(cfg)
     vectors, names, stability = features.fit(
         store, directory, settings["embedding_workers"]
@@ -221,3 +223,13 @@ def graph_windows(db, split):
         ]
         if edges:
             yield window, edges
+
+
+def save_algorithm_config(output, algorithm):
+    """将方法实际展开的算法参数合入唯一结果配置。"""
+    path = MethodPaths.from_method_directory(output).results / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    settings = yaml.safe_load(path.read_text()) if path.exists() else {}
+    path.write_text(
+        yaml.safe_dump({**settings, "algorithm": algorithm}, sort_keys=False)
+    )

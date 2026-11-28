@@ -1,5 +1,4 @@
 # 选择本次要训练并冻结的方法；具体超参数在 detectors/ 各方法文件中。
-experiment: fixed-window-native-thresholds
 detectors:
 - ocr_apt
 - velox

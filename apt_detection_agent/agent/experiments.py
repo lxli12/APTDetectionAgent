@@ -10,7 +10,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
-from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.configuration import (
     SEED,
     TEST_PARTITIONS,
@@ -19,6 +18,7 @@ from apt_detection_agent.utils.configuration import (
     load_yaml,
     merge,
     project_paths,
+    experiment_root,
     resolve_root_paths,
 )
 from apt_detection_agent.utils.storage import digest, file_hash, path_component
@@ -51,10 +51,8 @@ class ExperimentConfig(BaseModel):
     """约束测试分区、任务模板和实验输出位置。"""
 
     model_config = ConfigDict(extra="forbid")
-    experiment_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    exp_name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     data_root: Path
-    result_root: Path
-    output_root: Path
     python: Path
     launcher: Path
     partitions: list[str]
@@ -77,8 +75,6 @@ class ExperimentConfig(BaseModel):
             raise ValueError("one full-period task template per partition required")
         for p in [
             self.data_root,
-            self.result_root,
-            self.output_root,
             self.python,
             self.launcher,
             *self.tasks.values(),
@@ -90,8 +86,6 @@ class ExperimentConfig(BaseModel):
         ]:
             if not p.is_absolute():
                 raise ValueError("absolute paths required")
-        if self.result_root.resolve() not in self.output_root.resolve().parents:
-            raise ValueError("experiment products must be below result_root")
         return self
 
 
@@ -137,21 +131,20 @@ def resolve_settings(config, args):
     ]["max_output_tokens"]
     settings = resolve_root_paths(settings)
     root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
-    results = Path(settings["result_root"]).resolve()
     settings.update(
         partition=args.datasets_name,
-        run_id=args.run_id or f"{args.datasets_name}-{args.model}",
+        run_id=f"{args.exp_name}-{args.datasets_name}",
         data_root=str(root),
-        result_root=str(results),
+        exp_name=args.exp_name,
         model_profile=args.model,
-        detector_run=path_component(args.detector_run),
         detector_configuration=str(args.detector_config.resolve()),
     )
     data_paths = project_paths(data_root=root)["data"]
     settings["evaluation"] = {
         "source_metadata": str(data_paths["metadata"]),
         "universe": str(
-            data_paths["evaluation_universes"] / f"{args.datasets_name}.json"
+            experiment_root(args.datasets_name, args.exp_name)
+            / "artifacts/shared/universe.json"
         ),
     }
     path_component(settings["run_id"])
@@ -188,17 +181,17 @@ def plan(config, selected=None):
                 "split_role"
             ] != ("agent_train" if partition in TRAIN_PARTITIONS else "agent_test"):
                 raise ValueError("task template partition/split mismatch")
-            run_id = f"{config.experiment_id}-{variant.policy}-{variant.ablation}-{partition}"
-            root = (
-                config.output_root
-                / path_component(partition)
-                / path_component(f"{variant.policy}-{variant.ablation}")
-                / path_component(config.experiment_id)
+            run_id = (
+                f"{config.exp_name}-{variant.policy}-{variant.ablation}-{partition}"
+            )
+            root = experiment_root(
+                partition, f"{config.exp_name}-{variant.policy}-{variant.ablation}"
             )
             agent = deepcopy(agent_template)
             task = deepcopy(task_template)
             task.update(run_id=run_id, frozen_config_hash=variant.freeze_hash)
             agent["task"] = task
+            agent["exp_name"] = root.name
             agent["ablations"] = {
                 k: False
                 for k in (
@@ -231,9 +224,11 @@ def plan(config, selected=None):
                 "apt_detection_agent",
                 "agent",
                 "--config",
-                str(root / "config.yaml"),
-                "--output",
-                str(root / "traces"),
+                str(root / "results/agent/config.yaml"),
+                "--datasets_name",
+                partition,
+                "--exp_name",
+                root.name,
             ]
             rows.append(
                 {
@@ -249,7 +244,7 @@ def plan(config, selected=None):
                         "-I",
                         str(config.launcher),
                         "--config",
-                        str(root / "logs/launch.json"),
+                        str(root / "runtime/agent/launch.json"),
                         "--role",
                         "agent",
                     ],
@@ -311,15 +306,3 @@ def bind_policy(variant, agent, frozen):
             "template policy identity differs from selected frozen checkpoint"
         )
     policy["base_model_hash"], policy["policy_hash"] = base_hash, expected
-
-
-def save_settings(settings, output):
-    """保存解析后的参数；同一任务续跑仅允许调整执行额度。"""
-    path = output / "config.yaml"
-    if path.exists():
-        if task_inputs(yaml.safe_load(path.read_text())) != task_inputs(settings):
-            raise ValueError(
-                "output already contains a different experiment configuration"
-            )
-    output.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(settings, allow_unicode=True, sort_keys=False))

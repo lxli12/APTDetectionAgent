@@ -26,7 +26,7 @@ from apt_detection_agent.learning.checkpoint import (
     validate_final_checkpoint,
 )
 from apt_detection_agent.learning.dataset import tokenize_target, verify_corpus_review
-from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.configuration import MethodPaths, SEED
 from apt_detection_agent.utils.runtime import (
     append_metrics,
     finite_loss,
@@ -72,6 +72,7 @@ def train(config):
     )
     prepared = prepare_training(config, identity)
     out = prepared.output
+    paths = MethodPaths.from_method_directory(out)
     resume_path = prepared.resume_path
     tokenizer = AutoTokenizer.from_pretrained(
         config["model_path"],
@@ -123,7 +124,7 @@ def train(config):
         num_training_steps=total_steps,
     )
     atomic_json(
-        out / "training_manifest.json",
+        paths.results / "training_manifest.json",
         {
             "samples": len(samples),
             "eligible_samples": len(eligible),
@@ -160,7 +161,7 @@ def train(config):
             raise ValueError("optimizer generation mismatch")
 
     record_run(
-        out / "training",
+        paths.results,
         config,
         stage="sft",
         identity=identity,
@@ -178,7 +179,7 @@ def train(config):
         },
     )
     if resume_path is not None:
-        resume_metrics(out / "training", resume_step)
+        resume_metrics(paths.logs, resume_step)
 
     def save_generation(step):
         """保存当前优化器代际并更新训练曲线。"""
@@ -188,7 +189,7 @@ def train(config):
             model.save_pretrained(path)
             atomic_json(
                 path / "training_manifest.json",
-                json.loads((out / "training_manifest.json").read_text()),
+                json.loads((paths.results / "training_manifest.json").read_text()),
             )
             tokenizer.save_pretrained(path)
             torch.save(
@@ -206,7 +207,7 @@ def train(config):
                 path / "optimizer_state.pt",
             )
 
-        plot_metrics(out / "training")
+        plot_metrics(paths.logs)
         return publish_checkpoint(out, step, identity, save)
 
     if resume_path is None:
@@ -252,7 +253,7 @@ def train(config):
             scheduler.step()
             step += 1
             append_metrics(
-                out / "training",
+                paths.logs,
                 {
                     "algorithm": "sft",
                     "epoch": epoch,
@@ -266,7 +267,7 @@ def train(config):
                 },
             )
             atomic_json(
-                out / "training/state.json",
+                out / "state.json",
                 {"epoch": epoch, "step": step, "total_steps": total_steps},
             )
             if step % config.get("checkpoint_interval", 100) == 0:
@@ -276,10 +277,10 @@ def train(config):
 
         if step > resume_step or resume_path is None:
             final_checkpoint = save_generation(step)
-    plot_metrics(out / "training")
+    plot_metrics(paths.logs)
     validate_final_checkpoint(final_checkpoint)
     atomic_json(
-        out / "training/summary.json",
+        paths.results / "summary.json",
         {
             "completed_epochs": config["epochs"],
             "checkpoint_selection": "last",
@@ -331,12 +332,17 @@ def _load_training_samples(config):
     ]
     if not samples or not all(s.get("verified") for s in samples):
         raise ValueError("SFT requires accepted verified decision samples")
-    return samples
+    selected = [
+        sample for sample in samples if sample["partition"] == config["datasets_name"]
+    ]
+    if not selected:
+        raise ValueError("no verified SFT samples for selected dataset")
+    return selected
 
 
 def main():
     """解析配置并启动监督微调。"""
-    run_training_cli(train)
+    run_training_cli(train, "sft")
 
 
 if __name__ == "__main__":
