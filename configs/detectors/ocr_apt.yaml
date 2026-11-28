@@ -1,9 +1,5 @@
 # 方法定义、原生超参数与已确认的 benign 划分适配。
 spec:
-  scoring:
-    shard_by: event_day
-    state_policy: frozen
-    max_rows: 10000
   feature_view: source_features
   anomaly_view: reconstruction
   template_id: ocr_apt

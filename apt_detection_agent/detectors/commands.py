@@ -20,7 +20,7 @@ def detectorctl_main(argv=None):
     parser.add_argument("command", choices=["train", "verify", "status", "schema"])
     parser.add_argument("--config", type=Path)
     parser.add_argument(
-        "--split", choices=["agent_train", "agent_test"], default="agent_train"
+        "--datasets_name", nargs="+", help="实际执行的数据集名称"
     )
     parser.add_argument("--output", type=Path)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
@@ -30,6 +30,8 @@ def detectorctl_main(argv=None):
     if not args.config:
         parser.error("--config required for a reproducible resource selection")
 
+    if not args.datasets_name:
+        parser.error("--datasets_name required")
     config = load_config(args.config)
     if (
         args.output
@@ -37,13 +39,13 @@ def detectorctl_main(argv=None):
     ):
         parser.error("output must remain below configured result root")
     artifacts = (
-        train(config, args.split)
+        train(config, args.datasets_name)
         if args.command == "train"
-        else execute(config, args.command, args.split)
+        else execute(config, args.command, args.datasets_name)
     )
     result = {
         "registry_hash": config.registry_hash,
-        "split_role": args.split,
+        "datasets_name": args.datasets_name,
         "artifacts": artifacts,
     }
     if args.output:

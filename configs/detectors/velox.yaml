@@ -1,10 +1,6 @@
 # VELOX 原码实际启用的参数；固定末轮，正常验证集最大边损失作为部署阈值。
 # 未启用的编码器、攻击合成、少样本训练和测试标签选模配置不进入本实验。
 spec:
-  scoring:
-    shard_by: event_day
-    state_policy: frozen
-    max_rows: 10000
   template_id: velox
   description: Ranks observed interactions by native semantic prediction loss. Selected
     edges exceed the frozen benign validation maximum. Leads identify the actual source,

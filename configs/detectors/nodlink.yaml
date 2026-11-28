@@ -1,9 +1,5 @@
 # 原始 Sysdig NODLINK 参数；仅用正常训练行为拟合并计算加权 Q80。
 spec:
-  scoring:
-    shard_by: event_day
-    state_policy: frozen
-    max_rows: 10000
   template_id: nodlink
   description: Finds process behavior deviations using native Sysdig embeddings, VAE
     reconstruction and event-time graph updates. Selected process scores meet the

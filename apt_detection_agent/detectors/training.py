@@ -6,7 +6,6 @@ from concurrent.futures import ProcessPoolExecutor
 import fcntl
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
-from itertools import groupby
 import json
 import math
 from multiprocessing import get_context
@@ -21,31 +20,16 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from torch_geometric.data import Batch
-from yacs.config import CfgNode
 import yaml
 
 from apt_detection_agent.detectors.artifacts import (
     detector_result_root,
-    iter_visible_rows,
     load_deployment,
     verify_prepared_artifact,
-    write_score_shards,
 )
-from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS, load_config
-from apt_detection_agent.detectors.features.nodlink import NodlinkFeatures
-from apt_detection_agent.detectors.features.ocr_apt import (
-    fit_time_bounds,
-    ocr_features,
-    typed_relation_vocabulary,
-)
-from apt_detection_agent.detectors.features.orthrus import (
-    OrthrusFeatures,
-    extract_msg_from_data,
-)
-from apt_detection_agent.detectors.features.velox import VeloxFeatures
+from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
 from apt_detection_agent.detectors.inference import (
     NormalReference,
-    ocr_score_rows,
     ocr_scores,
     reference_profile,
 )
@@ -55,7 +39,6 @@ from apt_detection_agent.detectors.models.nodlink import (
     VariationalAutoencoder,
 )
 from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
-from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.detectors.models.velox import VeloxModel
 from apt_detection_agent.detectors.native import capture_rng, runtime_descriptor
 from apt_detection_agent.environment.windows import Visibility
@@ -65,17 +48,20 @@ from apt_detection_agent.preprocessing.dataset import (
     public_dataset,
 )
 from apt_detection_agent.preprocessing.events import (
-    DARPA_RELATIONS,
-    Edge,
     NODE_TYPES,
-    OPTC_RELATIONS,
     input_identity,
     prepare_source,
 )
 from apt_detection_agent.preprocessing.graph_data import get_rel2id
-from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
+from apt_detection_agent.preprocessing.featurization import (
+    featurize_velox,
+    featurize_orthrus,
+    featurize_nodlink,
+    featurize_ocr,
+    prepare_graph,
+)
 from apt_detection_agent.preprocessing.runtime import set_seed
-from apt_detection_agent.utils.artifacts import ArtifactStore, ResultStore, update_run
+from apt_detection_agent.utils.artifacts import ResultStore, update_run
 from apt_detection_agent.utils.configuration import (
     SEED,
     TEST_PARTITIONS,
@@ -85,6 +71,7 @@ from apt_detection_agent.utils.configuration import (
 )
 from apt_detection_agent.utils.runtime import (
     Progress,
+    measure_resources,
     append_metrics,
     finite_loss,
     log,
@@ -97,7 +84,6 @@ from apt_detection_agent.utils.storage import (
     digest,
     file_hash,
     load_tensor_artifact,
-    require_test_inputs,
 )
 
 METHOD_SOURCES = {
@@ -120,11 +106,10 @@ METHOD_SOURCES = {
 }
 
 
-def train(config, split="agent_train") -> list[dict]:
+def train(config, datasets_name) -> list[dict]:
     """统一安排四种方法的训练、校准和冻结发布。"""
 
-    gate(config, split)
-    selected = list(jobs(config, split))
+    selected = list(jobs(config, datasets_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
     execution = load_yaml(ROOT / "configs/execution.yaml")["detector_training"]
@@ -136,10 +121,9 @@ def train(config, split="agent_train") -> list[dict]:
         return list(pool.map(partial(prepare_one, config), selected))
 
 
-def execute(config, command, split):
-    """查询指定划分中所有已启用检测方法的准备或验证状态。"""
-    gate(config, split)
-    selected = list(jobs(config, split))
+def execute(config, command, datasets_name):
+    """查询所选数据集上已启用检测方法的准备或验证状态。"""
+    selected = list(jobs(config, datasets_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
     if command in ("status", "verify"):
@@ -182,9 +166,11 @@ def prepare_normal_reference(config, output, adapter=None):
             adapter.close()
 
 
-def jobs(config, split):
-    """按启用方法和指定 Agent 划分展开分区任务及输入身份。"""
-    allowed = set(TRAIN_PARTITIONS if split == "agent_train" else TEST_PARTITIONS)
+def jobs(config, datasets_name):
+    """按启用方法和指定数据集展开训练任务及输入身份。"""
+    allowed = set(datasets_name)
+    if not allowed or not allowed <= config.partitions.keys():
+        raise ValueError("select registered datasets with --datasets_name")
     for spec in config.detectors:
         if spec.enabled:
             plugin = preparation_method(spec.template_id)
@@ -206,33 +192,11 @@ def jobs(config, split):
                     )
                     identity = {
                         "detector": body,
-                        "offline_scoring": config.offline_scoring,
                         "inputs": inputs,
                         "partition": partition,
                         "source": config.partitions[partition].model_dump(mode="json"),
                     }
                     yield spec, partition, digest(identity), identity
-
-
-def gate(config, split):
-    """验证训练或测试准备入口，测试任务必须匹配已冻结的公开资源配置。"""
-    if split not in ("agent_train", "agent_test"):
-        raise ValueError("invalid Agent split")
-    if split == "agent_test":
-        if not config.frozen_inventory or not config.frozen_config_hash:
-            raise ValueError("test preparation requires a verified input manifest")
-        require_test_inputs(config.frozen_inventory, config.frozen_config_hash)
-        frozen = json.loads(config.frozen_inventory.read_text())
-
-        expected = frozen["resources"].get("detector_configuration")
-        if not expected:
-            raise ValueError("freeze lacks detector_configuration")
-        pinned = load_config(expected["path"])
-        if (
-            pinned.registry_hash != config.registry_hash
-            or pinned.partitions != config.partitions
-        ):
-            raise ValueError("detector configuration changed after freeze")
 
 
 def state(config, job, verify=False):
@@ -400,8 +364,6 @@ class GraphPreparation:
     def prepare(self, spec, partition, source, config, work):
         """准备共享图，执行所选方法训练，再发布冻结装载描述。"""
         params = _parameters(spec, partition, source)
-        index_path = prepare_source(params, partition, source, config, work)
-        index = json.loads(index_path.read_text())
         root = work.parent
         method = spec.template_id
         settings = {
@@ -413,50 +375,25 @@ class GraphPreparation:
             ],
         }
         identity = METHOD_SOURCES[method].copy()
-        shared = (
-            Path(config.artifact_store)
-            / "public_graphs"
-            / digest(
-                {
-                    "snapshot": index["source_snapshot_hash"],
-                    "views": index["views"],
-                    "window_ns": index["window_ns"],
-                }
-            )[7:]
+        with measure_resources("cpu") as preprocessing_cost:
+            index_path = prepare_source(params, partition, source, config, work)
+            graph_store = prepare_graph(index_path, config, partition)
+            prepared = {
+                "velox": lambda: featurize_velox(
+                    graph_store, root, settings, partition
+                ),
+                "orthrus": lambda: featurize_orthrus(graph_store, root, settings),
+                "nodlink": lambda: featurize_nodlink(graph_store, root, settings),
+            }[method]()
+        with measure_resources(settings["device"]) as training_cost:
+            {"velox": train_velox, "orthrus": train_orthrus, "nodlink": train_nodlink}[
+                method
+            ](prepared, root, settings)
+        atomic_json(
+            root / "resources.json",
+            {"preprocessing": preprocessing_cost, "training": training_cost},
         )
-        shared.mkdir(parents=True, exist_ok=True)
-        graph_store = shared / "graph.sqlite"
-        with (shared / ".build.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not graph_store.exists():
-                temporary = shared / "graph.building.sqlite"
-                temporary.unlink(missing_ok=True)
-                build_graph_store(index_path, temporary)
-                temporary.replace(graph_store)
-                atomic_json(
-                    shared / "source.json",
-                    {
-                        "partition": partition,
-                        "source_index_hash": file_hash(index_path),
-                        "source_snapshot_hash": index["source_snapshot_hash"],
-                    },
-                )
-        if config.offline_scoring:
-            raise ValueError(
-                "Prepare frozen resources, then publish scores through window inference"
-            )
-        if method == "velox":
-            train_velox(graph_store, root, settings, partition)
-        elif method == "orthrus":
-            train_orthrus(graph_store, root, settings)
-        else:
-            train_nodlink(graph_store, root, settings)
         calibration = json.loads((root / "scores/calibration.json").read_text())
-        stream = (
-            json.loads((root / "scores/score-stream.json").read_text())
-            if config.offline_scoring
-            else {"artifact_kind": "runtime_resources"}
-        )
         runtime = load_yaml(resource_root() / "configs/execution.yaml")[
             "detector_inference"
         ]
@@ -470,7 +407,7 @@ class GraphPreparation:
             native = yaml.safe_load((root / "native-config.yaml").read_text())
             runtime["fuse_edges"] = native["fuse_edges"]
         return {
-            **stream,
+            "artifact_kind": "runtime_resources",
             "partition": partition,
             "template_id": spec.template_id,
             "threshold": calibration["threshold"],
@@ -478,7 +415,7 @@ class GraphPreparation:
             "calibration_split": CALIBRATION_SPLITS[method],
             "production_data": True,
             "upstream_repository": identity["repository"],
-            "stage": "native_score" if config.offline_scoring else "runtime_ready",
+            "stage": "runtime_ready",
             "resource_files": [
                 *json.loads((root / "training/model-selection.json").read_text())[
                     "files"
@@ -538,7 +475,8 @@ class OCRPreparation:
         if set(params) - allowed:
             raise ValueError("unsupported candidate adapter parameters")
         torch.set_num_threads(params.get("cpu_threads", 8))
-        source_index = prepare_source(params, partition, source, config, work)
+        with measure_resources("cpu") as source_cost:
+            source_index = prepare_source(params, partition, source, config, work)
         params.pop("source_export", None)
         params.pop("source_index_hash", None)
         params["source_index"] = str(source_index)
@@ -546,6 +484,7 @@ class OCRPreparation:
             {
                 **params,
                 "profile": spec.fit,
+                "source_cost": source_cost,
                 "template": spec.template_id,
                 "artifact_store": str(config.artifact_store),
                 "result_run": str(
@@ -557,9 +496,6 @@ class OCRPreparation:
                     )
                 ),
                 "output": str(work),
-                "frozen_inventory": config.frozen_inventory,
-                "scoring": spec.scoring.model_dump(),
-                "offline_scoring": config.offline_scoring,
                 "feature_view": spec.feature_view,
                 "source_identity": source.model_dump(
                     mode="json", exclude={"parameters"}
@@ -568,64 +504,10 @@ class OCRPreparation:
         )
 
 
-def train_velox(store, output, settings, partition):
-    """拟合正常训练文本并训练关系预测网络，以正常验证边损失最大值校准。"""
-    set_seed()
-    torch.set_num_threads(settings["cpu_threads"])
+def train_velox(prepared, output, settings):
+    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    cfg, directory, features, graphs = prepared
     output = Path(output)
-    cfg = load_yaml(ROOT / "configs/detectors/velox.yaml")["algorithm"]
-    cfg["relation_vocabulary"] = list(
-        OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS
-    )
-    (output / "native-config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    directory = output / "training"
-    directory.mkdir(parents=True, exist_ok=True)
-    with readonly_store(store) as db:
-        records = list(
-            db.execute(
-                "SELECT i.id,n.uuid,n.type,n.attrs,n.roles FROM native_ids i JOIN nodes n ON i.uuid=n.uuid ORDER BY i.id"
-            )
-        )
-        ids = {uuid: index for index, uuid, *_ in records}
-        nodes = {
-            uuid: {
-                "node_uuid": uuid,
-                "node_type": kind,
-                "attributes": json.loads(attrs),
-            }
-            for _, uuid, kind, attrs, _ in records
-        }
-        features = VeloxFeatures(cfg, ids, partition)
-        text_path = directory / "word2vec.model"
-        features.fit(
-            [nodes[uuid] for _, uuid, _, _, roles in records if roles & 1],
-            text_path,
-            settings["embedding_workers"],
-        )
-        graphs = {"train": [], "validation": []}
-        for split, target in graphs.items():
-            for (window,) in db.execute(
-                "SELECT id FROM windows WHERE split=? ORDER BY start_ns,id", (split,)
-            ):
-                edges = [
-                    Edge(
-                        edge_id=row[0],
-                        src_uuid=row[1],
-                        dst_uuid=row[2],
-                        relation=row[3],
-                        event_ns=row[4],
-                        source_row_key=row[5],
-                    )
-                    for row in db.execute(
-                        "SELECT id,src,dst,relation,ns,source_row_key FROM edges WHERE window_id=? ORDER BY ns,source_order",
-                        (window,),
-                    )
-                ]
-                if edges:
-                    graph, _ = features.encode(edges, nodes)
-                    target.append(graph)
-    if not all(graphs.values()):
-        raise ValueError("VELOX requires nonempty benign train and validation")
     device = torch.device(settings["device"])
     network = VeloxModel(
         cfg["text"]["dimensions"] + len(NODE_TYPES),
@@ -695,78 +577,10 @@ def train_velox(store, output, settings, partition):
     )
 
 
-def train_orthrus(store, output, settings):
-    """训练原生 ORTHRUS，固定末轮并用 benign validation 最大边损失校准。"""
-
-    set_seed()
-    torch.set_num_threads(settings["cpu_threads"])
+def train_orthrus(prepared, output, settings):
+    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    cfg, feature_dir, text_path, ids, splits = prepared
     output = Path(output)
-    cfg = CfgNode(load_yaml(ROOT / "configs/detectors/orthrus.yaml")["algorithm"])
-    cfg.dataset = CfgNode({"num_node_types": 3, "num_edge_types": 10})
-    cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = settings[
-        "embedding_workers"
-    ]
-    feature_dir = output / "features"
-    feature_dir.mkdir(parents=True, exist_ok=True)
-    cfg.edge_featurization.embed_edges._edge_embeds_dir = str(feature_dir.resolve())
-    (output / "native-config.yaml").write_text(cfg.dump())
-    with readonly_store(store) as db:
-        records = list(
-            db.execute(
-                "SELECT i.id, n.uuid, n.type, n.attrs, n.roles FROM native_ids i JOIN nodes n ON i.uuid=n.uuid ORDER BY i.id"
-            )
-        )
-        ids = {uuid: index for index, uuid, *_ in records}
-        nodes = {
-            uuid: {
-                "node_uuid": uuid,
-                "node_type": kind,
-                "attributes": json.loads(attrs),
-            }
-            for _, uuid, kind, attrs, _ in records
-        }
-        features = OrthrusFeatures(cfg, ids, fuse=settings["fuse_edges"])
-        # 保留原码按网络、进程、文件插入训练语料的顺序。
-        train_nodes = [
-            nodes[uuid]
-            for kind in ("NetFlowObject", "SUBJECT_PROCESS", "FILE_OBJECT_FILE")
-            for _, uuid, node_type, _, roles in records
-            if node_type == kind and roles & 1
-        ]
-        text_path = feature_dir / "feature_word2vec.model"
-        features.fit(train_nodes, text_path)
-        splits = {"train": [], "val": []}
-        for split, target in (("train", "train"), ("validation", "val")):
-            directory = feature_dir / target
-            directory.mkdir(exist_ok=True)
-            windows = list(
-                db.execute(
-                    "SELECT id FROM windows WHERE split=? ORDER BY start_ns,id",
-                    (split,),
-                )
-            )
-            for (window,) in log_tqdm(windows, f"ORTHRUS {split} features"):
-                edges = [
-                    Edge(
-                        edge_id=row[0],
-                        src_uuid=row[1],
-                        dst_uuid=row[2],
-                        relation=row[3],
-                        event_ns=row[4],
-                        source_row_key=row[5],
-                    )
-                    for row in db.execute(
-                        "SELECT id,src,dst,relation,ns,source_row_key FROM edges WHERE window_id=? ORDER BY ns,source_order",
-                        (window,),
-                    )
-                ]
-                if not edges:
-                    continue
-                graph, _ = features.encode(edges, nodes)
-                torch.save(graph, directory / f"{window:012d}.pt")
-                splits[target].extend(extract_msg_from_data([graph], cfg))
-    if not splits["train"] or not splits["val"]:
-        raise ValueError("ORTHRUS requires nonempty benign train and validation")
     device = torch.device(settings["device"])
     train, validation = splits["train"], splits["val"]
     full = SimpleNamespace(
@@ -849,19 +663,11 @@ def train_orthrus(store, output, settings):
     )
 
 
-def train_nodlink(store, output, settings):
-    """训练原始双文本 VAE，仅以正常训练损失选模并计算统一加权 Q80。"""
-    set_seed()
-    torch.set_num_threads(settings["cpu_threads"])
+def train_nodlink(prepared, output, settings):
+    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    cfg, directory, vectors, names, stability = prepared
     device = torch.device(settings["device"])
     output = Path(output)
-    cfg = load_yaml(ROOT / "configs/detectors/nodlink.yaml")["algorithm"]
-    (output / "native-config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    directory = output / "training"
-    features = NodlinkFeatures(cfg)
-    vectors, names, stability = features.fit(
-        store, directory, settings["embedding_workers"]
-    )
     optimization = cfg["optimization"]
     data = torch.as_tensor(vectors, dtype=torch.float32)
     loader = torch.utils.data.DataLoader(
@@ -953,16 +759,8 @@ def train_nodlink(store, output, settings):
 class OCRAPTTrainer:
     """按节点类型分别训练 OCR-APT，并以正常验证分位数校准。"""
 
-    def __init__(
-        self, partition, profile, device, frozen_inventory=None, frozen_config_hash=None
-    ):
+    def __init__(self, partition, profile, device):
         """检查实验划分，固定随机状态并构建按类型独立训练的 OCR 模型。"""
-        if partition in TEST_PARTITIONS:
-            if not frozen_inventory or not frozen_config_hash:
-                raise ValueError("test preparation requires verified frozen inputs")
-            require_test_inputs(frozen_inventory, frozen_config_hash)
-        elif partition not in TRAIN_PARTITIONS:
-            raise ValueError("partition outside registered split")
         self.partition = partition
         set_seed()
         self.profile = profile
@@ -1053,23 +851,6 @@ class OCRAPTTrainer:
             "score_unit": "node_window",
         }
 
-    def score_stream(self, features, manifest):
-        """只对测试特征生成带原始节点证据的冻结分数。"""
-        check_features(manifest, self.partition, "test")
-        values = self.score(features, manifest)
-        if len(values) != len(manifest["node_uuids"]):
-            raise ValueError("candidate output lineage mismatch")
-        if not all((math.isfinite(value) for value in values)):
-            raise ValueError("nonfinite candidate scores")
-        rows = ocr_score_rows(values, manifest, self.benign_scores)
-        return {
-            "partition": self.partition,
-            "template_id": "ocr_apt",
-            "rows": rows,
-            "threshold": self.threshold,
-            "status": "frozen_scores",
-        }
-
     def score(self, features, manifest):
         """使用冻结类型模型计算节点偏离，不更新权重或中心。"""
         return ocr_scores(self.model, features)
@@ -1079,66 +860,22 @@ def prepare_ocr(config):
     """顺序准备 OCR 特征、类型模型、正常阈值及冻结推理资源。"""
     index = json.loads(Path(config["source_index"]).read_text())
     partition, template = (index["partition"], config["template"])
-    freeze = {}
-    if partition in TEST_PARTITIONS:
-        freeze = {
-            "frozen_inventory": config["frozen_inventory"],
-            "frozen_config_hash": index["frozen_config_hash"],
-        }
-        require_test_inputs(freeze["frozen_inventory"], freeze["frozen_config_hash"])
-        frozen = json.loads(Path(freeze["frozen_inventory"]).read_text())
-        registry = json.loads(
-            Path(frozen["resources"]["detector_registry"]["path"]).read_text()
+    with measure_resources("cpu") as preprocessing_cost:
+        profile, vocabulary, time_bounds, features = featurize_ocr(
+            index, config["profile"]
         )
-        if template not in registry["templates"]:
-            raise ValueError("detector is absent from the frozen test registry")
-    elif partition not in TRAIN_PARTITIONS:
-        raise ValueError("candidate partition outside the fixed split")
-    views = {}
-    for role in ("train", "validation", "test"):
-        views[role] = []
-        for item in index["views"][role]:
-            if file_hash(item["path"]) != item["hash"]:
-                raise ValueError("source FeatureView changed")
-            view = json.loads(Path(item["path"]).read_text())
-            if (
-                view["partition"] != partition
-                or view["split"] != role
-                or view["source_snapshot_hash"] != index["source_snapshot_hash"]
-                or (view.get("frozen_config_hash") != index.get("frozen_config_hash"))
-            ):
-                raise ValueError("source FeatureView identity mismatch")
-            views[role].append(view)
-        if not views[role]:
-            raise ValueError("candidate requires all three nonempty source splits")
-        views[role].sort(key=lambda view: (view["start_ns"], view["end_ns"]))
-    vocabularies = {
-        tuple(view["relation_vocabulary"])
-        for values in views.values()
-        for view in values
-    }
-    if len(vocabularies) != 1:
-        raise ValueError("relation vocabulary must be frozen across source splits")
-    profile = dict(config["profile"])
-    vocabulary = next(iter(vocabularies))
-    profile["num_relations"] = 2 * len(typed_relation_vocabulary(vocabulary))
-    adapter = OCRAPTTrainer(partition, profile, config["device"], **freeze)
-    combine = Batch.from_data_list
-    store = (
-        ResultStore(config["artifact_store"], config["result_run"], partition)
-        if config.get("result_run")
-        else ArtifactStore(config["artifact_store"])
-    )
+    source_cost = config["source_cost"]
+    for key in ("wall_seconds", "cpu_seconds"):
+        preprocessing_cost[key] += source_cost[key]
+    for key in ("peak_cpu_rss_bytes", "peak_cpu_percent"):
+        preprocessing_cost[key] = max(preprocessing_cost[key], source_cost[key])
+    store = ResultStore(config["artifact_store"], config["result_run"], partition)
     identity = {
         "template": template,
         "partition": partition,
         "upstream_commit": METHOD_SOURCES[template]["revision"],
-        "adapter_code": digest(
-            {
-                p.name: file_hash(p)
-                for p in (Path(__file__), Path(__file__).with_name("training.py"))
-            }
-        ),
+        "source_snapshot_hash": index["source_snapshot_hash"],
+        "source_views": index["views"],
         "feature_code": digest(
             {
                 str(p.relative_to(Path(__file__).parent.parent)): file_hash(p)
@@ -1153,49 +890,14 @@ def prepare_ocr(config):
     }
 
     def stage(kind, parameters, dependencies, builder):
-        """将来源依赖与已发布产物依赖分开，并执行一个可复用准备阶段。"""
-        external = {
-            key: value
-            for key, value in dependencies.items()
-            if value in sources.values()
-        }
-        parameters = {**parameters, "source_views": external}
-        dependencies = {
-            key: value for key, value in dependencies.items() if key not in external
-        }
+        """发布可复用的冻结权重和校准资源。"""
         return materialize_stage(
             store, kind, {**identity, **parameters}, dependencies, builder
         )
 
-    sources = {role: digest(values) for role, values in views.items()}
-    time_bounds = fit_time_bounds(views["train"])
-    features = {}
-    for role in (
-        views if config.get("offline_scoring", False) else ("train", "validation")
-    ):
-        dependencies = {"source": sources[role]}
-
-        def build_features(path, role=role):
-            """将当前数据角色的独立窗口转换为 OCR 张量及来源清单。"""
-            rows = [
-                ocr_features(view, time_bounds)
-                for view in log_tqdm(views[role], f"Features {role}")
-            ]
-            torch.save(rows, path / "features.pt")
-
-        features[role] = stage(
-            "feature_views", {"split": role}, dependencies, build_features
-        )
-
-    def read_features(role):
-        """读取本次准备阶段生成的可信本地 PyG 特征。"""
-        return load_tensor_artifact(
-            features[role][1] / "features.pt", map_location="cpu", weights_only=False
-        )
-
     def combined(role):
         """合并训练或验证窗口张量，并保留逐节点类型与原始身份。"""
-        pairs = read_features(role)
+        pairs = features[role]
         manifests = [manifest for _, manifest in pairs]
         metadata = {
             **manifests[0],
@@ -1203,7 +905,7 @@ def prepare_ocr(config):
             "node_types": [kind for m in manifests for kind in m["node_types"]],
             "feature_view_hash": digest([m["feature_view_hash"] for m in manifests]),
         }
-        return (combine([data for data, _ in pairs]), metadata)
+        return (Batch.from_data_list([data for data, _ in pairs]), metadata)
 
     def fit(path):
         """训练类型模型，保存冻结权重及选模规则。"""
@@ -1228,164 +930,58 @@ def prepare_ocr(config):
                 "selection": getattr(adapter, "selection", "last"),
             },
         )
-        if isinstance(store, ResultStore):
-            organize_training_output(path, store.run)
+        organize_training_output(path, store.run)
 
-    weights_key, weights_path = stage(
-        "weights",
-        {"profile": profile, "selection": "fixed_last_epoch"},
-        {"features": features["train"][0]},
-        fit,
-    )
-    weights = load_tensor_artifact(
-        weights_path / "weights.pt", map_location="cpu", weights_only=False
-    )
-    adapter.model.restore(weights)
-    calibration_split = CALIBRATION_SPLITS[template]
-
-    def calibrate(path):
-        """使用正常验证窗口确定类型阈值和分数参考分布。"""
-        torch.manual_seed(SEED)
-        data, metadata = combined(calibration_split)
-        result = adapter.calibrate(data, metadata)
-        atomic_json(
-            path / "calibration.json",
-            {**result, "sorted_benign_scores": adapter.benign_scores},
+    with measure_resources(config["device"]) as training_cost:
+        adapter = OCRAPTTrainer(partition, profile, config["device"])
+        weights_key, weights_path = stage(
+            "weights",
+            {"profile": profile, "selection": "fixed_last_epoch"},
+            {},
+            fit,
         )
+        weights = load_tensor_artifact(
+            weights_path / "weights.pt", map_location="cpu", weights_only=False
+        )
+        adapter.model.restore(weights)
+        calibration_split = CALIBRATION_SPLITS[template]
 
-    calibration_key, calibration_path = stage(
-        "calibration",
-        {"split": calibration_split},
-        {"weights": weights_key, "features": features[calibration_split][0]},
-        calibrate,
-    )
-    calibration = json.loads((calibration_path / "calibration.json").read_text())
-    adapter.threshold = calibration["threshold"]
-    adapter.benign_scores = calibration["sorted_benign_scores"]
-
-    def score(path):
-        """按窗导出冻结节点分数，再生成关联异常子图。"""
-        torch.manual_seed(SEED)
-
-        def raw_rows():
-            """顺序评分测试窗口，保留其原始来源和发布时间。"""
-            for data, metadata in log_tqdm(
-                read_features("test"), "Scoring test windows"
-            ):
-                yield from adapter.score_stream(data, metadata)["rows"]
-
-        def group_rows():
-            """将每个测试窗口的异常节点关联为该窗口内的候选子图。"""
-            settings = (
-                config.get("subgraphs")
-                or load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
-                    "subgraphs"
-                ]
+        def calibrate(path):
+            """使用正常验证窗口确定类型阈值和分数参考分布。"""
+            torch.manual_seed(SEED)
+            data, metadata = combined(calibration_split)
+            result = adapter.calibrate(data, metadata)
+            atomic_json(
+                path / "calibration.json",
+                {**result, "sorted_benign_scores": adapter.benign_scores},
             )
-            windows = groupby(
-                iter_visible_rows(raw, 2**63 - 1), key=lambda row: row["available_ns"]
-            )
-            for view, (_, rows) in log_tqdm(
-                zip(views["test"], windows),
-                "Constructing OCR anomaly subgraphs",
-                total=len(views["test"]),
-                unit="window",
-            ):
-                scored = list(rows)
-                first = scored[0]
-                metadata = {
-                    key: first[key]
-                    for key in ("event_time_min", "event_time_max", "available_ns")
-                }
-                metadata["input_edge_ids"] = first["required_edge_ids"]
-                yield from score_window_subgraphs(
-                    scored,
-                    metadata,
-                    view["edges"],
-                    settings,
-                    adapter.threshold,
-                    adapter.benign_scores,
-                )
 
-        raw = write_score_shards(
-            path / "node-scores", raw_rows(), max_rows=10000, shard_by="event_day"
+        calibration_key, calibration_path = stage(
+            "calibration",
+            {"split": calibration_split},
+            {"weights": weights_key},
+            calibrate,
         )
-        atomic_json(
-            path / "node-score-stream.json",
-            {
-                **raw,
-                "score_root": "node-scores",
-                "template_id": template,
-                "partition": partition,
-                "threshold": adapter.threshold,
-                "weights_hash": file_hash(weights_path / "weights.pt"),
-                "calibration_hash": file_hash(calibration_path / "calibration.json"),
-                "stage": "node_candidates",
-                "fit_split": "train",
-                "calibration_split": calibration_split,
-            },
-        )
-        shards = write_score_shards(
-            path / "scores",
-            group_rows(),
-            max_rows=config.get("scoring", {}).get("max_rows", 10000),
-            shard_by=config.get("scoring", {}).get("shard_by", "rows"),
-        )
-        atomic_json(
-            path / "score_stream.json",
-            {
-                **shards,
-                "score_root": "scores",
-                "partition": partition,
-                "template_id": template,
-                "status": "frozen_scores",
-                "frozen_config_hash": index.get("frozen_config_hash"),
-                "threshold": adapter.threshold,
-                "selection": "native_subgraph_selection",
-                "profile": profile,
-                "weights_hash": file_hash(weights_path / "weights.pt"),
-                "calibration_hash": file_hash(calibration_path / "calibration.json"),
-                "fit_split": "train",
-                "calibration_split": calibration_split,
-                "upstream_commit": METHOD_SOURCES[template]["revision"],
-            },
-        )
+        calibration = json.loads((calibration_path / "calibration.json").read_text())
+        adapter.threshold = calibration["threshold"]
+        adapter.benign_scores = calibration["sorted_benign_scores"]
 
-    if config.get("offline_scoring", False):
-        score_key, score_path = stage(
-            "scores",
-            {"scoring": config.get("scoring", {})},
-            {
-                "weights": weights_key,
-                "calibration": calibration_key,
-                "features": features["test"][0],
-            },
-            score,
-        )
-        artifact = json.loads((score_path / "score_stream.json").read_text())
-        artifact["production_data"] = True
-        artifact["score_root"] = str(score_path / "scores")
-        artifact["stages"] = {
-            "node_candidates": str(score_path / "node-score-stream.json")
-        }
-    else:
-        artifact = {
-            "artifact_kind": "runtime_resources",
-            "partition": partition,
-            "template_id": template,
-            "threshold": adapter.threshold,
-            "fit_split": "train",
-            "calibration_split": calibration_split,
-            "production_data": True,
-            "weights_hash": file_hash(weights_path / "weights.pt"),
-            "calibration_hash": file_hash(calibration_path / "calibration.json"),
-            "upstream_commit": METHOD_SOURCES[template]["revision"],
-        }
-    artifact["dependency_hashes"] = {
-        "weights": weights_key,
-        "calibration": calibration_key,
-        **({"score_stream": score_key} if config.get("offline_scoring", False) else {}),
-        **{"features_" + role: value[0] for role, value in features.items()},
+    atomic_json(
+        Path(config["result_run"]) / "resources.json",
+        {"preprocessing": preprocessing_cost, "training": training_cost},
+    )
+    artifact = {
+        "artifact_kind": "runtime_resources",
+        "partition": partition,
+        "template_id": template,
+        "threshold": adapter.threshold,
+        "fit_split": "train",
+        "calibration_split": calibration_split,
+        "production_data": True,
+        "weights_hash": file_hash(weights_path / "weights.pt"),
+        "calibration_hash": file_hash(calibration_path / "calibration.json"),
+        "upstream_commit": METHOD_SOURCES[template]["revision"],
+        "dependency_hashes": {"weights": weights_key, "calibration": calibration_key},
     }
     resources = {
         "weights": {
@@ -1408,7 +1004,7 @@ def prepare_ocr(config):
         "window_ns": index["window_ns"],
         "graph_mode": index.get("graph_mode", "fixed"),
         "test_dates": index.get("test_dates", []),
-        "relation_vocabulary": list(next(iter(vocabularies))),
+        "relation_vocabulary": list(vocabulary),
         "source_snapshot_hash": index["source_snapshot_hash"],
         "frozen_config_hash": index.get("frozen_config_hash"),
         "resources": resources,
@@ -1464,8 +1060,6 @@ def check_features(manifest, partition, split):
         or manifest["split"] != split
     ):
         raise ValueError("candidate feature split violation")
-    if partition in TEST_PARTITIONS and not manifest.get("frozen_config_hash"):
-        raise ValueError("sealed test FeatureView required")
     if (
         not manifest.get("feature_extractor_hash")
         or not manifest.get("feature_view_hash")
@@ -1493,10 +1087,6 @@ def public_source(config):
     """从公开元数据解析分区日期、关系集合和数据快照。"""
     partition = config["partition"]
     metadata = public_dataset(partition)
-    if partition in TEST_PARTITIONS:
-        require_test_inputs(config["frozen_inventory"], config["frozen_config_hash"])
-    elif partition not in TRAIN_PARTITIONS:
-        raise ValueError("partition outside fixed benchmark split")
     relations = sorted(
         k
         for k in get_rel2id(SimpleNamespace(dataset=SimpleNamespace(name=partition)))

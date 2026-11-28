@@ -26,14 +26,6 @@ CALIBRATION_SPLITS = {
 }
 
 
-class Scoring(Strict):
-    """声明冻结分数的分片格式和每片规模。"""
-
-    shard_by: Literal["event_day", "rows"] = "rows"
-    state_policy: Literal["frozen"] = "frozen"
-    max_rows: int = Field(default=10000, gt=0)
-
-
 class DetectorSpec(Strict):
     """定义一个检测方法的公开能力、训练参数与支持分区。"""
 
@@ -45,7 +37,6 @@ class DetectorSpec(Strict):
     description: str = ""
     output_granularity: Literal["edge", "node", "local_subgraph", "entity_window"]
     fit: dict[str, Any] = Field(default_factory=dict)
-    scoring: Scoring = Field(default_factory=Scoring)
     parameters: dict[str, Any] = Field(default_factory=dict)
 
     partition_parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -84,14 +75,10 @@ class DetectorConfig(Strict):
     data_root: Path
     result_root: Path
     experiment: str = "default"
-    # offline_scoring：仅开发验证显式开启全量测试评分；默认只准备在线推理资源。
-    offline_scoring: bool = False
     artifact_store: Path
     output_root: Path
     detectors: list[DetectorSpec] = Field(min_length=1)
     partitions: dict[str, PartitionSource]
-    frozen_inventory: Path | None = None
-    frozen_config_hash: str | None = None
 
     @property
     def registry_hash(self):
@@ -119,7 +106,6 @@ def load_config(path):
         spec["partition_parameters"] = {
             partition: {
                 "source_export": {
-                    "public_source_manifest": source["public_source_manifest"],
                     "window_ns": WINDOW_NS,
                 }
             }

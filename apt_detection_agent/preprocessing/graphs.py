@@ -228,7 +228,7 @@ def fuse_window(edges, fuse=True, *, endpoints=None):
 
 
 def source_index(run_path, partition):
-    """只接收同一分区、三个 split 齐全的公开固定窗来源。"""
+    """只接收同一分区、正常训练和验证划分齐全的公开固定窗来源。"""
     run = json.loads(Path(run_path).read_text())
     candidates = []
     for item in run["artifacts"].values():
@@ -239,7 +239,7 @@ def source_index(run_path, partition):
         if index["partition"] != partition:
             raise ValueError("Source graph partition differs from requested dataset")
         if index["graph_mode"] == "fixed" and all(
-            index["views"].get(s) for s in SPLITS
+            index["views"].get(s) for s in ("train", "validation")
         ):
             candidates.append(path)
     # 相同不可变输入可被多个方法引用；不同内容不能任意挑选。
@@ -255,7 +255,7 @@ def iter_source_views(index_path):
     index = json.loads(index_path.read_text())
     if index["window_ns"] != WINDOW_NS or index["graph_mode"] != "fixed":
         raise ValueError("Baseline input requires fixed UTC 900s public windows")
-    for split in SPLITS:
+    for split in index["views"]:
         previous_end = None
         for ref in index["views"][split]:
             path = Path(ref["path"])

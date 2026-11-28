@@ -75,6 +75,9 @@ class VeloxFeatures:
     def encode(self, edges, nodes):
         """按原方法融合和遍历窗口边，产生类型与文本组成的端点特征。"""
         ordered = fuse_window(edges, self.config["fuse_edges"])
+        for edge in ordered:
+            for uuid in (edge.src_uuid, edge.dst_uuid):
+                self.node_ids.setdefault(uuid, len(self.node_ids))
         source, target, relation = [], [], []
         for edge in ordered:
             source.append(self.vector(nodes[edge.src_uuid]))

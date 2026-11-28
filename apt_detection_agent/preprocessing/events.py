@@ -19,12 +19,7 @@ from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
 )
 from apt_detection_agent.utils.runtime import Progress, log_tqdm
-from apt_detection_agent.utils.storage import (
-    atomic_json,
-    digest,
-    file_hash,
-    require_test_inputs,
-)
+from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
 
 # 类型编号沿用原方法；来源与许可证见 THIRD_PARTY_NOTICES.md 和 licenses/。
 DARPA_RELATIONS = (
@@ -119,9 +114,8 @@ class Edge(Contract):
 
 
 class SourceExport(Strict):
-    """声明公开来源清单和固定事件窗口长度。"""
+    """声明共享图准备使用的固定事件窗口长度。"""
 
-    public_source_manifest: Path
     window_ns: int = Field(gt=0)
 
 
@@ -137,7 +131,7 @@ def event_view(edge):
 
 
 def prepare_source(params, partition, source, config, work):
-    """构建或复用当前分区的完整固定窗口来源。"""
+    """构建或复用当前数据集的正常训练与验证窗口来源。"""
     identity = input_identity(params, partition, source)
     if "source_index" in params:
         index, _ = validate_index(
@@ -154,7 +148,6 @@ def prepare_source(params, partition, source, config, work):
             "inputs": identity,
             "partition": partition,
             "implementation": file_hash(__file__),
-            "freeze_hash": config.frozen_config_hash,
         }
 
         def build_views(temporary):
@@ -162,14 +155,11 @@ def prepare_source(params, partition, source, config, work):
             index = export_views(
                 {
                     "partition": partition,
-                    "public_source_manifest": str(cfg.public_source_manifest),
                     "window_ns": cfg.window_ns,
                     "graph_mode": params.get("graph_mode", "fixed"),
                     "snapshot_id": source.snapshot_id,
                     "relations": source_relations(partition),
                     "output": str(temporary),
-                    "frozen_inventory": config.frozen_inventory,
-                    "frozen_config_hash": config.frozen_config_hash,
                 }
             )
             # 原子发布目录前写入相对路径，保证整体迁移后仍能定位窗口文件。
@@ -188,8 +178,6 @@ def prepare_source(params, partition, source, config, work):
         index, _ = validate_index(
             origin / "feature_views.json", partition, source=source
         )
-    if index.get("frozen_config_hash") != config.frozen_config_hash:
-        raise ValueError("candidate source index freeze differs from preparation")
     for entries in index["views"].values():
         for item in entries:
             if not Path(item["path"]).is_absolute():
@@ -201,30 +189,15 @@ def prepare_source(params, partition, source, config, work):
 
 
 def export_views(config):
-    """按公开训练、验证和测试日期导出固定窗口视图。"""
+    """仅按公开正常训练和验证日期导出固定窗口视图。"""
 
-    public = validate_public_manifest(config["public_source_manifest"])
-    matches = [p for p in public["partitions"] if p["partition"] == config["partition"]]
-    if len(matches) != 1:
-        raise ValueError("candidate export requires a registered source partition")
+    split = dataset.public_dataset(config["partition"])
     freeze_hash = None
-    if matches[0]["split_role"] == "agent_test":
-        if not config.get("frozen_inventory"):
-            raise ValueError(
-                "test FeatureViews require verified test inputs before any source read"
-            )
-        freeze_hash = require_test_inputs(
-            config["frozen_inventory"], config.get("frozen_config_hash")
-        )
-    if any("campaigns" in item for item in public["partitions"]):
-        raise ValueError("candidate exporter must receive the public source manifest")
-    split = matches[0]
     intervals = {
         name: [dataset.date_bounds(date) for date in split[key]]
         for name, key in [
             ("train", "train_dates"),
-            ("validation", "validation_dates"),
-            ("test", "test_dates"),
+            ("validation", "val_dates"),
         ]
     }
     window = config["window_ns"]
@@ -235,7 +208,7 @@ def export_views(config):
     root.mkdir(parents=True, exist_ok=True)
     source_identity = make_source_identity(
         PartitionSource(snapshot_id=snapshot_id),
-        config["public_source_manifest"],
+        config["partition"],
     )
     if window != 900_000_000_000:
         raise ValueError("source views require fixed UTC 900s windows")
@@ -260,7 +233,7 @@ def export_views(config):
         )
         progress.update(1)
     try:
-        # 按公开训练、验证与混合日期分别导出来源视图。
+        # 按公开正常训练和验证日期分别导出来源视图。
         for role, dates in intervals.items():
             for begin, end in dates:
                 # 四个检测器使用相同时间边界，NODLINK 仍沿用其特征与融合方式。
@@ -275,7 +248,7 @@ def export_views(config):
                             for date in split[
                                 {
                                     "train": "train_dates",
-                                    "validation": "validation_dates",
+                                    "validation": "val_dates",
                                     "test": "test_dates",
                                 }[role]
                             ]
@@ -355,9 +328,9 @@ def input_identity(params, partition, source):
         )
         return inputs
     cfg = SourceExport.model_validate(params["source_export"])
-    source_identity = make_source_identity(source, cfg.public_source_manifest)
+    source_identity = make_source_identity(source, partition)
     return {
-        "public_manifest": validate_public_manifest(cfg.public_source_manifest),
+        "dataset_metadata": dataset.public_dataset(partition),
         "export_config": digest(
             {
                 **cfg.model_dump(mode="json"),
@@ -375,58 +348,20 @@ def source_relations(partition):
     return sorted(relations)
 
 
-def validate_public_manifest(path):
-    """核对来源清单的分区及日期与已有公开元数据一致。"""
-
-    path = Path(path)
-    manifest = json.loads(path.read_text())
-    expected = []
-    for partition in [*TRAIN_PARTITIONS, *TEST_PARTITIONS]:
-        metadata = dataset.public_dataset(partition)
-        expected.append(
-            {
-                "partition": partition,
-                "split_role": (
-                    "agent_train" if partition in TRAIN_PARTITIONS else "agent_test"
-                ),
-                "train_dates": metadata["train_dates"],
-                "validation_dates": metadata["val_dates"],
-                "test_dates": metadata["test_dates"],
-            }
-        )
-    if (
-        not isinstance(manifest, dict)
-        or not isinstance(manifest.get("partitions"), list)
-        or sorted(manifest["partitions"], key=lambda p: p["partition"])
-        != sorted(expected, key=lambda p: p["partition"])
-    ):
-        raise ValueError(
-            "public source manifest differs from official metadata/date contract"
-        )
-    return manifest
-
-
-def make_source_identity(source, manifest_path):
-    """核对清单后生成来源快照与清单路径描述。"""
-    validate_public_manifest(manifest_path)
+def make_source_identity(source, partition):
+    """直接绑定已有公开数据集元数据和快照，不生成第二份日期清单。"""
     return {
         "snapshot_id": source.snapshot_id,
-        "public_source_manifest": str(Path(manifest_path).resolve()),
+        "dataset_metadata": dataset.public_dataset(partition),
     }
 
 
 def validate_view(view):
     """检查窗口身份、端点完整性及事件时间，返回规范节点和边。"""
-    if (
-        view["partition"] not in TRAIN_PARTITIONS
-        and not (
-            view["partition"] in TEST_PARTITIONS and view.get("frozen_config_hash")
-        )
-        or view["split"] not in {"train", "validation", "test"}
-    ):
-        raise ValueError(
-            "candidate view requires Agent-Train or a sealed test identity"
-        )
+    if view["partition"] not in (*TRAIN_PARTITIONS, *TEST_PARTITIONS) or view[
+        "split"
+    ] not in {"train", "validation", "test"}:
+        raise ValueError("unregistered dataset or data split")
     if (
         not view["source_snapshot_hash"].startswith("sha256:")
         or not view["relation_vocabulary"]
@@ -489,7 +424,6 @@ def validate_index(path, partition, expected_hash=None, source=None):
     if index["partition"] != partition or set(index["views"]) != {
         "train",
         "validation",
-        "test",
     }:
         raise ValueError("source index partition/splits differ")
     identity = index.get("source_identity")
@@ -499,13 +433,13 @@ def validate_index(path, partition, expected_hash=None, source=None):
         or set(identity)
         != {
             "snapshot_id",
-            "public_source_manifest",
+            "dataset_metadata",
         }
     ):
         raise ValueError("source index is missing source_identity")
     expected_identity = make_source_identity(
         source,
-        identity["public_source_manifest"],
+        partition,
     )
     if identity != expected_identity or index["source_snapshot_hash"] != digest(
         identity
@@ -515,7 +449,7 @@ def validate_index(path, partition, expected_hash=None, source=None):
         )
     inputs = {
         "index": file_hash(path),
-        "public_manifest": validate_public_manifest(identity["public_source_manifest"]),
+        "dataset_metadata": dataset.public_dataset(partition),
     }
     for role, entries in index["views"].items():
         if not entries:

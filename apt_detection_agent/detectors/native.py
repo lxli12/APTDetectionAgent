@@ -74,7 +74,9 @@ class FrozenNativeBackend:
         root = resource_root()
         environment = {
             **os.environ,
-            "PYTHONPATH": str(root),
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, (str(root), os.environ.get("PYTHONPATH")))
+            ),
             "PYTHONHASHSEED": str(SEED),
         }
         if descriptor.get("blas_coretype"):
@@ -218,7 +220,7 @@ def _worker(connection, descriptor):
                                 "peak_cpu_rss_bytes": resource.getrusage(
                                     resource.RUSAGE_SELF
                                 ).ru_maxrss
-                                * 1024,
+                                * (1 if sys.platform == "darwin" else 1024),
                                 **gpu_memory_usage(descriptor["device"]),
                                 "input_coverage": model.coverage,
                             },
@@ -270,10 +272,13 @@ class VeloxRuntime:
             )
         )
         self.model.eval()
+        self.initial_node_ids = self.features.node_ids.copy()
         self.reset()
 
     def reset(self):
         """清除窗口游标；文本缓存仅包含冻结资源的确定性计算结果。"""
+        self.features.node_ids.clear()
+        self.features.node_ids.update(self.initial_node_ids)
         self.end = None
         self.coverage = {"input_events": 0, "fused_events": 0}
 
@@ -298,11 +303,14 @@ class VeloxRuntime:
 
     def snapshot(self):
         """记录无跨窗神经状态模型的窗口游标。"""
-        return _serialize({"end": self.end})
+        return _serialize({"end": self.end, "node_ids": self.features.node_ids})
 
     def restore(self, payload):
         """恢复已完成窗口的位置，后续窗口继续使用同一冻结模型。"""
-        self.end = _deserialize(payload)["end"]
+        saved = _deserialize(payload)
+        self.features.node_ids.clear()
+        self.features.node_ids.update(saved["node_ids"])
+        self.end = saved["end"]
 
 
 def edge_score_rows(edges, scores, cutoff, end):
@@ -414,7 +422,7 @@ class OrthrusRuntime:
 
     def snapshot(self):
         """保存有效邻居、引用历史特征、节点缓存和窗口位置。"""
-        saved = {"end": self.end, "rng": capture_rng()}
+        saved = {"end": self.end, "rng": capture_rng(), "node_ids": self.ids.copy()}
         loader = self.model.encoder.neighbor_loader
         active = (loader.e_id >= 0).any(dim=1).nonzero(as_tuple=True)[0]
         cache = self.model.graph_reindexer
@@ -441,6 +449,9 @@ class OrthrusRuntime:
     def restore(self, payload):
         """恢复邻居索引及对应特征，避免将后续窗口状态带入重放。"""
         saved = _deserialize(payload)
+        self.ids.clear()
+        self.ids.update(saved["node_ids"])
+        self._grow_nodes()
         self.end = saved["end"]
         restore_rng(saved["rng"])
         self.history, self.history_ids = (saved["history"], saved["history_ids"])
@@ -459,10 +470,36 @@ class OrthrusRuntime:
 
     def _features(self, edges, nodes):
         """使用冻结文本资源编码当前窗口，生成网络需要的端点消息。"""
+        for edge in edges:
+            for uuid in (edge["src_uuid"], edge["dst_uuid"]):
+                self.ids.setdefault(uuid, len(self.ids))
+        self._grow_nodes()
         data, ordered = self.feature_encoder.encode(
             [Edge.model_validate(e) for e in edges], nodes
         )
         return (features.extract_msg_from_data([data], self.cfg)[0], ordered)
+
+    def _grow_nodes(self):
+        """仅为已观察的新节点扩展邻居和特征缓存，不修改冻结网络参数。"""
+        if len(self.ids) <= self.capacity:
+            return
+        capacity = max(len(self.ids), self.capacity * 2)
+        loader = self.model.encoder.neighbor_loader
+        cache = self.model.graph_reindexer
+        for owner, fields in (
+            (loader, {"neighbors": 0, "e_id": -1, "_assoc": 0}),
+            (cache, {"assoc": 0, "x_src_cache": 0, "x_dst_cache": 0}),
+            (self.model.encoder, {"assoc": 0}),
+        ):
+            for field, fill in fields.items():
+                value = getattr(owner, field, None)
+                if value is not None:
+                    padding = value.new_full(
+                        (capacity - self.capacity, *value.shape[1:]), fill
+                    )
+                    setattr(owner, field, torch.cat((value, padding)))
+        self.capacity = capacity
+        cache.num_nodes = capacity
 
     @torch.no_grad()
     def _score(self, graph):

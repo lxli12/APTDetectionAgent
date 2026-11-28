@@ -16,13 +16,14 @@ import resource
 from statistics import mean
 import subprocess
 import sys
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+import psutil
 import torch
 from tqdm import tqdm
 
@@ -458,3 +459,60 @@ def timed(stage):
         return wrapper
 
     return decorate
+
+
+@contextmanager
+def measure_resources(device="cpu"):
+    """测量代码段墙钟、CPU 时间、采样峰值内存及当前进程的 CUDA 峰值。"""
+    process = psutil.Process()
+    stop = Event()
+    result = {
+        "peak_cpu_rss_bytes": 0,
+        "peak_cpu_percent": 0.0,
+        "rss_sampling_seconds": 0.05,
+        "child_rss_available": True,
+    }
+    process.cpu_percent()
+
+    def sample():
+        """采样当前进程及其子进程的总驻留内存，保留最高值。"""
+        while True:
+            rss = process.memory_info().rss
+            try:
+                children = process.children(recursive=True)
+            except (psutil.Error, PermissionError):
+                children = []
+                result["child_rss_available"] = False
+            for child in children:
+                try:
+                    rss += child.memory_info().rss
+                except psutil.NoSuchProcess:
+                    pass
+                except (psutil.AccessDenied, PermissionError):
+                    result["child_rss_available"] = False
+            result["peak_cpu_rss_bytes"] = max(result["peak_cpu_rss_bytes"], rss)
+            result["peak_cpu_percent"] = max(
+                result["peak_cpu_percent"], process.cpu_percent()
+            )
+            if stop.wait(result["rss_sampling_seconds"]):
+                return
+
+    cuda = str(device).startswith("cuda")
+    if cuda:
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    started, cpu_started = time.perf_counter(), time.process_time()
+    sampler = Thread(target=sample, daemon=True)
+    sampler.start()
+    try:
+        yield result
+    finally:
+        if cuda:
+            torch.cuda.synchronize(device)
+        result.update(
+            wall_seconds=time.perf_counter() - started,
+            cpu_seconds=time.process_time() - cpu_started,
+        )
+        stop.set()
+        sampler.join()
+        result.update(gpu_memory_usage(device))

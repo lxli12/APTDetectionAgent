@@ -189,7 +189,7 @@ def verify_score_artifact(artifact):
     """校验离线分数、方法校准划分及事件来源和时间边界。"""
     if artifact.get("artifact_kind") == "runtime_resources":
         raise ValueError(
-            "offline scores unavailable; prepare a separate experiment with offline_scoring=true"
+            "scores unavailable; run standalone detector window evaluation"
         )
     if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
         raise ValueError("score index checksum mismatch")

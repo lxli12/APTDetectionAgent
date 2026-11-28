@@ -3,7 +3,6 @@ root: .
 model_root: ..
 data:
   datasets: data/datasets
-  public_source_manifest: data/public/source-manifest.json
   processed: data/processed
   metadata: data/metadata
   evaluation_universes: data/evaluation/universes

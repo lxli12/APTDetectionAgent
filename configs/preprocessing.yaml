@@ -1,5 +1,4 @@
 # 共享图准备的数据来源；窗口长度读取 experiment.yaml。
-public_source_manifest: '@data.public_source_manifest'
 partitions:
   cadets_e3:
     snapshot_id: REPLACE_IMMUTABLE_SNAPSHOT_cadets_e3
