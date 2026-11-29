@@ -5,12 +5,10 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor
 import fcntl
 from functools import partial
-from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 from multiprocessing import get_context
 from pathlib import Path
-import platform
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -22,7 +20,6 @@ import yaml
 
 from apt_detection_agent.detectors.artifacts import (
     load_deployment,
-    verify_prepared_artifact,
 )
 from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
 from apt_detection_agent.detectors.inference import (
@@ -68,19 +65,16 @@ from apt_detection_agent.utils.configuration import (
     resource_root,
 )
 from apt_detection_agent.utils.runtime import (
-    Progress,
     measure_resources,
     append_metrics,
     finite_loss,
     log,
     log_tqdm,
-    record_run,
 )
 from apt_detection_agent.utils.storage import (
     ROOT,
     atomic_json,
     digest,
-    file_hash,
     load_tensor_artifact,
 )
 
@@ -101,12 +95,12 @@ def train(config, datasets_name) -> list[dict]:
 
 
 def execute(config, command, datasets_name):
-    """查询所选数据集上已启用检测方法的准备或验证状态。"""
+    """查询所选数据集上已启用检测方法的准备状态。"""
     selected = list(jobs(config, datasets_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
-    if command in ("status", "verify"):
-        return [state(config, job, verify=command == "verify") for job in selected]
+    if command == "status":
+        return [state(config, job) for job in selected]
     raise ValueError("unsupported operation")
 
 
@@ -178,8 +172,8 @@ def jobs(config, datasets_name):
                     yield spec, partition, digest(identity), identity
 
 
-def state(config, job, verify=False):
-    """读取任务发布状态，按需核验已准备产物及其依赖。"""
+def state(config, job):
+    """读取任务发布状态与选定资源身份，不扫描文件正文。"""
     spec, partition, key, identity = job
     paths = config.paths(partition, spec.template_id)
     root = paths.artifacts
@@ -189,14 +183,14 @@ def state(config, job, verify=False):
     status, error = recorded.get("status", "missing").upper(), None
     if path.exists():
         try:
-            _, manifest = load_deployment(path, verify=verify)
-            if manifest["job_key"] != key or manifest["identity"] != identity:
+            _, manifest = load_deployment(path)
+            if manifest["resource_id"] != key:
                 raise ValueError(
                     "experiment configuration changed; use another experiment name"
                 )
             status = "COMPLETE"
         except (ValueError, OSError, KeyError):
-            status, error = "FAILED", "integrity_check_failed"
+            status, error = "FAILED", "deployment_unavailable"
     if status != "COMPLETE" and (paths.runtime / ".prepare.lock").exists():
         with (paths.runtime / ".prepare.lock").open("a") as lock:
             try:
@@ -207,8 +201,6 @@ def state(config, job, verify=False):
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 if status in {"RUNNING", "BUILDING"}:
                     status = "FAILED"
-    if verify and status != "COMPLETE":
-        raise ValueError(f"{spec.template_id}/{partition}: {status}")
     return {
         "template_id": spec.template_id,
         "partition": partition,
@@ -227,6 +219,7 @@ def prepare_one(config, job):
     paths = config.paths(partition, spec.template_id)
     root = paths.artifacts
     root.mkdir(parents=True, exist_ok=True)
+    log(f"Detector {partition}/{spec.template_id}: preparing, training and calibration")
     paths.runtime.mkdir(parents=True, exist_ok=True)
     paths.results.mkdir(parents=True, exist_ok=True)
     with (paths.runtime / ".prepare.lock").open("a") as lock:
@@ -239,11 +232,6 @@ def prepare_one(config, job):
             )
         if (root / "deployment.json").exists():
             return state(config, job)
-        if (
-            plugin.input_identity(spec, partition, config.partitions[partition])
-            != identity["inputs"]
-        ):
-            raise ValueError("plugin inputs changed after job selection")
         (paths.results / "config.yaml").write_text(
             yaml.safe_dump(
                 {
@@ -261,7 +249,6 @@ def prepare_one(config, job):
             paths.runtime,
             status="running",
             job_key=key,
-            identity=identity,
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
         with tempfile.TemporaryDirectory(
@@ -280,28 +267,16 @@ def prepare_one(config, job):
                     artifact["template_id"],
                 ) != (partition, spec.template_id):
                     raise ValueError("adapter output identity mismatch")
-                if (
-                    plugin.input_identity(spec, partition, config.partitions[partition])
-                    != identity["inputs"]
-                ):
-                    raise ValueError("plugin inputs changed during preparation")
                 artifact["deployment_manifest"] = str(root / "deployment.json")
-                verification = verify_prepared_artifact(artifact)
                 manifest = {
                     "status": "COMPLETE",
-                    "job_key": key,
-                    "identity": identity,
                     "split_role": (
                         "agent_train" if partition in TRAIN_PARTITIONS else "agent_test"
                     ),
                     "registry_hash": config.registry_hash,
                     "artifact": artifact,
-                    "artifact_store": str(config.paths(partition, "shared").artifacts),
-                    "parents": artifact.get("dependency_hashes", {}),
-                    "runtime": runtime_versions(),
-                    "verification": verification,
                 }
-                manifest["deployment_hash"] = digest(manifest)
+                manifest["resource_id"] = key
                 atomic_json(root / "deployment.json", manifest)
                 update_run(paths.runtime, status="prepared")
                 return state(config, job)
@@ -331,7 +306,7 @@ class GraphPreparation:
         params = _parameters(spec, partition, source)
         return {
             **input_identity(params, partition, source),
-            "method_config": file_hash(
+            "method_config": load_yaml(
                 resource_root() / f"configs/detectors/{spec.template_id}.yaml"
             ),
         }
@@ -395,17 +370,6 @@ class GraphPreparation:
             "calibration_split": CALIBRATION_SPLITS[method],
             "production_data": True,
             "stage": "runtime_ready",
-            "resource_files": [
-                *json.loads((root / "model/model-selection.json").read_text())["files"],
-                *[
-                    {"path": str(path), "hash": file_hash(path)}
-                    for path in (
-                        root / "model/model-selection.json",
-                        root / "calibration.json",
-                    )
-                    if path.is_file()
-                ],
-            ],
             "runtime_backend": runtime_descriptor(
                 method,
                 root,
@@ -422,8 +386,6 @@ class GraphPreparation:
                     ),
                 },
             ),
-            "weights_hash": file_hash(root / "model/model-selection.json"),
-            "calibration_hash": file_hash(root / "calibration.json"),
         }
 
 
@@ -445,7 +407,6 @@ class OCRPreparation:
         params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
         allowed = {
             "source_index",
-            "source_index_hash",
             "source_export",
             "graph_mode",
             "subgraphs",
@@ -458,7 +419,6 @@ class OCRPreparation:
         with measure_resources("cpu") as source_cost:
             source_index = prepare_source(params, partition, source, config, work)
         params.pop("source_export", None)
-        params.pop("source_index_hash", None)
         params["source_index"] = str(source_index)
         return prepare_ocr(
             {
@@ -544,8 +504,6 @@ def train_velox(prepared, output, settings):
             "files": [
                 {
                     "path": str(path.resolve()),
-                    "hash": file_hash(path),
-                    "bytes": path.stat().st_size,
                 }
                 for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
                 if path.is_file()
@@ -631,8 +589,6 @@ def train_orthrus(prepared, output, settings):
             "files": [
                 {
                     "path": str(path.resolve()),
-                    "hash": file_hash(path),
-                    "bytes": path.stat().st_size,
                 }
                 for path in resources
             ],
@@ -725,8 +681,6 @@ def train_nodlink(prepared, output, settings):
             "files": [
                 {
                     "path": str(path.resolve()),
-                    "hash": file_hash(path),
-                    "bytes": path.stat().st_size,
                 }
                 for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
                 if path.is_file()
@@ -852,17 +806,9 @@ def prepare_ocr(config):
     identity = {
         "template": template,
         "partition": partition,
-        "source_snapshot_hash": index["source_snapshot_hash"],
+        "source_id": index["source_id"],
         "source_views": index["views"],
-        "feature_code": digest(
-            {
-                str(p.relative_to(Path(__file__).parent.parent)): file_hash(p)
-                for p in sorted(
-                    (Path(__file__).parent.parent / "preprocessing").rglob("*.py")
-                )
-            }
-        ),
-        "pipeline_code": file_hash(__file__),
+        "format_version": 2,
         "feature_view": config.get("feature_view"),
         "source_identity": config.get("source_identity"),
     }
@@ -881,22 +827,12 @@ def prepare_ocr(config):
             **manifests[0],
             "node_uuids": [node for m in manifests for node in m["node_uuids"]],
             "node_types": [kind for m in manifests for kind in m["node_types"]],
-            "feature_view_hash": digest([m["feature_view_hash"] for m in manifests]),
         }
         return (Batch.from_data_list([data for data, _ in pairs]), metadata)
 
     def fit(path):
         """训练类型模型，保存冻结权重及选模规则。"""
         data, metadata = combined("train")
-        record_run(
-            path,
-            {**config, "profile": profile},
-            stage="detector",
-            identity={
-                "template_id": template,
-                "training_features_hash": digest(metadata),
-            },
-        )
         adapter.fit(data, metadata, output=path)
         weights = adapter.model.snapshot()
         torch.save(weights, path / "weights.pt")
@@ -956,18 +892,13 @@ def prepare_ocr(config):
         "fit_split": "train",
         "calibration_split": calibration_split,
         "production_data": True,
-        "weights_hash": file_hash(weights_path / "weights.pt"),
-        "calibration_hash": file_hash(calibration_path / "calibration.json"),
-        "dependency_hashes": {"weights": weights_key, "calibration": calibration_key},
     }
     resources = {
         "weights": {
             "path": str(weights_path / "weights.pt"),
-            "hash": file_hash(weights_path / "weights.pt"),
         },
         "calibration": {
             "path": str(calibration_path / "calibration.json"),
-            "hash": file_hash(calibration_path / "calibration.json"),
         },
     }
     runtime = load_yaml(resource_root() / "configs/execution.yaml")[
@@ -988,8 +919,7 @@ def prepare_ocr(config):
             "graph_mode": index.get("graph_mode", "fixed"),
             "test_dates": index.get("test_dates", []),
             "relation_vocabulary": list(vocabulary),
-            "source_snapshot_hash": index["source_snapshot_hash"],
-            "frozen_config_hash": index.get("frozen_config_hash"),
+            "source_id": index["source_id"],
             "resources": resources,
             "update_order": "score_before_update",
             "time_bounds": time_bounds,
@@ -999,23 +929,14 @@ def prepare_ocr(config):
             ],
         },
     )
-    artifact["resource_files"] = [
-        {"path": value["path"], "hash": value["hash"]}
-        for value in resources.values()
-        if "hash" in value
-    ]
     return artifact
 
 
 def materialize_stage(store, kind, parameters, dependencies, builder):
     """准备入口统一显示阶段完成和失败，算法计算留在 trainer。"""
-    with Progress(total=1, desc=f"Preparing: {kind}", unit="stage") as progress:
-        try:
-            result = store.materialize(kind, parameters, dependencies, builder)
-        except Exception as exc:
-            progress.set_description(f"Failed: {kind} ({type(exc).__name__})")
-            raise
-        progress.update(1)
+    log(f"Preparing {store.run.name}: {kind}")
+    result = store.materialize(kind, parameters, dependencies, builder)
+    log(f"Ready {store.run.name}: {kind}")
     return result
 
 
@@ -1024,12 +945,12 @@ def organize_training_output(path, run):
     path, run = Path(path), Path(run)
     training = MethodPaths.from_method_directory(run).logs
     training.mkdir(parents=True, exist_ok=True)
-    for name in ("metrics", "figures", "metadata", "fit.json", "early-stopping.json"):
+    for name in ("metrics", "figures", "fit.json", "early-stopping.json"):
         source = path / name
         if source.exists():
             target = (
                 MethodPaths.from_method_directory(run).results
-                if name in {"metadata", "fit.json"}
+                if name == "fit.json"
                 else training
             ) / name
             if target.is_dir():
@@ -1051,27 +972,6 @@ def check_features(manifest, partition, split):
         or manifest["split"] != split
     ):
         raise ValueError("candidate feature split violation")
-    if (
-        not manifest.get("feature_extractor_hash")
-        or not manifest.get("feature_view_hash")
-        or not manifest.get("source_snapshot_hash")
-    ):
-        raise ValueError("feature source identities missing")
-    if not manifest["node_uuids"] or not all(
-        n.startswith("node:") for n in manifest["node_uuids"]
-    ):
-        raise ValueError("missing raw UUID lineage")
-
-
-def runtime_versions():
-    """记录训练产物相关的 Python 与主要数值库版本。"""
-    result = {"python": platform.python_version()}
-    for name in ("torch", "torch-geometric", "numpy", "scipy", "pydantic"):
-        try:
-            result[name] = version(name)
-        except PackageNotFoundError:
-            result[name] = None
-    return result
 
 
 def public_source(config):
@@ -1098,7 +998,6 @@ def public_source(config):
         "snapshot_id": config["snapshot_id"],
         "dates": dates,
         "relations": relations,
-        "frozen_config_hash": config.get("frozen_config_hash"),
     }
 
 

@@ -153,10 +153,6 @@ def validate_reference(body, partition):
         or body.get("profile", {}).get("partition") != partition
     ):
         raise ValueError("normal profile partition mismatch")
-    if digest({k: v for k, v in body.items() if k != "profile_hash"}) != body.get(
-        "profile_hash"
-    ):
-        raise ValueError("normal profile checksum mismatch")
     if (
         body["interval_ns"] <= 0
         or body["profile"]["interval_ns"] != body["interval_ns"]

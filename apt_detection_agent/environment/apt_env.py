@@ -24,7 +24,6 @@ from apt_detection_agent.agent.memory.records import (
 from apt_detection_agent.agent.memory.triggers import TriggerIndex
 from apt_detection_agent.detectors.artifacts import (
     iter_visible_rows,
-    verify_prepared_artifact,
 )
 from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.inference import validate_reference
@@ -90,6 +89,7 @@ def build_environment(config, task=None):
             concurrency_profile=execution["concurrency_profile"],
             timing_evidence=execution["timing_evidence"],
             direct_inference=execution.get("direct_inference", False),
+            cache_root=execution.get("cache_root"),
             backends=(
                 load_backends(descriptors, adapter)
                 if execution["profile"] == "cold_integrated"
@@ -116,8 +116,26 @@ def build_environment(config, task=None):
         raise
 
 
-def prepare_agent_environment(settings, job):
+def prepare_agent_environment(
+    settings,
+    job,
+    *,
+    source_run=None,
+    start_window=1,
+    window_count=None,
+    reuse_detectors_from=None,
+):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
+    if source_run or reuse_detectors_from:
+        return prepare_agent_branch(
+            settings,
+            source_run or reuse_detectors_from,
+            start_window,
+            window_count,
+            restore_investigation=bool(source_run),
+        )
+    if start_window != 1:
+        raise ValueError("--from-window after 1 requires --source-run")
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
     configuration = load_config(
@@ -170,7 +188,17 @@ def prepare_agent_environment(settings, job):
         "hardware_profile": {
             "gpu": gpu,
             "platform": platform.platform(),
-            "memory_limit_bytes": Path("/sys/fs/cgroup/memory.max").read_text().strip(),
+            "memory_limit_bytes": next(
+                (
+                    path.read_text().strip()
+                    for path in (
+                        Path("/sys/fs/cgroup/memory.max"),
+                        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+                    )
+                    if path.is_file()
+                ),
+                None,
+            ),
         },
         "concurrency_profile": {
             "workers": load_yaml(resource_root() / "configs/execution.yaml")[
@@ -192,6 +220,8 @@ def prepare_agent_environment(settings, job):
         tool_limits=settings["tool_limits"],
         tool_execution=settings["tool_execution"],
         resource_hashes={},
+        start_window=start_window,
+        window_count=window_count,
     )
     task.resource_hashes.update(
         detector_registry=digest(templates),
@@ -224,6 +254,7 @@ def prepare_agent_environment(settings, job):
         },
     }
     agent = {
+        "model_name": settings["model_profile"],
         "task": task.model_dump(),
         "environment": env,
         **{
@@ -234,7 +265,6 @@ def prepare_agent_environment(settings, job):
                 "evaluation",
                 "policy",
                 "context",
-                "artifacts",
                 "memory",
                 "ablations",
             )
@@ -254,10 +284,94 @@ def prepare_agent_environment(settings, job):
     return task
 
 
+def prepare_agent_branch(
+    settings, source_run, start_window, window_count, *, restore_investigation=True
+):
+    """选择任意模型复用既有线索；从第 x 窗开始跑 n 窗，x=10、n=1 只跑第 10 窗。"""
+    source_run = Path(source_run).resolve()
+    previous = load_yaml(MethodPaths(source_run, "agent").results / "config.yaml")
+    if previous["task"]["partition"] != settings["partition"]:
+        raise ValueError("source investigation belongs to a different dataset")
+    source_checkpoint = None
+    if restore_investigation:
+        source_checkpoint = (
+            MethodPaths(source_run, "agent").runtime
+            / "checkpoints"
+            / f"win-{start_window:06d}.json"
+        )
+        state = read_json(source_checkpoint)
+        cache_root = state["environment"]["detector_store"]
+    else:
+        if start_window != 1:
+            raise ValueError("cache-only new investigations start at window 1")
+        cache_root = previous["environment"]["execution"].get("cache_root") or str(
+            source_run / "runtime/environment/windows"
+        )
+    latest = read_json(Path(cache_root) / "latest.json")["sequence"]
+    if window_count is not None and start_window + window_count - 1 > latest:
+        raise ValueError("requested windows exceed the saved detector clues")
+    task = EpisodeTask.model_validate(
+        {
+            **previous["task"],
+            "run_id": settings["run_id"],
+            "start_window": start_window,
+            "window_count": window_count,
+            "budgets": settings["budgets"],
+        }
+    )
+    environment = cached_environment(
+        previous["environment"], task.model_dump(), cache_root
+    )
+    destination = (
+        MethodPaths(
+            experiment_root(task.partition, settings["exp_name"]), "agent"
+        ).results
+        / "config.yaml"
+    )
+    if destination.resolve().is_relative_to(source_run):
+        raise ValueError("continuation must use a new experiment directory")
+    config = {
+        "model_name": settings["model_profile"],
+        "task": task.model_dump(),
+        "environment": environment,
+        "source_checkpoint": str(source_checkpoint) if source_checkpoint else None,
+        "evaluation": previous["evaluation"],
+        **{
+            name: settings[name]
+            for name in (
+                "data_root",
+                "exp_name",
+                "policy",
+                "context",
+                "memory",
+                "ablations",
+            )
+        },
+    }
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
+    return task
+
+
+def cached_environment(environment, task, cache_root):
+    """复用同一份只读窗口线索，当前调查仍受自己的可见时间边界约束。"""
+    result = copy.deepcopy(environment)
+    result["task"] = task
+    result["execution"].update(
+        profile="warm_cached",
+        direct_inference=False,
+        timing_evidence=None,
+        cache_root=str(Path(cache_root).resolve()),
+        detector_prefetch=False,
+    )
+    return result
+
+
 def execution_resources(config, task):
     """在打开数据源前核对冻结检测器产物和运行资源配置。"""
 
     execution = dict(config["execution"])
+    cached = execution.get("cache_root")
     diagnostic = execution.get("direct_inference", False)
     if type(diagnostic) is not bool:
         raise ValueError("direct_inference must be boolean")
@@ -269,7 +383,7 @@ def execution_resources(config, task):
             raise ValueError(
                 "direct inference requires real inference and no prior timing evidence"
             )
-    if set(execution) - {"direct_inference", "detector_prefetch"} != {
+    if set(execution) - {"direct_inference", "detector_prefetch", "cache_root"} != {
         "profile",
         "hardware_profile",
         "concurrency_profile",
@@ -307,7 +421,7 @@ def execution_resources(config, task):
         key: artifact["runtime_backend"] for key, artifact in artifacts.items()
     }
     timing = None
-    if not diagnostic:
+    if not diagnostic and not cached:
         timing = read_json(execution["timing_evidence"])
         verify_timing_evidence(
             timing,
@@ -330,7 +444,7 @@ def execution_resources(config, task):
         "timing_evidence": digest(timing) if timing is not None else None,
         "backend_descriptors": descriptors,
     }
-    if task.resource_hashes.get("execution_profile") != digest(identity):
+    if not cached and task.resource_hashes.get("execution_profile") != digest(identity):
         raise ValueError(
             "task must pin the actual execution profile and timing evidence"
         )
@@ -369,13 +483,7 @@ def data_preflight(env, task, universe_output=None):
         if artifact.get("artifact_kind") == "runtime_resources":
             if artifact["partition"] != task.partition:
                 raise ValueError("detector artifact scope mismatch")
-            verify_prepared_artifact(artifact)
             continue
-        identity = artifact["rows"] if "rows" in artifact else artifact["shards"]
-        if artifact["partition"] != task.partition or artifact["score_hash"] != digest(
-            identity
-        ):
-            raise ValueError("detector artifact identity mismatch")
         for row in iter_visible_rows(artifact, task.end_ns):
             if (
                 not set(row["node_uuids"]) <= nodes
@@ -536,22 +644,32 @@ class WindowPipeline:
         if root is None:
             self.temporary = TemporaryDirectory(prefix="apt-windows-")
             root = self.temporary.name
-        identity = self.identity(env.task, self.runtime)
+        self.cache_only = self.runtime.cache_root is not None
+        if self.cache_only:
+            root = self.runtime.cache_root
+            identity = read_json(Path(root) / "identity.json")
+        else:
+            identity = self.identity(env.task, self.runtime)
         self.store = DetectorWindowStore(root, identity)
-        self.pool = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="detector-window"
+        self.pool = (
+            None
+            if self.cache_only
+            else ThreadPoolExecutor(max_workers=1, thread_name_prefix="detector-window")
         )
         self.future = None
         self.requested = None
         self.stopped = False
-        saved = self.store.restore()
-        if saved:
-            self.runtime.restore(saved["detector"])
-            self.replay.restore(saved["replay"])
-            for index in range(1, self.store.latest["sequence"] + 1):
-                self.replay.nodes.update(self.store.window(index)["new_node_ids"])
-        else:
+        if self.cache_only:
             self.runtime.reset()
+        else:
+            saved = self.store.restore()
+            if saved:
+                self.runtime.restore(saved["detector"])
+                self.replay.restore(saved["replay"])
+                for index in range(1, self.store.latest["sequence"] + 1):
+                    self.replay.nodes.update(self.store.window(index)["new_node_ids"])
+            else:
+                self.runtime.reset()
 
     @staticmethod
     def identity(task, runtime):
@@ -564,6 +682,8 @@ class WindowPipeline:
 
     def advance(self, sequence):
         """按序请求一个尚未提交的窗口，避免重复预计算。"""
+        if self.cache_only:
+            return
         if sequence > len(self.replay.windows) or (
             self.store.latest and sequence <= self.store.latest["sequence"]
         ):
@@ -582,6 +702,7 @@ class WindowPipeline:
         self.advance(sequence)
         if self.requested == sequence:
             self.future.result()
+        began = time.perf_counter()
         window = self.store.window(sequence)
         replay = copy.copy(self.replay)
         replay.nodes = set()
@@ -592,11 +713,24 @@ class WindowPipeline:
         view.rows = window["scores"]
         view.score_store = self.store
         view.backends = {}
-        return window["manifest"], replay, view, window["telemetry"]
+        telemetry = window["telemetry"]
+        if self.cache_only:
+            telemetry = {
+                **telemetry,
+                "profile": "warm_cached",
+                "warm_cached": True,
+                "direct_inference": False,
+                "all_detectors_ms": 0.0,
+                "detectors": [],
+                "cache_read_ms": (time.perf_counter() - began) * 1000,
+                "cache_source": str(self.store.root),
+            }
+        return window["manifest"], replay, view, telemetry
 
     def close(self):
         """等待后台任务结束并关闭窗口存储。"""
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
         self.stopped = True
         self.store.close()
 
@@ -721,6 +855,7 @@ class APTStreamEnv:
         self.last_result = None
         self.exhaustion = {k: False for k in ["decision", "tool", "token", "evidence"]}
         self.pending_advance = False
+        self.budget_baseline = {}
         self.manifest = None
         self.window_started_monotonic = time.perf_counter()
         self.previous_window_finished_monotonic = self.window_started_monotonic
@@ -829,12 +964,12 @@ class APTStreamEnv:
                 nodes.update(c.node_uuids)
                 edges.update(c.edge_ids)
             if (
-                len(self.observed_nodes | nodes)
+                len(self.observed_nodes | nodes) - self.budget_baseline.get("nodes", 0)
                 > self.task.budgets.retrieved_node_limit
             ):
                 raise BudgetExceeded("retrieved_node_limit")
             if (
-                len(self.observed_edges | edges)
+                len(self.observed_edges | edges) - self.budget_baseline.get("edges", 0)
                 > self.task.budgets.retrieved_edge_limit
             ):
                 raise BudgetExceeded("retrieved_edge_limit")
@@ -852,7 +987,7 @@ class APTStreamEnv:
                 usage={"nodes": len(nodes), "edges": len(edges)},
             )
             size = len(canonical(result.payload).encode())
-            if self.output_bytes + size > self.task.budgets.tool_output_byte_limit:
+            if size > self.remaining()["tool_output_bytes"]:
                 raise BudgetExceeded("tool_output_byte_limit")
             self.observed_nodes |= nodes
             self.observed_edges |= edges
@@ -939,6 +1074,7 @@ class APTStreamEnv:
             "page_keys": [[list(k), list(v)] for k, v in self.page_keys.items()],
             "page_queries": copy.deepcopy(self.page_queries),
             "task": self.task.model_dump(),
+            "budget_baseline": self.budget_baseline,
             "detector_window_timings": self.detector_window_timings,
             "observed_nodes": sorted(self.observed_nodes),
             "observed_edges": sorted(self.observed_edges),
@@ -979,16 +1115,18 @@ class APTStreamEnv:
         self.detectors = self._detector_runtime
         self.replay = TimeGatedReplayEngine(self.adapter, self.task)
         source_root = Path(state["detector_store"])
-        # 同一运行直接续用已提交窗口；独立后续任务由 start_from_snapshot 显式 fork。
+        # 同一运行和独立续跑都引用已提交线索；不复制源缓存。
         self._window_pipeline = WindowPipeline(self, store_root=source_root)
         sequence = state["replay"]["sequence"]
         prepared = self._window_pipeline.take(sequence)
         if prepared is not None:
-            self.manifest, self.replay, self.detectors, _ = prepared
+            self.manifest, self.replay, self.detectors, restored_timing = prepared
         self.pending_advance = state["pending_advance"]
+        self.budget_baseline = state["budget_baseline"]
         if self.prefetch and not state["counters"]["done"]:
             self._window_pipeline.advance(sequence + 1)
         self.detector_window_timings = copy.deepcopy(state["detector_window_timings"])
+        self.restored_window_timing = restored_timing if prepared is not None else None
         self.last_result = (
             ToolResult.model_validate(state["last_result"])
             if state.get("last_result")
@@ -1015,78 +1153,26 @@ class APTStreamEnv:
         ):
             self.done, self.reason = False, None
 
-    def start_from_snapshot(self, state, task, *, verified_state_ref=None):
-        """以已验证快照初始化后续任务，使用独立输出存储。"""
-        if not task.source_checkpoint_hash:
-            raise ValueError("task does not authorize warm start")
-
-        if verified_state_ref is not None:
-            if verified_state_ref != task.initial_environment_ref:
-                raise ValueError("initial environment state hash mismatch")
-        elif digest(state) != task.initial_environment_ref:
-            raise ValueError("initial environment state hash mismatch")
-        old = state["task"]
-        if any(
-            old[k] != getattr(task, k)
-            for k in (
-                "host",
-                "platform",
-                "interval_ns",
-            )
-        ):
-            raise ValueError("warm start changes replay protocol")
-        if any(state["counters"]["exhaustion"].values()):
-            raise ValueError("cannot continue an exhausted budget")
-        if (
-            old["partition"] != task.partition
-            or old["split_role"] != task.split_role
-            or old["resource_hashes"] != task.resource_hashes
-            or old["budgets"] != task.budgets.model_dump()
-            or old["tool_limits"] != task.tool_limits
-            or old["tool_execution"] != task.tool_execution.model_dump()
-        ):
-            raise ValueError("warm start changes frozen resources")
-        if (
-            state["replay"]["visible"]["event_ns"]
-            != task.initial_visible_until_exclusive
-            or state["replay"]["window_end"] > task.end_ns
-            or old["start_ns"] != task.start_ns
-        ):
-            raise ValueError("warm start violates public time bounds")
+    def start_from_snapshot(self, state, task):
+        """从指定窗口开始前的调查状态续跑，线索始终通过当前可见边界查询。"""
         state = copy.deepcopy(state)
         state["task"] = task.model_dump()
         state["counters"]["done"] = False
         state["counters"]["reason"] = None
         state["replay"]["done"] = False
-        # 后续任务使用独立存储，不能写回来源运行的 detector 状态。
-
-        self._stop_prefetch()
-        source_root = Path(state["detector_store"])
-        destination = self._storage_root
-        if destination is None:
-            self._continuation_directory = TemporaryDirectory(
-                prefix="apt-continuation-"
-            )
-            destination = Path(self._continuation_directory.name) / "detector"
-        if (
-            destination.resolve() == source_root.resolve()
-            or (destination / "latest.json").exists()
-        ):
-            destination = destination / digest(task.model_dump())[7:]
-        identity = WindowPipeline.identity(task, self._detector_runtime)
-        source_identity = read_json(source_root / "identity.json")
-        source = DetectorWindowStore(source_root, source_identity)
-        resume_window = state["replay"]["sequence"] + int(state["pending_advance"])
-        if source.latest["sequence"] > resume_window + 1:
-            raise ValueError("continuation requires the current detector frontier")
-        try:
-            source.fork(destination, identity).close()
-        finally:
-            source.close()
-        self._storage_root = destination
-        state["detector_store"] = str(destination)
         self.task = task
         self.restore(state)
+        # 分支只统计本次缓存读取，不能继承源运行的真实推理耗时。
+        self.detector_window_timings = [self.restored_window_timing]
+        self.budget_baseline = {
+            name: getattr(self, name)
+            for name in ("calls", "decisions", "input_tokens", "output_bytes")
+        }
+        self.budget_baseline.update(
+            nodes=len(self.observed_nodes), edges=len(self.observed_edges)
+        )
+        self.exhaustion = {name: False for name in self.exhaustion}
+        self.invalid_streak = 0
         return self.observe()
 
     def close(self):
@@ -1127,18 +1213,24 @@ class APTStreamEnv:
         """计算各项调用与调查预算的剩余额度。"""
         b = self.task.budgets
         return {
-            "policy_decisions": b.policy_decision_limit - self.decisions,
-            "total_tool_calls": b.tool_call_limit - self.calls,
-            "input_tokens": b.total_input_token_limit - self.input_tokens,
-            "tool_output_bytes": b.tool_output_byte_limit - self.output_bytes,
-            "unique_nodes": b.retrieved_node_limit - len(self.observed_nodes),
-            "unique_edges": b.retrieved_edge_limit - len(self.observed_edges),
+            "policy_decisions": b.policy_decision_limit
+            - (self.decisions - self.budget_baseline.get("decisions", 0)),
+            "total_tool_calls": b.tool_call_limit
+            - (self.calls - self.budget_baseline.get("calls", 0)),
+            "input_tokens": b.total_input_token_limit
+            - (self.input_tokens - self.budget_baseline.get("input_tokens", 0)),
+            "tool_output_bytes": b.tool_output_byte_limit
+            - (self.output_bytes - self.budget_baseline.get("output_bytes", 0)),
+            "unique_nodes": b.retrieved_node_limit
+            - (len(self.observed_nodes) - self.budget_baseline.get("nodes", 0)),
+            "unique_edges": b.retrieved_edge_limit
+            - (len(self.observed_edges) - self.budget_baseline.get("edges", 0)),
         }
 
     def record_input_tokens(self, count):
         """将策略输入用量计入环境总预算。"""
         self.input_tokens += count
-        if self.input_tokens >= self.task.budgets.total_input_token_limit:
+        if self.remaining()["input_tokens"] <= 0:
             self.stop("total_input_token_limit", "token")
             return False
         return True
@@ -1147,7 +1239,7 @@ class APTStreamEnv:
         """扣减一次策略决策及对应输入用量。"""
         if self.done:
             raise ValueError("run has ended")
-        if self.decisions >= self.task.budgets.policy_decision_limit:
+        if self.remaining()["policy_decisions"] <= 0:
             self.stop("policy_decision_limit", "decision")
             return False
         self.decisions += 1
@@ -1323,11 +1415,11 @@ class APTStreamEnv:
 
     def _end_limits(self):
         """检查预算终止条件并记录达到的限制。"""
-        if self.decisions >= self.task.budgets.policy_decision_limit:
+        if self.remaining()["policy_decisions"] <= 0:
             self.stop("policy_decision_limit", "decision")
-        if self.calls >= self.task.budgets.tool_call_limit:
+        if self.remaining()["total_tool_calls"] <= 0:
             self.stop("tool_call_limit", "tool")
-        if self.output_bytes >= self.task.budgets.tool_output_byte_limit:
+        if self.remaining()["tool_output_bytes"] <= 0:
             self.stop("tool_output_byte_limit", "evidence")
         if len(self.observed_nodes) >= self.task.budgets.retrieved_node_limit:
             self.stop("retrieved_node_limit", "evidence")

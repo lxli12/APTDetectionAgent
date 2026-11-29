@@ -64,6 +64,16 @@ def digest(value):
     return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+def local_policy_identity(base, adapter=None):
+    """用选定模型与适配器路径标识本地策略，不扫描权重正文。"""
+    return digest(
+        {
+            "base": str(Path(base).resolve()),
+            "adapter": str(Path(adapter).resolve()) if adapter else None,
+        }
+    )
+
+
 def file_hash(path):
     """分块计算文件摘要，避免将大文件一次读入内存。"""
     h = hashlib.sha256()

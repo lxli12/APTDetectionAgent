@@ -140,6 +140,28 @@ def agent_setup_main(argv=None):
                 "--detector-config", type=Path, default=Path("configs/detectors.yaml")
             )
             sub.add_argument("--data-root", type=Path)
+            sub.add_argument(
+                "--source-run",
+                type=Path,
+                help="已有 Agent 实验目录，读取指定窗口开始前的检查点",
+            )
+            # 窗口从 1 开始编号；--from-window 10 --window-count 1 只调查第 10 窗。
+            sub.add_argument(
+                "--from-window",
+                type=int,
+                default=1,
+                help="从第 x 窗开始；10 配合 count=1 只跑第 10 窗",
+            )
+            sub.add_argument(
+                "--window-count",
+                type=int,
+                help="连续调查 n 个实际回放窗口，不按自然日空档计数",
+            )
+            sub.add_argument(
+                "--reuse-detectors-from",
+                type=Path,
+                help="复用已有实验的 detector 线索，从第 1 窗建立新调查",
+            )
         if command in {"prepare", "run"}:
             sub.add_argument("--set", dest="overrides", action="append", default=[])
         if command == "run":
@@ -150,7 +172,14 @@ def agent_setup_main(argv=None):
     saved = paths.results / "config.yaml"
     if args.command == "prepare":
         settings = resolve_settings(load_yaml(args.config), args)
-        task = prepare_agent_environment(settings, output / "runtime/environment")
+        task = prepare_agent_environment(
+            settings,
+            output / "runtime/environment",
+            source_run=args.source_run,
+            start_window=args.from_window,
+            window_count=args.window_count,
+            reuse_detectors_from=args.reuse_detectors_from,
+        )
         print(json.dumps({"run_id": task.run_id, "config": str(saved)}))
     elif args.command == "run":
         resolved = load_runtime([saved], args.overrides)
@@ -173,7 +202,9 @@ def run_agent(config, output, resume=False):
             config, env=env, policy=policy, output=output, builder=builder
         )
         result = AgentRunner(agent=agent).run(
-            task, resume=resume, source_checkpoint=config.get("source_checkpoint")
+            task,
+            resume=resume,
+            source_checkpoint=None if resume else config.get("source_checkpoint"),
         )
         reason = result["environment"]["counters"]["reason"]
         print(

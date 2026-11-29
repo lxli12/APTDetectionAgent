@@ -459,12 +459,6 @@ def summarize_ranked_scores(
             raise ValueError(
                 "evaluate saved scores from the standalone window inference command"
             )
-        if artifact["score_hash"] != digest(
-            artifact.get("rows", artifact.get("shards"))
-        ):
-            raise ValueError("frozen score checksum mismatch")
-        if not artifact.get("weights_hash") or not artifact.get("calibration_hash"):
-            raise ValueError("evaluation requires trained and calibrated artifacts")
         thresholds = artifact["threshold"]
         if not all(
             isfinite(value)

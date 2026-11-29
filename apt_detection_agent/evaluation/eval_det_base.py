@@ -31,7 +31,7 @@ from apt_detection_agent.utils.configuration import (
     resource_root,
 )
 from apt_detection_agent.utils.runtime import Progress, measure_resources
-from apt_detection_agent.utils.storage import atomic_json, digest
+from apt_detection_agent.utils.storage import atomic_json
 
 
 def main(argv=None):
@@ -218,15 +218,12 @@ def infer_windows(replay, manager, artifacts, outputs, predictions):
                     "partition",
                     "template_id",
                     "threshold",
-                    "weights_hash",
-                    "calibration_hash",
                     "fit_split",
                     "calibration_split",
                 )
             },
             "score_root": str(predictions[name] / "windows"),
             "shards": shards[name],
-            "score_hash": digest(shards[name]),
         }
         atomic_json(predictions[name] / "scores.json", streams[name])
         values = observations[name]

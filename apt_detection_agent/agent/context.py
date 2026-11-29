@@ -62,7 +62,7 @@ class ContextBuilder:
         self.disable_compaction = disable_compaction
         if token_budget is None:
             limits = agent_defaults()["context"]
-            token_budget = (
+            token_budget = limits["max_input_tokens"] or (
                 limits["context_window_tokens"]
                 - limits["max_output_tokens"]
                 - limits["safety_margin_tokens"]
@@ -510,7 +510,6 @@ class ContextBuilder:
                 for k, c in memory.anomalies.items()
             },
         }
-        context["context_hash"] = digest(context)
         return context
 
     def build_compaction(self, observation, memory, registry, *, result_presenter=None):
@@ -590,7 +589,6 @@ class ContextBuilder:
                 "max_output_tokens", agent_defaults()["context"]["max_output_tokens"]
             ),
         }
-        context["context_hash"] = digest(context)
         return context
 
 
@@ -623,11 +621,9 @@ def has_window_detector_result(
 
 
 def history_view(memory, last, disabled):
-    """验证摘要来源并按真实动作顺序保留未覆盖历史，最新结果不重复放入正文。"""
+    """按已覆盖动作序号保留未压缩历史，最新结果不重复放入正文。"""
     summary = None if disabled else memory.summaries.get("history")
     covered = summary["count"] if summary else 0
-    if summary and digest(memory.queries[:covered]) != summary["source_hash"]:
-        raise ValueError("history summary source mismatch")
     history = []
     for index, query in enumerate(
         [] if disabled else memory.queries[covered:], covered

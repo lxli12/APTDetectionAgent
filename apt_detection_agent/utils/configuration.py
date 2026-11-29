@@ -87,6 +87,20 @@ class MethodPaths:
         return self.directory("traces")
 
 
+def context_settings(options=None):
+    """模型仅提供容量和分词信息，数值预算统一读取 agent.yaml 默认配置。"""
+    defaults = agent_defaults()["context"]
+    merged = {**defaults, **(options or {})}
+    for name in (
+        "context_window_tokens",
+        "max_input_tokens",
+        "max_output_tokens",
+        "safety_margin_tokens",
+    ):
+        merged[name] = defaults[name]
+    return merged
+
+
 def resource_root():
     """源码与可编辑安装均直接使用当前仓库的运行资源。"""
     return ROOT

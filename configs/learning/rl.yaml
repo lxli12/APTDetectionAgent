@@ -31,15 +31,7 @@ clip_epsilon: 0.2
 beta: 0.01
 # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
 temperature: 0.7
-# RL/base/SFT消融应保持同一实际tokenizer和消息格式；计入输出预留。
-context:
-  # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
-  max_input_tokens: 16384
-  # 单次模型生成的最大 token 数；context 层值优先用于运行容量预算。
-  max_output_tokens: 4096
-  # 上下文容量预留 token 数，用于吸收模板及估算误差。
-  safety_margin_tokens: 256
-  # 本地模型容量读取model.config，tokenizer复用训练实例，不单独加载。
+# 所有模型的 context 预算统一读取 configs/agent.yaml 的 defaults.context。
 # 仅训练奖励读取标签；每个 episode 的 universe 指定完整评价节点集合。
 label_metadata: "@data.metadata"
 

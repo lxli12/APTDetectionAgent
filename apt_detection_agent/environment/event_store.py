@@ -1,4 +1,4 @@
-"""原始事件与检查点的增量持久化、完整性校验和已提交前缀恢复。"""
+"""原始事件与检查点的增量持久化、去重存储和已提交前缀恢复。"""
 
 from collections import OrderedDict
 import copy
@@ -19,9 +19,7 @@ from apt_detection_agent.utils.runtime import measured
 from apt_detection_agent.utils.storage import (
     atomic_json,
     canonical,
-    digest,
     durable_json,
-    file_hash,
     sync_directory,
 )
 
@@ -38,88 +36,154 @@ class BinaryState:
 
 
 class EventRecorder:
-    """以单写者事件序列保存调查执行事实，并恢复已提交前缀。"""
+    """按窗口和调用顺序保存自包含 JSON，调查与压缩共用编号。"""
 
-    def __init__(self, root, run_id, resource_refs, recover_sequence=None):
-        """获取写锁，恢复指定前缀并验证运行身份。"""
+    PAYLOAD_FIELDS = {
+        "decision_start": "input",
+        "llm": "model_response",
+        "memory_transaction": "memory_transaction",
+        "tool": "tool_result",
+        "cards": "produced_records",
+        "wake": "wake",
+        "validation_error": "validation_error",
+        "execution_error": "execution_error",
+        "model_response_error": "model_response_error",
+        "decision_end": "outcome",
+        "context_compaction": "compaction",
+    }
+
+    def __init__(
+        self, root, run_id, resource_refs, recover_sequence=None, model_name=None
+    ):
+        """绑定运行身份，恢复已提交记录并建立独立写锁。"""
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.path = self.root / "events.jsonl"
+        self.path = self.root / "decisions"
+        self.path.mkdir(parents=True, exist_ok=True)
         self.run_id, self.resources = run_id, resource_refs
+        self.model_name = model_name
+        self.window = None
         self.attempt_id = uuid.uuid4().hex
-        self._lock = (self.root / ".event-writer.lock").open("a+")
+        self._lock = (self.root / ".writer.lock").open("a+")
+        self.active_path = None
+        self.active_document = None
+        self.window_index = 1
+        self.next_decision = 1
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rows = (
+            metadata = self.root / "run.json"
+            identity = {
+                "rollout_id": run_id,
+                "resource_refs": resource_refs,
+                "model_name": model_name,
+            }
+            if metadata.exists():
+                if json.loads(metadata.read_text()) != identity:
+                    raise ValueError("trace belongs to another run")
+            else:
+                durable_json(metadata, identity)
+            if recover_sequence is not None:
                 self._recover(recover_sequence)
-                if recover_sequence is not None
-                else self.read()
-            )
-            if rows and any(
-                r["rollout_id"] != run_id or r["resource_refs"] != resource_refs
-                for r in rows
-            ):
-                raise ValueError("event identity differs")
-            self.sequence = len(rows)
-            self.previous = rows[-1]["span_hash"] if rows else None
+            rows = self.read()
+            self.sequence = rows[-1]["sequence_id"] if rows else 0
         except BaseException:
             self.close()
             raise
 
+    def set_window(self, index, window=None):
+        """选择实际回放窗口编号；新窗口内的调用从 dec-000001 开始。"""
+        self.window_index = index
+        self.window = window
+        self.active_path = self.active_document = None
+        folder = self.path / f"win-{index:06d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        existing = sorted(folder.glob("dec-*.json"))
+        self.next_decision = int(existing[-1].stem[4:]) + 1 if existing else 1
+        manifest = folder / "window.json"
+        if not manifest.exists():
+            durable_json(
+                manifest, {"window_index": index, "window": window, "events": []}
+            )
+
     def append(self, kind, payload, parent=None):
-        """追加带父子关系的事件，内容落盘后才推进内存序号。"""
-        sequence = self.sequence + 1
+        """原子更新本轮 JSON；辅助压缩请求也各自占用一个调用编号。"""
+        self.sequence += 1
         row = {
-            "rollout_id": self.run_id,
             "attempt_id": self.attempt_id,
-            "sequence_id": sequence,
-            "span_id": f"SPAN-{sequence:08}",
+            "sequence_id": self.sequence,
+            "span_id": f"{self.run_id}/SPAN-{self.sequence:08}",
             "parent_span_id": parent,
             "kind": kind,
-            "resource_refs": self.resources,
-            "previous_hash": self.previous,
-            "payload": copy.deepcopy(payload),
         }
-        row["span_hash"] = digest(row)
-        stored = {**row, "payload": store_payload(self.root, kind, payload)}
-        with self.path.open("ab") as handle:
-            handle.write((canonical(stored) + "\n").encode())
-            handle.flush()
-            os.fsync(handle.fileno())
-        self.sequence, self.previous = sequence, row["span_hash"]
+        folder = self.path / f"win-{self.window_index:06d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        if kind in {"decision_start", "context_compaction"}:
+            self.active_path = folder / f"dec-{self.next_decision:06d}.json"
+            self.active_document = {
+                "kind": (
+                    "context_compaction"
+                    if kind == "context_compaction"
+                    else "investigation"
+                ),
+                "run_id": self.run_id,
+                "model_name": self.model_name,
+                "window_index": self.window_index,
+                "window": self.window,
+                "decision_index": self.next_decision,
+                "status": "running",
+                "events": [],
+            }
+            self.next_decision += 1
+        if self.active_document is not None:
+            field = self.PAYLOAD_FIELDS[kind]
+            self.active_document[field] = copy.deepcopy(payload)
+            self.active_document["events"].append({**row, "payload_field": field})
+            if kind in {"decision_end", "context_compaction"}:
+                self.active_document["status"] = "completed"
+            durable_json(self.active_path, self.active_document)
+            if kind in {"decision_end", "context_compaction"}:
+                self.active_path = self.active_document = None
+        else:
+            path = folder / "window.json"
+            body = (
+                json.loads(path.read_text())
+                if path.exists()
+                else {"window_index": self.window_index, "window": None, "events": []}
+            )
+            body["events"].append({**row, "payload": copy.deepcopy(payload)})
+            durable_json(path, body)
         return row["span_id"]
 
+    def result_reference(self):
+        """返回当前决策文件中工具结果的普通路径与字段名。"""
+        return {"path": str(self.active_path.resolve()), "field": "tool_result"}
+
     def read(self):
-        """读取当前持久事件；新运行返回空序列。"""
-        return read_events(self.path) if self.path.exists() else []
+        """还原新格式决策文件与窗口事件，不读取旧 JSONL。"""
+        return read_events(self.path)
 
     def close(self):
-        """释放事件写入锁，可重复关闭。"""
+        """释放运行写锁，保留未完成决策供查看或下次恢复归档。"""
         if getattr(self, "_lock", None) is not None:
             self._lock.close()
             self._lock = None
 
     def _recover(self, sequence):
-        """校验恢复前缀，将未提交尾部独立归档后截断日志。"""
-        raw = self.path.read_bytes() if self.path.exists() else b""
-        lines = raw.splitlines(keepends=True)
-        if len(lines) < sequence:
-            raise ValueError("checkpoint ahead of durable events")
-        records = validate_events(self.root, lines[:sequence])
-        if len(lines) > sequence:
-            directory = self.root / "interrupted"
-            directory.mkdir(exist_ok=True)
-            tail = directory / (self.attempt_id + ".jsonl")
-            with tail.open("xb") as handle:
-                handle.write(b"".join(lines[sequence:]))
-                handle.flush()
-                os.fsync(handle.fileno())
-            with self.path.open("r+b") as handle:
-                handle.truncate(sum(map(len, lines[:sequence])))
-                handle.flush()
-                os.fsync(handle.fileno())
-
-        return records
+        """按检查点的提交序号归档未完成尾部，不覆盖已完成调用。"""
+        archive = self.root / "interrupted" / self.attempt_id
+        for path in sorted(self.path.glob("win-*/*.json")):
+            document = json.loads(path.read_text())
+            events = document.get("events", [])
+            kept = [event for event in events if event["sequence_id"] <= sequence]
+            if len(kept) == len(events):
+                continue
+            target = archive / path.relative_to(self.path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            if not kept and path.name != "window.json":
+                path.unlink()
+            else:
+                document["events"] = kept
+                durable_json(path, document)
 
 
 class DetectorWindowStore:
@@ -195,31 +259,6 @@ class DetectorWindowStore:
         store = BlockStore(self.root / "state" / str(self.latest["sequence"]))
         return store.load(self.latest["state_ref"])
 
-    def fork(self, root, identity):
-        """显式创建后续任务时复制必要引用；来源运行不再参与写入。"""
-        target = DetectorWindowStore(root, identity)
-        if target.latest is not None:
-            raise ValueError("continuation output already exists")
-        for sequence in range(1, self.latest["sequence"] + 1):
-            window = self.window(sequence)
-            ref, _ = target.blocks.save(window)
-            durable_json(
-                target.root / f"{sequence:08}.json",
-                {
-                    "ref": ref,
-                    "start": window["manifest"]["window_start"],
-                    "end": window["manifest"]["window_end"],
-                },
-            )
-        sequence = self.latest["sequence"]
-        state = BlockStore(target.root / "state" / str(sequence))
-        ref, _ = state.save(self.restore())
-        durable_json(
-            target.root / "latest.json", {"sequence": sequence, "state_ref": ref}
-        )
-        target.latest = {"sequence": sequence, "state_ref": ref}
-        return target
-
     def rows(self, detector, start, end, visible):
         """只读取查询范围内已提交窗口；后台位置不改变调用者的可见性。"""
         sequence = self.latest["sequence"] if self.latest else 0
@@ -243,7 +282,7 @@ class DetectorWindowStore:
 
 
 class BlockStore:
-    """按内容保存 JSON 和二进制块，复用未变化内容并校验恢复数据。"""
+    """按内容保存 JSON 和二进制块，复用未变化内容并重建恢复数据。"""
 
     def __init__(self, root, *, binary_chunk_bytes=4 * 1024 * 1024, list_items=1024):
         """建立块目录、分块大小与不可变二进制引用缓存。"""
@@ -317,21 +356,19 @@ class BlockStore:
         return ref, stats
 
     def load(self, ref):
-        # 仅缓存少量已校验原始块，避免与完整解码状态同时保留整份输入字节。
-        """在有界字节缓存下校验内容块并重建独立状态容器。"""
+        # 仅缓存少量原始块，避免与完整解码状态同时保留整份输入字节。
+        """在有界字节缓存下读取内容块并重建独立状态容器。"""
         verified = OrderedDict()
         cached_bytes = 0
         cache_limit = 16 * 1024 * 1024
 
         def raw(key):
-            """读取并校验原始块，按字节上限淘汰最近最少使用缓存。"""
+            """读取原始块，按字节上限淘汰最近最少使用缓存。"""
             nonlocal cached_bytes
             if key in verified:
                 verified.move_to_end(key)
                 return verified[key]
             data = self._path(key).read_bytes()
-            if "sha256:" + hashlib.sha256(data).hexdigest() != key:
-                raise ValueError("checkpoint block corrupt")
             if len(data) <= cache_limit:
                 while cached_bytes + len(data) > cache_limit:
                     _, discarded = verified.popitem(last=False)
@@ -376,15 +413,12 @@ class BlockStore:
         return self.root / ref[7:]
 
     def _put(self, raw, stats):
-        """校验或原子发布内容块，累加本次存储开销。"""
+        """复用或原子发布内容块，累加本次存储开销。"""
         ref = "sha256:" + hashlib.sha256(raw).hexdigest()
         path = self._path(ref)
         with self._lock:
             if ref not in self._known:
-                if path.exists():
-                    if file_hash(path) != ref:
-                        raise ValueError("checkpoint block corrupt")
-                else:
+                if not path.exists():
                     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
                     try:
                         with tmp.open("xb") as f:
@@ -404,100 +438,28 @@ class BlockStore:
 
 
 def read_events(path):
-    """读取并校验事件序列及其原始内容引用。"""
+    """从按窗口组织的自包含 JSON 还原实际执行顺序。"""
     path = Path(path)
-    with path.open() as handle:
-        return validate_events(path.parent, handle)
-
-
-def validate_events(root, lines):
-    """顺序校验事件身份链，普通读取与恢复前缀共用此逻辑。"""
-    records, previous = [], None
-    for line in lines:
-        row = hydrate(root, json.loads(line))
-        body = {k: v for k, v in row.items() if k != "span_hash"}
-        if (
-            row["sequence_id"] != len(records) + 1
-            or row["previous_hash"] != previous
-            or digest(body) != row["span_hash"]
-        ):
-            raise ValueError("event order or integrity mismatch")
-        records.append(row)
-        previous = row["span_hash"]
-    return records
+    root = path.parent if path.name == "decisions" else path
+    directory = path if path.name == "decisions" else path / "decisions"
+    identity = json.loads((root / "run.json").read_text())
+    rows = []
+    for file in sorted(directory.glob("win-*/*.json")):
+        document = json.loads(file.read_text())
+        for stored in document["events"]:
+            row = {**identity, **stored}
+            if "payload_field" in row:
+                row["payload"] = document[row.pop("payload_field")]
+            rows.append(row)
+    return sorted(rows, key=lambda row: row["sequence_id"])
 
 
 def export_readable(root, output=None):
-    """将已校验事件按决策分组，导出供人工阅读的轨迹。"""
+    """导出完整新格式轨迹；正常运行只保存逐窗口决策 JSON。"""
     root = Path(root)
-    steps = []
-    for event in read_events(root / "events.jsonl"):
-        if (
-            event["kind"] in ("decision_start", "initial_state", "local_recovery")
-            or not steps
-        ):
-            steps.append({"step": len(steps) + 1, "events": []})
-        steps[-1]["events"].append(event)
     target = Path(output) if output else root / "trace.json"
-    atomic_json(target, {"steps": steps})
+    atomic_json(target, {"events": read_events(root)})
     return target
-
-
-def store_payload(root, kind, payload):
-    """将大段上下文、模型输出和工具反馈保存为可复用内容引用。"""
-
-    def artifact(folder, value):
-        """按内容摘要写入一次 JSON，返回读取和完整性校验所需引用。"""
-        identity = digest(value)
-        relative = f"{folder}/{identity[7:]}.json"
-        path = Path(root) / relative
-        if not path.exists():
-            atomic_json(path, value)
-        return {
-            "$artifact": {
-                "path": relative,
-                "hash": identity,
-                "bytes": path.stat().st_size,
-            }
-        }
-
-    payload = copy.deepcopy(payload)
-    if kind in ("tool", "llm", "cards", "model_response_error"):
-        return artifact(
-            {
-                "tool": "observations",
-                "llm": "responses",
-                "cards": "records",
-                "model_response_error": "responses",
-            }[kind],
-            payload,
-        )
-    if kind == "decision_start":
-        payload["context"] = artifact("contexts", payload["context"])
-    if kind == "decision_end" and payload.get("result") is not None:
-        payload["result"] = artifact("observations", payload["result"])
-    return payload
-
-
-def hydrate(root, value):
-    """还原嵌套内容引用，并校验每份原始产物。"""
-    if isinstance(value, list):
-        return [hydrate(root, item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    if set(value) == {"$artifact"}:
-        ref = value["$artifact"]
-        path = (Path(root) / ref["path"]).resolve()
-        if not path.is_relative_to(Path(root).resolve()):
-            raise ValueError("artifact reference escapes episode")
-        raw = path.read_bytes()
-        if len(raw) != ref["bytes"]:
-            raise ValueError("artifact size mismatch")
-        payload = json.loads(raw)
-        if digest(payload) != ref["hash"]:
-            raise ValueError("artifact integrity mismatch")
-        return payload
-    return {key: hydrate(root, item) for key, item in value.items()}
 
 
 def valid_ref(ref):

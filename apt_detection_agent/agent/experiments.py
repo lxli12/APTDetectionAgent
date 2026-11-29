@@ -15,13 +15,19 @@ from apt_detection_agent.utils.configuration import (
     TEST_PARTITIONS,
     TRAIN_PARTITIONS,
     agent_defaults,
+    context_settings,
     load_yaml,
     merge,
     project_paths,
     experiment_root,
     resolve_root_paths,
 )
-from apt_detection_agent.utils.storage import digest, file_hash, path_component
+from apt_detection_agent.utils.storage import (
+    digest,
+    file_hash,
+    path_component,
+    local_policy_identity,
+)
 
 AGENT_ABLATIONS = {
     "full": {},
@@ -89,15 +95,16 @@ class ExperimentConfig(BaseModel):
         return self
 
 
-def resolve_settings(config, args):
-    """CLI选择本次实验，允许覆盖已有参数；不为每次运行另建源码配置。"""
+def model_settings(config, model_name):
+    """按模型名称装配统一提示词、生成参数与唯一 context 预算。"""
     config = resolve_root_paths(config)
-    if args.model not in config["models"]:
-        raise ValueError("unknown model profile: " + args.model)
+    if model_name not in config["models"]:
+        raise ValueError("unknown model profile: " + model_name)
     settings = merge(
         merge(agent_defaults(), config.get("defaults", {})),
-        config["models"][args.model],
+        config["models"][model_name],
     )
+    settings["context"] = context_settings(settings.get("context"))
     # 通用生成默认值必须进入实际 policy 配置，而非只保留在准备阶段。
     local = settings["policy"]["kind"] == "local"
     generation_fields = {
@@ -106,6 +113,21 @@ def resolve_settings(config, args):
     }
     for source, target in generation_fields.items():
         settings["policy"].setdefault(target, settings["generation"][source])
+    settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings[
+        "context"
+    ]["max_output_tokens"]
+    settings["model_name"] = model_name
+    return settings
+
+
+def resolve_settings(config, args):
+    """选择模型和本次实验，数值 context 预算始终由统一配置控制。"""
+    settings = model_settings(config, args.model)
+    local = settings["policy"]["kind"] == "local"
+    generation_fields = {
+        "temperature": "temperature",
+        **({"prefill_chunk_size": "prefill_chunk_size"} if local else {}),
+    }
     for assignment in args.overrides:
         key, separator, value = assignment.partition("=")
         if not separator:
@@ -125,6 +147,7 @@ def resolve_settings(config, args):
                     "generation option does not apply to this policy: " + key
                 )
             settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
+    settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
     settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings[
         "context"
@@ -282,27 +305,7 @@ def bind_policy(variant, agent, frozen):
     elif not adapter or Path(adapter).resolve() != Path(selected["path"]).resolve():
         raise ValueError("variant checkpoint differs from selected input resource")
 
-    def fingerprint(resource):
-        """从冻结清单计算模型与分词资源身份。"""
-        files = {
-            name: "sha256:" + sha.removeprefix("sha256:")
-            for name, sha in resource["files"].items()
-            if Path(name).suffix
-            in {".json", ".safetensors", ".bin", ".model", ".txt", ".jinja"}
-        }
-        if not any(Path(name).suffix in {".safetensors", ".bin"} for name in files):
-            raise ValueError("frozen policy inventory contains no model weights")
-        return digest(files)
-
-    base_hash = fingerprint(base)
-    expected = digest(
-        {
-            "base": base_hash,
-            "adapter": None if variant.policy == "base" else fingerprint(selected),
-        }
-    )
+    expected = local_policy_identity(base["path"], adapter)
     if policy.get("policy_hash") not in (None, expected):
-        raise ValueError(
-            "template policy identity differs from selected frozen checkpoint"
-        )
-    policy["base_model_hash"], policy["policy_hash"] = base_hash, expected
+        raise ValueError("template policy differs from selected checkpoint")
+    policy["policy_hash"] = expected

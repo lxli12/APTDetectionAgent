@@ -14,7 +14,6 @@ from pathlib import Path
 import platform
 import resource
 from statistics import mean
-import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
@@ -28,10 +27,11 @@ import torch
 from tqdm import tqdm
 
 from apt_detection_agent.utils.configuration import agent_defaults
-from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
+from apt_detection_agent.utils.storage import atomic_json, digest
 
 PHASES = ("feature_update_ms", "inference_ms", "state_update_ms", "materialization_ms")
 _timing_lock = Lock()
+_progress_stack = []
 
 
 class Progress(tqdm):
@@ -56,13 +56,22 @@ class Progress(tqdm):
                 else settings["terminal_refresh_seconds"]
             ),
         )
-        kwargs.setdefault("leave", True)
+        kwargs.setdefault("leave", not _progress_stack)
+        kwargs.setdefault("position", 0)
+        kwargs.setdefault("ascii", True)
+        kwargs.setdefault(
+            "bar_format",
+            "{desc}: {percentage:3.0f}%|{bar:12}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
+        )
+        _progress_stack.append(self)
         kwargs.setdefault("disable", settings["mode"] == "off")
         kwargs.setdefault("dynamic_ncols", not self.log_mode)
         super().__init__(iterable, desc=f"{self.started_at} - {desc}", **kwargs)
 
     def display(self, msg=None, pos=None):
         """去重并限频输出进度，完成帧仅记录一次。"""
+        if _progress_stack and _progress_stack[-1] is not self:
+            return True
         if self.log_mode:
             if msg == "":
                 return True
@@ -79,6 +88,14 @@ class Progress(tqdm):
             self.fp.flush()
             return True
         return super().display(msg, pos)
+
+    def close(self):
+        """结束活动行并释放嵌套显示位置，不向终端发送向上移动光标。"""
+        try:
+            super().close()
+        finally:
+            if self in _progress_stack:
+                _progress_stack.remove(self)
 
 
 class ResourceMeter:
@@ -160,7 +177,11 @@ def log(msg: str, return_line=False, pre_return_line=False, *args, **kwargs):
     now = datetime.now(ZoneInfo(agent_defaults()["progress"]["timezone"]))
     timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
     kwargs.setdefault("flush", True)
-    print(f"{timestamp} - {msg}", *args, **kwargs)
+    if _progress_stack:
+        kwargs.pop("flush", None)
+        tqdm.write(f"{timestamp} - {msg}", *args, **kwargs)
+    else:
+        print(f"{timestamp} - {msg}", *args, **kwargs)
 
     if return_line:
         print("")
@@ -253,7 +274,7 @@ def finite_loss(loss):
 
 
 def record_run(output, config, *, stage, identity, resolved=None):
-    """保存本次调用的配置、依赖版本与源码身份，不覆盖此前运行记录。"""
+    """保存当前调用的简短配置与运行环境，不扫描源码。"""
 
     def public(value):
         """递归移除凭据字段并将配置转换为可序列化值。"""
@@ -272,14 +293,6 @@ def record_run(output, config, *, stage, identity, resolved=None):
             else str(value)
         )
 
-    source_root = Path(__file__).resolve().parents[1]
-    root = source_root.parent
-    source_files = list(source_root.rglob("*.py"))
-    source_files.extend((root / "scripts").rglob("*.sh"))
-    sources = {str(p.relative_to(root)): file_hash(p) for p in sorted(source_files)}
-    commit = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
-    )
     packages = {}
     for name in (
         "torch",
@@ -294,7 +307,7 @@ def record_run(output, config, *, stage, identity, resolved=None):
         except PackageNotFoundError:
             packages[name] = None
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    path = Path(output) / "metadata" / (stamp + ".json")
+    path = Path(output) / "runtime-info.json"
     atomic_json(
         path,
         {
@@ -305,8 +318,6 @@ def record_run(output, config, *, stage, identity, resolved=None):
             "python": platform.python_version(),
             "platform": platform.platform(),
             "packages": packages,
-            "git_commit": commit.stdout.strip() if commit.returncode == 0 else None,
-            "source_hashes": sources,
             "recorded_at_utc": stamp,
         },
     )

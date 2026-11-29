@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from statistics import mean, pstdev
 
-from apt_detection_agent.agent.trace import validate_trace
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import maximum_weight_matching
@@ -88,7 +87,7 @@ def training_signals(run, partition_attacks, universe):
     result = {
         "run_id": run["manifest"]["task"]["run_id"],
         "policy_hash": run["manifest"]["policy_hash"],
-        "source_run_hash": run["source_run_hash"],
+        "source_run_id": run["source_run_id"],
         "terminal_reward": incident_reward(predictions, attacks),
         **signal,
     }
@@ -204,8 +203,7 @@ def advantages(rewards, credits, lambda_dec=0.3, epsilon=1e-8):
 
 
 def trace_credit(run, reward, **parameters):
-    """从已核验执行轨迹提取证据生产和引用关系并计算信用。"""
-    validate_trace(run["spans"])
+    """从已提交执行轨迹提取证据生产和引用关系并计算信用。"""
     rows = [s["payload"] for s in run["spans"] if s["kind"] == "decision_end"]
     produced_evidence = []
     produced_anomaly = []

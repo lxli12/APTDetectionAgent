@@ -11,7 +11,6 @@ import torch
 from torch_geometric.data import Data
 
 from apt_detection_agent.preprocessing.events import view_records, view_manifest
-from apt_detection_agent.utils.storage import digest, file_hash
 
 TIME_COLUMNS = ("avg_idle_time", "max_idle_time", "min_idle_time")
 NODE_TYPES = ("file", "netflow", "subject")
@@ -61,18 +60,7 @@ def ocr_features(view, time_bounds):
         active_mask=torch.ones(len(nodes), dtype=torch.bool),
         node_type=torch.tensor([type_ids[types[node]] for node in node_ids]),
     )
-    manifest = view_manifest(
-        view,
-        node_ids,
-        digest(
-            {
-                "extractor": file_hash(__file__),
-                "columns": columns,
-                "normalization": "original_l2_and_idle_time",
-                "time_bounds": time_bounds,
-            }
-        ),
-    )
+    manifest = view_manifest(view, node_ids)
     return data, manifest
 
 

@@ -8,10 +8,8 @@ import sqlite3
 import networkx as nx
 
 from apt_detection_agent.environment import windows
-from apt_detection_agent.preprocessing import events
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.runtime import Progress, log_tqdm
-from apt_detection_agent.utils.storage import atomic_json, file_hash
 
 TYPE_NAMES = {
     "process": "SUBJECT_PROCESS",
@@ -78,7 +76,7 @@ def build_graph_store(index_path, destination):
                            attrs TEXT NOT NULL, roles INTEGER NOT NULL);
         CREATE TABLE windows(id INTEGER PRIMARY KEY, split TEXT NOT NULL,
                              start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL,
-                             source_path TEXT NOT NULL, source_hash TEXT NOT NULL,
+                             source_path TEXT NOT NULL,
                              edge_count INTEGER NOT NULL);
         CREATE TABLE edges(id TEXT PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
                            relation TEXT NOT NULL, ns INTEGER NOT NULL,
@@ -87,7 +85,7 @@ def build_graph_store(index_path, destination):
                            FOREIGN KEY(src) REFERENCES nodes(uuid),
                            FOREIGN KEY(dst) REFERENCES nodes(uuid));
         """)
-        for number, (split, path, hash_, view) in enumerate(
+        for number, (split, path, view) in enumerate(
             log_tqdm(
                 iter_source_views(index_path),
                 "Building shared graph store",
@@ -97,11 +95,6 @@ def build_graph_store(index_path, destination):
             1,
         ):
             bit = SPLITS[split]
-            ids = {n["node_uuid"] for n in view["nodes"]}
-            if len(ids) != len(view["nodes"]) or any(
-                not n.startswith("node:") for n in ids
-            ):
-                raise ValueError("Duplicate or unnamespaced public node identity")
             db.executemany(
                 """INSERT INTO nodes VALUES(?,?,?,?) ON CONFLICT(uuid)
                    DO UPDATE SET roles=nodes.roles | excluded.roles""",
@@ -116,27 +109,18 @@ def build_graph_store(index_path, destination):
                 ],
             )
             db.execute(
-                "INSERT INTO windows VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO windows VALUES(?,?,?,?,?,?)",
                 (
                     number,
                     split,
                     view["start_ns"],
                     view["end_ns"],
                     str(path),
-                    hash_,
                     len(view["edges"]),
                 ),
             )
             rows = []
             for order, edge in enumerate(view["edges"]):
-                if not (
-                    view["start_ns"] <= edge["event_ns"] < view["end_ns"]
-                    and edge["src_uuid"] in ids
-                    and edge["dst_uuid"] in ids
-                ):
-                    raise ValueError(
-                        "Public event is outside its source window or graph"
-                    )
                 rows.append(
                     (
                         edge["edge_id"],
@@ -186,23 +170,6 @@ def build_graph_store(index_path, destination):
               FROM edges e JOIN native_ids s ON s.uuid=e.src JOIN native_ids d ON d.uuid=e.dst;
             """)
             progress.update(1)
-    atomic_json(
-        destination.parent / "source.json",
-        {
-            "source_index": str(Path(index_path).resolve()),
-            "source_index_hash": file_hash(index_path),
-            "partition": index["partition"],
-            "store_hash": file_hash(destination),
-            "source_snapshot_hash": index["source_snapshot_hash"],
-            "idle_windows": index.get("idle_windows", []),
-            "native_identity": {
-                "index_id": "zero-based sorted public UUID bijection in native_ids",
-                "hash_id": "public UUID without node: prefix; not the upstream DB hash",
-                "event_table._id": "native event ordinal, not the original database row ID",
-            },
-        },
-        indent=2,
-    )
 
 
 def fuse_window(edges, fuse=True, *, endpoints=None):
@@ -227,28 +194,6 @@ def fuse_window(edges, fuse=True, *, endpoints=None):
     return [data["source"] for _, _, data in graph.edges(data=True)]
 
 
-def source_index(run_path, partition):
-    """只接收同一分区、正常训练和验证划分齐全的公开固定窗来源。"""
-    run = json.loads(Path(run_path).read_text())
-    candidates = []
-    for item in run["artifacts"].values():
-        path = Path(item["path"]) / "feature_views.json"
-        if item["kind"] != "feature_source_views" or not path.is_file():
-            continue
-        index = json.loads(path.read_text())
-        if index["partition"] != partition:
-            raise ValueError("Source graph partition differs from requested dataset")
-        if index["graph_mode"] == "fixed" and all(
-            index["views"].get(s) for s in ("train", "validation")
-        ):
-            candidates.append(path)
-    # 相同不可变输入可被多个方法引用；不同内容不能任意挑选。
-    unique = {file_hash(p): p for p in candidates}
-    if len(unique) != 1:
-        raise ValueError(f"Expected one complete public source, got {len(unique)}")
-    return next(iter(unique.values()))
-
-
 def iter_source_views(index_path):
     """依次读取已发布固定窗口视图，不重复遍历正文做验证。"""
     index_path = Path(index_path)
@@ -261,7 +206,7 @@ def iter_source_views(index_path):
             if not path.is_absolute():
                 path = index_path.parent / path
             view = json.loads(path.read_text())
-            yield split, path, ref["hash"], view
+            yield split, path, view
 
 
 @contextmanager

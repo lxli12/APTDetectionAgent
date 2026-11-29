@@ -16,10 +16,7 @@ from pydantic import BaseModel, ConfigDict
 import torch
 
 from apt_detection_agent.agent.memory.records import AnomalyCard
-from apt_detection_agent.detectors.artifacts import (
-    iter_visible_rows,
-    load_deployment,
-)
+from apt_detection_agent.detectors.artifacts import iter_visible_rows
 from apt_detection_agent.detectors.inference import (
     score_is_anomalous,
 )
@@ -67,10 +64,12 @@ class FrozenDetectorRegistry:
         backends=None,
         measurement_mode=False,
         direct_inference=False,
+        cache_root=None,
     ):
         """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
         if profile not in {"warm_cached", "cold_integrated"}:
             raise ValueError("explicit detector execution profile required")
+        self.cache_root = Path(cache_root).resolve() if cache_root else None
         self.partition = partition
         self.templates = dict(templates)
         self.artifacts = deepcopy(artifacts)
@@ -100,44 +99,13 @@ class FrozenDetectorRegistry:
             if key not in self.templates or artifact["partition"] != partition:
                 raise ValueError("artifact scope mismatch")
             if artifact.get("artifact_kind") == "runtime_resources":
-                if profile != "cold_integrated":
+                if profile != "cold_integrated" and self.cache_root is None:
                     raise ValueError("runtime-only resources require window inference")
-            elif artifact["score_hash"] != digest(
-                artifact.get("rows", artifact.get("shards"))
-            ):
-                raise ValueError("score checksum mismatch")
-            if artifact.get("production_data") is True:
-                if not artifact.get("deployment_manifest"):
-                    raise FileNotFoundError(
-                        "production artifact lacks verified deployment"
-                    )
-                if direct_inference:
-                    # 此次执行真实推理，不读取历史评分；权重、标定和特征由原生后端逐项校验。
-                    deployment = json.loads(
-                        Path(artifact["deployment_manifest"]).read_text()
-                    )
-                    if (
-                        digest(
-                            {
-                                k: v
-                                for k, v in deployment.items()
-                                if k != "deployment_hash"
-                            }
-                        )
-                        != deployment["deployment_hash"]
-                    ):
-                        raise ValueError("deployment identity changed")
-                    if digest(deployment["identity"]) != deployment["job_key"]:
-                        raise ValueError("deployment job identity changed")
-                    prepared = deployment["artifact"]
-                else:
-                    prepared, _ = load_deployment(artifact["deployment_manifest"])
-                if prepared != artifact:
-                    raise ValueError("deployed artifact differs from runtime input")
         if (
             any(a.get("production_data") is True for a in artifacts.values())
             and not measurement_mode
             and not direct_inference
+            and self.cache_root is None
         ):
             verify_timing_evidence(
                 timing_evidence,

@@ -25,7 +25,7 @@ from apt_detection_agent.learning.checkpoint import (
     validate_final_checkpoint,
 )
 from apt_detection_agent.learning.reward import advantages, score_run, trace_credit
-from apt_detection_agent.utils.configuration import MethodPaths, SEED
+from apt_detection_agent.utils.configuration import MethodPaths, SEED, context_settings
 from apt_detection_agent.utils.runtime import (
     append_metrics,
     finite_loss,
@@ -44,8 +44,9 @@ def train(config):
     """复用调查循环采样，独立计算奖励并执行同策略 LoRA 更新。"""
     if {"context_tokens", "max_new_tokens"} & config.keys():
         raise ValueError(
-            "configure RL token limits in context.max_input_tokens/max_output_tokens"
+            "所有模型的 context 预算统一配置在 configs/agent.yaml 的 defaults.context"
         )
+    config["context"] = context_settings(config.get("context"))
     max_grad_norm = config.get("max_grad_norm", 1.0)
     if (
         isinstance(max_grad_norm, bool)
@@ -246,6 +247,9 @@ def train(config):
                 )
                 runtime = {
                     **config,
+                    "model_name": config.get(
+                        "model_name", Path(config["base_model_path"]).name
+                    ),
                     "policy": {
                         "kind": "local",
                         "temperature": config.get("temperature", 0.7),

@@ -17,7 +17,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from apt_detection_agent.utils.configuration import SEED, agent_defaults
 from apt_detection_agent.utils.runtime import release_gpu_cache
-from apt_detection_agent.utils.storage import canonical, digest, file_hash
+from apt_detection_agent.utils.storage import canonical, digest, local_policy_identity
 
 
 @dataclass(frozen=True)
@@ -256,8 +256,6 @@ class APIClient(StatelessPolicy):
             "version_kind": self.version_kind,
             "version_evidence": self.version_evidence,
             "system_fingerprint": body.get("system_fingerprint"),
-            "request_hash": digest(payload),
-            "raw_response_hash": digest(body),
             "provider_response_id": body.get("id"),
             "reported_model": body.get("model"),
             "snapshot": self.model_snapshot,
@@ -482,7 +480,7 @@ class LocalPolicy(StatelessPolicy):
 
 
 def load_local_policy(config):
-    """只加载本地模型资源，并记录基础权重与适配器的内容身份。"""
+    """只加载本地模型资源，并记录选定基础模型与适配器的资源身份。"""
 
     # 独立运行仅在加载时设种子；RL 使用训练入口初始化的连续随机流。
     torch.manual_seed(SEED)
@@ -493,22 +491,6 @@ def load_local_policy(config):
         raise ValueError("prefill_chunk_size must be a positive integer or null")
     base = Path(config["base_model_path"]).resolve()
 
-    def fingerprint(root):
-        """计算实际本地模型资源身份并要求存在权重文件。"""
-        files = sorted(
-            p
-            for p in root.rglob("*")
-            if p.is_file()
-            and p.suffix
-            in {".json", ".safetensors", ".bin", ".model", ".txt", ".jinja"}
-        )
-        if not any(p.suffix in {".safetensors", ".bin"} for p in files):
-            raise ValueError("local model weights missing")
-        return digest({str(p.relative_to(root)): file_hash(p) for p in files})
-
-    base_hash = fingerprint(base)
-    if config.get("base_model_hash") and config["base_model_hash"] != base_hash:
-        raise ValueError("base model content changed")
     tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
     loading = {
         "torch_dtype": getattr(torch, config.get("dtype", "bfloat16")),
@@ -525,17 +507,15 @@ def load_local_policy(config):
         model = model.to(config.get("device", "cuda"))
     # 分块处理完整输入并延续同一 KV 缓存，限制预填充前馈层的临时显存峰值。
     model.generation_config.prefill_chunk_size = chunk_size
-    adapter_hash = None
     if config.get("adapter_path"):
         adapter = Path(config["adapter_path"]).resolve()
-        adapter_hash = fingerprint(adapter)
         model = PeftModel.from_pretrained(
             model,
             adapter,
             is_trainable=False,
             local_files_only=True,
         )
-    policy_hash = digest({"base": base_hash, "adapter": adapter_hash})
+    policy_hash = local_policy_identity(base, config.get("adapter_path"))
     if config.get("policy_hash") and config["policy_hash"] != policy_hash:
         raise ValueError("inference policy differs from frozen policy")
     policy = LocalPolicy(

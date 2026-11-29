@@ -12,11 +12,11 @@ from apt_detection_agent.utils.configuration import resolve_root_paths
 
 
 def detectorctl_main(argv=None):
-    """解析统一训练、验证、状态及配置结构命令并输出结果。"""
+    """解析统一训练、状态及配置结构命令并输出结果。"""
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"
     )
-    parser.add_argument("command", choices=["train", "verify", "status", "schema"])
+    parser.add_argument("command", choices=["train", "status", "schema"])
     parser.add_argument("--config", type=Path)
     parser.add_argument("--datasets_name", nargs="+", help="实际执行的数据集名称")
     parser.add_argument("--exp_name")

@@ -263,7 +263,6 @@ class MemoryController:
             memory.summaries["history"] = {
                 **summary,
                 "count": count,
-                "source_hash": digest(memory.queries[:count]),
             }
         return memory
 

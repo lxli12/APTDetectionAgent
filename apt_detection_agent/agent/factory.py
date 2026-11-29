@@ -18,7 +18,7 @@ from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.policy import APIClient, LocalPolicy, load_local_policy
 from apt_detection_agent.agent.validation import ActionValidator
 from apt_detection_agent.environment.apt_env import build_environment
-from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.utils.configuration import agent_defaults, context_settings
 
 
 class MemorySettings(BaseModel):
@@ -80,18 +80,11 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None):
             memory_factory=memory_factory,
             validator=ActionValidator(),
             ablations=config.get("ablations"),
-            retain_checkpoints=config.get("artifacts", {}).get(
-                "retain_checkpoints", False
-            ),
             memory_config=options,
+            model_name=config.get("model_name"),
         )
         cleanup.pop_all()
         return agent
-
-
-def api_policy_identity(provider):
-    """教师计划只核对供应商配置身份，不加载分词器或请求网络。"""
-    return APIClient(**provider).policy_hash
 
 
 def resolve_context(config, policy_config, tokenizer=None, model=None, **components):
@@ -102,7 +95,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     """
     if config.keys() & {"context_budget", "context_limits"}:
         raise ValueError("use context.max_input_tokens, not top-level context aliases")
-    options = dict(config.get("context", {}))
+    options = context_settings(config.get("context"))
     defaults = agent_defaults()["context"]
     allowed = {
         "context_window_tokens",

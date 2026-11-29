@@ -9,7 +9,7 @@ import yaml
 from apt_detection_agent.agent.factory import MemorySettings
 from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
 from apt_detection_agent.utils.configuration import (
-    agent_defaults,
+    context_settings,
     MethodPaths,
     load_yaml,
     merge,
@@ -17,17 +17,11 @@ from apt_detection_agent.utils.configuration import (
 )
 
 
-class Artifacts(BaseModel):
-    """配置是否额外保留历史检查点。"""
-
-    model_config = ConfigDict(extra="forbid")
-    retain_checkpoints: bool = False
-
-
 class RuntimeConfig(BaseModel):
     """组件私有选项由各工厂验证；运行层拒绝未声明顶层字段。"""
 
     model_config = ConfigDict(extra="forbid")
+    model_name: str
     data_root: Path
     exp_name: str
     evaluation: dict = Field(default_factory=dict)
@@ -36,7 +30,6 @@ class RuntimeConfig(BaseModel):
     policy: dict
     context: dict = Field(default_factory=dict)
     memory: MemorySettings = Field(default_factory=MemorySettings)
-    artifacts: Artifacts = Field(default_factory=Artifacts)
     ablations: dict[str, bool] = Field(default_factory=dict)
     source_checkpoint: str | None = None
 
@@ -58,7 +51,7 @@ def load_runtime(paths, overrides=()):
             layer = {part: layer}
         combined = merge(combined, layer)
     resolved = RuntimeConfig.model_validate(resolve_root_paths(combined))
-    resolved.context = merge(agent_defaults()["context"], resolved.context)
+    resolved.context = context_settings(resolved.context)
     return resolved
 
 

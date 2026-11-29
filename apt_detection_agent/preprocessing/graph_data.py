@@ -163,7 +163,7 @@ class GraphReindexer:
     ):
         """将边端点特征聚合为节点矩阵，保留配置指定的聚合顺序。"""
         if edge_index.min() != 0 and not self.is_warning:
-            print(
+            log(
                 "Warning: reshaping features with non-reindexed edge index leads to large cache stored in GPU memory."
             )
             self.is_warning = True

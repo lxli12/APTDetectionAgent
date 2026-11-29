@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from datetime import datetime
-import json
-from pathlib import Path
 
 import yaml
 
-from apt_detection_agent.agent.trace import validate_trace
+from apt_detection_agent.agent.trace import trace_decisions
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root
@@ -86,7 +84,7 @@ def semantic_signature(calls):
 
 def assess(records):
     """依据实际执行及证据使用判断轨迹技能和有效决策比例。"""
-    calls = validate_trace(records)
+    calls = trace_decisions(records)
     T = len(calls)
     if (calls[-1].get("result") or {}).get("status") != "ok":
         raise ValueError("trajectory ends in illegal tool state")
@@ -217,49 +215,14 @@ def assess(records):
     }
 
 
-def verify_candidate(candidate, label_metadata=None, universe_path=None):
-    """核验教师来源、完整执行及训练奖励对应的候选身份。"""
+def read_candidate(candidate, label_metadata=None, universe_path=None):
+    """读取模型实际产生的短段轨迹，训练奖励仍只在独立标签端计算。"""
     run = read_completed_run(candidate["run_path"])
-    identity = json.loads((Path(candidate["run_path"]) / "attempt.json").read_text())
-    if (
-        identity["task"] != run["manifest"]["task"]
-        or identity["policy_hash"] != run["manifest"]["policy_hash"]
-        or identity["config_hash"] != candidate.get("config_hash")
-        or any(
-            identity[key] != candidate.get(key)
-            for key in ("teacher", "task_family_id", "protocol_hash")
-        )
-    ):
-        raise ValueError(
-            "candidate teacher/family/protocol differs from executed attempt"
-        )
-
-    inventory = version_inventory(run["spans"])
-    if (
-        inventory != candidate.get("version_inventory")
-        or inventory["missing_provenance"]
-        or not inventory["calls"]
-    ):
-        raise ValueError("candidate lacks complete actual teacher version provenance")
-    if label_metadata is None or universe_path is None:
-        raise ValueError("label metadata and episode universe are required")
-
-    receipt = score_run(candidate["run_path"], label_metadata, universe_path)
-    body = {k: v for k, v in receipt.items() if k != "signal_hash"}
-    if (
-        digest(body) != receipt.get("signal_hash")
-        or receipt.get("source_run_hash") != run["source_run_hash"]
-        or receipt.get("run_id") != candidate["trajectory_id"]
-        or receipt.get("policy_hash") != run["manifest"]["policy_hash"]
-    ):
-        raise ValueError("evaluation receipt does not match completed execution")
-    if (
-        run["spans"] != candidate["spans"]
-        or not run["manifest"]["production_data"]
-        or run["manifest"]["termination_reason"] == "protocol_invalid_limit"
-    ):
-        raise ValueError("candidate is not a legal production trajectory")
-    return run
+    if not run["manifest"]["production_data"]:
+        raise ValueError("fixture runs are not production SFT candidates")
+    if label_metadata is not None and universe_path is not None:
+        score_run(candidate["run_path"], label_metadata, universe_path)
+    return {**candidate, "spans": run["spans"]}
 
 
 def select_corpus(
@@ -280,7 +243,7 @@ def select_corpus(
     # 验证并分组候选轨迹，同时记录拒绝原因。
     for candidate in sorted(candidates, key=lambda c: c["trajectory_id"]):
         try:
-            verify_candidate(candidate, label_metadata, universe_path)
+            candidate = read_candidate(candidate, label_metadata, universe_path)
             quality = assess(candidate["spans"])
             if not quality["accepted"]:
                 raise ValueError("effective-step quality threshold")
@@ -292,7 +255,7 @@ def select_corpus(
         balance = (
             candidate["partition"],
             candidate.get("campaign_id", "mixed"),
-            candidate["teacher"]["family"],
+            candidate["model"]["name"],
             candidate.get("anomaly_view", "mixed"),
         )
         buckets[quality["primary_type"]][balance].append(
@@ -343,15 +306,15 @@ def select_corpus(
         "deficits": deficits,
         "rejected": rejected,
         "partition_distribution": dict(Counter(c["partition"] for c in accepted)),
-        "teacher_distribution": dict(Counter(c["teacher"]["family"] for c in accepted)),
+        "model_distribution": dict(Counter(c["model"]["name"] for c in accepted)),
         "primary_distribution": dict(
             Counter(c["quality"]["primary_type"] for c in accepted)
         ),
-        "source_span_hashes": [c["spans"][-1]["span_hash"] for c in accepted],
-        "teacher_version_records": [
+        "source_span_ids": [c["spans"][-1]["span_id"] for c in accepted],
+        "model_version_records": [
             {
                 "trajectory_id": c["trajectory_id"],
-                "teacher": c["teacher"],
+                "model": c["model"],
                 "protocol_hash": c.get("protocol_hash"),
                 "inventory": c["version_inventory"],
             }
@@ -371,7 +334,7 @@ def select_corpus(
 
 
 def review_packet(candidates, manifest, count=32, reviewer_type="human"):
-    """按技能和教师分层生成确定性的审阅样本包。"""
+    """按技能和模型分层生成确定性的审阅样本包。"""
     if type(count) is not int or count < 1:
         raise ValueError("freeze a positive review count")
     if reviewer_type not in {"human", "assistant"}:
@@ -380,9 +343,9 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
         count = len(candidates)  # 替代审阅模式覆盖全部候选轨迹。
     groups = defaultdict(list)
     for row in candidates:
-        groups[(row["quality"]["primary_type"], row["teacher"]["family"])].append(row)
+        groups[(row["quality"]["primary_type"], row["model"]["name"])].append(row)
     if count < len(groups):
-        raise ValueError("review sample must cover every observed skill/teacher group")
+        raise ValueError("review sample must cover every observed skill/model group")
     ordered = []
     for key in sorted(groups):
         groups[key].sort(
@@ -390,7 +353,7 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
                 {
                     "seed": SEED,
                     "trajectory": c["trajectory_id"],
-                    "span": c["spans"][-1]["span_hash"],
+                    "span": c["spans"][-1]["span_id"],
                 }
             )
         )
@@ -402,15 +365,15 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
         "reviewer_type": reviewer_type,
         "coverage": "all" if reviewer_type == "assistant" else "stratified_sample",
         "requested_count": count,
-        "selection_hash": digest(manifest["source_span_hashes"]),
+        "selection_hash": digest(manifest["source_span_ids"]),
         "quality_policy_hash": manifest["quality_policy_hash"],
         "samples": [
             {
                 "trajectory_id": c["trajectory_id"],
-                "source_span_hash": c["spans"][-1]["span_hash"],
+                "source_span_id": c["spans"][-1]["span_id"],
                 "run_path": c["run_path"],
                 "primary_type": c["quality"]["primary_type"],
-                "teacher": c["teacher"]["family"],
+                "model": c["model"]["name"],
             }
             for c in ordered
         ],
@@ -429,7 +392,7 @@ def pending_receipt(packet):
         "decisions": [
             {
                 "trajectory_id": s["trajectory_id"],
-                "source_span_hash": s["source_span_hash"],
+                "source_span_id": s["source_span_id"],
                 "verdict": "pending",
                 "note": "",
             }
@@ -439,7 +402,7 @@ def pending_receipt(packet):
 
 
 def version_inventory(spans):
-    """汇总实际教师调用的版本证据、时间范围及用量。"""
+    """汇总实际模型调用的版本证据、时间范围及用量。"""
     calls = [r["payload"] for r in spans if r["kind"] == "llm"]
     groups, times = {}, []
     missing = 0
@@ -447,11 +410,7 @@ def version_inventory(spans):
     for call in calls:
         meta = call.get("provider_metadata") or {}
         when = meta.get("observed_at_utc")
-        if (
-            not when
-            or not meta.get("request_hash")
-            or not meta.get("raw_response_hash")
-        ):
+        if not when:
             missing += 1
             continue
         identity = {
@@ -509,7 +468,7 @@ def verify_corpus_review(corpus):
         or packet.get("packet_hash")
         != digest({k: v for k, v in packet.items() if k != "packet_hash"})
         or receipt.get("packet_hash") != packet["packet_hash"]
-        or packet.get("selection_hash") != digest(corpus.get("source_span_hashes", []))
+        or packet.get("selection_hash") != digest(corpus.get("source_span_ids", []))
         or packet.get("quality_policy_hash") != corpus.get("quality_policy_hash")
     ):
         raise ValueError(
@@ -523,7 +482,7 @@ def verify_corpus_review(corpus):
         raise ValueError("reviewer type differs from frozen review policy")
     if reviewer_type == "assistant" and (
         packet.get("coverage") != "all"
-        or packet.get("requested_count") != len(corpus.get("source_span_hashes", []))
+        or packet.get("requested_count") != len(corpus.get("source_span_ids", []))
         or not isinstance(receipt.get("reviewer_model"), str)
         or not receipt["reviewer_model"].strip()
         or any(
@@ -543,19 +502,17 @@ def verify_corpus_review(corpus):
             "trajectory review requires a timezone-aware timestamp"
         ) from exc
     samples = packet.get("samples", [])
-    expected = {(s["trajectory_id"], s["source_span_hash"]) for s in samples}
+    expected = {(s["trajectory_id"], s["source_span_id"]) for s in samples}
     decisions = receipt.get("decisions", [])
     if (
         not samples
         or len(expected) != len(samples)
         or len(decisions) != len(expected)
-        or {(d["trajectory_id"], d["source_span_hash"]) for d in decisions} != expected
+        or {(d["trajectory_id"], d["source_span_id"]) for d in decisions} != expected
         or any(d.get("verdict") != "approve" for d in decisions)
-        or any(
-            s["source_span_hash"] not in corpus["source_span_hashes"] for s in samples
-        )
+        or any(s["source_span_id"] not in corpus["source_span_ids"] for s in samples)
         or len(samples)
-        != min(packet["requested_count"], len(corpus["source_span_hashes"]))
+        != min(packet["requested_count"], len(corpus["source_span_ids"]))
     ):
         raise ValueError(
             "review sample pending/rejected/changed; reexecute corrections and reselect"
@@ -609,7 +566,7 @@ def trace_to_decisions(trajectory):
                     "task_family_id": trajectory["task_family_id"],
                     "primary_type": quality["primary_type"],
                     "partition": trajectory["partition"],
-                    "teacher": trajectory["teacher"],
+                    "model": trajectory["model"],
                     "verified": True,
                     "trajectory_id": trajectory["trajectory_id"],
                 }

@@ -30,7 +30,7 @@ from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.configuration import MethodPaths, load_yaml
 from apt_detection_agent.utils.runtime import log_tqdm
-from apt_detection_agent.utils.storage import ROOT, atomic_json, digest, file_hash
+from apt_detection_agent.utils.storage import ROOT, digest
 
 
 def prepare_graph(index_path, config, partition):
@@ -41,7 +41,7 @@ def prepare_graph(index_path, config, partition):
         / "graphs"
         / digest(
             {
-                "snapshot": index["source_snapshot_hash"],
+                "snapshot": index["source_id"],
                 "views": index["views"],
                 "window_ns": index["window_ns"],
             }
@@ -58,14 +58,6 @@ def prepare_graph(index_path, config, partition):
             temporary.unlink(missing_ok=True)
             build_graph_store(index_path, temporary)
             temporary.replace(graph_store)
-            atomic_json(
-                shared / "source.json",
-                {
-                    "partition": partition,
-                    "source_index_hash": file_hash(index_path),
-                    "source_snapshot_hash": index["source_snapshot_hash"],
-                },
-            )
     return graph_store
 
 
@@ -166,12 +158,6 @@ def featurize_ocr(index, profile):
         for role in ("train", "validation")
     }
     vocabulary = views["train"][0]["relation_vocabulary"]
-    if any(
-        view["relation_vocabulary"] != vocabulary
-        for values in views.values()
-        for view in values
-    ):
-        raise ValueError("relation vocabulary differs across benign windows")
     profile = {
         **profile,
         "num_relations": 2 * len(typed_relation_vocabulary(vocabulary)),

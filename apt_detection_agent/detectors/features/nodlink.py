@@ -298,7 +298,7 @@ def sanitize_string(s):
                 else:
                     newline.append("hash")
             except Exception:
-                print(s)
+                continue
     split_path = [item for item in filter(lambda x: x != "", newline)]
     return split_path
 

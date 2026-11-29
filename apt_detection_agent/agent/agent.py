@@ -22,7 +22,7 @@ from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.trace import load_checkpoint
-from apt_detection_agent.environment.event_store import EventRecorder, store_payload
+from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.environment.tools.feedback import (
     is_contract_error,
@@ -31,7 +31,7 @@ from apt_detection_agent.environment.tools.feedback import (
 from apt_detection_agent.environment.tools.interface import ToolCall
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.runtime import ResourceMeter, timed
-from apt_detection_agent.utils.storage import digest, durable_json, sync_directory
+from apt_detection_agent.utils.storage import digest, durable_json
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -45,16 +45,18 @@ class RunState:
     meter: ResourceMeter
     settings: dict
     initial_decisions: int
+    initial_counters: dict
     observation: dict
     resumed: bool
     window_summary: str = "No model assessment for this window yet."
     printed_window: int | None = None
     compaction_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
+    source_checkpoint: str | None = None
 
 
 class APTDetectionAgent:
-    """教师生成、策略测试和同策略强化学习共用的调查执行循环。"""
+    """模型轨迹生成、策略测试和强化学习共用的调查执行循环。"""
 
     def __init__(
         self,
@@ -65,22 +67,20 @@ class APTDetectionAgent:
         memory_factory: MemoryFactory,
         validator,
         ablations=None,
-        retain_checkpoints=False,
         memory_config=None,
+        model_name=None,
     ):
         """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
-        self.env, self.policy, self.output = env, policy, output
+        self.env, self.policy, self.output = env, policy, Path(output)
         self.paths = MethodPaths(Path(output), "agent")
         self.memory_factory = memory_factory
         self.validator = validator
         self.memory_config = memory_config or {}
+        self.model_name = model_name or getattr(policy, "model", type(policy).__name__)
         self.state = None
         self._recorder = None
         self.task = None
         self.builder = context_builder
-        if type(retain_checkpoints) is not bool:
-            raise ValueError("retain_checkpoints must be boolean")
-        self.retain_checkpoints = retain_checkpoints
         self.ablations = {
             name: getattr(self.builder, name, False)
             for name in (
@@ -142,14 +142,16 @@ class APTDetectionAgent:
 
     def _initialize_run(self, task, resume, source_checkpoint):
         """按新运行、原地恢复或独立续跑装配状态，并绑定记忆读取接口。"""
+        source_checkpoint = (
+            str(Path(source_checkpoint).resolve()) if source_checkpoint else None
+        )
         checkpoint = self.paths.runtime / "checkpoint.json"
         if resume and not checkpoint.is_file():
             raise FileNotFoundError("resume requires an existing checkpoint.json")
         if resume and source_checkpoint:
             raise ValueError("choose resume or source_checkpoint, not both")
         if not resume and any(
-            (self.paths.traces / name).exists()
-            for name in ("events.jsonl", "trace.json")
+            (self.paths.traces / name).exists() for name in ("decisions", "trace.json")
         ):
             raise ValueError("run output exists; use resume")
         memory = self.memory_factory(task.run_id, task.partition)
@@ -181,6 +183,7 @@ class APTDetectionAgent:
                 "ablations": digest(self.ablations),
             },
             recover_sequence,
+            model_name=self.model_name,
         )
         self._recorder = recorder
         if resume:
@@ -193,48 +196,40 @@ class APTDetectionAgent:
             raise ValueError("run output exists; use resume")
         initial_decisions = 0
         if source_checkpoint and not resume:
-            bundle = load_checkpoint(source_checkpoint, task.source_checkpoint_hash)
-            state = bundle["state"]
-            for key in (
-                "memory_contract",
-                "memory_implementation",
-            ):
-                if state.get("runner_settings", {}).get(key) != settings[key]:
-                    raise ValueError(
-                        "source checkpoint uses a different runtime contract"
-                    )
-            if state.get("ablations") != self.ablations:
-                raise ValueError("continuation changes ablations")
-            if digest(state["memory"]) != task.initial_memory_hash:
-                raise ValueError("initial memory differs from task")
+            state = load_checkpoint(source_checkpoint)
+            if state["window_index"] != task.start_window:
+                raise ValueError("checkpoint must precede the requested start window")
             observation = env.start_from_snapshot(state["environment"], task)
             prior = copy.deepcopy(state["memory"])
             prior["run_id"] = task.run_id
             prior["provisional_snapshots"] = []
             memory.restore(prior)
             initial_decisions = env.decisions
+            recorder.set_window(env.replay.sequence, env.manifest)
             recorder.append(
                 "initial_state",
                 {
-                    "source_checkpoint_hash": task.source_checkpoint_hash,
-                    "source_span_hash": bundle["source_span_hash"],
-                    "source_memory_hash": digest(state["memory"]),
-                    "initial_memory_hash": digest(memory.snapshot()),
+                    "source_checkpoint": str(Path(source_checkpoint).resolve()),
+                    "source_window": state["window_index"],
                     "memory": memory.snapshot(),
                     "visible_until_exclusive": env.visible_until,
                     "initial_policy_decisions": initial_decisions,
                     "initial_incidents": [
-                        c["provisional_malicious_nodes"]
-                        for c in memory.cases.values()
-                        if c["provisional_malicious_nodes"]
-                        and c["status"] not in CLOSED_CASE_STATUSES
+                        case["provisional_malicious_nodes"]
+                        for case in memory.cases.values()
+                        if case["provisional_malicious_nodes"]
+                        and case["status"] not in CLOSED_CASE_STATUSES
                     ],
                 },
             )
-        elif task.source_checkpoint_hash and not resume:
-            raise ValueError("source checkpoint required by task")
         elif resume:
             initial_decisions = state["initial_decisions"]
+        else:
+            if task.start_window != 1:
+                raise ValueError(
+                    "starting after window 1 requires its saved checkpoint"
+                )
+            recorder.set_window(env.replay.sequence, env.manifest)
         env.configure_investigation(
             self.ablations,
             lambda arguments: memory.read_memory(
@@ -244,6 +239,7 @@ class APTDetectionAgent:
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
+            recorder.set_window(env.replay.sequence, env.manifest)
         # 关键字装配防止新增展示字段把恢复的 LoopControl 错放进 window_summary。
         run = RunState(
             memory=memory,
@@ -251,14 +247,22 @@ class APTDetectionAgent:
             meter=meter,
             settings=settings,
             initial_decisions=initial_decisions,
+            initial_counters=(
+                state["initial_counters"]
+                if resume
+                else copy.deepcopy(env.snapshot(include_components=False)["counters"])
+            ),
             observation=observation,
             resumed=resume,
+            source_checkpoint=(
+                state.get("source_checkpoint") if resume else source_checkpoint
+            ),
             loop_control=(
                 LoopControl(**state["loop_control"]) if resume else LoopControl()
             ),
         )
         if not resume:
-            self._save_checkpoint(run)
+            self._save_checkpoint(run, window_start=True)
         if env.pending_advance:
             # 已提交窗口不在恢复时重复输出；新窗口重新收集模型判断。
             run.printed_window = env.visible_until
@@ -308,7 +312,6 @@ class APTDetectionAgent:
                     {
                         "result": env.last_result.model_dump(),
                         "memory_updates": "none; window submission failed",
-                        "memory_hash": digest(memory.snapshot()),
                     },
                     parent,
                 )
@@ -366,7 +369,6 @@ class APTDetectionAgent:
         parent = recorder.append(
             "decision_start",
             {
-                "context_hash": context["context_hash"],
                 "context": context,
                 "memory_version": memory.version,
             },
@@ -474,13 +476,7 @@ class APTDetectionAgent:
             context,
             env.observe()["visible_until_exclusive"],
             requested=response,
-            result_ref=(
-                store_payload(self.paths.traces, "tool", result.model_dump())[
-                    "$artifact"
-                ]
-                if result
-                else None
-            ),
+            result_ref=recorder.result_reference() if result else None,
             memory_changes=memory_changes,
         )
         self._complete_step(
@@ -515,7 +511,6 @@ class APTDetectionAgent:
         first = memory.queries[first_index]["decision_id"]
         last = memory.queries[end - 1]["decision_id"]
         provenance = {
-            "source_hash": digest(memory.queries[:end]),
             "first_decision_id": first,
             "last_decision_id": last,
             "start_index": first_index,
@@ -624,7 +619,6 @@ class APTDetectionAgent:
             "decision": decision.model_dump() if decision else response,
             "result": result.model_dump() if result else None,
             "memory_version": memory.version,
-            "memory_hash": digest(memory.snapshot()),
             "usage": policy_meta,
             "elapsed_seconds": time.perf_counter() - started,
             "context_seconds": context_seconds,
@@ -724,15 +718,21 @@ class APTDetectionAgent:
             )
 
     @timed("checkpoint.agent_total")
-    def _save_checkpoint(self, run):
-        """同步当前产物后发布完整恢复状态，可按配置保留历史提交点。"""
+    def _save_checkpoint(self, run, *, window_start=False):
+        """保存最新恢复位置；每个窗口另存调查开始前的检查点。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         settings, initial_decisions = run.settings, run.initial_decisions
         state = {
             "policy_hash": self.policy.policy_hash,
+            "model_name": self.model_name,
+            "source_checkpoint": run.source_checkpoint,
             "runner_settings": settings,
             "ablations": self.ablations,
             "trace_sequence": recorder.sequence,
+            "run_root": str(self.output.resolve()),
+            "window_index": env.replay.sequence,
+            "phase": "window_start" if window_start else "window_completed",
+            "initial_counters": run.initial_counters,
             "environment": env.snapshot(),
             "memory": memory.snapshot(),
             "visible_until_exclusive": env.visible_until,
@@ -741,22 +741,27 @@ class APTDetectionAgent:
             "loop_control": run.loop_control.snapshot(),
         }
 
-        for name in ("observations", "responses", "records", "contexts"):
-            folder = self.paths.traces / name
-            if folder.is_dir():
-                sync_directory(folder)
-        # 检查点是已提交事实边界；推进下一窗口必须晚于此处成功返回。
-        durable_json(self.paths.runtime / "checkpoint.json", state)
-        if self.retain_checkpoints:
+        if window_start:
+            # win-000010 是第 10 窗开始调查前的状态；从 10 跑 1 窗只处理第 10 窗。
             durable_json(
-                self.paths.runtime / "checkpoints" / (digest(state)[7:] + ".json"),
+                self.paths.runtime
+                / "checkpoints"
+                / f"win-{env.replay.sequence:06d}.json",
                 state,
             )
+        durable_json(self.paths.runtime / "checkpoint.json", state)
 
     def _open_next_window(self, run):
         """已提交调查之后开放新窗口；失败保留刚完成的 Agent 提交。"""
         env, memory = self.env, run.memory
         self._print_window_summary(run)
+        if self.task.window_count is not None and env.replay.sequence >= (
+            self.task.start_window + self.task.window_count - 1
+        ):
+            env.stop("window_range_complete")
+            run.observation = env.observe()
+            self._save_checkpoint(run)
+            return
         run.observation = env.open_next_window()
         run.window_summary = "No model assessment for this window yet."
         run.meter.close_window(env.previous_window_finished_monotonic)
@@ -764,9 +769,11 @@ class APTDetectionAgent:
             run.meter.window_started = env.window_started_monotonic
             memory.ingest(env)
             wake = {} if self.ablations["disable_memory"] else memory.wake(env)
+            run.recorder.set_window(env.replay.sequence, env.manifest)
             run.recorder.append(
                 "window_opened", {"window": run.observation.get("window"), "wake": wake}
             )
+            self._save_checkpoint(run, window_start=True)
 
     def _print_window_summary(self, run):
         """每个已完成窗口只输出一次模型调查摘要。"""
@@ -789,6 +796,8 @@ class APTDetectionAgent:
         }
         summary = {
             "task": task.model_dump(),
+            "model_name": self.model_name,
+            "source_checkpoint": getattr(run, "source_checkpoint", None),
             "policy_hash": self.policy.policy_hash,
             "runner_settings": run.settings,
             "loop_control": run.loop_control.snapshot(),
@@ -798,7 +807,11 @@ class APTDetectionAgent:
             "status": (
                 "failed"
                 if env.reason in {"policy_error", "runtime_error", "tool_error"}
-                else "completed" if env.reason == "stream_exhausted" else "stopped"
+                else (
+                    "completed"
+                    if env.reason in {"stream_exhausted", "window_range_complete"}
+                    else "stopped"
+                )
             ),
             "termination_reason": env.reason,
             "production_data": env.production_data,
@@ -814,15 +827,34 @@ class APTDetectionAgent:
             ),
         }
         totals = self._event_totals(events)
-        token_usage = {"input_tokens": env.input_tokens, **totals["usage"]}
+        token_usage = {
+            "input_tokens": env.input_tokens
+            - run.initial_counters.get("input_tokens", 0),
+            **totals["usage"],
+        }
         meter.close_window()
         telemetry = meter.report()
         state = env.snapshot()
         counters = state["counters"]
+        for key in (
+            "calls",
+            "decisions",
+            "input_tokens",
+            "output_bytes",
+            "successful",
+            "failed",
+            "empty_queries",
+            "successful_queries",
+        ):
+            counters[key] -= run.initial_counters.get(key, 0)
+        counters["categories"] = {
+            key: value - run.initial_counters.get("categories", {}).get(key, 0)
+            for key, value in counters["categories"].items()
+        }
         categories = counters["categories"]
         telemetry.update(
-            policy_decisions=env.decisions,
-            tool_calls_attempted=env.calls,
+            policy_decisions=counters["decisions"],
+            tool_calls_attempted=counters["calls"],
             tool_calls_successful=counters["successful"],
             tool_calls_failed_or_invalid=counters["failed"],
             analytical_tool_calls=categories["detector"] + categories["provenance"],
@@ -836,7 +868,7 @@ class APTDetectionAgent:
             released_unique_nodes=state["released_unique_nodes"],
             released_unique_edges=state["released_unique_edges"],
             tool_output_bytes=counters["output_bytes"],
-            input_tokens=env.input_tokens,
+            input_tokens=counters["input_tokens"],
             successful_empty_query_calls=counters["empty_queries"],
             successful_query_calls=counters["successful_queries"],
             budget_exhaustion=counters["exhaustion"],

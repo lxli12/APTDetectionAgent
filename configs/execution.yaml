@@ -1,9 +1,12 @@
 # 按阶段管理训练调度和冻结模型推理资源。
 detector_training:
+  # 每次调用内部顺序执行；多个 tmux 可各自运行独立训练进程。
   workers: 1
   device: cuda:0
+  # 服务器为 64 个物理核、128 个逻辑 CPU；按四个并行训练进程各 16 线程设置起始值，不绑定核心。
   cpu_threads: 16
-  embedding_workers: 15
+  # VELOX、ORTHRUS、NODLINK 的词向量线程；OCR 不使用。与张量计算线程分别控制，不表示额外预留 16 个核心。
+  embedding_workers: 16
 detector_inference:
   workers: 4
   python: null

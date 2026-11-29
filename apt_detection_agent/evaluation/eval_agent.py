@@ -9,16 +9,15 @@ from pathlib import Path
 from statistics import mean, pstdev
 
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.trace import (
     read_investigation,
+    investigation_completed,
     read_trace_document,
     run_metadata_path,
     trace_path,
 )
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import (
-    _history_by_lineage,
     confusion_metrics,
     evaluate_run,
     ratio,
@@ -146,152 +145,41 @@ def report_main(argv=None):
 
 
 def read_completed_run(path):
-    """核验当前格式的完整训练轨迹并重建决策和临时案件快照。"""
+    """读取已完成的全程或限定窗口调查，按新格式提取 SFT 与奖励所需事实。"""
     root = Path(path)
     paths = MethodPaths(root, "agent")
-    files = {
-        "run.json": paths.runtime / "run.json",
-        "events.jsonl": paths.traces / "events.jsonl",
-        "investigation.json": paths.predictions / "investigation.json",
-    }
-    names = tuple(files)
-    for name in names:
-        source = files[name]
-        if source.is_symlink() or not source.is_file():
-            raise ValueError("run requires regular completed artifacts")
-    hashes = {name: file_hash(files[name]) for name in names}
     manifest = json.loads(run_metadata_path(root).read_text())
-    task = manifest["task"]
-    if manifest.get("status") == "failed":
-        raise ValueError("failed execution cannot be used as a completed rollout")
-    if task["split_role"] != "agent_train" or manifest.get("done") is not True:
-        raise ValueError("training signals require completed Agent-Train rollouts")
-    if not manifest.get("policy_hash") or not manifest.get("termination_reason"):
-        raise ValueError("missing completed run identity")
-    ablations = manifest.get("ablations")
-    if (
-        not isinstance(ablations, dict)
-        or set(ablations)
-        != {
-            "disable_memory",
-            "disable_detector",
-            "disable_history",
-            "disable_compaction",
-        }
-        or any(type(v) is not bool for v in ablations.values())
+    if manifest["task"]["split_role"] != "agent_train" or not investigation_completed(
+        manifest
     ):
-        raise ValueError("completed run requires explicit ablation identity")
-    resources = {
-        **task["resource_hashes"],
-        "policy": manifest["policy_hash"],
-        "ablations": digest(ablations),
-    }
-    tool_result = None
-    spans, previous, decisions, snapshots = [], None, [], []
-    initial_incidents, initial_state = [], None
-    pending = None
-    context = None
-    # 顺序验证跨度链并重建实际执行的状态和卡片来源。
-    for row in read_trace_document(trace_path(root))["events"]:
-        body = {key: value for key, value in row.items() if key != "span_hash"}
-        if (
-            row["sequence_id"] != len(spans) + 1
-            or row["previous_hash"] != previous
-            or row["span_hash"] != digest(body)
-            or row["rollout_id"] != task["run_id"]
-            or row["resource_refs"] != resources
-        ):
-            raise ValueError("span integrity or resource identity mismatch")
-        if row["kind"] == "initial_state":
-            state = row["payload"]
-            if (
-                spans
-                or initial_state is not None
-                or not task.get("source_checkpoint_hash")
-            ):
-                raise ValueError("unexpected warm-start initial state")
-            memory = state["memory"]
-            if (
-                state["source_checkpoint_hash"] != task["source_checkpoint_hash"]
-                or state["source_memory_hash"] != task["initial_memory_hash"]
-                or state["initial_memory_hash"] != digest(memory)
-                or state["visible_until_exclusive"]
-                != task["initial_visible_until_exclusive"]
-                or memory["run_id"] != task["run_id"]
-                or memory["partition"] != task["partition"]
-            ):
-                raise ValueError("warm-start source/memory identity mismatch")
-            initial_incidents = [
-                case["provisional_malicious_nodes"]
-                for case in memory["cases"].values()
-                if case["provisional_malicious_nodes"]
-                and case["status"] not in CLOSED_CASE_STATUSES
-            ]
-            if state["initial_incidents"] != initial_incidents:
-                raise ValueError("initial incidents differ from public warm memory")
-            initial_state = state
-        elif row["kind"] == "decision_start":
-            if pending is not None:
-                raise ValueError("incomplete decision boundary")
-            pending = row["span_id"]
-            context = row["payload"].get("context")
-            tool_result = None
-        elif row["kind"] == "decision_end":
-            if pending is None or row["parent_span_id"] != pending:
-                raise ValueError("decision end has no matching start")
-            decision = dict(row["payload"])
-            if "context_ref" in decision:
-                if decision["context_ref"] != pending or context is None:
-                    raise ValueError("decision refers to a missing context")
-                decision["context"] = context
-            decisions.append(decision)
-            pending = None
-        elif row["kind"] == "tool":
-            if (
-                pending is None
-                or row["parent_span_id"] != pending
-                or tool_result is not None
-            ):
-                raise ValueError("invalid tool producer boundary")
-            tool_result = row["payload"]
-        elif row["kind"] == "memory_transaction":
-            snapshot = row["payload"].get("provisional")
-            if snapshot is not None:
-                if pending is None or snapshot["decision_index"] != len(decisions):
-                    raise ValueError("provisional snapshot belongs to another decision")
-                snapshots.append(snapshot)
-        previous = row["span_hash"]
-        spans.append(row)
-    if pending is not None or not decisions:
-        raise ValueError("rollout has incomplete or empty decisions")
-    if task.get("source_checkpoint_hash") and initial_state is None:
-        raise ValueError("warm task lacks its pinned source memory")
+        raise ValueError("training signals require a completed Agent-Train segment")
+    spans = read_trace_document(trace_path(root))["events"]
+    starts, decisions, snapshots = {}, [], []
+    initial_incidents = []
+    for row in spans:
+        kind, payload = row["kind"], row["payload"]
+        if kind == "initial_state":
+            initial_incidents = payload["initial_incidents"]
+        elif kind == "decision_start":
+            starts[row["span_id"]] = payload["context"]
+        elif kind == "decision_end":
+            decisions.append({**payload, "context": starts[payload["context_ref"]]})
+        elif kind == "memory_transaction" and payload.get("provisional") is not None:
+            snapshots.append(payload["provisional"])
     investigation = read_investigation(root)
-    history = investigation["alert_history"]
-    grouped = _history_by_lineage(history)
-    alerts = investigation["alerts"]
-    expected = {
-        key: rows[-1] for key, rows in grouped.items() if rows[-1]["status"] == "active"
-    }
-    if (
-        len(alerts) != len(expected)
-        or {row["alert_id"]: row for row in alerts} != expected
-    ):
-        raise ValueError("final alerts differ from executed version history")
-    if any(
-        file_hash(files[name]) != expected_hash
-        for name, expected_hash in hashes.items()
-    ):
-        raise ValueError("run changed during post-rollout evaluation")
     return {
         "manifest": manifest,
         "snapshots": snapshots,
-        "alerts": alerts,
+        "alerts": investigation["alerts"],
         "initial_incidents": initial_incidents,
         "decisions": decisions,
         "spans": spans,
-        "artifact_hashes": hashes,
-        "source_run_hash": digest(hashes),
+        "artifact_paths": {
+            "run": str(paths.runtime / "run.json"),
+            "decisions": str(trace_path(root)),
+            "investigation": str(paths.predictions / "investigation.json"),
+        },
+        "source_run_id": manifest["task"]["run_id"],
     }
 
 
@@ -380,7 +268,14 @@ def evaluate_agent_output(settings, output):
         "partition": settings["task"]["partition"],
         "run_status": manifest["status"],
         "purpose": "agent_evaluation",
-        "evaluation_period": "full_fixed_test_graph_population",
+        "evaluation_period": (
+            "full_population_at_segment_end"
+            if settings["task"].get("window_count") is not None
+            or settings["task"].get("start_window", 1) != 1
+            else "full_fixed_test_graph_population"
+        ),
+        "start_window": settings["task"]["start_window"],
+        "window_count": settings["task"]["window_count"],
     }
     result["evaluation_status"] = "complete"
     atomic_json(results / "metrics.json", result, indent=2)

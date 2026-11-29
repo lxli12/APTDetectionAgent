@@ -1,4 +1,4 @@
-"""实验产物的校验、目录发布和索引维护。"""
+"""实验产物的原子目录发布、复用索引和任务状态。"""
 
 from __future__ import annotations
 
@@ -14,16 +14,15 @@ from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
-    file_hash,
     sync_directory,
 )
 
 
 class ResultStore:
-    """以可读路径保存实体；内容键只用于索引和验证，不再建立缓存副本。
+    """以可读路径保存实体，复用键只用于定位相同配置的产物。
 
     共享预处理、冻结权重均保存在当前实验的 artifacts 分类。
-    index.json 记录完整性与复用关系；deployment.json 提供冻结装载路径。
+    index.json 记录复用关系；deployment.json 提供冻结装载路径。
     """
 
     def __init__(self, root, run):
@@ -53,7 +52,6 @@ class ResultStore:
                 temporary = Path(tempfile.mkdtemp(prefix=".building-", dir=path.parent))
                 try:
                     builder(temporary)
-                    checksums = _sync_payload_checksums(temporary)
                     temporary.rename(path)
                     sync_directory(path.parent)
                     with (locks / "index").open("a") as catalog_lock:
@@ -62,7 +60,6 @@ class ResultStore:
                         catalog[key] = {
                             "path": str(path.resolve()),
                             "identity": identity,
-                            "checksums": checksums,
                         }
                         atomic_json(self.root / "index.json", catalog, indent=2)
                 finally:
@@ -76,21 +73,12 @@ class ResultStore:
             raise FileNotFoundError(key)
         return Path(item["path"])
 
-    def read(self, key, *, verify=False):
-        """读取已发布产物，仅显式验证时遍历正文计算摘要。"""
+    def read(self, key):
+        """按复用键读取已发布目录，不扫描产物正文。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
-        if digest(item["identity"]) != key:
-            raise ValueError("artifact identity mismatch")
-        path = Path(item["path"])
-        if path.is_symlink() or not path.is_dir():
-            raise ValueError("artifact path is missing or is a link")
-        if verify:
-            actual = {n: file_hash(p) for n, p in _payload_files(path).items()}
-            if actual != item["checksums"]:
-                raise ValueError("artifact payload inventory or checksum mismatch")
-        return path, item
+        return Path(item["path"]), item
 
     def _index(self):
         """读取共享产物路径索引。"""
@@ -135,30 +123,11 @@ class ArtifactStore:
         return self.root / key[7:]
 
     def read(self, key):
-        """核对完成标记、身份和文件摘要，读取已发布产物。"""
+        """读取已原子发布的产物清单。"""
         path = self.path(key)
-        if path.is_symlink():
-            raise ValueError("artifact directory cannot be a symbolic link")
         if not (path / "READY").is_file():
             raise FileNotFoundError("artifact not ready")
-        if (path / "READY").is_symlink() or (path / "manifest.json").is_symlink():
-            raise ValueError("artifact metadata cannot be a symbolic link")
-        manifest = json.loads((path / "manifest.json").read_text())
-        if (
-            manifest.get("status") != "COMPLETE"
-            or (path / "READY").read_text() != key
-            or manifest["key"] != key
-            or digest(manifest["identity"]) != key
-        ):
-            raise ValueError("artifact identity mismatch")
-        files = _payload_files(path)
-        if set(files) != set(manifest["checksums"]):
-            raise ValueError("artifact payload inventory mismatch")
-        for name, checksum in manifest["checksums"].items():
-            target = (path / name).resolve()
-            if path.resolve() not in target.parents or file_hash(target) != checksum:
-                raise ValueError("artifact checksum mismatch")
-        return path, manifest
+        return path, json.loads((path / "manifest.json").read_text())
 
     def materialize(self, kind, config, upstream, builder):
         """复用已发布产物，否则持锁构建后读取。"""
@@ -216,14 +185,12 @@ class ArtifactStore:
                 yield key, tmp
                 if (tmp / "READY").exists() or (tmp / "manifest.json").exists():
                     raise ValueError("artifact publication metadata is reserved")
-                checksums = _sync_payload_checksums(tmp)
                 atomic_json(
                     tmp / "manifest.json",
                     {
                         "status": "COMPLETE",
                         "key": key,
                         "identity": identity,
-                        "checksums": checksums,
                     },
                 )
                 with open(tmp / "READY", "w") as f:
@@ -273,28 +240,3 @@ def pending_publication_state(path):
     if path.with_suffix(".failed.json").exists() or path.exists():
         return "FAILED"
     return "MISSING"
-
-
-def _payload_files(path):
-    """枚举产物的普通文件，拒绝链接和特殊文件并排除发布元数据。"""
-    result = {}
-    for item in sorted(path.rglob("*")):
-        if item.is_symlink():
-            raise ValueError("artifact cannot contain symbolic links")
-        if item.is_file():
-            name = item.relative_to(path).as_posix()
-            if name not in {"READY", "manifest.json"}:
-                result[name] = item
-        elif not item.is_dir():
-            raise ValueError("artifact cannot contain special files")
-    return result
-
-
-def _sync_payload_checksums(path):
-    """同步构建完成的文件并计算清单；布局和完成标记由发布者决定。"""
-    checksums = {}
-    for name, payload in _payload_files(path).items():
-        with payload.open("rb") as handle:
-            os.fsync(handle.fileno())
-        checksums[name] = file_hash(payload)
-    return checksums

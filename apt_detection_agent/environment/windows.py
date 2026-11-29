@@ -183,10 +183,9 @@ class EpisodeTask(Contract):
     frozen_config_hash: str | None = None
     frozen_inventory_path: str | None = None
     public_freeze_receipt: str | None = None
-    source_checkpoint_hash: str | None = None
-    initial_environment_ref: str | None = None
-    initial_memory_hash: str | None = None
-    initial_visible_until_exclusive: int | None = None
+    # 从第 x 窗开始运行 n 窗；x=10、n=1 表示只调查第 10 窗。
+    start_window: int = Field(default=1, ge=1)
+    window_count: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def bounds(self):
@@ -200,37 +199,10 @@ class EpisodeTask(Contract):
             for name, fields in defaults.items()
         ):
             raise ContractError("task_must_freeze_complete_positive_tool_limits")
-        if any(
-            x is not None
-            for x in (
-                self.source_checkpoint_hash,
-                self.initial_environment_ref,
-                self.initial_memory_hash,
-                self.initial_visible_until_exclusive,
-            )
-        ) and not all(
-            x is not None
-            for x in (
-                self.source_checkpoint_hash,
-                self.initial_environment_ref,
-                self.initial_memory_hash,
-                self.initial_visible_until_exclusive,
-            )
-        ):
-            raise ContractError(
-                "continuation_requires_all_public_initial_state_references"
-            )
         if self.end_ns <= self.start_ns:
             raise ContractError("invalid_episode_bounds")
         if self.start_ns % WINDOW_NS or self.end_ns % WINDOW_NS:
             raise ContractError("episode_bounds_must_align_to_utc_quarter_hour_windows")
-        if self.initial_visible_until_exclusive is not None and (
-            self.initial_visible_until_exclusive % WINDOW_NS
-            or not self.start_ns <= self.initial_visible_until_exclusive <= self.end_ns
-        ):
-            raise ContractError(
-                "continuation_visibility_must_be_an_aligned_episode_boundary"
-            )
         return self
 
 

@@ -61,7 +61,7 @@ defaults:
     estimated_message_overhead_tokens: 4
     # 无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
-    # 运行总容量上限；默认 32768，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
+    # 运行总容量上限；所有接入模型共用 32K，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
     context_window_tokens: 32768
     # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: 23552
@@ -71,9 +71,6 @@ defaults:
     model_info: null
     # 上下文容量预留 token 数，用于吸收模板及估算误差。
     safety_margin_tokens: 1024
-  artifacts:
-    # 是否保留历史检查点；false 只保留最新检查点。
-    retain_checkpoints: false
   memory:
     trigger_limits:
       # 单个案件最多允许的活动任务触发订阅数。
@@ -164,6 +161,73 @@ models:
         chat_template_kwargs:
           # 是否启用模型聊天模板或 API 的思考模式。
           enable_thinking: true
+  glm-5.3:
+    policy:
+      kind: api
+      # 通用模型 API 地址；控制台页面不用于发送推理请求。
+      base_url: https://open.bigmodel.cn/api/paas/v4
+      model: GLM-5.3
+      wire_model: glm-5.3
+      reported_model: glm-5.3
+      snapshot: null
+      version_kind: rolling_api
+      # 仅从环境变量读取密钥，不把密钥值写入配置。
+      api_key_env: ZHIPU_API_KEY
+      supports_seed: false
+      response_mode: json_object
+      request_timeout_seconds: 600
+      # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
+      generation_options:
+        thinking:
+          type: enabled
+        reasoning_effort: high
+      version_evidence:
+        source_url: https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
+        verified_on: '2026-11-29'
+        limitation: Rolling API alias; provider usage is authoritative for token counts.
+    context:
+      # 官方模型容量上限；本项目仍使用 defaults.context 中的 32K 预算。
+      model_info:
+        context_window: 1048576
+        max_output_tokens: 131072
+      # 使用官方分词器计数；API 实际用量仍以响应 usage 为准。
+      tokenizer:
+        backend: huggingface
+        name: zai-org/GLM-5.3
+        revision: main
+        chat_template_kwargs:
+          enable_thinking: true
+          clear_thinking: true
+  # 所有模型通过名称选择，不区分教师或学生。
+  qwen3.5-397b-a17b:
+    policy:
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      version_evidence:
+        official_model_version: Qwen3.5-397B-A17B
+        dated_serving_revision: null
+        verified_on: '2026-09-23'
+        source_url: https://help.aliyun.com/zh/model-studio/deep-thinking
+        limitation: API serving weight revision is not disclosed.
+      model: Qwen3.5-397B-A17B
+      wire_model: qwen3.5-397b-a17b
+      reported_model: qwen3.5-397b-a17b
+      snapshot: null
+      version_kind: rolling_api
+      api_key_env: DASHSCOPE_API_KEY
+      temperature: 0.7
+      response_mode: json_object
+      supports_seed: false
+      generation_options:
+        enable_thinking: false
+        top_p: 0.8
+      kind: api
+    context:
+      tokenizer:
+        backend: huggingface
+        name: Qwen/Qwen3.5-397B-A17B
+        revision: main
+        chat_template_kwargs:
+          enable_thinking: false
   local:
     policy:
       # 模型推理后端，只可选择 api 或 local。

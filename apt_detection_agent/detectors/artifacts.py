@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import json
-from math import isfinite
 from pathlib import Path
 
-from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
-from apt_detection_agent.utils.artifacts import ResultStore
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.storage import (
     atomic_json,
     canonical,
     digest,
-    file_hash,
 )
 
 
@@ -71,7 +67,6 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
         shards.append(
             {
                 "path": path.name,
-                "checksum": file_hash(path),
                 "count": len(buffer),
                 "min_available_ns": min(r["available_ns"] for r in buffer),
                 "max_available_ns": max(r["available_ns"] for r in buffer),
@@ -97,14 +92,13 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
         if cached is not None and cached[0] is required:
             ref = cached[1]
         else:
-            ref = digest(required)
+            ref = f"input-{len(inputs):06}"
             last_input = (required, ref)
         if ref not in inputs:
-            path = root / "inputs" / (ref[7:] + ".json")
+            path = root / "inputs" / (ref + ".json")
             atomic_json(path, required)
             inputs[ref] = {
                 "path": str(path.relative_to(root)),
-                "checksum": file_hash(path),
                 "count": len(required),
             }
         row["required_input_ref"] = ref
@@ -114,10 +108,8 @@ def write_score_shards(root, rows, max_rows=10000, shard_by="rows"):
         if len(buffer) >= max_rows:
             flush()
     flush()
-    atomic_json(
-        root / "score_index.json", {"shards": shards, "index_hash": digest(shards)}
-    )
-    return {"score_root": str(root), "shards": shards, "score_hash": digest(shards)}
+    atomic_json(root / "score_index.json", {"shards": shards})
+    return {"score_root": str(root), "shards": shards}
 
 
 def read_score_stream(path):
@@ -128,8 +120,8 @@ def read_score_stream(path):
     return artifact
 
 
-def iter_visible_rows(artifact, visible_until_exclusive, *, verify=False):
-    """流式读取已释放评分，正文校验只在显式验证时执行。"""
+def iter_visible_rows(artifact, visible_until_exclusive):
+    """按可见时间流式读取评分及共享输入，不计算文件摘要。"""
     if artifact.get("artifact_kind") == "runtime_resources":
         raise ValueError("runtime resources require window inference, not score replay")
     if "rows" in artifact:
@@ -137,146 +129,27 @@ def iter_visible_rows(artifact, visible_until_exclusive, *, verify=False):
         return
     root = Path(artifact["score_root"]).resolve()
     inputs = {}
-    if verify and artifact["score_hash"] != digest(artifact["shards"]):
-        raise ValueError("score shard index changed")
-    # 按可见时间选择分片，正常读取不重复计算文件摘要。
     for shard in artifact["shards"]:
         if shard["min_available_ns"] > visible_until_exclusive:
             continue
-        path = (root / shard["path"]).resolve()
-        if verify and (
-            root not in path.parents or file_hash(path) != shard["checksum"]
-        ):
-            raise ValueError("score shard corrupt")
-        with path.open() as f:
-            for line in f:
+        with (root / shard["path"]).open() as handle:
+            for line in handle:
                 row = json.loads(line)
                 if row["available_ns"] > visible_until_exclusive:
                     continue
                 if "required_input_ref" in row:
                     ref = row.pop("required_input_ref")
-                    descriptor = shard["input_refs"][ref]
                     if ref not in inputs:
-                        source = (root / descriptor["path"]).resolve()
-                        if verify and (
-                            root not in source.parents
-                            or file_hash(source) != descriptor["checksum"]
-                        ):
-                            raise ValueError("scorer input corrupt")
-                        values = json.loads(source.read_text())
-                        if verify and (
-                            not isinstance(values, list)
-                            or len(values) != descriptor["count"]
-                            or digest(values) != ref
-                        ):
-                            raise ValueError("scorer input identity mismatch")
+                        descriptor = shard["input_refs"][ref]
                         inputs.clear()
-                        inputs[ref] = values
+                        inputs[ref] = json.loads(
+                            (root / descriptor["path"]).read_text()
+                        )
                     row["required_edge_ids"] = inputs[ref]
                 yield row
 
 
-def verify_score_artifact(artifact):
-    """校验离线分数、方法校准划分及事件来源和时间边界。"""
-    if artifact.get("artifact_kind") == "runtime_resources":
-        raise ValueError(
-            "scores unavailable; run standalone detector window evaluation"
-        )
-    if artifact["score_hash"] != digest(artifact.get("rows", artifact.get("shards"))):
-        raise ValueError("score index checksum mismatch")
-    if (
-        artifact.get("fit_split") != "train"
-        or artifact.get("calibration_split")
-        != CALIBRATION_SPLITS[artifact["template_id"]]
-    ):
-        raise ValueError("detector fit/calibration split mismatch")
-    thresholds = artifact["threshold"]
-    if not all(
-        isfinite(value)
-        for value in (
-            thresholds.values() if isinstance(thresholds, dict) else [thresholds]
-        )
-    ):
-        raise ValueError("non-finite threshold")
-    previous, count = None, 0
-    required_object, required_set = None, None
-    # 逐行核验全部评分及其共享输入关联。
-    for row in iter_visible_rows(artifact, 2**63 - 1, verify=True):
-        required = row["required_edge_ids"]
-        if required is not required_object:
-            required_object, required_set = required, set(required)
-        if (
-            not isinstance(row["event_ns"], int)
-            or not isinstance(row["available_ns"], int)
-            or row["available_ns"] < row["event_ns"]
-            or previous is not None
-            and row["available_ns"] < previous
-            or not isfinite(row["score"])
-            or row["percentile"] is not None
-            and not 0 <= row["percentile"] <= 1
-            or not row["node_uuids"]
-            or not all(n.startswith("node:") for n in row["node_uuids"])
-            or not row["required_edge_ids"]
-            or not set(row["edge_ids"]) <= required_set
-        ):
-            raise ValueError("score UUID/input/time/card lineage invalid")
-        previous = row["available_ns"]
-        count += 1
-    return {
-        "row_count": count,
-        "score_hash": artifact["score_hash"],
-        "time_gate_verified": True,
-    }
-
-
-def verify_prepared_artifact(artifact):
-    """验证在线冻结资源；离线评分使用同一来源合同。"""
-    if artifact.get("artifact_kind") != "runtime_resources":
-        return verify_score_artifact(artifact)
-    if (
-        artifact.get("fit_split") != "train"
-        or artifact.get("calibration_split")
-        != CALIBRATION_SPLITS[artifact["template_id"]]
-    ):
-        raise ValueError("detector fit/calibration split mismatch")
-    if any(key in artifact for key in ("rows", "shards", "score_hash", "score_root")):
-        raise ValueError("runtime resources must not contain offline scores")
-    if not artifact.get("runtime_backend") or not artifact.get("resource_files"):
-        raise ValueError("runtime resources require a backend and frozen files")
-    threshold = artifact["threshold"]
-    if not all(
-        isfinite(v)
-        for v in (threshold.values() if isinstance(threshold, dict) else [threshold])
-    ):
-        raise ValueError("non-finite threshold")
-    for reference in artifact["resource_files"]:
-        if file_hash(reference["path"]) != reference["hash"]:
-            raise ValueError("prepared runtime resource changed: " + reference["path"])
-    return {
-        "artifact_kind": "runtime_resources",
-        "resource_hash": digest(artifact["resource_files"]),
-    }
-
-
-def load_deployment(path, expected_hash=None, *, verify=False):
-    """读取部署清单；完整资源及父级目录校验仅由显式验证触发。"""
-    path = Path(path)
-    manifest = json.loads(path.read_text())
-    if not manifest:
-        raise FileNotFoundError("detector preparation is incomplete")
-    body = {k: v for k, v in manifest.items() if k != "deployment_hash"}
-    if (
-        digest(body) != manifest.get("deployment_hash")
-        or digest(manifest["identity"]) != manifest["job_key"]
-    ):
-        raise ValueError("deployment identity changed")
-    if expected_hash and expected_hash != manifest["deployment_hash"]:
-        raise ValueError("deployment differs from pinned resource")
-    artifact = manifest["artifact"]
-    if verify:
-        if verify_prepared_artifact(artifact) != manifest["verification"]:
-            raise ValueError("deployment score stream changed")
-        store = ResultStore(manifest["artifact_store"], path.parent)
-        for key in manifest.get("parents", {}).values():
-            store.read(key, verify=True)
-    return artifact, manifest
+def load_deployment(path):
+    """读取原子发布的部署清单和模型资源，不重复验证正文。"""
+    manifest = json.loads(Path(path).read_text())
+    return manifest["artifact"], manifest

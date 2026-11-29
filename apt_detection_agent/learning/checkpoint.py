@@ -20,7 +20,6 @@ from apt_detection_agent.utils.configuration import (
 from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
-    file_hash,
     sync_directory,
 )
 
@@ -84,16 +83,9 @@ def publish_checkpoint(output, step, identity, save):
         temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=directory))
         try:
             save(temporary)
-            checksums = {
-                str(p.relative_to(temporary)): file_hash(p)
-                for p in temporary.rglob("*")
-                if p.is_file()
-            }
-            if not checksums:
-                raise ValueError("empty checkpoint")
             atomic_json(
                 temporary / "checkpoint_manifest.json",
-                {"step": step, "identity": identity, "checksums": checksums},
+                {"step": step, "identity": identity},
             )
             (temporary / "READY").write_text("complete\n")
             for p in temporary.rglob("*"):
@@ -110,7 +102,6 @@ def publish_checkpoint(output, step, identity, save):
         root / "recovery.json",
         {
             "path": str(target),
-            "manifest_hash": file_hash(target / "checkpoint_manifest.json"),
         },
     )
     return target
@@ -181,22 +172,9 @@ def training_identity(config, files=(), trees=()):
     fixed = {k: v for k, v in config.items() if k != "resume_from"}
     return {
         "config_hash": digest(fixed),
-        "files": {key: file_hash(config[key]) for key in files},
-        "trees": {key: tree_identity(config[key]) for key in trees},
+        "files": {key: str(Path(config[key]).resolve()) for key in files},
+        "trees": {key: str(Path(config[key]).resolve()) for key in trees},
     }
-
-
-def tree_identity(root):
-    """计算训练资源目录内容身份。"""
-    root = Path(root).resolve()
-    files = {
-        str(p.relative_to(root)): file_hash(p)
-        for p in sorted(root.rglob("*"))
-        if p.is_file()
-    }
-    if not files:
-        raise ValueError("empty training resource tree")
-    return digest(files)
 
 
 def bind_output(output, identity, resuming):
@@ -228,8 +206,6 @@ def verify_checkpoint(path, identity):
     if path.is_file():
         pointer = json.loads(path.read_text())
         path = Path(pointer["path"])
-        if file_hash(path / "checkpoint_manifest.json") != pointer["manifest_hash"]:
-            raise ValueError("recovery pointer changed")
         # 进程可能在代际提交后、恢复指针发布前退出。
         # 恢复时以已完成的同级代际为准，忽略未提交目录。
         completed = []
@@ -242,13 +218,6 @@ def verify_checkpoint(path, identity):
     manifest = json.loads((path / "checkpoint_manifest.json").read_text())
     if not (path / "READY").is_file() or manifest["identity"] != identity:
         raise ValueError("checkpoint identity or completion mismatch")
-    actual = {
-        str(p.relative_to(path)): file_hash(p)
-        for p in path.rglob("*")
-        if p.is_file() and p.name not in {"checkpoint_manifest.json", "READY"}
-    }
-    if actual != manifest["checksums"]:
-        raise ValueError("checkpoint files changed or incomplete")
     return path, manifest
 
 
