@@ -14,7 +14,12 @@ algorithm:
   text:
     dimensions: 256
     epochs: 100
-    min_count: 2
+    # 对象与命令词表独立设置门槛，不根据词表是否为空自动调整。
+    object_min_count: 2
+    command_min_count: 2
+    # CADETS E3 源数据为短程序名，合并后命令词均只出现一次。
+    command_min_count_by_partition:
+      cadets_e3: 1
     alpha: 0.01
     window: 3
     negative: 3

@@ -163,12 +163,16 @@ def featurize_orthrus(store, output, settings):
     return cfg, feature_dir, text_path, ids, splits
 
 
-def featurize_nodlink(store, output, settings):
+def featurize_nodlink(store, output, settings, partition):
     """拟合 NODLINK 正常训练文本向量、进程表示与稳定性权重。"""
     set_seed()
     torch.set_num_threads(settings["cpu_threads"])
     output = Path(output)
     cfg = load_yaml(ROOT / "configs/detectors/nodlink.yaml")["algorithm"]
+    overrides = cfg["text"].pop("command_min_count_by_partition")
+    cfg["text"]["command_min_count"] = overrides.get(
+        partition, cfg["text"]["command_min_count"]
+    )
     save_algorithm_config(output, cfg)
     directory = output / "features"
     features = NodlinkFeatures(cfg)

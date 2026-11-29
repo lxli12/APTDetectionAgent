@@ -48,6 +48,8 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --ex
 
 共享图和 detector 继续保存在 `outputs/<datasets_name>/<prepare_path>/`；调查结果独立写入 `outputs/<datasets_name>/agent/<exp_name>/`。`prepare_path` 是必填准备目录名，不是绝对路径。
 
+学校服务器默认：`run_agent.sh` 清除 GPU 可见性映射，`configs/execution.yaml` 的 `detector_inference.devices` 使用原始编号 GPU 6。prepare 从该配置读取本次推理资源，不沿用旧部署中的设备设置。GLM 分词器默认从 `@model_root/llm-models/glm-5.3-tokenizer` 加载，需事先上传，API 密钥仍通过 `ZHIPU_API_KEY` 提供。这些默认值用于新 prepare；已保存调查配置不会随源码更新自动改写。
+
 先完成本次配置启用的 detector。`prepare` 只准备 Agent 任务，`run` 才启动调查；模型凭据由对应环境变量提供。Agent 的 detector 推理并发和设备独立读取 `detector_inference`，不会随某个训练命令的 GPU 参数改变。
 
 ## 分支调查与同一运行恢复

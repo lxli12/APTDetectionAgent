@@ -1,7 +1,5 @@
 """工具调用、反馈和模型可见工具合同。"""
 
-import base64
-import json
 from typing import Any, Literal
 
 from pydantic import Field
@@ -96,15 +94,13 @@ def model_schema(tools, *, prompt_view=False):
 def query_state(env, arguments):
     """定位当前不透明查询令牌绑定的持久分页状态。"""
     token = env._page_token(arguments, 0)
-    return env.page_queries[json.loads(base64.urlsafe_b64decode(token))["identity"]]
+    return env.page_queries[parse_page_token(token)[0]]
 
 
 def result_page(env, arguments, total, offset, count, unit):
     """按统一格式生成当前页范围和后续查询令牌。"""
     end = offset + count
-    identity = json.loads(base64.urlsafe_b64decode(env._page_token(arguments, offset)))[
-        "identity"
-    ]
+    identity = parse_page_token(env._page_token(arguments, offset))[0]
     return {
         "query_id": identity,
         "unit": unit,
@@ -114,3 +110,9 @@ def result_page(env, arguments, total, offset, count, unit):
         "next_page_token": env._page_token(arguments, end) if end < total else None,
         "truncated": end < total,
     }
+
+
+def parse_page_token(token):
+    """拆分运行内短查询编号和偏移；查询约束仍由对应状态持有者验证。"""
+    identity, offset = token.rsplit(":", 1)
+    return identity, int(offset)

@@ -129,9 +129,7 @@ def prepare_normal_reference(config, output, adapter=None):
             desc="Normal training reference",
             unit="window",
         )
-        with temporary_directory(
-            output.parent, prefix="normal-fit-"
-        ) as scratch:
+        with temporary_directory(output.parent, prefix="normal-fit-") as scratch:
             profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
         normal = reference_profile(
             profile.profile, source, profile.feature_distributions
@@ -149,7 +147,9 @@ def jobs(config, datasets_name, detector_name=None):
     if not allowed or not allowed <= config.partitions.keys():
         raise ValueError("select registered datasets with --datasets_name")
     for spec in config.detectors:
-        if spec.enabled and (detector_name is None or spec.template_id == detector_name):
+        if spec.enabled and (
+            detector_name is None or spec.template_id == detector_name
+        ):
             plugin = preparation_method(spec.template_id)
             for partition in spec.supported_partitions:
                 if partition in allowed:
@@ -241,9 +241,13 @@ def prepare_one(config, job, execution):
         previous = json.loads(run_path.read_text()) if run_path.exists() else {}
         if (root / "deployment.json").exists():
             result = state(config, job)
-            log(f"Detector {partition}/{spec.template_id}: {result['status']} (existing deployment)")
+            log(
+                f"Detector {partition}/{spec.template_id}: {result['status']} (existing deployment)"
+            )
             return result
-        log(f"Detector {partition}/{spec.template_id}: features, training and calibration")
+        log(
+            f"Detector {partition}/{spec.template_id}: features, training and calibration"
+        )
         (paths.results / "config.yaml").write_text(
             yaml.safe_dump(
                 {
@@ -265,9 +269,7 @@ def prepare_one(config, job, execution):
             or datetime.now(timezone.utc).isoformat(),
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
-        with temporary_directory(
-            paths.runtime, prefix=".prepare-"
-        ) as scratch:
+        with temporary_directory(paths.runtime, prefix=".prepare-") as scratch:
             try:
                 artifact = plugin().prepare(
                     spec,
@@ -347,7 +349,9 @@ class GraphPreparation:
                     graph_store, root, settings, partition
                 ),
                 "orthrus": lambda: featurize_orthrus(graph_store, root, settings),
-                "nodlink": lambda: featurize_nodlink(graph_store, root, settings),
+                "nodlink": lambda: featurize_nodlink(
+                    graph_store, root, settings, partition
+                ),
                 "flash": lambda: featurize_flash(graph_store, root, settings),
                 "magic": lambda: featurize_magic(
                     graph_store, root, settings, partition
@@ -496,8 +500,11 @@ def train_velox(prepared, output, settings):
         network.train()
         losses = []
         with log_tqdm(
-            None, f"VELOX epoch {epoch + 1}/{optimization['epochs']}",
-            total=batches_per_epoch, unit="batch", leave=False,
+            None,
+            f"VELOX epoch {epoch + 1}/{optimization['epochs']}",
+            total=batches_per_epoch,
+            unit="batch",
+            leave=False,
         ) as progress:
             for graph in graphs["train"]:
                 for batch in features.batches(graph, device):
@@ -523,10 +530,18 @@ def train_velox(prepared, output, settings):
     torch.save(network.state_dict(), checkpoint)
     network.eval()
     maximum = -math.inf
-    with torch.no_grad(), log_tqdm(
-        None, "VELOX validation calibration", unit="batch",
-        total=sum(math.ceil(g.num_events / cfg["batch_size"]) for g in graphs["validation"]),
-    ) as progress:
+    with (
+        torch.no_grad(),
+        log_tqdm(
+            None,
+            "VELOX validation calibration",
+            unit="batch",
+            total=sum(
+                math.ceil(g.num_events / cfg["batch_size"])
+                for g in graphs["validation"]
+            ),
+        ) as progress,
+    ):
         for graph in graphs["validation"]:
             for batch in features.batches(graph, device):
                 maximum = max(maximum, network(batch, inference=True).max().item())
@@ -543,7 +558,8 @@ def train_velox(prepared, output, settings):
     atomic_json(
         MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "split": "train", "selection_rule": "fixed_last_epoch",
+            "split": "train",
+            "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
         },
     )
@@ -571,13 +587,18 @@ def train_orthrus(prepared, output, settings):
         losses = []
         model.train()
         with log_tqdm(
-            None, f"ORTHRUS epoch {epoch + 1}/{epochs}",
-            total=batches_per_epoch, unit="batch", leave=False,
+            None,
+            f"ORTHRUS epoch {epoch + 1}/{epochs}",
+            total=batches_per_epoch,
+            unit="batch",
+            leave=False,
         ) as progress:
             for graph in train:
                 graph.to(device)
                 graph_losses = []
-                for batch in orthrus.batch_loader_factory(cfg, graph, model.graph_reindexer):
+                for batch in orthrus.batch_loader_factory(
+                    cfg, graph, model.graph_reindexer
+                ):
                     optimizer.zero_grad()
                     loss = model(batch, full)
                     graph_losses.append(finite_loss(loss))
@@ -604,13 +625,20 @@ def train_orthrus(prepared, output, settings):
     )
     model.eval()
     maximum = -math.inf
-    with torch.no_grad(), log_tqdm(
-        None, "ORTHRUS validation calibration", unit="batch",
-        total=sum(math.ceil(graph.num_events / batch_size) for graph in validation),
-    ) as progress:
+    with (
+        torch.no_grad(),
+        log_tqdm(
+            None,
+            "ORTHRUS validation calibration",
+            unit="batch",
+            total=sum(math.ceil(graph.num_events / batch_size) for graph in validation),
+        ) as progress,
+    ):
         for graph in validation:
             graph.to(device)
-            for batch in orthrus.batch_loader_factory(cfg, graph, model.graph_reindexer):
+            for batch in orthrus.batch_loader_factory(
+                cfg, graph, model.graph_reindexer
+            ):
                 maximum = max(maximum, model(batch, full, inference=True).max().item())
                 progress.update(1)
             graph.to("cpu")
@@ -626,7 +654,8 @@ def train_orthrus(prepared, output, settings):
     atomic_json(
         MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "split": "train", "selection_rule": "fixed_last_epoch",
+            "split": "train",
+            "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
         },
     )
@@ -873,8 +902,10 @@ def train_nodlink(prepared, output, settings):
     for epoch in range(optimization["epochs"]):
         total = 0.0
         progress = log_tqdm(
-            loader, f"NODLINK epoch {epoch + 1}/{optimization['epochs']}",
-            unit="batch", leave=False,
+            loader,
+            f"NODLINK epoch {epoch + 1}/{optimization['epochs']}",
+            unit="batch",
+            leave=False,
         )
         for batch in progress:
             batch = batch.to(device)
@@ -937,7 +968,8 @@ def train_nodlink(prepared, output, settings):
     atomic_json(
         MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "split": "train", "selection_rule": "native_min_training_loss",
+            "split": "train",
+            "selection_rule": "native_min_training_loss",
             "selected_epoch": selected_epoch,
         },
     )
@@ -972,8 +1004,10 @@ class OCRAPTTrainer:
                 model.train()
                 total, count = (0.0, 0)
                 progress = log_tqdm(
-                    graphs, f"OCR {name} epoch {epoch + 1}/{self.profile['epoch']}",
-                    unit="graph", leave=False,
+                    graphs,
+                    f"OCR {name} epoch {epoch + 1}/{self.profile['epoch']}",
+                    unit="graph",
+                    leave=False,
                 )
                 for graph in progress:
                     graph = graph.to(self.model.device)
@@ -1028,7 +1062,9 @@ class OCRAPTTrainer:
             name: float(np.quantile(scores, q))
             for name, scores in self.benign_scores.items()
         }
-        log(f"OCR calibration complete: source={split}, rule=Q{q * 100:g}, score_unit=node_window, threshold={self.threshold}")
+        log(
+            f"OCR calibration complete: source={split}, rule=Q{q * 100:g}, score_unit=node_window, threshold={self.threshold}"
+        )
         return {
             "threshold": self.threshold,
             "partition": self.partition,

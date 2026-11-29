@@ -169,6 +169,8 @@ class EpisodeTask(Contract):
     """声明一次调查的数据范围、冻结资源、预算与续跑来源。"""
 
     run_id: str
+    # 相同检查点与窗口范围的采样共用任务标识，每次实际运行另有 run_id。
+    episode_id: str | None = None
     partition: str
     host: str
     platform: str | None = Field(default=None, min_length=1)

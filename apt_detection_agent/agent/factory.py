@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import ExitStack
+from types import SimpleNamespace
 import json
 import os
 import urllib.request
@@ -45,6 +46,18 @@ def get_model(config, *, resources=None):
 def get_environment(config, task):
     """加载冻结 detector 并构建窗口环境。"""
     return build_environment(config, task)[0]
+
+
+def get_context_builder(config, tokenizer, model_config):
+    """为外部推理后端复用相同的容量计算、模板计数及上下文装配。"""
+    builder, _ = resolve_context(
+        config,
+        config["policy"],
+        tokenizer,
+        SimpleNamespace(config=model_config),
+        **_context_components(config),
+    )
+    return builder
 
 
 def get_agent(config, *, env, policy, output, builder, memory_factory=None):
@@ -211,7 +224,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
                 trust_remote_code=False,
             )
         name = getattr(tokenizer, "name_or_path", token_options.get("name", "local"))
-        kwargs = token_options.get("chat_template_kwargs", {"enable_thinking": False})
+        kwargs = token_options.get(
+            "chat_template_kwargs", defaults["tokenizer"]["chat_template_kwargs"]
+        )
         if model is not None and (
             set(kwargs) != {"enable_thinking"}
             or type(kwargs["enable_thinking"]) is not bool
@@ -283,7 +298,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         "count_method": method,
         "chat_template_kwargs": token_options.get(
             "chat_template_kwargs",
-            {"enable_thinking": False},
+            defaults["tokenizer"]["chat_template_kwargs"],
         ),
     }
     return (
@@ -319,7 +334,7 @@ def _local_model(config, context_components, resources=None):
     options = dict(config["policy"])
     options.pop("kind", None)
     if resources is not None:
-        model, tokenizer, policy_hash = resources
+        model, tokenizer, policy_ref = resources
         builder, output_limit = resolve_context(
             config, options, tokenizer, model, **context_components
         )
@@ -327,7 +342,7 @@ def _local_model(config, context_components, resources=None):
             LocalPolicy(
                 model,
                 tokenizer,
-                policy_hash,
+                policy_ref,
                 temperature=options.get(
                     "temperature", agent_defaults()["generation"]["temperature"]
                 ),
@@ -350,7 +365,7 @@ def _local_model(config, context_components, resources=None):
         LocalPolicy(
             policy.model,
             tokenizer,
-            policy.policy_hash,
+            policy.policy_ref,
             temperature=policy.temperature,
             max_new_tokens=output_limit,
             enable_thinking=builder.model_context["chat_template_kwargs"][
@@ -367,4 +382,11 @@ def _api_model(config, context_components, resources=None):
     options.pop("kind", None)
     builder, output_limit = resolve_context(config, options, **context_components)
     options["max_tokens"] = output_limit
+    thinking = builder.model_context["chat_template_kwargs"]["enable_thinking"]
+    generation = dict(options.get("generation_options", {}))
+    if "enable_thinking" in generation:
+        generation["enable_thinking"] = thinking
+    if "thinking" in generation:
+        generation["thinking"] = {"type": "enabled" if thinking else "disabled"}
+    options["generation_options"] = generation
     return APIClient(**options), builder

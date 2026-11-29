@@ -9,6 +9,8 @@ from apt_detection_agent.environment.event_store import read_events
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import MethodPaths
 
+CHECKPOINT_SCHEMA_VERSION = "2.0"
+
 
 def investigation_completed(metadata):
     """判断调查是否完成整个数据流或指定窗口片段。"""
@@ -22,7 +24,7 @@ def investigation_completed(metadata):
 
 def trace_path(root):
     """定位按窗口保存的自包含调用目录。"""
-    return MethodPaths(Path(root), "agent").traces / "decisions"
+    return MethodPaths(Path(root), "agent").traces / "calls"
 
 
 def run_metadata_path(root):
@@ -44,7 +46,7 @@ def iter_artifact_records(path, record=None):
     if record is not None and record < 1:
         raise ValueError("record must be a positive one-based index")
     if path.is_dir():
-        files = sorted(path.glob("win-*/dec-*.json"))
+        files = sorted(path.glob("win-*/call-*.json"))
         for index, file in enumerate(files, 1):
             if record is None or record == index:
                 yield json.loads(file.read_text())
@@ -94,18 +96,47 @@ def checkpoint_path(run_root, window_index):
 
 
 def export_checkpoint(run_root, window_index, output):
-    """按窗口号导出完整状态，不生成摘要或重复打包历史轨迹。"""
-    state = load_checkpoint(checkpoint_path(run_root, window_index))
-    atomic_json(output, state)
+    """按窗口号导出可读源路径引用，复用已有检查点而不复制环境状态。"""
+    atomic_json(
+        output,
+        {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "checkpoint_path": str(checkpoint_path(run_root, window_index).resolve()),
+        },
+    )
     return str(Path(output).resolve())
 
 
 def load_checkpoint(path):
     """直接读取指定窗口检查点；来源状态只读，续跑写入新实验。"""
-    return json.loads(Path(path).read_text())
+    return checkpoint_document(path)[1]
 
 
-def trace_decisions(records):
+def checkpoint_document(path):
+    """解析检查点路径引用，返回实际源路径与状态正文。"""
+    path = Path(path)
+    value = json.loads(path.read_text())
+    if "checkpoint_path" in value:
+        return checkpoint_document(path.parent / value["checkpoint_path"])
+    return path.resolve(), value
+
+
+def assistant_text(raw_response):
+    """从真实 API 或本地响应恢复思考及回答，保留正文而不重写决策。"""
+    if "choices" in raw_response:
+        message = raw_response["choices"][0]["message"]
+        content = message.get("content") or ""
+        reasoning = message.get("reasoning_content")
+        if reasoning is not None:
+            return "<think>\n" + reasoning + "\n</think>\n\n" + content
+    else:
+        content = raw_response["text"]
+    if "</think>" in content and not content.lstrip().startswith("<think>"):
+        return "<think>\n" + content
+    return content
+
+
+def trace_steps(records):
     """按已提交事件组装决策记录，不重新执行工具或逐卡复核。"""
     calls = []
     current = None

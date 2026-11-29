@@ -20,7 +20,7 @@
 | `environment/event_store.py` | 决策记录、可读 detector 窗口及续算状态。 |
 | `environment/tools/` | 工具合同、分派、取证和线索查询。 |
 | `agent/` | 模型接入、预算、记忆、调查循环、轨迹和恢复。 |
-| `learning/` | 模型轨迹采样、样本筛选、SFT、RL 与学习检查点。 |
+| `learning/` | 模型轨迹采样、样本筛选、ms-swift 原生训练入口与 rollout/DEC 扩展。 |
 | `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
 | `utils/` | 配置路径、原子发布、存储、日志和资源统计。 |
 | `apt_detection_agent/prompts/` | `system.txt` 与 `history_compaction.txt` 提示词。 |
@@ -57,8 +57,8 @@ outputs/<datasets_name>/
     ├── predictions/agent/        最终 investigation.json
     ├── logs/agent/               调查日志
     ├── logs/<detector>/          本次调查的 detector 推理日志
-    ├── traces/agent/decisions/
-    │   └── win-000001/dec-000001.json
+    ├── traces/agent/calls/
+    │   └── win-000001/call-000001.json
     └── runtime/
         ├── environment/windows/ 可读线索和最新 detector 续算状态
         └── agent/checkpoints/   各窗口开始调查前的检查点
@@ -70,14 +70,16 @@ outputs/<datasets_name>/
 
 ## 决策与检查点
 
-一个窗口对应多轮决策，不是一窗一个决策。`decisions/` 保存可读交互记录，检查点保存恢复环境和记忆所需状态，两者用途不同。历史压缩也保存为调用记录；学习适配器只按其筛选规则提取调查决策。
+一个窗口对应多轮决策，不是一窗一个决策。`calls/` 保存可读交互记录，检查点保存恢复环境和记忆所需状态，两者用途不同。历史压缩也保存为调用记录；学习适配器只按其筛选规则提取调查决策。
 
 Agent 每窗检查点可以用于新模型分支；detector 已发布历史线索按窗口保存，最新续算二进制另存。模型可见性始终限制在当前及更早窗口。源运行目录是路径引用目标，分支仍依赖它时不能删除。
 
-SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配置和结果在 `results/`，恢复指针及 rollout 状态在 `runtime/`。模型批次状态和候选索引分别在 `runtime/trajectories` 与 `results/trajectories`。
+SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配置和结果在 `results/`，窗口任务及 rollout 状态在 `runtime/`，训练恢复由 ms-swift 原生 checkpoint 管理。模型批次状态和候选索引分别在 `runtime/trajectories` 与 `results/trajectories`。
 
 当前文档随代码发布；`docs/archive/` 保存本地历史设计与实验证据，不参与当前运行，也不上传 GitHub。
 
 四种方法的选模规则和轮次统一在 `results/<method>/fit.json`。不再生成 `model-selection.json`，不搜索 `model_epoch_*`。ORTHRUS 的正常特征目录为 `features/train/` 和 `features/validation/`，文件名为 `win-000001.pt` 等。成功发布会清除任务状态里的旧 `error_type`。
 
 独立测试每次只选择一个方法，`--gpu` 使用原始设备编号。四个 tmux 可以分别选择四种方法，评分位于各自 `predictions/<method>/`，评价及协调进程统计位于各自 `results/<method>/`；不再共同写 `runtime/resources.json`。测试不修改冻结配置、模型、校准或 Agent 推理设备。
+
+学习环境和产物合同见 [SFT/RL](sft-rl.md)：`requirements-learning.txt` 使用独立 Torch/vLLM 环境，`requirements-agent.txt` 维护共用依赖；训练 checkpoint 由 ms-swift 原生管理。

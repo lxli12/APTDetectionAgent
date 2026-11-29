@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
-import json
 import logging
 from pathlib import Path
 import platform
@@ -41,7 +39,11 @@ from apt_detection_agent.environment.tools.feedback import (
     public_validation_error,
     rejection_feedback,
 )
-from apt_detection_agent.environment.tools.interface import ToolCall, ToolResult
+from apt_detection_agent.environment.tools.interface import (
+    ToolCall,
+    ToolResult,
+    parse_page_token,
+)
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.environment.windows import (
     EpisodeTask,
@@ -139,6 +141,9 @@ def prepare_agent_environment(
         raise ValueError("--from-window after 1 requires --source-run")
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
+    runtime = load_yaml(resource_root() / "configs/execution.yaml")[
+        "detector_inference"
+    ]
     configuration = load_config(
         settings["detector_configuration"], settings["prepare_path"]
     )
@@ -167,6 +172,16 @@ def prepare_agent_environment(
         artifacts[detector_id] = str(path)
         descriptors[detector_id] = copy.deepcopy(artifact["runtime_backend"])
         if descriptors[detector_id]["kind"] == "native":
+            # 部署产物提供模型资源，本次准备从统一配置读取实际推理资源。
+            descriptors[detector_id].update(
+                {
+                    key: value
+                    for key, value in runtime.items()
+                    if key not in {"devices", "workers", "python"}
+                },
+                device=runtime["devices"][detector_id],
+                python=runtime["python"] or descriptors[detector_id]["python"],
+            )
             descriptors[detector_id]["log_path"] = str(
                 MethodPaths(
                     agent_root(partition, settings["exp_name"]), detector_id
@@ -204,9 +219,7 @@ def prepare_agent_environment(
             ),
         },
         "concurrency_profile": {
-            "workers": load_yaml(resource_root() / "configs/execution.yaml")[
-                "detector_inference"
-            ]["workers"],
+            "workers": runtime["workers"],
             "order": list(artifacts),
         },
     }
@@ -323,6 +336,7 @@ def prepare_agent_branch(
         {
             **previous["task"],
             "run_id": settings["run_id"],
+            "episode_id": f"{source_checkpoint or source_run}#windows/{start_window}+{window_count or 'all'}",
             "start_window": start_window,
             "window_count": window_count,
             "budgets": settings["budgets"],
@@ -342,6 +356,7 @@ def prepare_agent_branch(
         "task": task.model_dump(),
         "environment": environment,
         "source_checkpoint": str(source_checkpoint) if source_checkpoint else None,
+        "task_family_id": previous.get("task_family_id") or str(source_run.resolve()),
         "evaluation": previous["evaluation"],
         **{
             name: settings[name]
@@ -1077,7 +1092,7 @@ class APTStreamEnv:
             "released_unique_nodes": self.replay.node_count,
             "released_unique_edges": self.replay.edge_count,
             "last_result": self.last_result.model_dump() if self.last_result else None,
-            "page_keys": [[list(k), list(v)] for k, v in self.page_keys.items()],
+            "page_keys": dict(self.page_keys),
             "page_queries": copy.deepcopy(self.page_queries),
             "task": self.task.model_dump(),
             "budget_baseline": self.budget_baseline,
@@ -1138,7 +1153,7 @@ class APTStreamEnv:
             if state.get("last_result")
             else None
         )
-        self.page_keys = {tuple(k): tuple(v) for k, v in state["page_keys"]}
+        self.page_keys = dict(state["page_keys"])
         self.page_queries = copy.deepcopy(state["page_queries"])
         self.observed_nodes = set(state["observed_nodes"])
         self.observed_edges = set(state["observed_edges"])
@@ -1313,9 +1328,8 @@ class APTStreamEnv:
         self.query_visible = self.replay.visible
         self.query_sequence = self.replay.sequence
         if call.arguments.get("page_token") and call.tool_name != "read_memory":
-            self._page_token(call.arguments)
-            data = json.loads(base64.urlsafe_b64decode(call.arguments["page_token"]))
-            descriptor = self.page_queries[data["identity"]]
+            identity, _ = parse_page_token(call.arguments["page_token"])
+            descriptor = self.page_queries[identity]
             self.query_visible = Visibility(descriptor["visible_until"])
             self.query_sequence = descriptor["sequence"]
         try:
@@ -1433,26 +1447,23 @@ class APTStreamEnv:
             self.stop("retrieved_edge_limit", "evidence")
 
     def _page_token(self, args, offset=None, tool_name=None):
-        """绑定查询参数与窗口身份，生成或验证分页游标。"""
+        """使用短查询编号复用冻结参数，保留工具与已发放偏移约束。"""
         query = {k: v for k, v in args.items() if k != "page_token"}
         if args.get("page_token"):
             try:
-                data = json.loads(base64.urlsafe_b64decode(args["page_token"]))
-                descriptor = self.page_queries[data["identity"]]
+                identity, position = parse_page_token(args["page_token"])
+                descriptor = self.page_queries[identity]
                 if (
-                    data["arguments"] != query
-                    or descriptor["arguments"] != query
+                    descriptor["arguments"] != query
                     or descriptor["tool_name"]
                     != (tool_name or getattr(self, "_query_tool", None))
-                    or type(data["offset"]) is not int
-                    or data["offset"] not in descriptor.get("issued_offsets", [])
+                    or position not in descriptor.get("issued_offsets", [])
                 ):
                     raise ValueError()
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 raise ContractError("invalid_page_token") from None
-            identity = data["identity"]
             if offset is None:
-                return data["offset"]
+                return position
         elif offset is None:
             return 0
         else:
@@ -1463,17 +1474,13 @@ class APTStreamEnv:
                 "visible_until": self.query_visible.event_ns,
                 "sequence": self.query_sequence,
             }
-            identity = digest(descriptor)
-            self.page_queries.setdefault(identity, descriptor)
+            key = canonical(descriptor)
+            identity = self.page_keys.get(key)
+            if identity is None:
+                identity = f"Q{len(self.page_queries) + 1:06d}"
+                self.page_keys[key] = identity
+                self.page_queries[identity] = descriptor
         descriptor = self.page_queries[identity]
         if offset not in descriptor.setdefault("issued_offsets", []):
             descriptor["issued_offsets"].append(offset)
-        return base64.urlsafe_b64encode(
-            canonical(
-                {
-                    "identity": identity,
-                    "offset": offset,
-                    "arguments": query,
-                }
-            ).encode()
-        ).decode()
+        return f"{identity}:{offset}"

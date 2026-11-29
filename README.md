@@ -56,6 +56,8 @@ source = Path("requirements.txt")
 archive = Path(".cache/nostril.zip").resolve()
 lines = [str(archive) if line.strip().startswith("nostril @") else line
          for line in source.read_text().splitlines()]
+lines = ["-r " + str(Path(line[3:]).resolve()) if line.startswith("-r ") else line
+         for line in lines]
 Path(".cache/requirements-local.txt").write_text("\n".join(lines) + "\n")
 PYTHON
 python -m pip install --no-cache-dir -r .cache/requirements-local.txt
@@ -312,7 +314,7 @@ In another terminal, use another session name and an available GPU for the next 
 
 The `glm-5.3` model profile uses the [official BigModel Chat Completion endpoint](https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3), `https://open.bigmodel.cn/api/paas/v4`, with `ZHIPU_API_KEY` supplied through the environment. Select `--model glm-5.3` when preparing the Agent configuration. It uses the official `zai-org/GLM-5.3` tokenizer for input budgeting, enabled thinking and `reasoning_effort: high`. The shared project cap is 32K even though the documented model capacity is 1M. No API key is stored in YAML.
 
-Shared preprocessing indices contain window paths, boundaries and a small reuse identity. They do not contain per-file checksum inventories. Deployment manifests reference the single method configuration by a readable file path; ordinary loading does not hash model or feature files. Training task status records its start time rather than a checksum identifier. The former checksum-based `detector verify` command is removed; `detector status` reports preparation state. Training configuration, selection rules and resource measurements remain under `results/<method>/`. `runtime/` holds task status, start time, locks and recovery state. Detector results do not retain Git commits, source checksum inventories or feature hashes; original resource measurements remain in `resources.json`. Agent calls use run-scoped span IDs and self-contained JSON files under ordinary window/decision paths; detector windows are readable `win-*.json` files, while the latest continuation state uses `state.json` and explicitly named binary files. This format is for new experiments; historical artifacts require their exact archived source.
+Shared preprocessing indices contain window paths, boundaries and a small reuse identity. They do not contain per-file checksum inventories. Deployment manifests reference the single method configuration by a readable file path; ordinary loading does not hash model or feature files. Training task status records its start time rather than a checksum identifier. The former checksum-based `detector verify` command is removed; `detector status` reports preparation state. Training configuration, selection rules and resource measurements remain under `results/<method>/`. `runtime/` holds task status, start time, locks and recovery state. Detector results do not retain Git commits, source checksum inventories or feature hashes; original resource measurements remain in `resources.json`. Agent calls use path-based event references and JSON files under window/call paths; detector windows are readable `win-*.json` files, while the latest continuation state uses `state.json` and explicitly named binary files. This format is for new experiments; historical artifacts require their exact archived source.
 
 Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. All models use the four numeric limits in `configs/agent.yaml` → `defaults.context`; per-model context settings describe capacity and tokenization only. Advertised capacity never enlarges the shared budget.
 
@@ -323,6 +325,7 @@ The Agent configuration enables Qwen thinking through `context.tokenizer.chat_te
 ```bash
 python -m apt_detection_agent.learning.trajectories --help
 bash scripts/train_sft.sh --config configs/learning/sft.yaml --datasets_name cadets_e3 --exp_name sft_v1
+# 先在独立终端以 --mode rollout 启动服务，GPU 分配由环境变量指定。
 bash scripts/train_rl.sh --config configs/learning/rl.yaml --datasets_name cadets_e3 --exp_name rl_v1
 ```
 
@@ -332,10 +335,10 @@ Agent outputs are stored under `outputs/<datasets_name>/agent/<exp_name>/`. The 
 
 ### Continue from a saved window with any registered model
 
-Window numbers are one-based replay positions, including idle windows, rather than UTC timestamps or decision numbers. A checkpoint is distinct from `decisions/`: it restores environment and investigation memory; decision JSON files preserve actual model calls. One window may contain multiple investigation and compaction calls. Each new window restarts the local decision filename sequence. Source model weights and sampling state are not transferred to a different selected model.
+Window numbers are one-based replay positions, including idle windows, rather than UTC timestamps or decision numbers. A checkpoint is distinct from `calls/`: it restores environment and investigation memory; call JSON files preserve actual model calls. One window may contain multiple investigation and compaction calls. Each new window restarts the call filename sequence. Source model weights and sampling state are not transferred to a different selected model.
 
 ```bash
-# 使用已完成源运行第 10 窗开始前的状态，只调查第 10 窗（x=10、n=1）。
+# 使用已完成源运行第 10 窗开始前的状态，只调查第 10 窗（n=10、x=1）。
 python -m apt_detection_agent agent-jobs prepare \
   --config configs/agent.yaml --model glm-5.3 \
   --datasets_name theia_e3 --prepare_path baseline_v1 --exp_name glm_win10 \
@@ -347,7 +350,9 @@ python -m apt_detection_agent agent-jobs run \
 
 Use a different experiment name and any name registered in `configs/agent.yaml` → `models`. To start an independent full investigation using only the same detector clues, substitute `--reuse-detectors-from outputs/theia_e3/agent/source_run` for `--source-run`, omit `--from-window` and optionally set `--window-count`. Current-window and earlier clues are visible; future cached windows remain hidden. Neither mode reruns detector inference. Source checkpoints/cache paths are ordinary filesystem references, so retain source artifacts while branches depend on them. New readers do not support the former JSONL/hash-payload trace format.
 
-For multiple SFT branches, export chosen start states with `python -m apt_detection_agent.learning.trajectories checkpoint --run RUN --window 10 --output /tmp/win10.json`; put checkpoint paths in a JSON array, then use `construct --checkpoints /tmp/paths.json --window-count 3 --output /tmp/episodes.json`. `batch --episodes /tmp/episodes.json --model glm-5.3 --model deepseek-v4-pro --datasets_name theia_e3 --exp_name sft_branches --execute` runs selected model names sequentially through the same Agent loop. Use actual registered names from the model registry. SFT selection supervises investigation decisions; compaction calls remain available for inspection and token statistics.
+For multiple SFT branches, export chosen start states with `python -m apt_detection_agent.learning.trajectories checkpoint --run RUN --window 10 --output /tmp/win10.json`; put checkpoint paths in a JSON array, then use `construct --checkpoints /tmp/paths.json --window-count 3 --output /tmp/episodes.json`. `batch --episodes /tmp/episodes.json --model glm-5.3 --model deepseek-v4-pro --datasets_name theia_e3 --exp_name sft_branches --execute` runs selected model names sequentially through the same Agent loop. Use actual registered names from the model registry. SFT selection supervises each step’s original thinking and JSON decision; compaction calls remain available for inspection and token statistics.
+
+SFT and RL use ms-swift 4.6.1 in a separate Python 3.12 environment ([installation commands](docs/sft-rl.md)). Training scripts default to that interpreter; detector dependencies stay in `requirements.txt`. Thinking is enabled by the shared Agent default and remains consistent across sample export, native training and rollout. DEC-GRPO is the default; set `algorithm: grpo` for native GRPO. Both reuse the same window-segment manifest: rewards cover only nodes first appearing within the segment. Native checkpoint recovery replaces the previous custom optimizer/hash protocol. See [training and artifact contracts](docs/sft-rl.md) for preparation, rollout-server launch and resume commands.
 
 ## Source conventions
 
@@ -362,8 +367,8 @@ Keep one run directory per configuration/source identity. Do not copy an existin
 
 | Path within an experiment | Purpose | Consumer |
 | --- | --- | --- |
-| `traces/agent/decisions/win-000010/dec-000001.json` | One self-contained investigation or history-compaction call, including original input/output and usage | Human inspection, SFT and evaluation |
-| `traces/agent/decisions/win-000010/window.json` | Window lifecycle events | Timeline and recovery |
+| `traces/agent/calls/win-000010/call-000001.json` | One self-contained investigation or history-compaction call, including original input/output and usage | Human inspection, SFT and evaluation |
+| `traces/agent/calls/win-000010/window.json` | Window lifecycle events | Timeline and recovery |
 | `runtime/agent/checkpoint.json` | Latest committed recovery position and trace boundary | Same-run resume |
 | `runtime/agent/checkpoints/win-000010.json` | Investigation state before window 10 | Start an independent model branch at window 10 |
 | `runtime/environment/windows/` | Readable detector windows and the latest continuation state | Detector continuation and window reuse |
@@ -406,7 +411,7 @@ Memory contains cases, notes/hypotheses, tasks, links and alerts. Tasks point to
 
 `ablations.disable_memory`, `disable_detector`, `disable_history`, and `disable_compaction` control cross-window memory, detector access, historical input and summarization. Disabling compaction prevents history summarization; paging remains available, and input that still cannot fit stops explicitly. Memory replacement uses `get_agent(..., memory_factory=...)`; training and evaluation share model/context interfaces.
 
-The shared total context cap is 32,768 tokens (32K), further bounded by actual model metadata. `configs/agent.yaml` → `defaults.context` allocates 23,552 input tokens, 8,192 output tokens and a 1,024-token margin for every registered API/local model, trajectory generation and RL. Numeric limits have one configuration source. Thinking shares the output allowance. History compaction uses the same policy model and configured token limits, summarizing a continuous prefix while preserving the latest action. Each call, including a rejected summary and its retry, occupies its own `dec-*.json` in the current window; malformed summaries receive one format-correction retry. Disabling compaction prevents these model calls.
+The shared total context cap is 32,768 tokens (32K), further bounded by actual model metadata. `configs/agent.yaml` → `defaults.context` allocates 23,552 input tokens, 8,192 output tokens and a 1,024-token margin for every registered API/local model, trajectory generation and RL. Numeric limits have one configuration source. Thinking shares the output allowance. History compaction uses the same policy model and configured token limits, summarizing a continuous prefix while preserving the latest action. Each call, including a rejected summary and its retry, occupies its own `call-*.json` in the current window; malformed summaries receive one format-correction retry. Disabling compaction prevents these model calls.
 
 ## Investigation prompt
 
@@ -441,7 +446,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --prepare_path baseline_v1 
 | `artifacts/M/deployment.json` | 发布状态和配置文件路径引用；不复制参数或保存源码摘要 |
 | `predictions/M/scores.json`、`windows/<序号>/` | 无标签评分流索引、评分分片及输入引用 |
 | `predictions/agent/investigation.json` | 最终案件、活动告警和告警版本历史 |
-| `traces/agent/decisions/win-*/dec-*.json` | 自包含的实际模型输入、输出、工具反馈或历史压缩调用 |
+| `traces/agent/calls/win-*/call-*.json` | 自包含的实际模型输入、输出、工具反馈或历史压缩调用 |
 | `runtime/M/run.json` | 执行状态；Agent 恢复检查点也在本目录 |
 | `runtime/environment/` | 环境准备资源和已提交的检测器窗口状态 |
 | `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
@@ -460,7 +465,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --prepare_path baseline_v1 
 
 各方法资源统计包含墙钟耗时、CPU 时间、50 ms 采样峰值 RSS、CPU 使用率峰值和 PyTorch 显存 allocated/reserved 峰值。推理耗时包含节点读取、特征变换、评分、状态更新与通信，另报工作进程内执行耗时。显存峰值每窗重置并包含驻留模型；它不是整卡利用率或功耗。CPU 运行的 GPU 指标为 null，各方法峰值不能相加充当同时峰值。
 
-SFT/RL 同样要求 `--datasets_name` 和 `--exp_name`，分别使用方法目录 sft、rl；配置与摘要在 results，曲线在 logs，模型检查点在 artifacts，恢复指针和未完成 rollout 在 runtime。模型批次的尝试与调度状态位于 runtime/trajectories，候选索引位于 results/trajectories。内部 rollout 使用相同 Agent 事件、恢复和评价合同。
+SFT/RL 同样要求 `--datasets_name` 和 `--exp_name`，分别使用方法目录 sft、rl；配置与摘要在 results，曲线在 logs，ms-swift 原生检查点在 artifacts，任务配置和独立 rollout 在 runtime。模型批次的尝试与调度状态位于 runtime/trajectories，候选索引位于 results/trajectories。内部 rollout 使用相同 Agent 事件、恢复和评价合同。
 
 
 ## Readable artifact layout

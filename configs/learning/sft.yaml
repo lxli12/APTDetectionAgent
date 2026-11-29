@@ -1,44 +1,49 @@
-# 在服务器执行；LoRA 与预热参数须在训练前固定。
-# 基础模型标识。
-base_model: Qwen/Qwen3.5-9B
-# 本地训练模型目录。
-model_path: '@model_root/llm-models/Qwen3.5-9B'
-# 训练数据路径。
+# ms-swift 原生 SFT；thinking 和容量统一继承 configs/agent.yaml。
+model_path: '@models.student'
 dataset: '@data.sft_dataset'
-# 训练语料来源与筛选清单路径。
 corpus_manifest: '@data.sft_corpus_manifest'
-# 执行设备，例如 cuda、cuda:0 或 cpu。
-device: cuda
-# 训练轮数。
-epochs: 2
-# 优化器学习率。
-learning_rate: 0.000005
-# effective_global_batch_size：SFT 每次优化更新覆盖的有效全局样本数。
-effective_global_batch_size: 16
-# 可选训练验证集路径；null 不额外指定。
-eval_dataset: null
-# lora_rank：LoRA 低秩适配矩阵的秩。
-lora_rank: 32
-# lora_alpha：LoRA 缩放系数；与秩共同决定更新幅度。
-lora_alpha: 64
-# 应用 LoRA 的模型层名称列表。
-target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
-# 学习率预热的优化步数。
-warmup_steps: 0
-# 每隔多少优化步保存一次训练检查点。
-checkpoint_interval: 100
-
-# 用训练样本长度分布确定截断长度的分位数。
-length_quantile: 0.99
-# 训练序列允许的最大 token 数。
-max_sequence_length: 32768
-
-# 梯度全局范数裁剪阈值。
-max_grad_norm: 1.0
-optimizer:
-  # 优化器权重衰减系数。
+# 设置为 ms-swift 原生 checkpoint 目录即可恢复。
+resume_from: null
+swift:
+  # 原生 CLI 的 ENV 仅设置未提供的环境变量，调用方显式设置优先。
+  ENV:
+    CUDA_VISIBLE_DEVICES: "0,1"
+    NPROC_PER_NODE: 2
+    OMP_NUM_THREADS: 4
+    TOKENIZERS_PARALLELISM: "false"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  # 学生模型与模板使用同一 Qwen3.5 实现。
+  model_type: qwen3_5
+  template: qwen3_5
+  tuner_type: lora
+  torch_dtype: bfloat16
+  num_train_epochs: 1
+  learning_rate: 0.0001
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  lora_rank: 16
+  lora_alpha: 32
+  target_modules: [all-linear]
+  warmup_ratio: 0.05
+  lr_scheduler_type: cosine
+  group_by_length: true
+  lazy_tokenize: false
+  use_liger_kernel: true
+  save_steps: 100
+  save_total_limit: 3
+  logging_steps: 5
+  max_grad_norm: 1.0
   weight_decay: 0.01
-  # betas：Adam 优化器一阶和二阶矩指数衰减系数。
-  betas: [0.9, 0.999]
-  # eps：Adam 优化器分母的数值稳定项。
-  eps: 1.0e-8
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_epsilon: 1.0e-8
+  gradient_checkpointing: true
+  gradient_checkpointing_kwargs: {use_reentrant: false}
+  attn_impl: flash_attn
+  optim: adamw_torch_fused
+  dataset_num_proc: 8
+  dataloader_num_workers: 4
+  dataloader_pin_memory: true
+  dataloader_persistent_workers: true
+  dataloader_prefetch_factor: 2
+  report_to: [tensorboard]

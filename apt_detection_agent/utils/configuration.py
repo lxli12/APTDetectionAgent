@@ -125,6 +125,12 @@ def context_settings(options=None):
     """模型仅提供容量和分词信息，数值预算统一读取 agent.yaml 默认配置。"""
     defaults = agent_defaults()["context"]
     merged = {**defaults, **(options or {})}
+    tokenizer = {**defaults["tokenizer"], **merged.get("tokenizer", {})}
+    tokenizer["chat_template_kwargs"] = {
+        **defaults["tokenizer"]["chat_template_kwargs"],
+        **tokenizer.get("chat_template_kwargs", {}),
+    }
+    merged["tokenizer"] = tokenizer
     for name in (
         "context_window_tokens",
         "max_input_tokens",
@@ -149,6 +155,10 @@ def project_paths(data_root=None):
         "project_root": project,
         "data_root": data_base,
         "model_root": _resolve_path_tree(settings["model_root"], project),
+        "models": _resolve_path_tree(
+            settings.get("models", {}),
+            _resolve_path_tree(settings["model_root"], project),
+        ),
         "data": _resolve_path_tree(settings["data"], data_base),
         "outputs": _resolve_path_tree(settings["outputs"], project),
         "runtime": _resolve_path_tree(settings["runtime"], project),
@@ -178,6 +188,7 @@ def resolve_root_paths(value):
     """展开配置中的逻辑路径；不改写字典键或字符串中间的路径片段。"""
     paths = project_paths()
     aliases = {
+        "models": paths["models"],
         "data": paths["data"],
         "outputs": paths["outputs"],
         "runtime": paths["runtime"],

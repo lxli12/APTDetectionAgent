@@ -12,8 +12,8 @@ from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import (
+    checkpoint_document,
     export_checkpoint,
-    load_checkpoint,
     run_metadata_path,
 )
 from apt_detection_agent.environment.apt_env import cached_environment
@@ -26,7 +26,7 @@ from apt_detection_agent.learning.dataset import (
     pending_receipt,
     review_packet,
     select_corpus,
-    trace_to_decisions,
+    trace_to_samples,
     verify_corpus_review,
     version_inventory,
 )
@@ -43,7 +43,6 @@ from apt_detection_agent.utils.storage import (
     atomic_json,
     canonical,
     digest,
-    file_hash,
     path_component,
 )
 
@@ -59,15 +58,9 @@ def model_record(name, policy):
     }
 
 
-def family_for(config):
-    """同一来源检查点和窗口范围属于同一任务族，与接管模型无关。"""
-    task = EpisodeTask.model_validate(config["task"])
-    source = (
-        str(Path(config["source_checkpoint"]).resolve())
-        if config.get("source_checkpoint")
-        else "initial"
-    )
-    return f"{task.partition}:{task.start_ns}:{task.end_ns}:win-{task.start_window}:count-{task.window_count}:{source}"
+def family_for(config, run_root):
+    """同一源调查的全部窗口片段和模型分支属于同一划分任务族。"""
+    return config.get("task_family_id") or str(Path(run_root).resolve())
 
 
 def plan_batch(registry, episodes, output, models):
@@ -76,11 +69,16 @@ def plan_batch(registry, episodes, output, models):
     jobs = []
     for index, episode in enumerate(episodes, 1):
         source_cache = episode["environment"]["execution"].get("cache_root")
+        task_family = episode.get("task_family_id")
         for name in models:
             path_component(name)
             settings = model_settings(registry, name)
             run_id = f"{name}-task-{index:06d}"
             target = root / "runtime/trajectories/attempts" / run_id
+            if task_family is None:
+                task_family = (
+                    str(Path(source_cache).resolve()) if source_cache else str(target)
+                )
             config = {
                 **deepcopy(episode),
                 **{
@@ -89,6 +87,7 @@ def plan_batch(registry, episodes, output, models):
                 },
                 "model_name": name,
                 "exp_name": run_id,
+                "task_family_id": task_family,
                 "task": {**episode["task"], "run_id": run_id},
             }
             if source_cache:
@@ -144,11 +143,19 @@ def run_attempt(config, output, resume=False):
         raise ValueError("SFT collection requires Agent-Train")
     config["context"] = context_settings(config.get("context"))
     root = Path(output)
+    config["task_family_id"] = family_for(config, root)
+    task = task.model_copy(
+        update={
+            "episode_id": task.episode_id
+            or f"{config['task_family_id']}#windows/{task.start_window}+{task.window_count or 'all'}"
+        }
+    )
+    config["task"] = task.model_dump()
     paths = MethodPaths(root, "agent")
     model = model_record(config["model_name"], config["policy"])
     identity = {
         "model": model,
-        "task_family_id": family_for(config),
+        "task_family_id": config["task_family_id"],
         "task": task.model_dump(),
     }
     atomic_json(paths.runtime / "attempt.json", identity)
@@ -167,6 +174,7 @@ def run_attempt(config, output, resume=False):
             "memory",
             "ablations",
             "source_checkpoint",
+            "task_family_id",
         )
         if key in config
     }
@@ -190,9 +198,12 @@ def run_attempt(config, output, resume=False):
     except (ValueError, KeyError, TypeError, ZeroDivisionError):
         quality = {"accepted": False, "reason": "no_effective_investigation"}
     candidate = {
+        "schema_version": "2.0",
         "run_path": str(root.resolve()),
-        "trajectory_id": task.run_id,
-        "task_family_id": family_for(config),
+        "run_id": task.run_id,
+        "episode_id": task.episode_id
+        or f"{config['task_family_id']}#windows/{task.start_window}+{task.window_count or 'all'}",
+        "task_family_id": config["task_family_id"],
         "partition": task.partition,
         "model": model,
         "production_data": run["manifest"]["production_data"],
@@ -213,19 +224,20 @@ def generate(task, agent, *, source_checkpoint=None, resume=False):
 
 def continuation(path, run_id=None, window_count=None):
     """第 x 窗检查点就是该窗开始前；count=1 只处理这一窗。"""
-    path = Path(path).resolve()
-    state = load_checkpoint(path)
+    path, state = checkpoint_document(path)
     source_root = Path(state["run_root"])
     config = load_yaml(MethodPaths(source_root, "agent").results / "config.yaml")
     task = {
         **state["environment"]["task"],
         "run_id": run_id or f"branch-win-{state['window_index']:06d}",
         "start_window": state["window_index"],
+        "episode_id": f"{path}#windows/{state['window_index']}+{window_count or 'all'}",
         "window_count": window_count,
     }
     task = EpisodeTask.model_validate(task).model_dump()
     config.update(
         task=task,
+        task_family_id=config.get("task_family_id") or str(source_root.resolve()),
         source_checkpoint=str(path),
         environment=cached_environment(
             config["environment"], task, state["environment"]["detector_store"]
@@ -369,9 +381,9 @@ def main():
         args.universe_path,
     )
     atomic_json(out / "corpus_manifest.json", manifest)
-    with (out / "decisions.jsonl").open("w") as f:
+    with (out / "samples.jsonl").open("w") as f:
         for trajectory in accepted:
-            for sample in trace_to_decisions(trajectory):
+            for sample in trace_to_samples(trajectory):
                 f.write(canonical(sample) + "\n")
 
     packet = review_packet(
@@ -395,7 +407,7 @@ def main():
         manifest["trajectory_review"]["status"] = "approved"
         manifest["trajectory_review"]["human_reviewed"] = args.reviewer_type == "human"
         manifest["complete"] = manifest["programmatic_complete"]
-    manifest["decisions_hash"] = file_hash(out / "decisions.jsonl")
+    manifest["samples_path"] = str((out / "samples.jsonl").resolve())
     atomic_json(out / "corpus_manifest.json", manifest)
     if not manifest["complete"]:
         raise SystemExit(

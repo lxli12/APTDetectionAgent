@@ -229,15 +229,10 @@ def query_event_page(env, call, call_id):
     if offset:
         if not isinstance(offset, int):
             raise ContractError("invalid_page_token")
-        key = (
-            name,
-            digest({k: v for k, v in a.items() if k != "page_token"}),
-            env.query_sequence,
-            offset,
-        )
-        if key not in env.page_keys:
+        key = str(offset)
+        if key not in saved.get("cursors", {}):
             raise ContractError("invalid_page_token")
-        after = env.page_keys[key]
+        after = tuple(saved["cursors"][key])
     rows = env.adapter.query(
         visible, tr["start"], tr["end"], after=after, limit=limit, **filters
     )
@@ -249,13 +244,7 @@ def query_event_page(env, call, call_id):
     )
     if more and rows:
         next_offset = offset + len(rows)
-        key = (
-            name,
-            digest({k: v for k, v in a.items() if k != "page_token"}),
-            env.query_sequence,
-            next_offset,
-        )
-        env.page_keys[key] = (
+        saved.setdefault("cursors", {})[str(next_offset)] = (
             rows[-1].event_ns,
             rows[-1].edge_id,
         )
@@ -320,7 +309,9 @@ def evidence_result(env, call, call_id, payload, page, rows):
             else (
                 "source_selection_gap"
                 if page.get("excluded_intervals")
-                else "truncated" if page["truncated"] else "complete"
+                else "truncated"
+                if page["truncated"]
+                else "complete"
             )
         ),
     )

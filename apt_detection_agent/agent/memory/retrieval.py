@@ -1,6 +1,5 @@
 """维护显式调查焦点、记忆搜索及可恢复的冻结分页。"""
 
-import base64
 from collections import Counter
 import copy
 import json
@@ -10,6 +9,7 @@ import re
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, model_view
 from apt_detection_agent.environment.tools.feedback import PublicValidationError
 from apt_detection_agent.environment.tools.registry import restore_page_arguments
+from apt_detection_agent.environment.tools.interface import parse_page_token
 from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import digest
 
@@ -57,34 +57,23 @@ def read_memory(self, arguments, size=None):
         if size is None
         else size
     )
-    arguments = restore_page_arguments(arguments)
+    arguments = restore_page_arguments(arguments, self.query_pages)
     offset = 0
     if arguments.get("page_token"):
         try:
-            token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
-            saved = self.query_pages[token["identity"]]
-            if (
-                saved["arguments"]
-                != {k: v for k, v in arguments.items() if k != "page_token"}
-                or type(token["offset"]) is not int
-                or token["offset"] not in saved.get("issued_offsets", [])
-            ):
+            identity, position = parse_page_token(arguments["page_token"])
+            saved = self.query_pages[identity]
+            if saved["arguments"] != {
+                k: v for k, v in arguments.items() if k != "page_token"
+            } or position not in saved.get("issued_offsets", []):
                 raise ValueError()
-            offset = token["offset"]
-            identity = token["identity"]
+            offset = position
             return memory_page(self, identity, offset, size)
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise PublicValidationError(
                 "invalid_memory_page_token: use next_page_token from the previous result"
             ) from None
-    identity = digest(
-        {
-            "run": self.run_id,
-            "version": self.version,
-            "arguments": arguments,
-            "retrieval": self.retrieval,
-        }
-    )
+    identity = f"M{len(self.query_pages) + 1:06d}"
     if arguments["operation"] == "cases":
         rows = [
             copy.deepcopy(c)
@@ -205,8 +194,7 @@ def read_memory(self, arguments, size=None):
                             "snippet": text[
                                 max(
                                     0, pos - self.retrieval["snippet_before_chars"]
-                                ) : pos
-                                + self.retrieval["snippet_after_chars"]
+                                ) : pos + self.retrieval["snippet_after_chars"]
                             ],
                             **{
                                 k: value[k]
@@ -253,13 +241,5 @@ def memory_page(self, identity, offset, size):
     if offset + size < len(rows):
         if offset + size not in saved.setdefault("issued_offsets", []):
             saved["issued_offsets"].append(offset + size)
-        result["next_page_token"] = base64.urlsafe_b64encode(
-            json.dumps(
-                {
-                    "identity": identity,
-                    "offset": offset + size,
-                    "arguments": saved["arguments"],
-                }
-            ).encode()
-        ).decode()
+        result["next_page_token"] = f"{identity}:{offset + size}"
     return result

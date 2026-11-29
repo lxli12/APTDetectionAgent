@@ -1,8 +1,6 @@
 """工具合同与模型目录共用同一名称；执行器仅在同名入口内分派子操作。"""
 
-import base64
 from copy import deepcopy
-import json
 
 from .detector import anomaly_view, query_detector
 from .graph import query_graph, search_observed_entities
@@ -15,7 +13,7 @@ from apt_detection_agent.environment.tools.feedback import (
     ContractError,
     PublicValidationError,
 )
-from apt_detection_agent.environment.tools.interface import ToolSpec
+from apt_detection_agent.environment.tools.interface import ToolSpec, parse_page_token
 from apt_detection_agent.environment.windows import default_tool_limits
 from apt_detection_agent.utils.storage import digest
 
@@ -500,17 +498,15 @@ def model_tools(registry, submission_required=False):
     ]
 
 
-def restore_page_arguments(arguments):
-    """续页从不透明令牌恢复查询，执行时再次核验运行/可见边界及偏移。"""
+def restore_page_arguments(arguments, pages):
+    """从已保存分页状态恢复查询，避免在令牌中重复携带参数。"""
     if set(arguments) != {"page_token"}:
         return arguments
     try:
-        token = json.loads(base64.urlsafe_b64decode(arguments["page_token"]))
-        query = token["arguments"]
-        if not isinstance(query, dict) or "page_token" in query:
-            raise ValueError()
+        identity, _ = parse_page_token(arguments["page_token"])
+        query = pages[identity]["arguments"]
         return {**query, "page_token": arguments["page_token"]}
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise PublicValidationError(
             "invalid_page_token: use next_page_token from the previous result"
         ) from None

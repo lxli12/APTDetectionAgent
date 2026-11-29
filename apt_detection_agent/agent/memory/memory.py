@@ -60,6 +60,7 @@ class MemoryController:
         self.cases = {}
         self.summaries = {}
         self.query_pages = {}
+        self.page_keys = {}
         self.presented_pages = {}
         self.notes = {}
         self.tasks = {}
@@ -96,7 +97,7 @@ class MemoryController:
         env,
         context_ids,
         decision_id,
-        decision_index=None,
+        step_index=None,
     ):
         """幂等提交整组记忆更新并发布所有受影响案件；失败时恢复原状态。"""
         if not operations:
@@ -138,14 +139,12 @@ class MemoryController:
             if operations:
                 self.provisional_snapshots.append(
                     {
-                        "rollout_id": self.run_id,
-                        "decision_index": (
-                            env.decisions - 1
-                            if decision_index is None
-                            else decision_index
+                        "run_id": self.run_id,
+                        "step_index": (
+                            env.decisions if step_index is None else step_index
                         ),
                         "decision_id": decision_id,
-                        "call_id": f"CALL-{env.calls+1:06}",
+                        "call_id": f"CALL-{env.calls + 1:06}",
                         "event_time": env.visible_until,
                         "predicted_incidents": [
                             sorted(c["provisional_malicious_nodes"])
@@ -316,8 +315,11 @@ class MemoryController:
 
     def page_records(self, arguments, rows, size):
         """冻结已选定记录并复用内容相同的分页结果。"""
-        identity = digest([self.run_id, arguments, rows])
-        if identity not in self.query_pages:
+        key = digest([self.run_id, arguments, rows])
+        identity = self.page_keys.get(key)
+        if identity is None:
+            identity = f"M{len(self.query_pages) + 1:06d}"
+            self.page_keys[key] = identity
             self.query_pages[identity] = {
                 "arguments": copy.deepcopy(arguments),
                 "rows": copy.deepcopy(rows),

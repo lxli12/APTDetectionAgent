@@ -3,20 +3,10 @@
 --extra-index-url https://download.pytorch.org/whl/cu126
 --find-links https://data.pyg.org/whl/torch-2.8.0+cu126.html
 
-# 配置、数据读取及公共工具
-typer==0.28.0
-pyyaml==6.0.3
-pydantic==2.14.3
-jsonschema==4.26.0
-duckdb==2.0.1
-numpy==1.26.4
-scipy==1.13.1
-matplotlib==3.11.2
-tqdm==4.70.1
-typing-extensions==4.16.0
-psutil==7.2.2
+-r requirements-agent.txt
 
 # 检测器的模型与原生特征依赖
+numpy==1.26.4
 # FLASH 使用 PyG NeighborLoader/SAGEConv、Gensim；邻居采样后端使用下方 torch-sparse。
 # MAGIC 使用 PyTorch/PyG 类型图与 scikit-learn kNN；不需要 DGL、XGBoost 或额外词向量包。
 torch==2.8.0+cu126
@@ -27,14 +17,6 @@ torch-sparse==0.6.18
 gensim==4.3.3
 networkx==3.4.2
 nltk==3.10.4
-pandas==2.3.3
-scikit-learn==1.9.1
 yacs==0.1.8
 nearpy==1.0.0
 nostril @ git+https://github.com/casics/nostril.git@fbc0c91249283a9fbc9036206391ce1138826fd3
-threadpoolctl==3.8.0
-# Agent 策略及训练
-transformers==5.20.2
-accelerate==1.15.0
-peft==0.18.1
-tiktoken==0.14.0

@@ -1,7 +1,6 @@
 """版本化调查记录及其可重建读视图；原始观察由不可变卡片仓库保存。"""
 
 import copy
-from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -9,7 +8,7 @@ from pydantic import Field, model_validator
 from apt_detection_agent.environment.tools.feedback import ContractError
 from apt_detection_agent.preprocessing.events import Edge
 from apt_detection_agent.utils.configuration import Contract, agent_defaults
-from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.utils.storage import digest, utc_time
 
 CLOSED_CASE_STATUSES = frozenset(
     {"closed_benign", "closed_inconclusive", "closed_malicious"}
@@ -329,12 +328,12 @@ def model_view(value):
     }
     for key in time_fields & result.keys():
         if type(result[key]) is int:
-            result[key] = _utc_time(result[key])
+            result[key] = utc_time(result[key])
     # 已补全的历史动作使用 time_range.start/end；不能把分页 start/end 当作时间。
     if isinstance(result.get("time_range"), dict):
         for key in ("start", "end"):
             if type(result["time_range"].get(key)) is int:
-                result["time_range"][key] = _utc_time(result["time_range"][key])
+                result["time_range"][key] = utc_time(result["time_range"][key])
     for old, new in {
         "event_ns": "event_time",
         "history_start_ns": "history_start",
@@ -349,9 +348,9 @@ def model_view(value):
             for k, v in result["event_fields"].items()
         }
     if "event_fields" in result and "event_time" in result["event_fields"]:
-        result["event_fields"][
-            "event_time"
-        ] = "UTC event time, up to nine fractional digits"
+        result["event_fields"]["event_time"] = (
+            "UTC event time, up to nine fractional digits"
+        )
     if result.get("entities"):
         result.pop("node_uuids", None)
     if result.get("events"):
@@ -388,13 +387,3 @@ def model_view(value):
         if value["page"].get("truncated") and not result["page"]["has_more"]:
             result["page"]["incomplete"] = True
     return result
-
-
-def _utc_time(value):
-    """将整数纳秒精确格式化为 UTC，避免浮点损失。"""
-    seconds, nanos = divmod(value, 10**9)
-    return (
-        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        + (f".{nanos:09d}" if nanos else "")
-        + "Z"
-    )

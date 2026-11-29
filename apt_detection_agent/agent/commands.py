@@ -35,7 +35,7 @@ from apt_detection_agent.utils.configuration import (
     agent_root,
     resolve_root_paths,
 )
-from apt_detection_agent.utils.storage import canonical
+from apt_detection_agent.utils.storage import canonical, readable_json
 
 app = typer.Typer(add_completion=False)
 export_app = typer.Typer(add_completion=False)
@@ -83,14 +83,18 @@ def agent_jobs_main(argv=None):
             description="Read an experiment JSON/JSONL artifact"
         )
         parser.add_argument("artifact", type=Path)
+        parser.add_argument("--view", choices=("raw", "messages"), default="raw")
         parser.add_argument(
             "--record",
             type=int,
-            help="One-based decision step or JSONL record",
+            help="One-based model call or JSONL record",
         )
         args = parser.parse_args(argv[1:])
         for value in iter_artifact_records(args.artifact, args.record):
-            print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
+            if args.view == "messages":
+                print_call_messages(value)
+            else:
+                print(readable_json(value))
         return
     # 同一入口处理 Agent-Train 准备、独立评价与 Agent-Test 实验计划。
     if argv and argv[0] in {"prepare", "run", "evaluate"}:
@@ -126,6 +130,21 @@ def agent_jobs_main(argv=None):
         dispatch_plan(result)
     else:
         print(json.dumps(result, indent=2))
+
+
+def print_call_messages(value):
+    """按角色展开真实输入，JSON 正文仅在阅读时派生缩进视图。"""
+    context = value["compaction" if value["kind"] == "context_compaction" else "input"][
+        "context"
+    ]
+    for message in context["messages"]:
+        print(f"\n[{message['role']}]")
+        content = message["content"]
+        try:
+            content = readable_json(json.loads(content))
+        except (json.JSONDecodeError, TypeError):
+            pass
+        print(content)
 
 
 def agent_setup_main(argv=None):

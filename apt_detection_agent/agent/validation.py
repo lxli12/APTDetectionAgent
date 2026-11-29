@@ -146,7 +146,9 @@ class ActionValidator:
         # 续页恢复原查询参数，不能把上一页的时间范围重解释为当前窗口。
         continuation = set(args) == {"page_token"}
         if continuation:
-            args = restore_page_arguments(args)
+            args = restore_page_arguments(
+                args, memory.query_pages if name == "read_memory" else env.page_queries
+            )
             action["arguments"] = args
         focus = context.get("focus_case_id")
         if memory is not None:

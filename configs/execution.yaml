@@ -14,8 +14,9 @@ detector_inference:
   request_timeout_seconds: 3600
   shutdown_timeout_seconds: 10
   devices:
-    velox: cuda:0
-    orthrus: cuda:0
-    nodlink: cuda:0
-    ocr_apt: cuda:0
-    flash: cuda:0
+    # 按服务器原始编号使用 GPU 6，Agent 入口不缩减可见 GPU。
+    velox: cuda:6
+    orthrus: cuda:6
+    nodlink: cuda:6
+    ocr_apt: cuda:6
+    flash: cuda:6

@@ -59,10 +59,16 @@ class NodlinkFeatures:
                 commands.append(nonempty[0])
                 objects.extend(nonempty[1:])
         self.words = self._fit_text(
-            objects, output / "filepath-embedding.model", workers
+            objects,
+            output / "filepath-embedding.model",
+            workers,
+            min_count=self.config["text"]["object_min_count"],
         )
         self.commands = self._fit_text(
-            commands, output / "cmdline-embedding.model", workers
+            commands,
+            output / "cmdline-embedding.model",
+            workers,
+            min_count=self.config["text"]["command_min_count"],
         )
         self.weights = self._object_weights(records)
         vectors, names, stability_vectors = self._process_vectors(records)
@@ -89,13 +95,13 @@ class NodlinkFeatures:
         atomic_json(output / "stability-embedding.json", stability)
         return np.asarray(vectors, dtype=np.float32), names, stability
 
-    def _fit_text(self, lines, path, workers):
-        """按原方法保留重复语料，分别拟合文件和命令的 FastText。"""
+    def _fit_text(self, lines, path, workers, *, min_count):
+        """使用显式词频门槛拟合 FastText，保留语料且不自动降低门槛。"""
         corpus = [sanitize_string(line) for line in lines]
         settings = self.config["text"]
         model = FastText(
             vector_size=settings["dimensions"],
-            min_count=settings["min_count"],
+            min_count=min_count,
             workers=workers,
             alpha=settings["alpha"],
             window=settings["window"],

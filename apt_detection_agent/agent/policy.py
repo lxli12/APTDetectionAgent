@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import os
+import urllib.request
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import json
-import os
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Protocol
-import urllib.request
+from urllib.error import HTTPError
 
-from peft import PeftModel
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
 
 from apt_detection_agent.utils.configuration import SEED, agent_defaults
 from apt_detection_agent.utils.runtime import release_gpu_cache
-from apt_detection_agent.utils.storage import canonical, digest, local_policy_identity
+from apt_detection_agent.utils.storage import canonical, local_policy_reference
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class ModelResponse:
 class Model(Protocol):
     """统一远程 API 和本地策略的生成及恢复接口。"""
 
-    policy_hash: str
+    policy_ref: dict | str
 
     last_raw_response: Any
 
@@ -177,24 +178,22 @@ class APIClient(StatelessPolicy):
             max_tokens,
             response_mode,
         )
-        self.policy_hash = digest(
-            {
-                "model": model,
-                "snapshot": snapshot,
-                "version_kind": version_kind,
-                "version_evidence": self.version_evidence,
-                "request_timeout_seconds": request_timeout_seconds,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "response_mode": response_mode,
-                "wire_model": self.wire_model,
-                "reported_model": self.reported_model,
-                "supports_seed": supports_seed,
-                "seed": SEED if supports_seed else None,
-                "generation_options": self.generation_options,
-                "base_url": self.base_url,
-            }
-        )
+        self.policy_ref = {
+            "model": model,
+            "snapshot": snapshot,
+            "version_kind": version_kind,
+            "version_evidence": self.version_evidence,
+            "request_timeout_seconds": request_timeout_seconds,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_mode": response_mode,
+            "wire_model": self.wire_model,
+            "reported_model": self.reported_model,
+            "supports_seed": supports_seed,
+            "seed": SEED if supports_seed else None,
+            "generation_options": self.generation_options,
+            "base_url": self.base_url,
+        }
         self.last_response = None
         self.last_raw_response = None
 
@@ -203,13 +202,24 @@ class APIClient(StatelessPolicy):
         self.last_raw_response = None
         payload, request = self._build_request(context)
         request_started_at_utc = datetime.now(timezone.utc).isoformat()
-        with urllib.request.urlopen(
-            request,
-            timeout=self.request_timeout_seconds,
-        ) as response:
-            self.last_raw_response = {"body_text": response.read().decode("utf-8")}
-            body = json.loads(self.last_raw_response["body_text"])
-            self.last_raw_response = body
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=self.request_timeout_seconds,
+            ) as response:
+                self.last_raw_response = {"body_text": response.read().decode("utf-8")}
+                body = json.loads(self.last_raw_response["body_text"])
+                self.last_raw_response = body
+        except HTTPError as exc:
+            self.last_raw_response = {
+                "http_status": exc.code,
+                "request_started_at_utc": request_started_at_utc,
+                "body_text": exc.read().decode("utf-8", errors="replace"),
+                "request_id": exc.headers.get("x-request-id"),
+                "retry_after": exc.headers.get("retry-after"),
+            }
+            exc.close()
+            raise
         return self._parse_response(body, payload, request_started_at_utc)
 
     def _build_request(self, context):
@@ -249,9 +259,6 @@ class APIClient(StatelessPolicy):
         self.last_response = {
             "request_started_at_utc": request_started_at_utc,
             "provider_created_at": body.get("created"),
-            "generation_config": {
-                k: v for k, v in payload.items() if k not in {"messages", "tools"}
-            },
             "observed_at_utc": datetime.now(timezone.utc).isoformat(),
             "version_kind": self.version_kind,
             "version_evidence": self.version_evidence,
@@ -261,7 +268,6 @@ class APIClient(StatelessPolicy):
             "snapshot": self.model_snapshot,
             "wire_model": self.wire_model,
             "finish_reason": body["choices"][0].get("finish_reason"),
-            "generation_options": self.generation_options,
         }
         decision = parse_generation(
             text,
@@ -299,10 +305,10 @@ class LocalPolicy(StatelessPolicy):
         self,
         model,
         tokenizer,
-        policy_hash,
+        policy_ref,
         max_new_tokens=None,
         temperature=None,
-        enable_thinking=False,
+        enable_thinking=None,
     ):
         """绑定模型、分词器、策略身份及生成预算。"""
         defaults = agent_defaults()["generation"]
@@ -312,21 +318,23 @@ class LocalPolicy(StatelessPolicy):
             if max_new_tokens is None
             else max_new_tokens
         )
-        self.model, self.tokenizer, self.policy_hash = model, tokenizer, policy_hash
+        self.model, self.tokenizer, self.policy_ref = model, tokenizer, policy_ref
         self.max_new_tokens, self.temperature = (
             max_new_tokens,
             temperature,
         )
-        self.calls = []
+        if enable_thinking is None:
+            enable_thinking = agent_defaults()["context"]["tokenizer"][
+                "chat_template_kwargs"
+            ]["enable_thinking"]
         if type(enable_thinking) is not bool:
             raise ValueError("enable_thinking must be boolean")
         self.enable_thinking = enable_thinking
         self._prefix_cache = None
 
     def reset(self, task):
-        """清空前缀和调用历史，保留组内连续采样的随机状态。"""
+        """清空前缀缓存并重置本次运行的显存峰值统计。"""
         self._prefix_cache = None
-        self.calls = []
         if self.model is not None and self.model.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.model.device)
 
@@ -342,7 +350,7 @@ class LocalPolicy(StatelessPolicy):
         }
 
     def restore(self, state, spans):
-        """恢复采样状态和已有 token 轨迹，重新建立推理前缀缓存。"""
+        """恢复采样状态，重新建立推理前缀缓存。"""
         if state is None:
             raise ValueError("checkpoint lacks policy sampling state")
         self._prefix_cache = None
@@ -351,14 +359,9 @@ class LocalPolicy(StatelessPolicy):
             torch.cuda.set_rng_state_all(
                 [torch.tensor(s, dtype=torch.uint8) for s in state["cuda_rng"]]
             )
-        self.calls = [
-            s["payload"]["token_trace"]
-            for s in spans
-            if s["kind"] == "llm" and s["payload"].get("token_trace")
-        ]
 
     def act(self, context):
-        """按前缀缓存和分块预填充生成决策，返回行为概率与真实用量。"""
+        """按前缀缓存和分块预填充生成决策，返回实际 token 与用量。"""
         prompt = self.tokenizer.apply_chat_template(
             context["messages"],
             tokenize=False,
@@ -389,7 +392,10 @@ class LocalPolicy(StatelessPolicy):
                     cache = deepcopy(frozen)
                     reused = prefix.size(1)
             if chunk_size:
-                # 只提交新增 token；完整前缀掩码和绝对位置使同一份缓存增量推进。
+                position_ids = self.model._prepare_position_ids_for_generation(
+                    inputs.input_ids, {"attention_mask": inputs.attention_mask}
+                )
+                # 沿用 Transformers 的分块位置切片，并保留首块供后续调用复用。
                 for end in range(
                     reused + chunk_size, inputs.input_ids.shape[1], chunk_size
                 ):
@@ -397,9 +403,7 @@ class LocalPolicy(StatelessPolicy):
                         inputs.input_ids[:, end - chunk_size : end],
                         attention_mask=inputs.attention_mask[:, :end],
                         past_key_values=cache,
-                        cache_position=torch.arange(
-                            end - chunk_size, end, device=inputs.input_ids.device
-                        ),
+                        position_ids=position_ids[..., end - chunk_size : end],
                         use_cache=True,
                         logits_to_keep=1,
                     )
@@ -411,7 +415,6 @@ class LocalPolicy(StatelessPolicy):
                             deepcopy(cache),
                         )
                     del prepared, prefilled
-            logprobs = TokenLogprobs(self.temperature)
             generated = self.model.generate(
                 **inputs,
                 past_key_values=cache,
@@ -424,12 +427,10 @@ class LocalPolicy(StatelessPolicy):
                 repetition_penalty=1.0,
                 return_dict_in_generate=True,
                 output_scores=False,
-                logits_processor=[logprobs],
                 pad_token_id=self.tokenizer.eos_token_id,
             )
             prefix = inputs.input_ids.shape[1]
             tokens = generated.sequences[0, prefix:].cpu()
-            old = torch.tensor(logprobs.finish(tokens[-1]), dtype=logprobs.dtype)
         gpu_usage = {}
         if gpu_start is not None:
             with torch.cuda.device(self.model.device):
@@ -449,14 +450,9 @@ class LocalPolicy(StatelessPolicy):
         record = {
             "input_ids": inputs.input_ids[0].tolist(),
             "output_ids": tokens.tolist(),
-            "old_logprobs": old.cpu().tolist(),
-            "temperature": self.temperature,
-            "policy_hash": self.policy_hash,
         }
-        if context.get("purpose") != "history_compaction":
-            self.calls.append(record)
         # 推理结果已转到 CPU；归还临时张量与空闲显存，供独立工具进程使用。
-        del generated, inputs, tokens, old, cache
+        del generated, inputs, tokens, cache
         release_gpu_cache(torch)
         # Qwen 的 thinking 起始标记可能已在输入模板中；只有闭合后才解析最终答案。
         decision = parse_generation(
@@ -468,7 +464,7 @@ class LocalPolicy(StatelessPolicy):
         return ModelResponse(
             decision=decision,
             token_trace=record,
-            raw_response={"text": text, "output_ids": record["output_ids"]},
+            raw_response={"text": text},
             usage={
                 "input_tokens": prefix,
                 "output_tokens": len(record["output_ids"]),
@@ -491,20 +487,16 @@ def load_local_policy(config):
         raise ValueError("prefill_chunk_size must be a positive integer or null")
     base = Path(config["base_model_path"]).resolve()
 
-    tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
-    loading = {
-        "torch_dtype": getattr(torch, config.get("dtype", "bfloat16")),
-        "local_files_only": True,
-    }
-    if config.get("attn_implementation") is not None:
-        loading["attn_implementation"] = config["attn_implementation"]
-    if config.get("device_map") is not None:
-        loading["device_map"] = config["device_map"]
-        if config.get("max_memory") is not None:
-            loading["max_memory"] = config["max_memory"]
-    model = AutoModelForCausalLM.from_pretrained(base, **loading)
-    if config.get("device_map") is None:
-        model = model.to(config.get("device", "cuda"))
+    model, processor = import_module("swift.model").get_model_processor(
+        str(base),
+        model_type=config.get("model_type"),
+        torch_dtype=getattr(torch, config.get("dtype", "bfloat16")),
+        device_map=config.get("device_map") or {"": config.get("device", "cuda")},
+        max_memory=config.get("max_memory"),
+        attn_impl=config.get("attn_implementation"),
+        model_kwargs={"local_files_only": True},
+    )
+    tokenizer = getattr(processor, "tokenizer", processor)
     # 分块处理完整输入并延续同一 KV 缓存，限制预填充前馈层的临时显存峰值。
     model.generation_config.prefill_chunk_size = chunk_size
     if config.get("adapter_path"):
@@ -515,13 +507,13 @@ def load_local_policy(config):
             is_trainable=False,
             local_files_only=True,
         )
-    policy_hash = local_policy_identity(base, config.get("adapter_path"))
-    if config.get("policy_hash") and config["policy_hash"] != policy_hash:
+    policy_ref = local_policy_reference(base, config.get("adapter_path"))
+    if config.get("policy_ref") and config["policy_ref"] != policy_ref:
         raise ValueError("inference policy differs from frozen policy")
     policy = LocalPolicy(
         model.eval(),
         tokenizer,
-        policy_hash,
+        policy_ref,
         max_new_tokens=config.get(
             "max_new_tokens", agent_defaults()["context"]["max_output_tokens"]
         ),
@@ -530,36 +522,6 @@ def load_local_policy(config):
         ),
     )
     return policy, tokenizer
-
-
-class TokenLogprobs:
-    """在下一生成步确认选中 token 后记录其采样对数概率。"""
-
-    def __init__(self, temperature):
-        """保存采样温度及尚未确定选中 token 的分数。"""
-        self.temperature = temperature
-        self.pending = None
-        self.values = []
-        self.dtype = None
-
-    def __call__(self, input_ids, scores):
-        """记录上一步采样概率，暂存本步分数并保持模型采样分数不变。"""
-        if self.pending is not None:
-            self._record(input_ids[0, -1])
-        # 自定义处理器在温度 warper 之前；其余采样变换已显式关闭。
-        self.pending = (scores[0] / self.temperature).detach()
-        self.dtype = self.pending.dtype
-        return scores
-
-    def finish(self, last_token):
-        """补记末尾 token，返回完整行为策略概率序列。"""
-        self._record(last_token)
-        return self.values
-
-    def _record(self, token):
-        """仅将选中 token 的对数概率标量传到 CPU。"""
-        self.values.append(float(self.pending.log_softmax(dim=-1)[int(token)]))
-        self.pending = None
 
 
 def parse_generation(text, *, thinking=False, limit_reached=False):

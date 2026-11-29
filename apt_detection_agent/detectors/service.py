@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from importlib import import_module
 import heapq
 import json
 import math
@@ -21,7 +22,6 @@ from apt_detection_agent.detectors.inference import (
     score_is_anomalous,
 )
 from apt_detection_agent.detectors.interface import Detector
-from apt_detection_agent.detectors.native import DetectorWorker
 from apt_detection_agent.environment.windows import verify_timing_evidence
 from apt_detection_agent.utils.configuration import (
     TEST_PARTITIONS,
@@ -403,10 +403,11 @@ def load_public_registry(path, expected_hash):
 def load_backends(descriptors, dataset):
     """只装载当前支持的冻结后端，不调用训练入口。"""
 
+    worker_type = import_module("apt_detection_agent.detectors.native").DetectorWorker
     result = {}
     try:
         for detector_id, descriptor in descriptors.items():
-            backend = DetectorWorker(descriptor, dataset)
+            backend = worker_type(descriptor, dataset)
             backend.descriptor_hash = digest(descriptor)
             result[detector_id] = backend
     except BaseException:

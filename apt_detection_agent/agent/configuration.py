@@ -33,6 +33,7 @@ class RuntimeConfig(BaseModel):
     memory: MemorySettings = Field(default_factory=MemorySettings)
     ablations: dict[str, bool] = Field(default_factory=dict)
     source_checkpoint: str | None = None
+    task_family_id: str | None = None
 
 
 def load_runtime(paths, overrides=()):

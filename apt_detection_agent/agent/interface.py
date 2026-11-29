@@ -127,7 +127,7 @@ class Memory(Protocol):
         ...
 
     def transaction(
-        self, operations, env, context_ids, decision_id=None, decision_index=None
+        self, operations, env, context_ids, decision_id=None, step_index=None
     ):
         """原子提交一组已校验的记忆操作。"""
         ...

@@ -27,7 +27,7 @@ from apt_detection_agent.utils.storage import (
     digest,
     file_hash,
     path_component,
-    local_policy_identity,
+    local_policy_reference,
 )
 
 AGENT_ABLATIONS = {
@@ -43,7 +43,7 @@ class Variant(BaseModel):
     """描述策略与消融组合及其固定资源。"""
 
     model_config = ConfigDict(extra="forbid")
-    policy: Literal["base", "sft", "dec_grpo"]
+    policy: Literal["base", "sft", "dec_grpo", "grpo"]
     ablation: Literal[
         "full", "no_memory", "no_detector", "no_history", "no_compaction"
     ] = "full"
@@ -300,8 +300,9 @@ def bind_policy(variant, agent, frozen):
         raise ValueError("base checkpoint differs from declared policy_base")
     key = {
         "base": "policy_base",
-        "sft": "policy_sft_final",
-        "dec_grpo": "policy_rl_final",
+        "sft": "policy_sft_checkpoint",
+        "dec_grpo": "policy_rl_checkpoint",
+        "grpo": "policy_rl_checkpoint",
     }[variant.policy]
     selected = resources[key]
     adapter = policy.get("adapter_path")
@@ -311,7 +312,7 @@ def bind_policy(variant, agent, frozen):
     elif not adapter or Path(adapter).resolve() != Path(selected["path"]).resolve():
         raise ValueError("variant checkpoint differs from selected input resource")
 
-    expected = local_policy_identity(base["path"], adapter)
-    if policy.get("policy_hash") not in (None, expected):
+    expected = local_policy_reference(base["path"], adapter)
+    if policy.get("policy_ref") not in (None, expected):
         raise ValueError("template policy differs from selected checkpoint")
-    policy["policy_hash"] = expected
+    policy["policy_ref"] = expected

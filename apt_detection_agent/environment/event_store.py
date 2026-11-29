@@ -17,7 +17,10 @@ from apt_detection_agent.utils.storage import (
     atomic_json,
     durable_json,
     sync_directory,
+    utc_time,
 )
+
+TRACE_SCHEMA_VERSION = "2.0"
 
 
 @dataclass(frozen=True, eq=False)
@@ -49,11 +52,18 @@ class EventRecorder:
     }
 
     def __init__(
-        self, root, run_id, resource_refs, recover_sequence=None, model_name=None
+        self,
+        root,
+        run_id,
+        resource_refs,
+        recover_sequence=None,
+        model_name=None,
+        model_context=None,
+        episode_id=None,
     ):
         """绑定运行身份，恢复已提交记录并建立独立写锁。"""
         self.root = Path(root)
-        self.path = self.root / "decisions"
+        self.path = self.root / "calls"
         self.path.mkdir(parents=True, exist_ok=True)
         self.run_id, self.resources = run_id, resource_refs
         self.model_name = model_name
@@ -63,14 +73,17 @@ class EventRecorder:
         self.active_path = None
         self.active_document = None
         self.window_index = 1
-        self.next_decision = 1
+        self.next_call = 1
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             metadata = self.root / "run.json"
             identity = {
-                "rollout_id": run_id,
+                "schema_version": TRACE_SCHEMA_VERSION,
+                "run_id": run_id,
+                "episode_id": episode_id,
                 "resource_refs": resource_refs,
                 "model_name": model_name,
+                "model_context": model_context,
             }
             if metadata.exists():
                 if json.loads(metadata.read_text()) != identity:
@@ -86,18 +99,29 @@ class EventRecorder:
             raise
 
     def set_window(self, index, window=None):
-        """选择实际回放窗口编号；新窗口内的调用从 dec-000001 开始。"""
+        """选择实际回放窗口编号；新窗口内的调用从 call-000001 开始。"""
         self.window_index = index
-        self.window = window
+        self.window = {
+            key: utc_time(value)
+            if key in {"window_start", "window_end", "visible_until_exclusive"}
+            else value
+            for key, value in (window or {}).items()
+        }
         self.active_path = self.active_document = None
         folder = self.path / f"win-{index:06d}"
         folder.mkdir(parents=True, exist_ok=True)
-        existing = sorted(folder.glob("dec-*.json"))
-        self.next_decision = int(existing[-1].stem[4:]) + 1 if existing else 1
+        existing = sorted(folder.glob("call-*.json"))
+        self.next_call = int(existing[-1].stem[5:]) + 1 if existing else 1
         manifest = folder / "window.json"
         if not manifest.exists():
             durable_json(
-                manifest, {"window_index": index, "window": window, "events": []}
+                manifest,
+                {
+                    "schema_version": TRACE_SCHEMA_VERSION,
+                    "window_index": index,
+                    "window": self.window,
+                    "events": [],
+                },
             )
 
     def append(self, kind, payload, parent=None):
@@ -106,15 +130,16 @@ class EventRecorder:
         row = {
             "attempt_id": self.attempt_id,
             "sequence_id": self.sequence,
-            "span_id": f"{self.run_id}/SPAN-{self.sequence:08}",
+            "span_id": f"calls/win-{self.window_index:06d}/event-{self.sequence:08}",
             "parent_span_id": parent,
             "kind": kind,
         }
         folder = self.path / f"win-{self.window_index:06d}"
         folder.mkdir(parents=True, exist_ok=True)
         if kind in {"decision_start", "context_compaction"}:
-            self.active_path = folder / f"dec-{self.next_decision:06d}.json"
+            self.active_path = folder / f"call-{self.next_call:06d}.json"
             self.active_document = {
+                "schema_version": TRACE_SCHEMA_VERSION,
                 "kind": (
                     "context_compaction"
                     if kind == "context_compaction"
@@ -124,17 +149,48 @@ class EventRecorder:
                 "model_name": self.model_name,
                 "window_index": self.window_index,
                 "window": self.window,
-                "decision_index": self.next_decision,
+                "call_index": self.next_call,
+                "step_index": payload.get("step_index"),
                 "status": "running",
                 "events": [],
             }
-            self.next_decision += 1
+            self.next_call += 1
         if self.active_document is not None:
+            row["span_id"] = (
+                str(self.active_path.resolve())
+                + f"#events/{len(self.active_document['events'])}"
+            )
             field = self.PAYLOAD_FIELDS[kind]
-            self.active_document[field] = copy.deepcopy(payload)
+            saved = copy.deepcopy(payload)
+            if kind in {"decision_start", "context_compaction"}:
+                saved["context"] = {
+                    key: saved["context"][key]
+                    for key in (
+                        "messages",
+                        "serialized_token_count",
+                        "token_budget",
+                        "max_output_tokens",
+                        "purpose",
+                    )
+                    if key in saved["context"]
+                }
+            elif kind == "decision_end":
+                for key in ("requested_decision", "result", "usage"):
+                    saved.pop(key, None)
+            elif kind == "memory_transaction":
+                saved.pop("resolved_decision", None)
+            self.active_document[field] = saved
             self.active_document["events"].append({**row, "payload_field": field})
             if kind in {"decision_end", "context_compaction"}:
-                self.active_document["status"] = "completed"
+                self.active_document["status"] = (
+                    "failed"
+                    if "execution_error" in self.active_document
+                    else "rejected"
+                    if "validation_error" in self.active_document
+                    or kind == "context_compaction"
+                    and not payload["accepted"]
+                    else "completed"
+                )
             durable_json(self.active_path, self.active_document)
             if kind in {"decision_end", "context_compaction"}:
                 self.active_path = self.active_document = None
@@ -143,8 +199,14 @@ class EventRecorder:
             body = (
                 json.loads(path.read_text())
                 if path.exists()
-                else {"window_index": self.window_index, "window": None, "events": []}
+                else {
+                    "schema_version": TRACE_SCHEMA_VERSION,
+                    "window_index": self.window_index,
+                    "window": None,
+                    "events": [],
+                }
             )
+            row["span_id"] = str(path.resolve()) + f"#events/{len(body['events'])}"
             body["events"].append({**row, "payload": copy.deepcopy(payload)})
             durable_json(path, body)
         return row["span_id"]
@@ -331,16 +393,40 @@ class StateStore:
 def read_events(path):
     """从按窗口组织的自包含 JSON 还原实际执行顺序。"""
     path = Path(path)
-    root = path.parent if path.name == "decisions" else path
-    directory = path if path.name == "decisions" else path / "decisions"
+    root = path.parent if path.name == "calls" else path
+    directory = path if path.name == "calls" else path / "calls"
     identity = json.loads((root / "run.json").read_text())
+    identity.pop("model_context", None)
     rows = []
     for file in sorted(directory.glob("win-*/*.json")):
         document = json.loads(file.read_text())
+        model_response = document.get("model_response", {})
         for stored in document["events"]:
-            row = {**identity, **stored}
+            row = {
+                **stored,
+                "run_id": identity["run_id"],
+                "episode_id": identity["episode_id"],
+                "artifact_path": str(file.resolve()),
+                "window_index": document["window_index"],
+                "call_index": document.get("call_index"),
+                "step_index": document.get("step_index"),
+            }
             if "payload_field" in row:
                 row["payload"] = document[row.pop("payload_field")]
+                if row["kind"] == "decision_end":
+                    row["payload"] = {
+                        **row["payload"],
+                        "requested_decision": model_response.get("response"),
+                        "result": document.get("tool_result"),
+                        "usage": model_response.get("usage", {}),
+                    }
+                elif row["kind"] == "memory_transaction":
+                    row["payload"] = {
+                        **row["payload"],
+                        "resolved_decision": document.get("outcome", {}).get(
+                            "decision"
+                        ),
+                    }
             rows.append(row)
     return sorted(rows, key=lambda row: row["sequence_id"])
 
@@ -349,7 +435,14 @@ def export_readable(root, output=None):
     """导出完整新格式轨迹；正常运行只保存逐窗口决策 JSON。"""
     root = Path(root)
     target = Path(output) if output else root / "trace.json"
-    atomic_json(target, {"events": read_events(root)})
+    atomic_json(
+        target,
+        {
+            "schema_version": TRACE_SCHEMA_VERSION,
+            "run": json.loads((root / "run.json").read_text()),
+            "events": read_events(root),
+        },
+    )
     return target
 
 

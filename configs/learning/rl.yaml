@@ -1,46 +1,76 @@
-# 在服务器执行；输入任务清单必须包含完整且已确认的调查任务配置。
-# 本地基础模型路径；运行前必须指定真实路径。
-base_model_path: '@model_root/llm-models/Qwen3.5-9B'
-# 强化学习初始化使用的 SFT 检查点路径。
-sft_checkpoint: '@outputs/DATASET/EXPERIMENT/artifacts/sft/checkpoints/step-REPLACE'
-# 强化学习任务清单路径。
+# ms-swift 负责采样权重同步、优化与恢复，Agent 负责窗口调查。
+model_path: '@models.student'
+sft_checkpoint: '@outputs/DATASET/EXPERIMENT/artifacts/sft/checkpoints/checkpoint-REPLACE'
 episode_manifest: '@data.rl_episodes'
-# 执行设备，例如 cuda、cuda:0 或 cpu。
-device: cuda
-# 训练轮数。
-epochs: 2
-# 优化器学习率。
-learning_rate: 0.000005
-# 每个训练任务采样的候选轨迹数。
-num_generations: 4
-# H：DEC 信用向前回溯的决策步数。
-H: 4
-# kappa：DEC 信用随决策距离衰减的系数，范围 0～1。
-kappa: 0.8
-# alpha：DEC 直接证据信用权重；与 gamma 之和不超过 1。
-alpha: 0.4
-# gamma：DEC 异常线索信用的权重；与 alpha 之和不超过 1。
-gamma: 0.3
-# 决策信用在组归一化优势中的权重。
+label_metadata: '@data.metadata'
+resume_from: null
+# dec_grpo 保留逐步信用；grpo 使用框架原生组优势。
+algorithm: dec_grpo
+# 继承的 SFT adapter 可能带 Dropout；RL 必须对采样策略和优化策略使用同一确定性网络。
+disable_dropout: true
 lambda_dec: 0.3
-# 标准化决策信用的对称裁剪边界。
-credit_clip: 3.0
-# 策略概率比的 PPO 裁剪幅度。
-clip_epsilon: 0.2
-# beta：RL 损失中参考策略 KL 惩罚系数。
-beta: 0.01
-# 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
-temperature: 0.7
-# 所有模型的 context 预算统一读取 configs/agent.yaml 的 defaults.context。
-# 仅训练奖励读取标签；每个 episode 的 universe 指定完整评价节点集合。
-label_metadata: "@data.metadata"
-
-# 梯度全局范数裁剪阈值。
-max_grad_norm: 1.0
-optimizer:
-  # 优化器权重衰减系数。
+# 不完整片段的终局奖励；成功片段只评价片段内首次出现的节点。
+failure_reward: 0.0
+credit:
+  H: 4
+  kappa: 0.8
+  alpha: 0.4
+  gamma: 0.3
+  credit_clip: 3.0
+rollout:
+  # 先以 --mode rollout 启动同机服务，GPU 可见性由启动环境指定。
+  host: 127.0.0.1
+  port: 8000
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.85
+  max_num_seqs: 8
+  env:
+    CUDA_VISIBLE_DEVICES: "1"
+    OMP_NUM_THREADS: 4
+    TOKENIZERS_PARALLELISM: "false"
+swift:
+  # 原生 CLI 的 ENV 仅设置未提供的环境变量，调用方显式设置优先。
+  ENV:
+    CUDA_VISIBLE_DEVICES: "0"
+    NPROC_PER_NODE: 1
+    OMP_NUM_THREADS: 4
+    TOKENIZERS_PARALLELISM: "false"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  model_type: qwen3_5
+  template: qwen3_5
+  tuner_type: lora
+  torch_dtype: bfloat16
+  num_train_epochs: 1
+  learning_rate: 0.000001
+  warmup_ratio: 0.05
+  lr_scheduler_type: cosine
+  vllm_server_timeout: 7200
+  num_iterations: 1
+  kl_in_reward: false
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 4
+  num_generations: 4
+  # LoRA 结构从选定 SFT checkpoint 的 adapter_config.json 派生。
+  temperature: 0.7
+  top_p: 1.0
+  top_k: -1
+  beta: 0.01
+  epsilon: 0.2
+  save_steps: 10
+  save_total_limit: 3
+  logging_steps: 5
+  max_grad_norm: 1.0
   weight_decay: 0.01
-  # betas：Adam 优化器一阶和二阶矩指数衰减系数。
-  betas: [0.9, 0.999]
-  # eps：Adam 优化器分母的数值稳定项。
-  eps: 1.0e-8
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_epsilon: 1.0e-8
+  gradient_checkpointing: true
+  gradient_checkpointing_kwargs: {use_reentrant: false}
+  attn_impl: flash_attn
+  optim: adamw_torch_fused
+  dataset_num_proc: 8
+  dataloader_num_workers: 4
+  dataloader_pin_memory: true
+  dataloader_persistent_workers: true
+  dataloader_prefetch_factor: 2
+  report_to: [tensorboard]

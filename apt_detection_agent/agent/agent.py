@@ -21,7 +21,7 @@ from apt_detection_agent.agent.interface import (
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
-from apt_detection_agent.agent.trace import load_checkpoint
+from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
 from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.environment.tools.feedback import (
@@ -151,7 +151,7 @@ class APTDetectionAgent:
         if resume and source_checkpoint:
             raise ValueError("choose resume or source_checkpoint, not both")
         if not resume and any(
-            (self.paths.traces / name).exists() for name in ("decisions", "trace.json")
+            (self.paths.traces / name).exists() for name in ("calls", "trace.json")
         ):
             raise ValueError("run output exists; use resume")
         memory = self.memory_factory(task.run_id, task.partition)
@@ -179,11 +179,14 @@ class APTDetectionAgent:
             task.run_id,
             {
                 **task.resource_hashes,
-                "policy": self.policy.policy_hash,
+                "policy": self.policy.policy_ref,
                 "ablations": digest(self.ablations),
             },
             recover_sequence,
             model_name=self.model_name,
+            model_context=self.builder.model_context,
+            episode_id=task.episode_id
+            or f"{task.partition}/windows/{task.start_window:06d}+{task.window_count or 'all'}",
         )
         self._recorder = recorder
         if resume:
@@ -271,7 +274,7 @@ class APTDetectionAgent:
 
     def _validate_resume(self, state, task, settings):
         """恢复时核对任务、模型和状态合同，不限制源码修复。"""
-        if state["policy_hash"] != self.policy.policy_hash:
+        if state["policy_ref"] != self.policy.policy_ref:
             raise ValueError("policy changed: cannot resume rollout")
         previous_settings = state["runner_settings"]
         current_settings = settings
@@ -370,6 +373,7 @@ class APTDetectionAgent:
             "decision_start",
             {
                 "context": context,
+                "step_index": env.decisions - run.initial_decisions,
                 "memory_version": memory.version,
             },
         )
@@ -666,7 +670,7 @@ class APTDetectionAgent:
             env,
             set(context["included_record_ids"]),
             decision.decision_id,
-            env.decisions - run.initial_decisions - 1,
+            env.decisions - run.initial_decisions,
         )
         recorder.append(
             "memory_transaction",
@@ -723,7 +727,8 @@ class APTDetectionAgent:
         env, memory, recorder = self.env, run.memory, run.recorder
         settings, initial_decisions = run.settings, run.initial_decisions
         state = {
-            "policy_hash": self.policy.policy_hash,
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "policy_ref": self.policy.policy_ref,
             "model_name": self.model_name,
             "source_checkpoint": run.source_checkpoint,
             "runner_settings": settings,
@@ -798,7 +803,7 @@ class APTDetectionAgent:
             "task": task.model_dump(),
             "model_name": self.model_name,
             "source_checkpoint": getattr(run, "source_checkpoint", None),
-            "policy_hash": self.policy.policy_hash,
+            "policy_ref": self.policy.policy_ref,
             "runner_settings": run.settings,
             "loop_control": run.loop_control.snapshot(),
             "ablations": self.ablations,

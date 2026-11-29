@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from importlib import import_module
 import json
 from math import isfinite
 import math
@@ -11,7 +12,6 @@ from pathlib import Path
 
 import torch
 
-from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
 from apt_detection_agent.environment.tools.feedback import ContractError
 from apt_detection_agent.utils.storage import digest, load_tensor_artifact
 
@@ -295,6 +295,9 @@ def load_ocr_model(descriptor):
         weights_only=False,
     )
     profile = descriptor["profile"]
-    model = TypedOCRAPTModel(profile, descriptor["device"])
+    model_type = import_module(
+        "apt_detection_agent.detectors.models.ocr_apt"
+    ).TypedOCRAPTModel
+    model = model_type(profile, descriptor["device"])
     model.restore(weights)
     return model

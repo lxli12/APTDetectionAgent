@@ -7,11 +7,11 @@ from datetime import datetime
 
 import yaml
 
-from apt_detection_agent.agent.trace import trace_decisions
+from apt_detection_agent.agent.trace import assistant_text, trace_steps
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root
-from apt_detection_agent.utils.storage import canonical, digest
+from apt_detection_agent.utils.storage import digest
 
 # 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
@@ -84,7 +84,7 @@ def semantic_signature(calls):
 
 def assess(records):
     """依据实际执行及证据使用判断轨迹技能和有效决策比例。"""
-    calls = trace_decisions(records)
+    calls = trace_steps(records)
     T = len(calls)
     if (calls[-1].get("result") or {}).get("status") != "ok":
         raise ValueError("trajectory ends in illegal tool state")
@@ -236,21 +236,19 @@ def select_corpus(
     # 完整评价节点集合。
     universe_path=None,
 ):
-    """按质量、任务族上限、语义去重和类别配额选择语料。"""
-    target, families_required, family_cap, effective_required = STAGES[stage]
+    """按质量、具体片段上限、语义去重和类别配额选择语料。"""
+    target, episodes_required, episode_cap, effective_required = STAGES[stage]
     buckets = defaultdict(lambda: defaultdict(deque))
     rejected = []
     # 验证并分组候选轨迹，同时记录拒绝原因。
-    for candidate in sorted(candidates, key=lambda c: c["trajectory_id"]):
+    for candidate in sorted(candidates, key=lambda c: c["run_id"]):
         try:
             candidate = read_candidate(candidate, label_metadata, universe_path)
             quality = assess(candidate["spans"])
             if not quality["accepted"]:
                 raise ValueError("effective-step quality threshold")
         except (ValueError, KeyError, FileNotFoundError) as exc:
-            rejected.append(
-                {"trajectory_id": candidate["trajectory_id"], "reason": str(exc)}
-            )
+            rejected.append({"run_id": candidate["run_id"], "reason": str(exc)})
             continue
         balance = (
             candidate["partition"],
@@ -263,9 +261,9 @@ def select_corpus(
         )
     accepted = []
     deficits = {}
-    selected_families = Counter()
+    selected_episodes = Counter()
     signatures = set()
-    # 按调查类别配额和任务族上限平衡选取轨迹。
+    # 按调查类别配额和具体片段上限平衡选取轨迹。
     for primary, quota in QUOTAS.items():
         required = round(target * quota)
         selected = []
@@ -275,33 +273,35 @@ def select_corpus(
                 if not groups[key]:
                     continue
                 c = groups[key].popleft()
-                family = c["task_family_id"]
+                episode = c["episode_id"]
                 sig = c["quality"]["signature"]
-                if selected_families[family] >= family_cap or sig in signatures:
+                if selected_episodes[episode] >= episode_cap or sig in signatures:
                     continue
                 selected.append(c)
-                selected_families[family] += 1
+                selected_episodes[episode] += 1
                 signatures.add(sig)
                 if len(selected) == required:
                     break
         accepted += selected
         if len(selected) < required:
             deficits[primary] = required - len(selected)
-    families = len(selected_families)
+    episodes = len(selected_episodes)
+    families = len({c["task_family_id"] for c in accepted})
     effective = sum(c["quality"]["effective_decisions"] for c in accepted)
     manifest = {
+        "schema_version": "2.0",
         "selection_parameters": _selection,
         "selection_parameters_hash": digest(_selection),
         "corpus_version": stage,
         "independent_task_families": families,
-        "max_trajectories_per_family": max(selected_families.values(), default=0),
+        "max_trajectories_per_episode": max(selected_episodes.values(), default=0),
         "all_programmatically_verified": True,
         "quota_passed": not deficits,
         "split_roles": ["agent_train"],
         "stage": stage,
         "quality_policy_hash": quality_policy_hash,
         "accepted_trajectories": len(accepted),
-        "independent_families": families,
+        "independent_episodes": episodes,
         "effective_decisions": effective,
         "deficits": deficits,
         "rejected": rejected,
@@ -313,7 +313,7 @@ def select_corpus(
         "source_span_ids": [c["spans"][-1]["span_id"] for c in accepted],
         "model_version_records": [
             {
-                "trajectory_id": c["trajectory_id"],
+                "run_id": c["run_id"],
                 "model": c["model"],
                 "protocol_hash": c.get("protocol_hash"),
                 "inventory": c["version_inventory"],
@@ -323,7 +323,7 @@ def select_corpus(
         "complete": False,
         "trajectory_review": {"status": "pending"},
         "programmatic_complete": len(accepted) >= target
-        and families >= families_required
+        and episodes >= episodes_required
         and effective >= effective_required
         and not deficits,
     }
@@ -352,7 +352,7 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
             key=lambda c: digest(
                 {
                     "seed": SEED,
-                    "trajectory": c["trajectory_id"],
+                    "trajectory": c["run_id"],
                     "span": c["spans"][-1]["span_id"],
                 }
             )
@@ -369,7 +369,7 @@ def review_packet(candidates, manifest, count=32, reviewer_type="human"):
         "quality_policy_hash": manifest["quality_policy_hash"],
         "samples": [
             {
-                "trajectory_id": c["trajectory_id"],
+                "run_id": c["run_id"],
                 "source_span_id": c["spans"][-1]["span_id"],
                 "run_path": c["run_path"],
                 "primary_type": c["quality"]["primary_type"],
@@ -391,7 +391,7 @@ def pending_receipt(packet):
         "reviewed_at_utc": None,
         "decisions": [
             {
-                "trajectory_id": s["trajectory_id"],
+                "run_id": s["run_id"],
                 "source_span_id": s["source_span_id"],
                 "verdict": "pending",
                 "note": "",
@@ -502,13 +502,13 @@ def verify_corpus_review(corpus):
             "trajectory review requires a timezone-aware timestamp"
         ) from exc
     samples = packet.get("samples", [])
-    expected = {(s["trajectory_id"], s["source_span_id"]) for s in samples}
+    expected = {(s["run_id"], s["source_span_id"]) for s in samples}
     decisions = receipt.get("decisions", [])
     if (
         not samples
         or len(expected) != len(samples)
         or len(decisions) != len(expected)
-        or {(d["trajectory_id"], d["source_span_id"]) for d in decisions} != expected
+        or {(d["run_id"], d["source_span_id"]) for d in decisions} != expected
         or any(d.get("verdict") != "approve" for d in decisions)
         or any(s["source_span_id"] not in corpus["source_span_ids"] for s in samples)
         or len(samples)
@@ -523,7 +523,7 @@ def verify_corpus_review(corpus):
 # 将合格执行轨迹转换为仅监督决策输出的 SFT 样本。
 
 
-def trace_to_decisions(trajectory):
+def trace_to_samples(trajectory):
     """将合格轨迹转为完整上下文与原始决策输出的监督样本。"""
     quality = assess(trajectory["spans"])
     if not quality["accepted"]:
@@ -537,7 +537,7 @@ def trace_to_decisions(trajectory):
     }
     # 监督目标沿用模型实际输出，执行层补齐的路由字段不要求模型学习复写。
     responses = {
-        row["parent_span_id"]: row["payload"]["response"]
+        row["parent_span_id"]: row["payload"]
         for row in trajectory["spans"]
         if row["kind"] == "llm"
     }
@@ -558,44 +558,30 @@ def trace_to_decisions(trajectory):
         if quality["effective_mask"][index] or terminate:
             targets.append(
                 {
-                    "sample_id": "SFT-"
-                    + digest([trajectory["trajectory_id"], index])[7:27],
-                    "messages": prefix[:],
-                    "target": responses[span["parent_span_id"]],
-                    "source_span_ids": [s["span_id"] for s in decisions[: index + 1]],
+                    "schema_version": "2.0",
+                    "sample_id": span["span_id"],
+                    "messages": prefix
+                    + [
+                        {
+                            "role": "assistant",
+                            "content": assistant_text(
+                                responses[span["parent_span_id"]]["raw_response"]
+                            ),
+                        }
+                    ],
+                    "source_path": span["artifact_path"],
+                    "window_index": span["window_index"],
+                    "call_index": span["call_index"],
+                    "step_index": span["step_index"],
+                    "episode_id": trajectory.get(
+                        "episode_id", trajectory["task_family_id"]
+                    ),
+                    "run_id": trajectory["run_id"],
                     "task_family_id": trajectory["task_family_id"],
                     "primary_type": quality["primary_type"],
                     "partition": trajectory["partition"],
                     "model": trajectory["model"],
                     "verified": True,
-                    "trajectory_id": trajectory["trajectory_id"],
                 }
             )
-    for sample in targets:
-        sample["weight"] = 1 / len(targets)
     return targets
-
-
-def tokenize_target(sample, tokenizer, max_length):
-    # 与本地策略共用对话模板；上下文令牌全部屏蔽，只监督决策输出。
-    """复用策略模板编码完整上下文，仅监督决策输出 token。"""
-    prompt = tokenizer.apply_chat_template(
-        sample["messages"],
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    target = canonical(sample["target"]) + tokenizer.eos_token
-    prefix_ids = tokenizer.encode(prompt, add_special_tokens=False)
-    target_ids = tokenizer.encode(target, add_special_tokens=False)
-    ids = prefix_ids + target_ids
-    if len(ids) > max_length:
-        raise ValueError(
-            "full replay prefix exceeds frozen sequence length; cannot truncate history"
-        )
-    return {
-        "input_ids": ids,
-        "attention_mask": [1] * len(ids),
-        "labels": [-100] * len(prefix_ids) + target_ids,
-        "weight": sample["weight"],
-    }

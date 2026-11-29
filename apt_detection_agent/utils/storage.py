@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import uuid
 
@@ -15,6 +17,17 @@ import torch
 from apt_detection_agent.utils.configuration import resource_root
 
 ROOT = resource_root()
+JSON_LINE_WIDTH = 240
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_JSON_SCALAR = (
+    rf"(?:{_JSON_STRING}|true|false|null|"
+    r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+)
+_JSON_LEAF = re.compile(
+    rf"(?P<opening>[\[{{])\n"
+    rf"(?P<rows>(?:[ \t]+(?:{_JSON_STRING}: )?{_JSON_SCALAR},?\n)+)"
+    r"(?P<indent>[ \t]*)(?P<closing>[\]}])"
+)
 
 
 def make_temporary_directory(parent, *, prefix):
@@ -53,16 +66,45 @@ def atomic_json(path, value, *, indent=2):
             f.write(
                 canonical(value)
                 if indent is None
-                else json.dumps(
-                    value, ensure_ascii=False, allow_nan=False, indent=indent
-                )
-                + "\n"
+                else readable_json(value, indent=indent) + "\n"
             )
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def readable_json(value, *, indent=2):
+    """折叠宽度内的标量容器；长标识数组和嵌套记录保留逐项缩进。"""
+    rendered = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=indent)
+
+    def compact(match):
+        """仅调整标准 JSON 的叶容器空白，不改变字段、顺序或字符串正文。"""
+        rows = [row.strip() for row in match["rows"].splitlines()]
+        prefix = rendered[rendered.rfind("\n", 0, match.start()) + 1 : match.start()]
+        if match["opening"] == "[" and (
+            prefix.rstrip().endswith(('_ids":', '_uuids":', '_refs":'))
+            or any(row.startswith('"') and len(row.rstrip(",")) > 34 for row in rows)
+        ):
+            return match[0]
+        line = match["opening"] + " ".join(rows) + match["closing"]
+        trailing_comma = rendered[match.end() : match.end() + 1] == ","
+        if len(prefix) + len(line) + trailing_comma > JSON_LINE_WIDTH:
+            return match[0]
+        return line
+
+    return _JSON_LEAF.sub(compact, rendered)
+
+
+def utc_time(value):
+    """将整数纳秒精确格式化为 UTC，避免浮点秒损失精度。"""
+    seconds, nanos = divmod(value, 10**9)
+    return (
+        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        + (f".{nanos:09d}" if nanos else "")
+        + "Z"
+    )
 
 
 def canonical(value):
@@ -83,14 +125,12 @@ def digest(value):
     return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
-def local_policy_identity(base, adapter=None):
+def local_policy_reference(base, adapter=None):
     """用选定模型与适配器路径标识本地策略，不扫描权重正文。"""
-    return digest(
-        {
-            "base": str(Path(base).resolve()),
-            "adapter": str(Path(adapter).resolve()) if adapter else None,
-        }
-    )
+    return {
+        "base_model": str(Path(base).resolve()),
+        "adapter": str(Path(adapter).resolve()) if adapter else None,
+    }
 
 
 def file_hash(path):

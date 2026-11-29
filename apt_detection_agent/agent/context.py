@@ -390,9 +390,9 @@ class ContextBuilder:
                             )
                             remaining -= size
                         body["investigation"][field] = visible_rows
-                        body["investigation"].setdefault("memory_pages", {})[
-                            field
-                        ] = pages
+                        body["investigation"].setdefault("memory_pages", {})[field] = (
+                            pages
+                        )
                         continue
                     sliced = persisted_memory.page_records(arguments, rows, page_limit)
                     body["investigation"][field] = sliced["records"]
@@ -477,7 +477,6 @@ class ContextBuilder:
             "messages": messages,
             "serialized_token_count": actual,
             "token_budget": self.token_budget,
-            "model_context": self.model_context,
         }
         context["display_receipt"] = {
             "pages": pending_pages,

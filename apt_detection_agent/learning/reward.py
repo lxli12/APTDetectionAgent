@@ -9,7 +9,6 @@ from statistics import mean, pstdev
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import maximum_weight_matching
-from apt_detection_agent.utils.storage import digest
 
 
 def incident_reward(predicted_incidents, attack_node_sets):
@@ -33,13 +32,13 @@ def incident_reward(predicted_incidents, attack_node_sets):
 def score_provisional_snapshots(
     attack_node_sets, snapshots, decision_count, initial_incidents=()
 ):
-    """按零基决策序号计算势能增量；同一步取最后快照，未更新时沿用前值。"""
+    """按一基调查步骤编号计算势能增量；同一步取最后快照，未更新时沿用前值。"""
     if not isinstance(decision_count, int) or decision_count < 0:
         raise ValueError("invalid decision count")
     latest, previous = {}, -1
     for value in snapshots:
         row = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
-        index = row["decision_index"]
+        index = row["step_index"] - 1
         if (
             not isinstance(index, int)
             or not 0 <= index < decision_count
@@ -62,7 +61,7 @@ def score_provisional_snapshots(
 
 
 def training_signals(run, partition_attacks, universe):
-    """在完整任务节点集合内计算终局奖励与逐决策势能。"""
+    """在给定计分节点集合内计算终局奖励与逐决策势能。"""
     universe = set(universe)
     if any(
         not isinstance(node, str) or not node.startswith("node:") for node in universe
@@ -86,17 +85,20 @@ def training_signals(run, partition_attacks, universe):
     )
     result = {
         "run_id": run["manifest"]["task"]["run_id"],
-        "policy_hash": run["manifest"]["policy_hash"],
+        "policy_ref": run["manifest"]["policy_ref"],
         "source_run_id": run["source_run_id"],
         "terminal_reward": incident_reward(predictions, attacks),
         **signal,
     }
-    result["signal_hash"] = digest(result)
     return result
 
 
 def score_run(
-    run_path: str | Path, metadata: str | Path, universe_path: str | Path
+    run_path: str | Path,
+    metadata: str | Path,
+    universe_path: str | Path | None = None,
+    *,
+    scope="segment_new_nodes",
 ) -> dict:
     """仅对 Agent-Train 已完成轨迹计算训练信号。"""
     run = read_completed_run(Path(run_path))
@@ -104,8 +106,48 @@ def score_run(
     if task["split_role"] != "agent_train":
         raise ValueError("training reward requires an Agent-Train task")
     attacks, _ = load_ground_truth(metadata, task["partition"])
-    universe = json.loads(Path(universe_path).read_text())
-    return training_signals(run, attacks, universe)
+    if scope == "segment_new_nodes":
+        checkpoint = json.loads(
+            (Path(run_path) / "runtime/agent/checkpoint.json").read_text()
+        )
+        state = checkpoint["environment"]
+        root = Path(state["detector_store"])
+        universe = set()
+        for index in range(task["start_window"], state["replay"]["sequence"] + 1):
+            window = json.loads((root / f"win-{index:06d}.json").read_text())
+            universe.update(window["new_node_ids"])
+        run = project_reward_nodes(run, universe)
+    else:
+        universe = json.loads(Path(universe_path).read_text())
+    return {
+        **training_signals(run, attacks, universe),
+        "scope": scope,
+        "nodes": len(universe),
+    }
+
+
+def project_reward_nodes(run, universe):
+    """将预测和势能快照投影到片段新节点，排除继承节点与未来节点。"""
+
+    def incidents(values):
+        """保留范围内的预测节点，并去掉投影后为空的告警集合。"""
+        return [
+            selected for nodes in values if (selected := sorted(set(nodes) & universe))
+        ]
+
+    return {
+        **run,
+        "alerts": [
+            {**row, "predicted_malicious_nodes": nodes}
+            for row in run["alerts"]
+            if (nodes := sorted(set(row["predicted_malicious_nodes"]) & universe))
+        ],
+        "initial_incidents": incidents(run.get("initial_incidents", [])),
+        "snapshots": [
+            {**row, "predicted_incidents": incidents(row["predicted_incidents"])}
+            for row in run["snapshots"]
+        ],
+    }
 
 
 def evidence_credit(
