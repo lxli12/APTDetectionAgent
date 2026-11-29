@@ -1,0 +1,77 @@
+# 仓库结构与产物职责
+
+更新日期：2026-11-29。执行步骤见 [开发与实验流程](development.md)，算法边界见 [Detector 协议](detector-experiment-protocol.md)。
+
+## 源码与配置
+
+| 路径 | 职责 |
+|---|---|
+| `apt_detection_agent/__main__.py` | 包级命令分派。 |
+| `preprocessing/dataset.py` | 公开日期、元数据及 Parquet 查询。 |
+| `preprocessing/events.py` | 事件词表、正常窗口导出和来源读取。 |
+| `preprocessing/graphs.py` | 正常窗口的共享 SQLite 图。 |
+| `preprocessing/featurization.py` | 独立共享准备、四种方法特征化；训练阶段只复用共享图。 |
+| `detectors/configuration.py`、`commands.py` | 方法与来源配置、训练/共享准备/状态命令。 |
+| `detectors/training.py` | 单方法特征化、训练、校准和冻结发布。 |
+| `detectors/features/`、`models/` | 方法特有特征和模型。 |
+| `detectors/artifacts.py` | 部署配置引用、校准装载和评分流。 |
+| `detectors/native.py`、`service.py` | 常驻推理进程、窗口并发与结果发布。 |
+| `environment/apt_env.py`、`windows.py` | 调查环境、事件时间窗口、可见性与任务范围。 |
+| `environment/event_store.py` | 决策记录、可读 detector 窗口及续算状态。 |
+| `environment/tools/` | 工具合同、分派、取证和线索查询。 |
+| `agent/` | 模型接入、预算、记忆、调查循环、轨迹和恢复。 |
+| `learning/` | 模型轨迹采样、样本筛选、SFT、RL 与学习检查点。 |
+| `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
+| `utils/` | 配置路径、原子发布、存储、日志和资源统计。 |
+| `apt_detection_agent/prompts/` | `system.txt` 与 `history_compaction.txt` 提示词。 |
+
+表内省略了源码公共前缀 `apt_detection_agent/`。`baseline/` 只保留本地上游参考，正常训练和推理不依赖它；授权与固定来源见 `THIRD_PARTY_NOTICES.md`。
+
+`configs/paths.yaml` 是路径来源；`experiment.yaml` 管种子与窗口；`preprocessing.yaml` 管数据来源；`detectors.yaml` 选方法；`detectors/` 管算法；`execution.yaml` 管线程和推理资源；`agent.yaml` 管模型与统一预算。学习配置位于 `configs/learning/`，不在文档重复维护数值默认值。
+
+## 脚本
+
+| 脚本 | 执行阶段 |
+|---|---|
+| `scripts/data_process.sh` | CPU 共享正常窗口和图准备；数据集、实验名必填。 |
+| `scripts/run_detectors.sh` | 一个指定方法的特征化、训练和校准；数据集、方法、GPU、实验名必填。 |
+| `scripts/eval_det_base.sh` | 已冻结 detector 的独立窗口推理和评价。 |
+| `scripts/run_agent.sh` | 按模型名准备任务、运行与恢复调查。 |
+| `scripts/eval_agent.sh` | 读取已保存调查进行评价。 |
+| `scripts/train_sft.sh`、`scripts/train_rl.sh` | 独立策略学习阶段。 |
+
+## 实验目录
+
+```text
+outputs/<datasets_name>/<exp_name>/
+├── artifacts/
+│   ├── shared/index.json
+│   ├── shared/events/feature_views.json
+│   ├── shared/events/{train,validation}/<UTC日期>/<起止时间>.json
+│   ├── shared/graphs/graph.sqlite
+│   └── <detector>/                 冻结权重、特征资源、校准和 deployment.json
+├── results/
+│   ├── shared/resources.json       独立共享准备入口首次调用用量
+│   └── <method>/                  config.yaml、资源统计和按需产生的评价结果
+├── logs/<method>/                 训练和推理日志
+├── predictions/<method>/          测试评分或 Agent 最终 investigation.json
+├── traces/agent/decisions/
+│   └── win-000001/dec-000001.json  调查或历史压缩调用及关联事件
+└── runtime/
+    ├── <detector>/run.json         任务状态和开始时间
+    ├── shared/                    共享准备锁
+    ├── environment/windows/       可读 win-*.json 和最新 detector 续算状态
+    └── agent/checkpoints/         各窗口开始调查前的检查点
+```
+
+`deployment.json` 引用 `results/<detector>/config.yaml` 中的冻结推理配置；阈值正文保存在校准产物，装载时读取。配置不复制到 OCR `fit.json`；训练和推理所需的实际资源仍保留。检测器元数据不包含源码审计清单、Git commit、特征 hash 或 SHA 任务编号。
+
+## 决策与检查点
+
+一个窗口对应多轮决策，不是一窗一个决策。`decisions/` 保存可读交互记录，检查点保存恢复环境和记忆所需状态，两者用途不同。历史压缩也保存为调用记录；学习适配器只按其筛选规则提取调查决策。
+
+Agent 每窗检查点可以用于新模型分支；detector 已发布历史线索按窗口保存，最新续算二进制另存。模型可见性始终限制在当前及更早窗口。源运行目录是路径引用目标，分支仍依赖它时不能删除。
+
+SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配置和结果在 `results/`，恢复指针及 rollout 状态在 `runtime/`。模型批次状态和候选索引分别在 `runtime/trajectories` 与 `results/trajectories`。
+
+当前文档随代码发布；`docs/archive/` 保存本地历史设计与实验证据，不参与当前运行，也不上传 GitHub。

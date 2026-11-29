@@ -149,7 +149,7 @@ def prepare_source(params, partition, source, config, work, *, build=False):
             """在临时目录构建窗口视图及来源索引，成功后统一发布。"""
             if not build:
                 raise FileNotFoundError(
-                    "shared windows are missing; run scripts/prepare_shared.sh first"
+                    "shared windows are missing; run scripts/data_process.sh first"
                 )
             index = export_views(
                 {

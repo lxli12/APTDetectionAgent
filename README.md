@@ -170,7 +170,7 @@ After downloading the datasets and configuring detector settings and model
 credentials, use these entries in order:
 
 ```bash
-bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
+bash scripts/data_process.sh --datasets_name theia_e3 --exp_name baseline_v1
 bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name ocr_apt --gpu 6 --exp_name baseline_v1
 bash scripts/run_agent.sh
 ```
@@ -221,7 +221,7 @@ python -m apt_detection_agent export-universe \
 Prepare shared benign windows and the graph once for the experiment:
 
 ```bash
-bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
+bash scripts/data_process.sh --datasets_name theia_e3 --exp_name baseline_v1
 ```
 
 Then run one method's feature fitting, model training and normal calibration:
@@ -288,7 +288,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 Prepare shared resources first, then create one tmux session for each selected method:
 
 ```bash
-bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
+bash scripts/data_process.sh --datasets_name theia_e3 --exp_name baseline_v1
 tmux new -s apt-velox
 bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
 # 按 Ctrl+b，松开后按 d，训练会继续运行。
@@ -339,7 +339,7 @@ For multiple SFT branches, export chosen start states with `python -m apt_detect
 
 Public commands are dispatched by `apt_detection_agent/__main__.py` to the responsible module and invoked through the Bash scripts in `scripts/`. Experiment reproduction does not require `tests/`. Temporary debugging and monitoring checks live in the local, Git-ignored `tests/` directory and are excluded from public releases.
 
-Design documents remain local and are excluded from source releases. Every Python module, class and function has a concise Chinese docstring; ordinary code comments are Chinese. Imports stay at the top, followed by definitions, public workflows and their helpers. Original source attribution and license text are retained. Runtime messages and public documentation are English. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
+Current design and workflow documents are published under [`docs/`](docs/development.md); `docs/archive/` remains local and excluded from source releases. Every Python module, class and function has a concise Chinese docstring; ordinary code comments are Chinese. Imports stay at the top, followed by definitions, public workflows and their helpers. Original source attribution and license text are retained. Runtime messages are English; the current design and workflow documents also provide Chinese explanations. Source attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE](NOTICE) and the component licenses.
 
 
 ## Run artifacts
@@ -405,7 +405,7 @@ The organization draws on the explicit task/observation separation in [SWE-agent
 `--datasets_name` 指定实际数据集，`--exp_name` 必填且没有默认值；`--config` 选择方法配置。路径仅在 `configs/paths.yaml` 定义，所有新产物位于 `outputs/<datasets_name>/<exp_name>/`。同一数据集的不同参数或消融使用不同实验名，已有冻结资源按原配置复用，不自动选择最新实验。
 
 ```bash
-bash scripts/prepare_shared.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/data_process.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
 bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --exp_name baseline_v1 --model local

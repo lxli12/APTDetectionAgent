@@ -75,7 +75,7 @@ def prepare_graph(index_path, config, partition, *, build=False):
         if not graph_store.exists():
             if not build:
                 raise FileNotFoundError(
-                    "shared graph is missing; run scripts/prepare_shared.sh first"
+                    "shared graph is missing; run scripts/data_process.sh first"
                 )
             temporary = shared / "graph.building.sqlite"
             temporary.unlink(missing_ok=True)

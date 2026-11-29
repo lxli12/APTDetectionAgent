@@ -106,8 +106,9 @@ dist/
 # Private stage verification and monitoring, excluded from public releases
 /tests/
 
-# Private design documents are local only.
-/docs/
+# Historical design and experiment archives remain local.
+/docs/archive/
+/docs/detector-source-manifest.json
 
 # Unified per-project runtime state and private checks
 /.runtime/
