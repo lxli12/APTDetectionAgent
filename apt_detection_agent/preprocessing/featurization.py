@@ -30,28 +30,18 @@ from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.configuration import MethodPaths, load_yaml
 from apt_detection_agent.utils.runtime import log_tqdm
-from apt_detection_agent.utils.storage import ROOT, digest
+from apt_detection_agent.utils.storage import ROOT
 
 
 def prepare_graph(index_path, config, partition):
     """复用已准备的正常窗口图；缺失时一次构建共享 SQLite 图存储。"""
     index = json.loads(Path(index_path).read_text())
-    shared = (
-        config.paths(partition, "shared").artifacts
-        / "graphs"
-        / digest(
-            {
-                "snapshot": index["source_id"],
-                "views": index["views"],
-                "window_ns": index["window_ns"],
-            }
-        )[7:]
-    )
+    shared = config.paths(partition, "shared").artifacts / "graphs"
     shared.mkdir(parents=True, exist_ok=True)
     graph_store = shared / "graph.sqlite"
     locks = config.paths(partition, "shared").runtime
     locks.mkdir(parents=True, exist_ok=True)
-    with (locks / (shared.name + ".lock")).open("a") as lock:
+    with (locks / "graphs.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not graph_store.exists():
             temporary = shared / "graph.building.sqlite"

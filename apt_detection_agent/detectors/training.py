@@ -807,8 +807,9 @@ def prepare_ocr(config):
         "template": template,
         "partition": partition,
         "source_id": index["source_id"],
-        "source_views": index["views"],
-        "format_version": 2,
+        "window_ns": index["window_ns"],
+        "graph_mode": index.get("graph_mode", "fixed"),
+        "format_version": 3,
         "feature_view": config.get("feature_view"),
         "source_identity": config.get("source_identity"),
     }

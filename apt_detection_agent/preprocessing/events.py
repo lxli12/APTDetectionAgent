@@ -15,7 +15,7 @@ from apt_detection_agent.preprocessing import dataset, graphs
 from apt_detection_agent.utils.artifacts import ResultStore
 from apt_detection_agent.utils.configuration import Contract, Strict
 from apt_detection_agent.utils.runtime import Progress, log, log_tqdm
-from apt_detection_agent.utils.storage import atomic_json, digest
+from apt_detection_agent.utils.storage import atomic_json
 
 # 类型编号沿用原方法；来源与许可证见 THIRD_PARTY_NOTICES.md 和 licenses/。
 DARPA_RELATIONS = (
@@ -142,7 +142,7 @@ def prepare_source(params, partition, source, config, work):
         stage_config = {
             "inputs": identity,
             "partition": partition,
-            "format_version": 2,
+            "format_version": 3,
         }
 
         def build_views(temporary):
@@ -202,10 +202,10 @@ def export_views(config):
     )
     if window != 900_000_000_000:
         raise ValueError("source views require fixed UTC 900s windows")
-    source_hash = digest(source_identity)
+    source_id = f"{config['partition']}/normal-windows"
     index = {
         "partition": config["partition"],
-        "source_id": source_hash,
+        "source_id": source_id,
         "source_identity": source_identity,
         "window_ns": window,
         "graph_mode": config.get("graph_mode", "fixed"),
@@ -293,7 +293,7 @@ def export_views(config):
                                 "end_ns": stop,
                                 "available_ns": stop,
                                 "input_edge_ids": [e.edge_id for e in raw],
-                                "source_id": source_hash,
+                                "source_id": source_id,
                                 "relation_vocabulary": sorted(config["relations"]),
                                 "nodes": nodes,
                                 "edges": [row.model_dump() for row in selected],
@@ -301,7 +301,7 @@ def export_views(config):
                             path = (
                                 root
                                 / role
-                                / f"{view['start_ns']}-{view['end_ns']}.json"
+                                / window_filename(view["start_ns"], view["end_ns"])
                             )
                             atomic_json(path, view)
                             written += 1
@@ -320,6 +320,13 @@ def export_views(config):
     return index
 
 
+def window_filename(start_ns, end_ns):
+    """用 UTC 日期和时刻命名窗口，精确纳秒边界仍保存在正文与索引。"""
+    start = datetime.fromtimestamp(start_ns / 1e9, timezone.utc)
+    end = datetime.fromtimestamp(end_ns / 1e9, timezone.utc)
+    return Path(start.strftime("%Y-%m-%d")) / f"{start:%H-%M-%S}--{end:%H-%M-%S}.json"
+
+
 def input_identity(params, partition, source):
     """解析当前分区的输入描述和来源依赖。"""
     if ("source_index" in params) == ("source_export" in params):
@@ -334,14 +341,11 @@ def input_identity(params, partition, source):
     cfg = SourceExport.model_validate(params["source_export"])
     source_identity = make_source_identity(source, partition)
     return {
-        "dataset_metadata": dataset.public_dataset(partition),
-        "export_config": digest(
-            {
-                **cfg.model_dump(mode="json"),
-                "graph_mode": params.get("graph_mode", "fixed"),
-            }
-        ),
-        "source": digest(source_identity),
+        "export_config": {
+            **cfg.model_dump(mode="json"),
+            "graph_mode": params.get("graph_mode", "fixed"),
+        },
+        "source": source_identity,
     }
 
 

@@ -13,7 +13,7 @@ import tempfile
 from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.utils.storage import (
     atomic_json,
-    digest,
+    canonical,
     sync_directory,
 )
 
@@ -33,17 +33,25 @@ class ResultStore:
     def materialize(self, kind, config, upstream, builder):
         """持锁复用或构建产物，并登记当前实验的引用。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
-        key = digest(identity)
+        key = (
+            "shared/events"
+            if kind == "feature_source_views"
+            else f"{self.run.name}/{kind}"
+        )
         locks = MethodPaths.from_method_directory(self.root).runtime / "locks"
         locks.mkdir(parents=True, exist_ok=True)
-        with (locks / key[7:]).open("a") as lock:
+        with (locks / (key.replace("/", "-") + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                path, _ = self.read(key)
+                path, published = self.read(key)
+                if canonical(published["identity"]) != canonical(identity):
+                    raise ValueError(
+                        "artifact configuration changed; choose a new experiment name"
+                    )
             except FileNotFoundError:
                 for dep in upstream.values():
                     self.read(dep)
-                path = self._destination(kind, key)
+                path = self._destination(kind)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if path.exists():
                     raise ValueError(
@@ -67,14 +75,14 @@ class ResultStore:
             return key, path
 
     def path(self, key):
-        """按内容键查找已登记产物路径。"""
+        """按方法与阶段名称查找已登记产物路径。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
         return Path(item["path"])
 
     def read(self, key):
-        """按复用键读取已发布目录，不扫描产物正文。"""
+        """按可读名称读取已发布目录，不扫描产物正文。"""
         item = self._index().get(key)
         if not item:
             raise FileNotFoundError(key)
@@ -85,7 +93,7 @@ class ResultStore:
         path = self.root / "index.json"
         return json.loads(path.read_text()) if path.exists() else {}
 
-    def _destination(self, kind, key):
+    def _destination(self, kind):
         """按产物职责选择实验内路径或共享预处理路径。"""
         destinations = {
             "weights": "model/weights",
@@ -94,33 +102,24 @@ class ResultStore:
         }
         if kind in destinations:
             return self.run / destinations[kind]
-        # 特征包含 snapshot、参数与 seed 身份；只有键完全相同时才共享。
-        return (
-            self.root / ("events" if kind == "feature_source_views" else kind) / key[7:]
-        )
+        return self.root / ("events" if kind == "feature_source_views" else kind)
 
 
 class ArtifactStore:
-    """管理不可变内容寻址产物及其并发构建与原子发布。"""
+    """按数据集与阶段名称管理不可变产物及其原子发布。"""
 
     def __init__(self, root):
-        """创建内容寻址产物根目录。"""
+        """创建按数据集和阶段组织的产物根目录。"""
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def key(self, kind, config, upstream):
-        """根据类型、配置和依赖生成产物内容键。"""
-        return digest({"kind": kind, "config": config, "upstream": upstream})
+        """用数据集与阶段名称生成浏览入口，配置单独保存在清单。"""
+        return "/".join(str(part) for part in (config.get("partition"), kind) if part)
 
     def path(self, key):
-        """将合法内容键映射为根目录中的产物路径。"""
-        if (
-            not key.startswith("sha256:")
-            or len(key) != 71
-            or any(c not in "0123456789abcdef" for c in key[7:])
-        ):
-            raise ValueError("invalid content key")
-        return self.root / key[7:]
+        """将数据集与阶段名称映射为实际产物路径。"""
+        return self.root / key
 
     def read(self, key):
         """读取已原子发布的产物清单。"""
@@ -133,7 +132,12 @@ class ArtifactStore:
         """复用已发布产物，否则持锁构建后读取。"""
         key = self.key(kind, config, upstream)
         try:
-            path, _ = self.read(key)
+            path, published = self.read(key)
+            identity = {"kind": kind, "config": config, "upstream": upstream}
+            if canonical(published["identity"]) != canonical(identity):
+                raise ValueError(
+                    "artifact configuration changed; choose a new experiment name"
+                )
         except FileNotFoundError:
             try:
                 with self.build(kind, config, upstream) as (_, temporary):
@@ -157,13 +161,18 @@ class ArtifactStore:
     def build(self, kind, config, upstream):
         """持独占锁构建临时目录，写入清单后原子发布产物。"""
         identity = {"kind": kind, "config": config, "upstream": upstream}
-        key = digest(identity)
+        key = self.key(kind, config, upstream)
         path = self.path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
         # 持有独占锁完成构建与发布，防止并发生成同一产物。
         with open(path.with_suffix(".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                self.read(key)
+                _, published = self.read(key)
+                if canonical(published["identity"]) != canonical(identity):
+                    raise ValueError(
+                        "artifact configuration changed; choose a new experiment name"
+                    )
             except FileNotFoundError:
                 if (path / "READY").exists():
                     raise ValueError("published artifact metadata is incomplete")
@@ -174,13 +183,13 @@ class ArtifactStore:
             marker = path.with_suffix(".building")
             marker.touch()
 
-            prefix = ".building-" + key[7:] + "-"
-            for abandoned in self.root.glob(prefix + "*"):
+            prefix = ".building-" + path.name + "-"
+            for abandoned in path.parent.glob(prefix + "*"):
                 if abandoned.is_dir() and not abandoned.is_symlink():
                     shutil.rmtree(abandoned)
             if path.exists():
                 shutil.rmtree(path)
-            tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=self.root))
+            tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=path.parent))
             try:
                 yield key, tmp
                 if (tmp / "READY").exists() or (tmp / "manifest.json").exists():

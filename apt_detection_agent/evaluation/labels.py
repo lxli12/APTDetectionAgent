@@ -27,6 +27,7 @@ from apt_detection_agent.utils.configuration import (
 )
 from apt_detection_agent.utils.storage import (
     atomic_json,
+    canonical,
     file_hash,
     require_test_inputs,
 )
@@ -81,7 +82,12 @@ def export_universe(source_path, store_root):
     store = ArtifactStore(store_root)
     key = store.key("mixed_graph_universe", identity, {})
     if store.state(key) == "COMPLETE":
-        path, _ = store.read(key)
+        path, manifest = store.read(key)
+        expected = {
+            "kind": "mixed_graph_universe", "config": identity, "upstream": {}
+        }
+        if canonical(manifest["identity"]) != canonical(expected):
+            raise ValueError("universe configuration changed; choose a new experiment name")
         return {
             "key": key,
             "path": str(path / "nodes.json"),

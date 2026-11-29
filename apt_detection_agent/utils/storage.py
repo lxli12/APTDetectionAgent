@@ -163,6 +163,6 @@ def sync_directory(path):
 
 
 def durable_json(path, value):
-    """原子保存紧凑 JSON 并同步父目录，作为可恢复提交点。"""
-    atomic_json(path, value, indent=None)
+    """原子保存带缩进的 JSON 并同步父目录，便于查看和恢复。"""
+    atomic_json(path, value, indent=2)
     sync_directory(Path(path).parent)
