@@ -1,4 +1,4 @@
-"""统一组织四种方法的特征拟合、模型训练、正常校准和冻结产物发布。"""
+"""统一组织检测方法的特征拟合、模型训练、正常校准和冻结产物发布。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import math
 from pathlib import Path
 import shutil
-import tempfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -27,6 +26,13 @@ from apt_detection_agent.detectors.inference import (
     reference_profile,
 )
 from apt_detection_agent.detectors.models import orthrus
+from apt_detection_agent.detectors.models.flash import (
+    FlashModel,
+    flash_batches,
+    flash_predictions,
+    flash_scores,
+)
+from apt_detection_agent.detectors.models.magic import MagicKNN, MagicModel
 from apt_detection_agent.detectors.models.nodlink import (
     NodlinkScorer,
     VariationalAutoencoder,
@@ -50,6 +56,8 @@ from apt_detection_agent.preprocessing.featurization import (
     featurize_velox,
     featurize_orthrus,
     featurize_nodlink,
+    featurize_flash,
+    featurize_magic,
     featurize_ocr,
     prepare_graph,
 )
@@ -74,6 +82,7 @@ from apt_detection_agent.utils.storage import (
     ROOT,
     atomic_json,
     load_tensor_artifact,
+    temporary_directory,
 )
 
 
@@ -120,8 +129,8 @@ def prepare_normal_reference(config, output, adapter=None):
             desc="Normal training reference",
             unit="window",
         )
-        with tempfile.TemporaryDirectory(
-            prefix="normal-fit-", dir=output.parent
+        with temporary_directory(
+            output.parent, prefix="normal-fit-"
         ) as scratch:
             profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
         normal = reference_profile(
@@ -256,8 +265,8 @@ def prepare_one(config, job, execution):
             or datetime.now(timezone.utc).isoformat(),
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
-        with tempfile.TemporaryDirectory(
-            prefix=".prepare-", dir=paths.runtime
+        with temporary_directory(
+            paths.runtime, prefix=".prepare-"
         ) as scratch:
             try:
                 artifact = plugin().prepare(
@@ -299,12 +308,14 @@ def preparation_method(name: str):
         "velox": GraphPreparation,
         "orthrus": GraphPreparation,
         "nodlink": GraphPreparation,
+        "flash": GraphPreparation,
+        "magic": GraphPreparation,
         "ocr_apt": OCRPreparation,
     }[name]
 
 
 class GraphPreparation:
-    """让三种图方法共用来源准备与冻结发布，各自保留训练和校准规则。"""
+    """让图方法共用来源准备与冻结发布，各自保留训练和校准规则。"""
 
     @staticmethod
     def input_identity(spec, partition, source):
@@ -337,11 +348,19 @@ class GraphPreparation:
                 ),
                 "orthrus": lambda: featurize_orthrus(graph_store, root, settings),
                 "nodlink": lambda: featurize_nodlink(graph_store, root, settings),
+                "flash": lambda: featurize_flash(graph_store, root, settings),
+                "magic": lambda: featurize_magic(
+                    graph_store, root, settings, partition
+                ),
             }[method]()
         with measure_resources(settings["device"]) as training_cost:
-            {"velox": train_velox, "orthrus": train_orthrus, "nodlink": train_nodlink}[
-                method
-            ](prepared, root, settings)
+            {
+                "velox": train_velox,
+                "orthrus": train_orthrus,
+                "nodlink": train_nodlink,
+                "flash": train_flash,
+                "magic": train_magic,
+            }[method](prepared, root, settings)
         atomic_json(
             config.paths(partition, method).results / "resources.json",
             {"preprocessing": preprocessing_cost, "training": training_cost},
@@ -355,7 +374,8 @@ class GraphPreparation:
         runtime = load_yaml(resource_root() / "configs/execution.yaml")[
             "detector_inference"
         ]
-        runtime["device"] = runtime.pop("devices")[method]
+        devices = runtime.pop("devices")
+        runtime["device"] = settings["device"] if method == "magic" else devices[method]
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
             runtime.update(
@@ -608,6 +628,222 @@ def train_orthrus(prepared, output, settings):
         {
             "split": "train", "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
+        },
+    )
+
+
+def train_magic(prepared, output, settings):
+    """训练官方固定末轮模型，拟合正常 kNN 参照并以正常验证最大分数冻结阈值。"""
+    cfg, splits = prepared
+    device = torch.device(settings["device"])
+    paths = MethodPaths.from_method_directory(output)
+    optimization = cfg["optimization"]
+    model = MagicModel(cfg).to(device)
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=optimization["learning_rate"],
+        weight_decay=optimization["weight_decay"],
+    )
+    for epoch in range(optimization["epochs"]):
+        model.train()
+        total = 0.0
+        progress = log_tqdm(
+            splits["train"],
+            f"MAGIC epoch {epoch + 1}/{optimization['epochs']}",
+            unit="window",
+            leave=False,
+        )
+        for path in progress:
+            graph = torch.load(path, weights_only=False).to(device)
+            # 原实体训练逐图更新，损失先除以正常训练图数量。
+            loss = model(graph) / len(splits["train"])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            value = loss.item()
+            total += value
+            progress.set_postfix(loss=f"{value:.4g}", refresh=False)
+        append_metrics(
+            paths.logs,
+            {
+                "algorithm": "detector",
+                "epoch": epoch + 1,
+                "step": epoch + 1,
+                "loss": total,
+            },
+        )
+    paths.model_weights.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), paths.model_weights)
+    model.eval()
+    embeddings = []
+    with torch.no_grad():
+        for path in log_tqdm(
+            splits["train"], "MAGIC benign reference embeddings", unit="window"
+        ):
+            graph = torch.load(path, weights_only=False).to(device)
+            embeddings.append(model.embed(graph).cpu().numpy())
+    log("MAGIC kNN: fitting complete benign reference and normal distance")
+    detector = MagicKNN(cfg["knn"], settings["cpu_threads"]).fit(
+        np.concatenate(embeddings)
+    )
+    del embeddings
+    paths.model_state.mkdir(parents=True, exist_ok=True)
+    detector.save(paths.knn_reference)
+    maximum = -math.inf
+    count = 0
+    with torch.no_grad():
+        for path in log_tqdm(
+            splits["validation"], "MAGIC validation calibration", unit="window"
+        ):
+            graph = torch.load(path, weights_only=False).to(device)
+            scores = detector.score(model.embed(graph).cpu().numpy())
+            maximum = max(maximum, float(scores.max()))
+            count += len(scores)
+    atomic_json(
+        paths.calibration,
+        {
+            "threshold": maximum,
+            "source": "benign_validation",
+            "score_unit": "node_knn_distance_ratio",
+            "rule": "maximum_validation_score",
+            "validation_nodes": count,
+        },
+    )
+    atomic_json(
+        paths.results / "fit.json",
+        {
+            "split": "train",
+            "selection_rule": "fixed_last_epoch",
+            "selected_epoch": optimization["epochs"],
+            "reference_nodes": len(detector.reference),
+        },
+    )
+
+
+def train_flash(prepared, output, settings):
+    """按官方剪枝规则训练连续快照，用固定置信度门槛评估正常验证窗口。"""
+    cfg, splits = prepared
+    device = torch.device(settings["device"])
+    optimization = cfg["optimization"]
+    paths = MethodPaths.from_method_directory(output)
+    train = [torch.load(path, weights_only=False) for path in splits["train"]]
+    labels = torch.cat([graph.y for graph in train])
+    counts = torch.bincount(labels, minlength=len(NODE_TYPES)).float()
+    weights = torch.ones(len(NODE_TYPES))
+    present = counts > 0
+    if optimization["balanced_loss"]:
+        weights[present] = len(labels) / (present.sum() * counts[present])
+    criterion = torch.nn.CrossEntropyLoss(weight=weights.to(device))
+    model = FlashModel(cfg, len(NODE_TYPES)).to(device)
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=optimization["learning_rate"],
+        weight_decay=optimization["weight_decay"],
+    )
+    masks = [torch.ones(graph.num_nodes, dtype=torch.bool) for graph in train]
+    snapshots = []
+    paths.model_weights.parent.mkdir(parents=True, exist_ok=True)
+    for epoch in range(optimization["epochs"]):
+        total, batches = 0.0, 0
+        with log_tqdm(
+            None,
+            f"FLASH epoch {epoch + 1}/{optimization['epochs']}",
+            unit="batch",
+            total=sum(
+                math.ceil(mask.sum().item() / optimization["batch_size"])
+                for mask in masks
+            ),
+            leave=False,
+        ) as progress:
+            for graph, mask in zip(train, masks):
+                if not mask.any():
+                    continue
+                graph = graph.to(device)
+                model.train()
+                for batch in flash_batches(graph, optimization, mask.to(device)):
+                    optimizer.zero_grad()
+                    loss = criterion(model(batch.x, batch.edge_index), batch.y)
+                    loss.backward()
+                    optimizer.step()
+                    value = loss.item()
+                    total += value
+                    batches += 1
+                    progress.set_postfix(loss=f"{value:.4g}", refresh=False)
+                    progress.update(1)
+                graph.to("cpu")
+        with (
+            torch.no_grad(),
+            log_tqdm(
+                None,
+                f"FLASH epoch {epoch + 1}/{optimization['epochs']} training mask",
+                unit="batch",
+                total=sum(
+                    math.ceil(mask.sum().item() / optimization["batch_size"])
+                    for mask in masks
+                ),
+                leave=False,
+            ) as progress,
+        ):
+            model.eval()
+            for graph, mask in zip(train, masks):
+                if not mask.any():
+                    continue
+                graph = graph.to(device)
+                for batch in flash_batches(graph, optimization, mask.to(device)):
+                    prediction, confidence = flash_predictions(
+                        model(batch.x, batch.edge_index)
+                    )
+                    removed = (prediction == batch.y) | (
+                        confidence >= optimization["drop_confidence"]
+                    )
+                    mask[batch.n_id[removed].cpu()] = False
+                    progress.update(1)
+                graph.to("cpu")
+        snapshots.append(
+            {
+                name: value.detach().cpu().clone()
+                for name, value in model.state_dict().items()
+            }
+        )
+        torch.save({"snapshots": snapshots}, paths.model_weights)
+        append_metrics(
+            paths.logs,
+            {
+                "algorithm": "detector",
+                "epoch": epoch + 1,
+                "step": epoch + 1,
+                "loss": total / batches if batches else None,
+                "remaining_training_nodes": sum(mask.sum().item() for mask in masks),
+            },
+        )
+    threshold = 1 - cfg["detection"]["confidence"]
+    count, anomalies = 0, 0
+    with torch.no_grad():
+        for path in log_tqdm(
+            splits["validation"], "FLASH validation (fixed confidence)", unit="window"
+        ):
+            graph = torch.load(path, weights_only=False).to(device)
+            scores = flash_scores(model, snapshots, graph, cfg)
+            count += len(scores)
+            anomalies += (scores >= threshold).sum().item()
+    atomic_json(
+        paths.calibration,
+        {
+            "threshold": threshold,
+            "source": "official_fixed_confidence",
+            "rule": f"any_snapshot_correct_type_and_confidence_above_{cfg['detection']['confidence']:g}",
+            "score_unit": "node_window",
+            "validation_nodes": count,
+            "validation_anomalies": anomalies,
+        },
+    )
+    atomic_json(
+        paths.results / "fit.json",
+        {
+            "split": "train",
+            "selection_rule": "all_fixed_training_snapshots",
+            "selected_epoch": optimization["epochs"],
+            "snapshot_count": len(snapshots),
         },
     )
 

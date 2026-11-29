@@ -5,13 +5,14 @@ from __future__ import annotations
 import fcntl
 import json
 from pathlib import Path
-import tempfile
 
 import torch
 from yacs.config import CfgNode
 import yaml
 
 from apt_detection_agent.detectors.features.nodlink import NodlinkFeatures
+from apt_detection_agent.detectors.features.flash import FlashFeatures
+from apt_detection_agent.detectors.features.magic import MagicFeatures
 from apt_detection_agent.detectors.features.ocr_apt import (
     fit_time_bounds,
     ocr_features,
@@ -25,6 +26,7 @@ from apt_detection_agent.detectors.features.velox import VeloxFeatures
 from apt_detection_agent.preprocessing.events import (
     DARPA_RELATIONS,
     Edge,
+    NODE_TYPES,
     OPTC_RELATIONS,
     prepare_source,
 )
@@ -32,7 +34,7 @@ from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS, load_yaml
 from apt_detection_agent.utils.runtime import log, log_tqdm, measure_resources
-from apt_detection_agent.utils.storage import ROOT, atomic_json
+from apt_detection_agent.utils.storage import ROOT, atomic_json, temporary_directory
 
 
 def prepare_shared(config, datasets_name):
@@ -47,7 +49,7 @@ def prepare_shared(config, datasets_name):
         paths = config.paths(partition, "shared")
         paths.runtime.mkdir(parents=True, exist_ok=True)
         params = {"source_export": {"window_ns": WINDOW_NS}, **source.parameters}
-        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=paths.runtime) as work:
+        with temporary_directory(paths.runtime, prefix=".prepare-") as work:
             with measure_resources("cpu") as cost:
                 index = prepare_source(
                     params, partition, source, config, Path(work), build=True
@@ -174,6 +176,74 @@ def featurize_nodlink(store, output, settings):
         store, directory, settings["embedding_workers"]
     )
     return cfg, directory, vectors, names, stability
+
+
+def featurize_flash(store, output, settings):
+    """仅用正常训练窗口拟合 FLASH 词表，分别持久化训练和验证窗口特征。"""
+    set_seed()
+    torch.set_num_threads(settings["cpu_threads"])
+    output = Path(output)
+    cfg = load_yaml(ROOT / "configs/detectors/flash.yaml")["algorithm"]
+    save_algorithm_config(output, cfg)
+    directory = output / "features"
+    directory.mkdir(parents=True, exist_ok=True)
+    features = FlashFeatures(cfg, NODE_TYPES)
+    with readonly_store(store) as db:
+        _, _, nodes = graph_nodes(db)
+        corpus = {}
+        for _, edges in log_tqdm(
+            graph_windows(db, "train"), "FLASH training corpus", unit="window"
+        ):
+            for uuid, document in features.documents(edges, nodes).items():
+                corpus.setdefault(uuid, []).extend(document)
+        features.fit(
+            list(corpus.values()),
+            directory / "word2vec.model",
+            settings["embedding_workers"],
+        )
+        del corpus
+        splits = {"train": [], "validation": []}
+        for split, paths in splits.items():
+            target = directory / split
+            target.mkdir(exist_ok=True)
+            for window, edges in log_tqdm(
+                graph_windows(db, split), f"FLASH {split} features", unit="window"
+            ):
+                graph, _ = features.encode(edges, nodes)
+                path = target / f"win-{window:06d}.pt"
+                torch.save(graph, path)
+                paths.append(path)
+    return cfg, splits
+
+
+def featurize_magic(store, output, settings, partition):
+    """以共享词表变换 MAGIC 正常训练和验证窗口，不拟合文本或读取测试角色。"""
+    set_seed()
+    torch.set_num_threads(settings["cpu_threads"])
+    output = Path(output)
+    cfg = load_yaml(ROOT / "configs/detectors/magic.yaml")["algorithm"]
+    cfg["node_types"] = list(NODE_TYPES)
+    cfg["relation_vocabulary"] = list(
+        OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS
+    )
+    overrides = cfg["knn"].pop("neighbors_by_partition")
+    cfg["knn"]["neighbors"] = overrides.get(partition, cfg["knn"]["neighbors"])
+    save_algorithm_config(output, cfg)
+    features = MagicFeatures(cfg["node_types"], cfg["relation_vocabulary"])
+    splits = {"train": [], "validation": []}
+    with readonly_store(store) as db:
+        _, _, nodes = graph_nodes(db)
+        for split, paths in splits.items():
+            target = output / "features" / split
+            target.mkdir(parents=True, exist_ok=True)
+            for window, edges in log_tqdm(
+                graph_windows(db, split), f"MAGIC {split} typed graphs", unit="window"
+            ):
+                graph, _ = features.encode(edges, nodes)
+                path = target / f"win-{window:06d}.pt"
+                torch.save(graph, path)
+                paths.append(path)
+    return cfg, splits
 
 
 def featurize_ocr(index, profile):

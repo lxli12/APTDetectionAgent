@@ -29,6 +29,8 @@ from apt_detection_agent.detectors.features import orthrus as features
 from apt_detection_agent.detectors.features.nodlink import project_event, project_node
 from apt_detection_agent.detectors.features.ocr_apt import ocr_features
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
+from apt_detection_agent.detectors.features.flash import FlashFeatures
+from apt_detection_agent.detectors.features.magic import MagicFeatures
 from apt_detection_agent.detectors.interface import BatchedDetector, WindowResult
 from apt_detection_agent.detectors.inference import (
     load_ocr_model,
@@ -41,9 +43,11 @@ from apt_detection_agent.detectors.models.nodlink import (
     VariationalAutoencoder,
 )
 from apt_detection_agent.detectors.models.velox import VeloxModel
+from apt_detection_agent.detectors.models.flash import FlashModel, flash_scores
+from apt_detection_agent.detectors.models.magic import MagicKNN, MagicModel
 from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.environment.event_store import BinaryState
-from apt_detection_agent.preprocessing.events import Edge
+from apt_detection_agent.preprocessing.events import Edge, NODE_TYPES
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
 from apt_detection_agent.utils.configuration import MethodPaths, SEED, resource_root
@@ -220,6 +224,8 @@ def _worker(connection, descriptor):
                     "orthrus": OrthrusRuntime,
                     "velox": VeloxRuntime,
                     "ocr_apt": OCRRuntime,
+                    "flash": FlashRuntime,
+                    "magic": MagicRuntime,
                 }[descriptor["method"]](descriptor)
             connection.send({"result": {**loading, "worker_pid": os.getpid()}})
             while True:
@@ -433,6 +439,141 @@ class OCRRuntime(BatchedDetector):
         )
 
 
+class MagicRuntime:
+    """供独立评估复用冻结 MAGIC 网络及正常 kNN 参照，不继承测试图状态。"""
+
+    def __init__(self, descriptor):
+        """一次性装载模型、训练标准化统计和完整正常参照索引。"""
+        self.d = descriptor
+        self.device = torch.device(descriptor["device"])
+        cfg = descriptor["algorithm"]
+        self.features = MagicFeatures(cfg["node_types"], cfg["relation_vocabulary"])
+        self.model = MagicModel(cfg).to(self.device)
+        self.model.load_state_dict(
+            torch.load(
+                descriptor["resources"]["weights"]["path"],
+                map_location=self.device,
+                weights_only=True,
+            )
+        )
+        self.model.eval()
+        self.detector = MagicKNN(cfg["knn"], descriptor["cpu_threads"]).load(
+            descriptor["resources"]["state"]["path"]
+        )
+        self.reset()
+
+    def reset(self):
+        """清空窗口位置，固定训练参照和网络保持只读。"""
+        self.end = None
+        self.coverage = {"input_events": 0, "scored_nodes": 0, "graph_edges": 0}
+
+    @torch.no_grad()
+    def advance_window(self, start, end, edges, nodes):
+        """对完整可见窗口编码并执行 kNN，发布带原始事件身份的节点分数。"""
+        self.end = end
+        self.coverage = {
+            "input_events": len(edges),
+            "scored_nodes": 0,
+            "graph_edges": 0,
+        }
+        if not edges:
+            return []
+        observed = [Edge.model_construct(**edge) for edge in edges]
+        graph, uuids = self.features.encode(observed, nodes)
+        scores = self.detector.score(
+            self.model.embed(graph.to(self.device)).cpu().numpy()
+        )
+        self.coverage.update(scored_nodes=len(uuids), graph_edges=graph.num_edges)
+        return _node_score_rows(
+            observed,
+            uuids,
+            scores.tolist(),
+            self.d["threshold"],
+            end,
+            "Frozen MAGIC embedding kNN distance relative to the benign training reference.",
+            inclusive=False,
+        )
+
+    def snapshot(self):
+        """仅保存窗口位置，网络和 kNN 参照不复制到续算状态。"""
+        return _serialize({"end": self.end})
+
+    def restore(self, payload):
+        """恢复窗口位置，后续评分仍使用同一冻结正常参照。"""
+        self.end = _deserialize(payload)["end"]
+
+
+class FlashRuntime:
+    """用冻结 FLASH 词表和完整模型快照评分当前可见窗口。"""
+
+    def __init__(self, descriptor):
+        """一次性装载正常训练资源，不建立跨窗口嵌入数据库。"""
+        self.d = descriptor
+        self.device = torch.device(descriptor["device"])
+        self.features = FlashFeatures(
+            descriptor["algorithm"],
+            NODE_TYPES,
+            Word2Vec.load(
+                str(
+                    Path(descriptor["resources"]["features"]["path"]) / "word2vec.model"
+                )
+            ),
+        )
+        self.model = FlashModel(descriptor["algorithm"], len(NODE_TYPES)).to(
+            self.device
+        )
+        weights = torch.load(
+            descriptor["resources"]["weights"]["path"],
+            map_location="cpu",
+            weights_only=True,
+        )
+        self.snapshots = weights["snapshots"]
+        self.reset()
+
+    def reset(self):
+        """清空窗口游标；当前窗特征不继承上一窗或未来语料。"""
+        self.end = None
+        self.coverage = {"input_events": 0, "scored_nodes": 0}
+
+    @torch.no_grad()
+    def advance_window(self, start, end, edges, nodes):
+        """逐快照重算当前图嵌入，发布节点类型预测线索和原始事件引用。"""
+        self.end = end
+        self.coverage = {"input_events": len(edges), "scored_nodes": 0}
+        if not edges:
+            return []
+        observed = [Edge.model_construct(**edge) for edge in edges]
+        graph, uuids = self.features.encode(observed, nodes)
+        scores = (
+            flash_scores(
+                self.model,
+                self.snapshots,
+                graph.to(self.device),
+                self.d["algorithm"],
+            )
+            .cpu()
+            .tolist()
+        )
+        self.coverage["scored_nodes"] = len(uuids)
+        return _node_score_rows(
+            observed,
+            uuids,
+            scores,
+            self.d["threshold"],
+            end,
+            "Frozen FLASH node-type prediction across all training snapshots; score 1 means no snapshot accepted the observed type at the fixed confidence threshold.",
+            inclusive=True,
+        )
+
+    def snapshot(self):
+        """只保存窗口游标，冻结词向量与模型快照不重复写入检查点。"""
+        return _serialize({"end": self.end})
+
+    def restore(self, payload):
+        """恢复窗口游标；当前窗口评分不依赖历史图状态。"""
+        self.end = _deserialize(payload)["end"]
+
+
 class VeloxRuntime:
     """用冻结 VELOX 特征和权重逐窗评分，不继承训练或未来窗口的数据。"""
 
@@ -501,6 +642,31 @@ class VeloxRuntime:
         self.features.node_ids.clear()
         self.features.node_ids.update(saved["node_ids"])
         self.end = saved["end"]
+
+
+def _node_score_rows(edges, uuids, scores, cutoff, end, observation, *, inclusive):
+    """为节点方法统一保留完整原始事件引用与各自的阈值边界语义。"""
+    evidence = defaultdict(list)
+    for edge in edges:
+        evidence[edge.src_uuid].append(edge)
+        if edge.dst_uuid != edge.src_uuid:
+            evidence[edge.dst_uuid].append(edge)
+    return [
+        {
+            "node_uuids": [uuid],
+            "edge_ids": [edge.edge_id for edge in evidence[uuid]],
+            "event_ns": evidence[uuid][-1].event_ns,
+            "score_event_time": evidence[uuid][-1].event_ns,
+            "event_time_min": evidence[uuid][0].event_ns,
+            "event_time_max": evidence[uuid][-1].event_ns,
+            "available_ns": end,
+            "score": score,
+            "percentile": None,
+            "is_anomalous": score >= cutoff if inclusive else score > cutoff,
+            "observation": observation,
+        }
+        for uuid, score in zip(uuids, scores)
+    ]
 
 
 def edge_score_rows(edges, scores, cutoff, end):

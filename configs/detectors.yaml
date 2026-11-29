@@ -4,3 +4,5 @@ detectors:
 - velox
 - orthrus
 - nodlink
+- flash
+- magic

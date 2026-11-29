@@ -24,6 +24,8 @@ CALIBRATION_SPLITS = {
     "orthrus": "validation",
     "nodlink": "train",
     "ocr_apt": "validation",
+    "flash": "validation",
+    "magic": "validation",
 }
 
 

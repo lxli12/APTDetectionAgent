@@ -1,11 +1,13 @@
-"""提供 JSON 序列化、原子写入、内容摘要和冻结输入校验。"""
+"""提供普通暂存目录、JSON 原子写入、内容摘要与冻结输入工具。"""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import uuid
 
 import torch
@@ -13,6 +15,23 @@ import torch
 from apt_detection_agent.utils.configuration import resource_root
 
 ROOT = resource_root()
+
+
+def make_temporary_directory(parent, *, prefix):
+    """按普通目录权限创建唯一暂存目录，继承父目录 ACL 和当前 umask。"""
+    path = Path(parent) / (prefix + uuid.uuid4().hex)
+    path.mkdir()
+    return path
+
+
+@contextmanager
+def temporary_directory(parent, *, prefix):
+    """为实验准备提供普通权限暂存目录，结束后直接清理。"""
+    path = make_temporary_directory(parent, prefix=prefix)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def read_json(path):

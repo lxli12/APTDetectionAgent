@@ -72,6 +72,11 @@ class MethodPaths:
         return self.artifacts / "model/state"
 
     @property
+    def knn_reference(self):
+        """统一定位 MAGIC 正常训练参照及标准化统计的唯一文件。"""
+        return self.model_state / "knn-reference.npz"
+
+    @property
     def calibration(self):
         """定位检测器正常阈值及参考分布的唯一正文。"""
         return self.artifacts / "calibration.json"
@@ -86,6 +91,8 @@ class MethodPaths:
             resources["features"] = {"path": str(self.artifacts / "features")}
         if self.method in {"orthrus", "nodlink"}:
             resources["state"] = {"path": str(self.model_state)}
+        elif self.method == "magic":
+            resources["state"] = {"path": str(self.knn_reference)}
         return resources
 
     @property

@@ -8,13 +8,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-import tempfile
 
 from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.utils.storage import (
     atomic_json,
     canonical,
     sync_directory,
+    make_temporary_directory,
 )
 
 
@@ -57,7 +57,7 @@ class ResultStore:
                     raise ValueError(
                         "output exists without matching index; choose a new experiment name"
                     )
-                temporary = Path(tempfile.mkdtemp(prefix=".building-", dir=path.parent))
+                temporary = make_temporary_directory(path.parent, prefix=".building-")
                 try:
                     builder(temporary)
                     if kind == "calibration":
@@ -192,7 +192,7 @@ class ArtifactStore:
                     shutil.rmtree(abandoned)
             if path.exists():
                 shutil.rmtree(path)
-            tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=path.parent))
+            tmp = make_temporary_directory(path.parent, prefix=prefix)
             try:
                 yield key, tmp
                 if (tmp / "READY").exists() or (tmp / "manifest.json").exists():

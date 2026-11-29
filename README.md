@@ -172,6 +172,7 @@ credentials, use these entries in order:
 ```bash
 bash scripts/data_process.sh --datasets_name theia_e3 --exp_name baseline_v1
 bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name ocr_apt --gpu 6 --exp_name baseline_v1
+bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name flash --gpu 6 --exp_name baseline_v1
 bash scripts/run_agent.sh
 ```
 
@@ -244,7 +245,18 @@ bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name ca
 
 Each experiment uses `outputs/<datasets_name>/<exp_name>/`. Evaluation writes metrics, false positives, window measurements and resource summaries to `results/<method>/`; scores have one copy under `predictions/<method>/`. `--exp_name` is required and has no default. Results include node confusion counts, precision/recall/F1/MCC, per-attack node coverage and hits, first post-start detection delay, window inference time and peak resources. Undetected attacks have a null delay. Window timing includes visible-node lookup, feature transformation, frozen scoring, state update and IPC. Dataset names select execution inputs; the research train/test partition lists remain metadata and learning boundaries.
 
-`preprocessing/featurization.py` coordinates shared graph preparation and the four method feature pipelines; method-specific feature implementations remain in `detectors/features/`. Only benign train/validation events enter detector preparation. Both preparation and standalone testing read the existing `data/metadata/dataset_public.json`; no additional public date manifest is required. `resources.json` records preprocessing (including featurization) and training/calibration separately: wall time, CPU time, sampled peak RSS and CUDA allocated/reserved peaks where applicable. RSS is sampled every 50 ms; `child_rss_available` indicates whether child-process memory could be read, and unavailable GPU metrics remain null. Each of the four models runs in its own persistent process. Inference peaks reset per window and include the resident model; shared pipeline RSS includes children when accessible.
+`preprocessing/featurization.py` coordinates shared graph preparation and method feature pipelines; method-specific feature implementations remain in `detectors/features/`. Only benign train/validation events enter detector preparation. Both preparation and standalone testing read the existing `data/metadata/dataset_public.json`; no additional public date manifest is required. `resources.json` records preprocessing (including featurization) and training/calibration separately: wall time, CPU time, sampled peak RSS and CUDA allocated/reserved peaks where applicable. RSS is sampled every 50 ms; `child_rss_available` indicates whether child-process memory could be read, and unavailable GPU metrics remain null. Each enabled model runs in its own persistent process. Inference peaks reset per window and include the resident model; shared pipeline RSS includes children when accessible.
+
+FLASH is available through `--detector_name flash` in both training and standalone evaluation. It uses the official THEIA model parameters as a common profile for the project's registered datasets, the existing data splits and three node types, and no embedding recycling database. Word2Vec fits only normal training data; each validation/test graph uses only its own visible window. All 20 training snapshots are required for inference and are stored together in `artifacts/flash/model/weights.pt`. `calibration.json` records the fixed confidence boundary and benign-validation alarm counts. This is a shared-flow adaptation, not a reproduction of every dataset-specific upstream notebook. The Agent defaults remain the original four methods; select FLASH explicitly in `defaults.detectors` when preparing an Agent experiment.
+
+MAGIC uses the same entries with `--detector_name magic`. It consumes shared type-only window graphs, trains the official 64-dimensional/three-layer/four-head entity model for 50 epochs, and freezes a kNN reference from normal training embeddings. The threshold is the maximum benign-validation score; no test distribution or labels select it. `artifacts/magic/model/weights.pt` holds the selected final network, `model/state/knn-reference.npz` holds the unique training reference and its standardization statistics, and `calibration.json` holds the threshold. Its training device is the physical `--gpu` argument; standalone evaluation independently accepts its own `--gpu`. Agent detector selection and usage for FLASH/MAGIC are not changed by this addition.
+
+Both methods use libraries already listed in `requirements.txt`; DGL and XGBoost are not required. FLASH's `NeighborLoader` additionally needs a working sampling backend supplied by the listed `torch-sparse` extension. The extension pins accept both locally compiled base versions and matching PyG wheel versions. On Ubuntu 20.04/glibc 2.31, retain the working locally compiled extensions; the version constraint alone does not establish a prebuilt wheel's glibc compatibility. Importing PyG alone does not exercise neighbor sampling.
+
+```bash
+bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name magic --gpu 6 --exp_name baseline_v1
+bash scripts/eval_det_base.sh --datasets_name theia_e3 --detector_name magic --gpu 6 --exp_name baseline_v1
+```
 
 `detectors/training.py` is the shared training entry; each method supplies its feature and model implementation. VELOX and ORTHRUS use the configured final epoch and maximum benign-validation score threshold. NODLINK selects the minimum training-loss checkpoint and computes Q80 on weighted benign-training scores, using the same stability weights as online inference; the original JSON key mismatch is explicitly corrected in code. OCR-APT trains each type for the configured final epoch and uses type-specific benign-validation Q99.9 thresholds. These benign-only selection and calibration adaptations are recorded separately from the original model, feature and loss definitions. Test labels are read only by independent evaluation, never for checkpoint or threshold selection. Training stops after calibration. Testing never changes model weights, feature resources or thresholds.
 
@@ -357,7 +369,7 @@ Keep one run directory per configuration/source identity. Do not copy an existin
 
 Context projection and summaries are model input views; they never replace raw tool evidence. Human progress logs do not establish a committed decision. Agent checkpoints retain every window start; detector internal continuation state keeps only the latest position. Saved detector clue rows remain available for all committed windows. Branches read the source cache without copying it or loading detector models; retain that source directory. Historical experiments stay with their exact source/configuration and are not rewritten by source cleanup.
 
-Model capacity discovery and tokenizer-specific counting are assembled in `apt_detection_agent.agent.factory`; `ContextBuilder` consumes the supplied budget and counter without loading model backends. Current model code imports concrete `detectors/models/velox.py`, `orthrus.py`, `ocr_apt.py` and `nodlink.py` modules. Full-object checkpoints referencing former package-level classes require the corresponding archived source; the current package does not redirect historical class paths.
+Model capacity discovery and tokenizer-specific counting are assembled in `apt_detection_agent.agent.factory`; `ContextBuilder` consumes the supplied budget and counter without loading model backends. Current model code imports concrete `detectors/models/velox.py`, `orthrus.py`, `ocr_apt.py`, `nodlink.py`, `flash.py` and `magic.py` modules. Full-object checkpoints referencing former package-level classes require the corresponding archived source; the current package does not redirect historical class paths.
 
 ## Implementation notes
 
@@ -415,7 +427,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 
 脚本均可用 `PYTHON=/path/to/python bash ...` 选择解释器。训练显示来源、构图、特征与训练进度；独立测试显示已完成窗口和评估进度；Agent 评价只读已保存调查。普通终端输出不自动复制到文件；训练损失和检测工作进程日志有各自持久文件。
 
-以下路径均相对当前实验根目录，`M` 为 velox、orthrus、nodlink、ocr_apt 或 agent。
+以下路径均相对当前实验根目录，`M` 为 velox、orthrus、nodlink、ocr_apt、flash、magic 或 agent。
 
 | 路径 | 内容 |
 | --- | --- |
@@ -423,7 +435,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `artifacts/shared/graphs/` | 共享正常图 `graph.sqlite` 与来源信息 |
 | `artifacts/M/features/` | 冻结词向量、词表、正常特征等方法资源 |
 | `artifacts/M/model/` | 统一 `weights.pt`；必需邻居/随机初始化状态放 `state/` |
-| `artifacts/M/calibration.json` | 四种 detector 的正常校准结果，含阈值及需要的正常分布 |
+| `artifacts/M/calibration.json` | detector 的阈值及需要的正常分布；FLASH 保存官方固定门槛和正常验证统计 |
 | `artifacts/M/deployment.json` | 发布状态和配置文件路径引用；不复制参数或保存源码摘要 |
 | `predictions/M/scores.json`、`windows/<序号>/` | 无标签评分流索引、评分分片及输入引用 |
 | `predictions/agent/investigation.json` | 最终案件、活动告警和告警版本历史 |
@@ -433,7 +445,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
 | `results/M/config.yaml` | 本方法训练参数和冻结推理配置的唯一正文 |
 | `results/shared/resources.json` | 共享准备入口首次调用的资源统计；已有产物时为复用开销，后续调用不覆盖原值 |
-| `results/M/fit.json` | 四种 detector 的训练划分、选模规则与选定轮次，不重复保存参数 |
+| `results/M/fit.json` | detector 的训练划分、选模规则与选定轮次，不重复保存参数 |
 | `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
 | `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |
@@ -451,11 +463,13 @@ SFT/RL 同样要求 `--datasets_name` 和 `--exp_name`，分别使用方法目�
 
 ## Readable artifact layout
 
+Experiment directories and files use ordinary creation permissions, inheriting the parent directory ACL and current umask. Staging directories use the same policy before atomic publication; the code does not force experiment directories/files to owner-only modes or require evaluator-private directories. Existing server files retain their permissions until the one-time server authorization is applied.
+
 Published artifacts use dataset, method and stage names instead of hash directory names or hash index keys. JSON documents use indentation. Shared windows live under `artifacts/shared/events/train/2018-04-03/HH-MM-SS--HH-MM-SS.json` (UTC), with exact nanosecond boundaries in the index and window body. The shared graph is `artifacts/shared/graphs/graph.sqlite`. The shared index uses names such as `shared/events`, `ocr_apt/weights` and `ocr_apt/calibration`; it stores readable configuration once per stage, without duplicating the complete window list into model records.
 
 Detector clue windows are directly readable at `runtime/environment/windows/win-000001.json`; `index.json` lists paths and time boundaries so future windows need not be opened for queries. `latest.json` points to `state/win-000001/state.json`, whose binary backend state references use method/field names. Only the latest detector continuation state is retained; prior clue windows and Agent window-start checkpoints remain available. Model weights and binary backend state retain their native binary formats. No reader for former hash-directory or hash-block formats is retained.
 
-All four detectors publish `model/weights.pt` and a method-root `calibration.json`. ORTHRUS stores its initialization neighbors in `model/state/neighbors.pt`; NODLINK stores inference RNG state in `model/state/inference-rng.pt`. Selection records live only in `results/<method>/fit.json`; deployment never scans epoch directories or a model-selection file. ORTHRUS feature windows use `features/train/win-*.pt` and `features/validation/win-*.pt`.
+All detectors publish `model/weights.pt` and a method-root `calibration.json`. ORTHRUS stores its initialization neighbors in `model/state/neighbors.pt`; NODLINK stores inference RNG state in `model/state/inference-rng.pt`; MAGIC stores its frozen kNN reference in `model/state/knn-reference.npz`. Selection records live only in `results/<method>/fit.json`; deployment never scans epoch directories or a model-selection file. ORTHRUS, FLASH and MAGIC feature windows use `features/train/win-*.pt` and `features/validation/win-*.pt`; FLASH's weights file contains its complete snapshot ensemble.
 
 Training shows the current epoch and completed batches with the latest batch loss, without an extra completion summary per epoch. Normal calibration has its own progress followed by the actual threshold/source/rule. Unknown-length iterators show completed items and elapsed time rather than a fabricated percentage or remaining time.
 

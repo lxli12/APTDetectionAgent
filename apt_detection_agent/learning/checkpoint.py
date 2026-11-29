@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import shutil
-import tempfile
 import uuid
 
 import yaml
@@ -21,6 +20,7 @@ from apt_detection_agent.utils.storage import (
     atomic_json,
     digest,
     sync_directory,
+    make_temporary_directory,
 )
 
 
@@ -80,7 +80,7 @@ def publish_checkpoint(output, step, identity, save):
     if target.exists():
         verify_checkpoint(target, identity)
     else:
-        temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=directory))
+        temporary = make_temporary_directory(directory, prefix=".pending-")
         try:
             save(temporary)
             atomic_json(

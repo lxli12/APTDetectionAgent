@@ -1,0 +1,39 @@
+# 模型与算法默认值取自 FLASH 官方 Theia.ipynb；所有分区共用同一配置。
+# 数据角色、三类节点与完整窗口沿用本项目，不使用嵌入复用数据库或测试选模。
+spec:
+  template_id: flash
+  description: Finds node-type prediction deviations using semantic and temporal
+    Word2Vec features and frozen GraphSAGE snapshots. A node remains anomalous
+    unless a snapshot predicts its observed type with native confidence above 0.53.
+    Leads refer to observed UUIDs and do not imply an attack verdict.
+  feature_view: semantic_temporal
+  anomaly_view: node_type_prediction
+  output_granularity: node
+training: {}
+algorithm:
+  fuse_edges: false
+  text:
+    dimensions: 30
+    epochs: 300
+    window: 5
+    min_count: 1
+    skip_gram: false
+    alpha: 0.025
+    min_alpha: 0.0001
+    negative: 5
+    sample: 0.001
+    max_positions: 100000
+  model:
+    hidden_dim: 32
+    normalize: true
+    dropout: 0.5
+  optimization:
+    epochs: 20
+    batch_size: 5000
+    num_neighbors: [-1, -1]
+    learning_rate: 0.01
+    weight_decay: 0.0005
+    balanced_loss: true
+    drop_confidence: 0.9
+  detection:
+    confidence: 0.53

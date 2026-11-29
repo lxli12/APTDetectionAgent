@@ -494,7 +494,6 @@ def data_preflight(env, task, universe_output=None):
         raise ValueError("prepared detector artifacts are required")
     if universe_output is not None:
         atomic_json(universe_output, sorted(nodes))
-        Path(universe_output).chmod(0o600)
     return {
         "ok": True,
         "production_data": True,

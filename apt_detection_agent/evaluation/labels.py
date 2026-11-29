@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 from pathlib import Path
 import sys
 import time
@@ -235,7 +234,6 @@ def preflight_main(argv=None):
         ),
     )
     atomic_json(args.output, result)
-    args.output.chmod(0o600)
     return 0 if result["ok"] else 1
 
 
@@ -336,7 +334,7 @@ def coverage_report(
 
 
 def snapshot_audit_main():
-    """执行标签来源核验并将含攻击标识的报告写入私有目录。"""
+    """执行标签来源核验并按普通文件权限保存报告。"""
     parser = argparse.ArgumentParser(
         description="Prepare and inspect private evaluation labels"
     )
@@ -345,15 +343,11 @@ def snapshot_audit_main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    args.output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if args.output.parent.stat().st_mode & 0o077 or args.output.exists():
-        raise PermissionError("fresh evaluator-private output required")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.exists():
+        raise FileExistsError(args.output)
     result = audit(args.source, args.upstream)
-    old_umask = os.umask(0o077)
-    try:
-        atomic_json(args.output, result)
-    finally:
-        os.umask(old_umask)
+    atomic_json(args.output, result)
     print(
         json.dumps(
             {

@@ -1,0 +1,32 @@
+# 官方实体检测模型：64 维、3 层、4 个注意力头、50 轮；固定末轮。
+# 日期、三类节点和关系词表来自共享数据；阈值改为正常 validation 最大值。
+spec:
+  template_id: magic
+  description: Scores observed nodes by standardized embedding distance to benign
+    training nodes using masked graph representation learning and native kNN.
+    Scores above the frozen benign validation maximum are investigation leads,
+    not attack verdicts.
+  feature_view: typed_graph
+  anomaly_view: embedding_distance
+  output_granularity: node
+training: {}
+algorithm:
+  fuse_edges: true
+  model:
+    hidden_dim: 64
+    layers: 3
+    heads: 4
+    feature_dropout: 0.1
+    negative_slope: 0.2
+    mask_rate: 0.5
+    sce_alpha: 3
+    structural_samples: 10000
+  optimization:
+    epochs: 50
+    learning_rate: 0.001
+    weight_decay: 0.0005
+  knn:
+    neighbors: 10
+    neighbors_by_partition:
+      cadets_e3: 200
+    mean_distance_samples: 50000

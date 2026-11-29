@@ -19,8 +19,20 @@
 | ORTHRUS | 原生 6 轮末轮，benign validation 最大边损失阈值。 | detectors/training.py::train_orthrus、models/orthrus.py |
 | NODLINK | 最低训练损失轮次，按在线稳定性加权分数计算 benign train Q80。 | detectors/training.py::train_nodlink、features/nodlink.py、models/nodlink.py |
 | OCR-APT | 按类型独立训练固定末轮，benign validation 按类型 Q99.9。 | detectors/training.py::OCRAPTTrainer、models/ocr_apt.py |
+| FLASH | 统一采用官方 THEIA 参数，保留 20 个连续快照；任一快照类型正确且置信度 >0.53 即正常。正常验证只统计固定门槛结果，不重拟合阈值。 | detectors/training.py::train_flash、features/flash.py、models/flash.py |
+| MAGIC | 官方实体模型 50 轮固定末轮；正常 train 嵌入构建 kNN 参照，正常 validation 最大分数为阈值。 | detectors/training.py::train_magic、features/magic.py、models/magic.py |
 
 固定上游版本、授权和方法适配见 THIRD_PARTY_NOTICES.md。训练和冻结推理不导入 baseline/。
+
+FLASH 复用 `data_process.sh` 的共享数据、三类节点和既定日期划分；Word2Vec 只使用 benign train，validation 与 test 各自只编码当前窗口。保留有向多重边、完整两跳入邻居、官方按批置信度公式和训练节点剪枝，不使用嵌入复用数据库。类别数由统一词表确定，空向量维数取模型实际维数。所有分区使用同一 THEIA 参数配置，属于公共流程适配，不宣称复现每个数据集的独立 notebook。20 个快照保存在 `artifacts/flash/model/weights.pt` 的 `snapshots` 字段；特征在 `features/word2vec.model`、`features/train/` 和 `features/validation/`，固定门槛在 `calibration.json`。`results/flash/fit.json` 记录快照数量。评分为没有快照接受时的 1，或接受快照中最小的 `1-confidence`，不是异常概率；被接受的节点分数小于 0.47。推理没有动态图历史，只在续算状态保存窗口游标。
+
+FLASH 使用同一训练和测试入口的 `--detector_name flash`。Agent 默认仍为原四个方法，启用 FLASH 时显式修改 `configs/agent.yaml` 的 `defaults.detectors` 或使用对应配置覆盖；推理设备在 `configs/execution.yaml` 中已注册。
+
+MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择，直接使用现有 `data_process.sh` 的固定划分与图存储。三类节点和关系采用共享词表，单窗有向端点对保留首边；不会再次调整共享事件方向。训练保留官方实体模型与优化参数，逐窗图更新，选定固定末轮；参照包含全部正常训练节点窗口嵌入，不截断或去重。CADETS E3 的 k=200，其余注册分区默认 k=10。标准化与正常 kNN 均距只从 train 拟合；validation 最大分数冻结后，测试用严格 `score > threshold` 判断。原码按攻击召回选阈值和 PIDSMaker 按测试分数均值选阈值都不进入本流程。
+
+`artifacts/magic/features/train/`、`features/validation/` 保存类型图；`model/weights.pt` 保存末轮网络，`model/state/knn-reference.npz` 唯一保存训练参照、均值、标准差及正常均距，`calibration.json` 保存阈值。实际算法配置、训练选模、资源开销和评估结果沿用 `results/magic/`；进度与训练损失在 `logs/magic/`。独立测试复用统一窗口回放、评分流和 TP/FP/FN 导出。续算状态只保存窗口位置，不重复保存训练参照。MAGIC 与 FLASH 的 Agent 默认选择、工具及提示词接入方式本次保持现状。
+
+边注意力已适配为 PyTorch 张量计算，未添加 DGL 依赖。保留官方实际未启用归一化层的行为，负边由已有 PyG 均匀采样；不宣称与 DGL 的随机序列逐位一致。针对短窗口，至少掩码一个节点，正边采样数量不超过图中实际边数。标准差与参照均距的数值下限沿用 PIDSMaker 的退化嵌入处理，细节记录于 THIRD_PARTY_NOTICES.md；这些属于模型数值运算，不添加逐记录审计或校验。
 
 ## 已确认主方案
 
