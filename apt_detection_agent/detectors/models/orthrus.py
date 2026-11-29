@@ -575,12 +575,14 @@ def get_dimensions_from_data_sample(data):
 def save_model(model, path):
     """保存冻结权重和训练末尾的邻居状态。"""
     path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), path / "state_dict.pkl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = path.parent / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), path)
     loader = model.encoder.neighbor_loader
     torch.save(
         {name: getattr(loader, name) for name in ("neighbors", "e_id", "cur_e_id")},
-        path / "neighbors.pt",
+        state / "neighbors.pt",
     )
 
 
@@ -589,13 +591,14 @@ def load_model(model, path):
     path = Path(path)
     model.load_state_dict(
         torch.load(
-            path / "state_dict.pkl",
+            path,
             weights_only=True,
             map_location=model.encoder.device,
         )
     )
     state = torch.load(
-        path / "neighbors.pt", weights_only=True, map_location=model.encoder.device
+        path.parent / "state/neighbors.pt",
+        weights_only=True, map_location=model.encoder.device,
     )
     for name, value in state.items():
         setattr(model.encoder.neighbor_loader, name, value)

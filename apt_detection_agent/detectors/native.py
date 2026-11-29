@@ -46,7 +46,7 @@ from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.preprocessing.events import Edge
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
-from apt_detection_agent.utils.configuration import SEED, resource_root
+from apt_detection_agent.utils.configuration import MethodPaths, SEED, resource_root
 from apt_detection_agent.utils.runtime import (
     measure_resources,
     log_tqdm,
@@ -58,7 +58,11 @@ from apt_detection_agent.utils.storage import digest
 
 def runtime_descriptor(method, root, store, options):
     """推理资源来自已训练目录，设备和等待预算由配置给出。"""
-    options = {**options, "python": options.get("python") or sys.executable}
+    options = {
+        **options,
+        "resources": MethodPaths.from_method_directory(root).detector_resources(),
+        "python": options.get("python") or sys.executable,
+    }
     return {
         "kind": "native",
         "method": method,
@@ -452,7 +456,7 @@ class VeloxRuntime:
         ).to(self.device)
         self.model.load_state_dict(
             torch.load(
-                root / "model/weights.pt",
+                Path(descriptor["resources"]["weights"]["path"]),
                 map_location=self.device,
                 weights_only=True,
             )
@@ -530,24 +534,10 @@ class OrthrusRuntime:
         self.cfg = CfgNode(cfg_values)
         self.ids = _native_ids(descriptor["graph_store"])
         self.capacity = len(self.ids)
-        selected = json.loads((self.root / "model/model-selection.json").read_text())
-        self.checkpoint = Path(
-            next(
-                (
-                    r["path"]
-                    for r in selected["files"]
-                    if Path(r["path"]).name == "state_dict.pkl"
-                )
-            )
-        ).parent
-        embedding = next(
-            (
-                r["path"]
-                for r in selected["files"]
-                if Path(r["path"]).name == "feature_word2vec.model"
-            )
+        self.checkpoint = Path(descriptor["resources"]["weights"]["path"])
+        self.text = Word2Vec.load(
+            str(Path(descriptor["resources"]["features"]["path"]) / "feature_word2vec.model")
         )
-        self.text = Word2Vec.load(embedding)
         self.feature_encoder = features.OrthrusFeatures(
             self.cfg, self.ids, self.text, descriptor["fuse_edges"]
         )
@@ -572,7 +562,7 @@ class OrthrusRuntime:
             self.cfg, self.cfg.edge_featurization.embed_edges._edge_embeds_dir, "train"
         )
         validation = features.load_data_set(
-            self.cfg, self.cfg.edge_featurization.embed_edges._edge_embeds_dir, "val"
+            self.cfg, self.cfg.edge_featurization.embed_edges._edge_embeds_dir, "validation"
         )
         self.model = model.build_model(normal[0], self.device, self.cfg, self.capacity)
         self.model = model.load_model(self.model, str(self.checkpoint))
@@ -768,7 +758,7 @@ class NodlinkRuntime:
         )
         self.model.load_state_dict(
             torch.load(
-                root / "model/weights.pt", map_location=device, weights_only=True
+                Path(descriptor["resources"]["weights"]["path"]), map_location=device, weights_only=True
             )
         )
         self.model.eval()
@@ -777,7 +767,7 @@ class NodlinkRuntime:
         )
         restore_rng(
             torch.load(
-                root / "model/inference-rng.pt",
+                Path(descriptor["resources"]["state"]["path"]) / "inference-rng.pt",
                 weights_only=False,
                 map_location="cpu",
             )

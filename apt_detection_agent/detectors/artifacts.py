@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from apt_detection_agent.utils.configuration import WINDOW_NS
+from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS
 from apt_detection_agent.utils.storage import (
     atomic_json,
     canonical,
@@ -159,6 +159,9 @@ def publish_deployment(path, manifest, config_path):
     backend = artifact["runtime_backend"]
     configuration = yaml.safe_load(Path(config_path).read_text())
     options = dict(backend)
+    options["resources"] = MethodPaths.from_method_directory(
+        Path(path).parent
+    ).detector_resources()
     options.pop("algorithm", None)
     options.pop("threshold", None)
     if "profile" in options:
@@ -193,11 +196,7 @@ def load_deployment(path):
     if "algorithm" in configuration:
         backend["algorithm"] = configuration["algorithm"]
     artifact["runtime_backend"] = backend
-    calibration = (
-        Path(backend["resources"]["calibration"]["path"])
-        if backend["method"] == "ocr_apt"
-        else Path(backend["training_root"]) / "calibration.json"
-    )
+    calibration = Path(backend["resources"]["calibration"]["path"])
     artifact["threshold"] = json.loads(calibration.read_text())["threshold"]
     if backend["method"] != "ocr_apt":
         backend["threshold"] = artifact["threshold"]

@@ -18,6 +18,7 @@ from torch_geometric.utils import index_sort, spmm
 from torch_geometric.utils.sparse import index2ptr
 
 from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.runtime import log_tqdm
 
 
 class TypedOCRAPTModel(nn.Module):
@@ -63,11 +64,13 @@ class TypedOCRAPTModel(nn.Module):
         """冻结已完成训练的类型网络参数。"""
         self.models[str(type_id)].requires_grad_(False)
 
-    def decision_function(self, features):
+    def decision_function(self, features, progress_label=None):
         """逐图进行全图消息传递，再提取各类型所属节点的单类分数。"""
         graphs = (
             features.to_data_list() if hasattr(features, "to_data_list") else [features]
         )
+        if progress_label is not None:
+            graphs = log_tqdm(graphs, progress_label, unit="window")
         output = []
         self.eval()
         with torch.no_grad():

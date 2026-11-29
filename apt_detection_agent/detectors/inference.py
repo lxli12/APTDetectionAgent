@@ -252,10 +252,10 @@ def compare_reference(edges, reference, requested, coverage, *, measured=None):
     }
 
 
-def ocr_scores(model, features):
+def ocr_scores(model, features, progress_label=None):
     """离线与实时共用模型前向；不访问保存的评分，也不更新权重/中心/半径。"""
     with torch.no_grad():
-        values = model.decision_function(features)
+        values = model.decision_function(features, progress_label=progress_label)
     return values.detach().cpu().tolist()
 
 

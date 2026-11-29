@@ -60,7 +60,10 @@ class ResultStore:
                 temporary = Path(tempfile.mkdtemp(prefix=".building-", dir=path.parent))
                 try:
                     builder(temporary)
-                    temporary.rename(path)
+                    if kind == "calibration":
+                        (temporary / "calibration.json").rename(path)
+                    else:
+                        temporary.rename(path)
                     sync_directory(path.parent)
                     with (locks / "index").open("a") as catalog_lock:
                         fcntl.flock(catalog_lock, fcntl.LOCK_EX)
@@ -95,13 +98,13 @@ class ResultStore:
 
     def _destination(self, kind):
         """按产物职责选择实验内路径或共享预处理路径。"""
-        destinations = {
-            "weights": "model/weights",
-            "calibration": "model/calibration",
-            "scores": "scores",
-        }
-        if kind in destinations:
-            return self.run / destinations[kind]
+        paths = MethodPaths.from_method_directory(self.run)
+        if kind == "weights":
+            return paths.model_weights.parent
+        if kind == "calibration":
+            return paths.calibration
+        if kind == "scores":
+            return self.run / "scores"
         return self.root / ("events" if kind == "feature_source_views" else kind)
 
 
@@ -231,6 +234,8 @@ def update_run(root, **fields):
     path = Path(root) / "run.json"
     body = json.loads(path.read_text()) if path.exists() else {}
     body.update(fields)
+    if fields.get("status") in {"running", "prepared"}:
+        body.pop("error_type", None)
     atomic_json(path, body, indent=2)
     return body
 

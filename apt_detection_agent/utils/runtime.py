@@ -59,9 +59,21 @@ class Progress(tqdm):
         kwargs.setdefault("leave", not _progress_stack)
         kwargs.setdefault("position", 0)
         kwargs.setdefault("ascii", False)
+        total = kwargs.get("total")
+        if total is None and iterable is not None:
+            try:
+                total = len(iterable)
+            except (TypeError, AttributeError):
+                pass
+        if total is not None:
+            kwargs.setdefault("total", total)
         kwargs.setdefault(
             "bar_format",
-            "{desc}: {percentage:3.0f}%|{bar:12}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
+            (
+                "{desc}: {percentage:3.0f}%|{bar:12}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]"
+                if total is not None
+                else "{desc}: {n_fmt} " + kwargs.get("unit", "items") + " processed [{elapsed}{postfix}]"
+            ),
         )
         _progress_stack.append(self)
         kwargs.setdefault("disable", settings["mode"] == "off")

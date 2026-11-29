@@ -18,6 +18,7 @@ from torch.nn import functional as F
 
 from apt_detection_agent.detectors.features.nodlink import sanitize_string, text_id
 from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.runtime import log_tqdm
 
 
 class VariationalEncoder(nn.Module):
@@ -90,10 +91,13 @@ class NodlinkScorer:
         self.model.eval()
 
     @torch.no_grad()
-    def score(self, vectors, nodes):
+    def score(self, vectors, nodes, progress_label=None):
         """按原次序逐进程随机重构，并统一应用正常训练稳定性权重。"""
         scores = {}
-        for node, vector in vectors.items():
+        items = vectors.items()
+        if progress_label is not None:
+            items = log_tqdm(items, progress_label, unit="process")
+        for node, vector in items:
             value = torch.as_tensor(vector, dtype=torch.float32, device=self.device)
             loss = F.mse_loss(value, self.model(value), reduction="sum").item()
             name = nodes[node]["newname"]

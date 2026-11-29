@@ -422,8 +422,8 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `artifacts/shared/events/` | 正常训练/验证窗口视图及来源索引 |
 | `artifacts/shared/graphs/` | 共享正常图 `graph.sqlite` 与来源信息 |
 | `artifacts/M/features/` | 冻结词向量、词表、正常特征等方法资源 |
-| `artifacts/M/model/` | 冻结权重、模型选择说明；OCR 包含权重与校准资源 |
-| `artifacts/M/calibration.json` | VELOX、ORTHRUS、NODLINK 的正常校准结果 |
+| `artifacts/M/model/` | 统一 `weights.pt`；必需邻居/随机初始化状态放 `state/` |
+| `artifacts/M/calibration.json` | 四种 detector 的正常校准结果，含阈值及需要的正常分布 |
 | `artifacts/M/deployment.json` | 发布状态和配置文件路径引用；不复制参数或保存源码摘要 |
 | `predictions/M/scores.json`、`windows/<序号>/` | 无标签评分流索引、评分分片及输入引用 |
 | `predictions/agent/investigation.json` | 最终案件、活动告警和告警版本历史 |
@@ -433,7 +433,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
 | `results/M/config.yaml` | 本方法训练参数和冻结推理配置的唯一正文 |
 | `results/shared/resources.json` | 共享准备入口首次调用的资源统计；已有产物时为复用开销，后续调用不覆盖原值 |
-| `results/M/fit.json` | OCR 训练划分与选模规则，不重复保存模型参数 |
+| `results/M/fit.json` | 四种 detector 的训练划分、选模规则与选定轮次，不重复保存参数 |
 | `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
 | `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |
@@ -452,3 +452,7 @@ SFT/RL 同样要求 `--datasets_name` 和 `--exp_name`，分别使用方法目�
 Published artifacts use dataset, method and stage names instead of hash directory names or hash index keys. JSON documents use indentation. Shared windows live under `artifacts/shared/events/train/2018-04-03/HH-MM-SS--HH-MM-SS.json` (UTC), with exact nanosecond boundaries in the index and window body. The shared graph is `artifacts/shared/graphs/graph.sqlite`. The shared index uses names such as `shared/events`, `ocr_apt/weights` and `ocr_apt/calibration`; it stores readable configuration once per stage, without duplicating the complete window list into model records.
 
 Detector clue windows are directly readable at `runtime/environment/windows/win-000001.json`; `index.json` lists paths and time boundaries so future windows need not be opened for queries. `latest.json` points to `state/win-000001/state.json`, whose binary backend state references use method/field names. Only the latest detector continuation state is retained; prior clue windows and Agent window-start checkpoints remain available. Model weights and binary backend state retain their native binary formats. No reader for former hash-directory or hash-block formats is retained.
+
+All four detectors publish `model/weights.pt` and a method-root `calibration.json`. ORTHRUS stores its initialization neighbors in `model/state/neighbors.pt`; NODLINK stores inference RNG state in `model/state/inference-rng.pt`. Selection records live only in `results/<method>/fit.json`; deployment never scans epoch directories or a model-selection file. ORTHRUS feature windows use `features/train/win-*.pt` and `features/validation/win-*.pt`.
+
+Training shows the current epoch and completed batches with the latest batch loss, without an extra completion summary per epoch. Normal calibration has its own progress followed by the actual threshold/source/rule. Unknown-length iterators show completed items and elapsed time rather than a fabricated percentage or remaining time.

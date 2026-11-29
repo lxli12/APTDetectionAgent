@@ -49,7 +49,12 @@ outputs/<datasets_name>/<exp_name>/
 │   ├── shared/events/feature_views.json
 │   ├── shared/events/{train,validation}/<UTC日期>/<起止时间>.json
 │   ├── shared/graphs/graph.sqlite
-│   └── <detector>/                 冻结权重、特征资源、校准和 deployment.json
+│   └── <detector>/
+│       ├── deployment.json         唯一冻结装载入口
+│       ├── features/              方法实际需要的冻结特征资源
+│       ├── model/weights.pt        最终选定权重，四种方法统一
+│       ├── model/state/           ORTHRUS 邻居、NODLINK 随机初始化状态（按需）
+│       └── calibration.json       四种方法统一的校准正文
 ├── results/
 │   ├── shared/resources.json       独立共享准备入口首次调用用量
 │   └── <method>/                  config.yaml、资源统计和按需产生的评价结果
@@ -75,3 +80,5 @@ Agent 每窗检查点可以用于新模型分支；detector 已发布历史线�
 SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配置和结果在 `results/`，恢复指针及 rollout 状态在 `runtime/`。模型批次状态和候选索引分别在 `runtime/trajectories` 与 `results/trajectories`。
 
 当前文档随代码发布；`docs/archive/` 保存本地历史设计与实验证据，不参与当前运行，也不上传 GitHub。
+
+四种方法的选模规则和轮次统一在 `results/<method>/fit.json`。不再生成 `model-selection.json`，不搜索 `model_epoch_*`。ORTHRUS 的正常特征目录为 `features/train/` 和 `features/validation/`，文件名为 `win-000001.pt` 等。成功发布会清除任务状态里的旧 `error_type`。

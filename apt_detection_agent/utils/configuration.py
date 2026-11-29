@@ -62,6 +62,33 @@ class MethodPaths:
         return self.directory("artifacts")
 
     @property
+    def model_weights(self):
+        """定位检测器最终选定权重，不通过 epoch 目录猜测。"""
+        return self.artifacts / "model/weights.pt"
+
+    @property
+    def model_state(self):
+        """定位检测器必需的冻结初始化状态，按方法实际需要生成。"""
+        return self.artifacts / "model/state"
+
+    @property
+    def calibration(self):
+        """定位检测器正常阈值及参考分布的唯一正文。"""
+        return self.artifacts / "calibration.json"
+
+    def detector_resources(self):
+        """生成部署所需的可读资源引用，不扫描文件或复制正文。"""
+        resources = {
+            "weights": {"path": str(self.model_weights)},
+            "calibration": {"path": str(self.calibration)},
+        }
+        if self.method != "ocr_apt":
+            resources["features"] = {"path": str(self.artifacts / "features")}
+        if self.method in {"orthrus", "nodlink"}:
+            resources["state"] = {"path": str(self.model_state)}
+        return resources
+
+    @property
     def results(self):
         """定位实际配置和独立评估结果。"""
         return self.directory("results")

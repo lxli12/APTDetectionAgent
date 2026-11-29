@@ -148,13 +148,13 @@ def featurize_orthrus(store, output, settings):
         features.fit(train_nodes, text_path)
         splits = {"train": [], "val": []}
         for split, target in (("train", "train"), ("validation", "val")):
-            directory = feature_dir / target
+            directory = feature_dir / split
             directory.mkdir(exist_ok=True)
             for window, edges in log_tqdm(
                 graph_windows(db, split), f"ORTHRUS {split} features", unit="window"
             ):
                 graph, _ = features.encode(edges, nodes)
-                torch.save(graph, directory / f"{window:012d}.pt")
+                torch.save(graph, directory / f"win-{window:06d}.pt")
                 splits[target].extend(extract_msg_from_data([graph], cfg))
     if not splits["train"] or not splits["val"]:
         raise ValueError("ORTHRUS requires nonempty benign train and validation")

@@ -347,6 +347,11 @@ class GraphPreparation:
             {"preprocessing": preprocessing_cost, "training": training_cost},
         )
         calibration = json.loads((root / "calibration.json").read_text())
+        log(
+            f"{method.upper()} calibration complete: source={calibration['source']}, "
+            f"rule={calibration['rule']}, score_unit={calibration['score_unit']}, "
+            f"threshold={calibration['threshold']}"
+        )
         runtime = load_yaml(resource_root() / "configs/execution.yaml")[
             "detector_inference"
         ]
@@ -464,18 +469,25 @@ def train_velox(prepared, output, settings):
         lr=optimization["learning_rate"],
         weight_decay=optimization["weight_decay"],
     )
-    for epoch in log_tqdm(range(optimization["epochs"]), "VELOX training"):
+    batches_per_epoch = sum(
+        math.ceil(graph.num_events / cfg["batch_size"]) for graph in graphs["train"]
+    )
+    for epoch in range(optimization["epochs"]):
         network.train()
         losses = []
-        for graph in log_tqdm(
-            graphs["train"], f"VELOX epoch {epoch + 1} train", unit="window"
-        ):
-            for batch in features.batches(graph, device):
-                optimizer.zero_grad()
-                loss = network(batch)
-                losses.append(finite_loss(loss))
-                loss.backward()
-                optimizer.step()
+        with log_tqdm(
+            None, f"VELOX epoch {epoch + 1}/{optimization['epochs']}",
+            total=batches_per_epoch, unit="batch", leave=False,
+        ) as progress:
+            for graph in graphs["train"]:
+                for batch in features.batches(graph, device):
+                    optimizer.zero_grad()
+                    loss = network(batch)
+                    losses.append(finite_loss(loss))
+                    loss.backward()
+                    optimizer.step()
+                    progress.set_postfix(loss=f"{losses[-1]:.4g}", refresh=False)
+                    progress.update(1)
         append_metrics(
             MethodPaths.from_method_directory(output).logs,
             {
@@ -485,41 +497,34 @@ def train_velox(prepared, output, settings):
                 "loss": float(np.mean(losses)),
             },
         )
-    model_dir = output / "model"
+    model_dir = MethodPaths.from_method_directory(output).model_weights.parent
     model_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = model_dir / "weights.pt"
     torch.save(network.state_dict(), checkpoint)
     network.eval()
-    with torch.no_grad():
-        maximum = max(
-            network(batch, inference=True).max().item()
-            for graph in log_tqdm(
-                graphs["validation"], "VELOX validation calibration", unit="window"
-            )
-            for batch in features.batches(graph, device)
-        )
+    maximum = -math.inf
+    with torch.no_grad(), log_tqdm(
+        None, "VELOX validation calibration", unit="batch",
+        total=sum(math.ceil(g.num_events / cfg["batch_size"]) for g in graphs["validation"]),
+    ) as progress:
+        for graph in graphs["validation"]:
+            for batch in features.batches(graph, device):
+                maximum = max(maximum, network(batch, inference=True).max().item())
+                progress.update(1)
     atomic_json(
-        output / "calibration.json",
+        MethodPaths.from_method_directory(output).calibration,
         {
             "threshold": maximum,
             "source": "benign_validation",
             "score_unit": "edge_loss",
-            "selection_rule": "max_val_loss",
-            "selected_epoch": epoch + 1,
+            "rule": "maximum_validation_score",
         },
     )
     atomic_json(
-        model_dir / "model-selection.json",
+        MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "selection_rule": "fixed_last_epoch",
+            "split": "train", "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
-            "files": [
-                {
-                    "path": str(path.resolve()),
-                }
-                for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
-                if path.is_file()
-            ],
         },
     )
 
@@ -538,27 +543,30 @@ def train_orthrus(prepared, output, settings):
     )
     model = orthrus.build_model(train[0], device, cfg, len(ids))
     optimizer = orthrus.optimizer_factory(cfg, set(model.parameters()))
-    for epoch in log_tqdm(
-        range(cfg.detection.gnn_training.num_epochs), "ORTHRUS training"
-    ):
+    epochs = cfg.detection.gnn_training.num_epochs
+    batch_size = cfg.detection.gnn_training.encoder.batch_size
+    batches_per_epoch = sum(math.ceil(graph.num_events / batch_size) for graph in train)
+    for epoch in range(epochs):
         model.encoder.reset_state()
         losses = []
         model.train()
-        for graph in log_tqdm(
-            train, f"ORTHRUS epoch {epoch + 1} train", unit="window"
-        ):
-            graph.to(device)
-            graph_losses = []
-            for batch in orthrus.batch_loader_factory(
-                cfg, graph, model.graph_reindexer
-            ):
-                optimizer.zero_grad()
-                loss = model(batch, full)
-                graph_losses.append(finite_loss(loss))
-                loss.backward()
-                optimizer.step()
-            graph.to("cpu")
-            losses.append(float(np.mean(graph_losses)))
+        with log_tqdm(
+            None, f"ORTHRUS epoch {epoch + 1}/{epochs}",
+            total=batches_per_epoch, unit="batch", leave=False,
+        ) as progress:
+            for graph in train:
+                graph.to(device)
+                graph_losses = []
+                for batch in orthrus.batch_loader_factory(cfg, graph, model.graph_reindexer):
+                    optimizer.zero_grad()
+                    loss = model(batch, full)
+                    graph_losses.append(finite_loss(loss))
+                    loss.backward()
+                    optimizer.step()
+                    progress.set_postfix(loss=f"{graph_losses[-1]:.4g}", refresh=False)
+                    progress.update(1)
+                graph.to("cpu")
+                losses.append(float(np.mean(graph_losses)))
         append_metrics(
             MethodPaths.from_method_directory(output).logs,
             {
@@ -568,7 +576,7 @@ def train_orthrus(prepared, output, settings):
                 "loss": float(np.mean(losses)),
             },
         )
-    checkpoint = output / "model" / f"model_epoch_{epoch + 1}"
+    checkpoint = MethodPaths.from_method_directory(output).model_weights
     orthrus.save_model(model, checkpoint)
     # 与部署一致：重载权重和邻居后，仅播放正常验证窗口。
     model = orthrus.load_model(
@@ -576,38 +584,30 @@ def train_orthrus(prepared, output, settings):
     )
     model.eval()
     maximum = -math.inf
-    with torch.no_grad():
-        for graph in log_tqdm(
-            validation, "ORTHRUS validation calibration", unit="window"
-        ):
+    with torch.no_grad(), log_tqdm(
+        None, "ORTHRUS validation calibration", unit="batch",
+        total=sum(math.ceil(graph.num_events / batch_size) for graph in validation),
+    ) as progress:
+        for graph in validation:
             graph.to(device)
-            for batch in orthrus.batch_loader_factory(
-                cfg, graph, model.graph_reindexer
-            ):
+            for batch in orthrus.batch_loader_factory(cfg, graph, model.graph_reindexer):
                 maximum = max(maximum, model(batch, full, inference=True).max().item())
+                progress.update(1)
             graph.to("cpu")
     atomic_json(
-        output / "calibration.json",
+        MethodPaths.from_method_directory(output).calibration,
         {
             "threshold": maximum,
             "source": "benign_validation",
             "score_unit": "edge_loss",
-            "selection_rule": "max_val_loss",
-            "selected_epoch": epoch + 1,
+            "rule": "maximum_validation_score",
         },
     )
-    resources = [*checkpoint.glob("*"), text_path, *feature_dir.glob("*/*.pt")]
     atomic_json(
-        output / "model/model-selection.json",
+        MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "selection_rule": "fixed_last_epoch",
+            "split": "train", "selection_rule": "fixed_last_epoch",
             "selected_epoch": epoch + 1,
-            "files": [
-                {
-                    "path": str(path.resolve()),
-                }
-                for path in resources
-            ],
         },
     )
 
@@ -630,13 +630,17 @@ def train_nodlink(prepared, output, settings):
     )
     # 保留原码的初始选模上界；没有合格检查点时明确失败，不用测试结果替代选模。
     best_loss, selected_epoch = 100, None
-    model_dir = output / "model"
+    model_dir = MethodPaths.from_method_directory(output).model_weights.parent
     model_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = model_dir / "weights.pt"
     model.train()
-    for epoch in log_tqdm(range(optimization["epochs"]), "NODLINK training"):
+    for epoch in range(optimization["epochs"]):
         total = 0.0
-        for batch in loader:
+        progress = log_tqdm(
+            loader, f"NODLINK epoch {epoch + 1}/{optimization['epochs']}",
+            unit="batch", leave=False,
+        )
+        for batch in progress:
             batch = batch.to(device)
             prediction = model(batch)
             loss = (
@@ -646,7 +650,9 @@ def train_nodlink(prepared, output, settings):
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total += finite_loss(loss)
+            value = finite_loss(loss)
+            total += value
+            progress.set_postfix(loss=f"{value:.4g}", refresh=False)
         mean = total / len(data)
         append_metrics(
             MethodPaths.from_method_directory(output).logs,
@@ -673,35 +679,30 @@ def train_nodlink(prepared, output, settings):
     scores = scorer.score(
         dict(enumerate(vectors)),
         {index: {"newname": name} for index, name in enumerate(names)},
+        progress_label="NODLINK normal training calibration",
     )
     threshold = float(
         np.percentile(list(scores.values()), cfg["calibration"]["percentile"])
     )
     if not math.isfinite(threshold):
         raise ValueError("NODLINK produced a nonfinite training threshold")
-    torch.save(capture_rng(), model_dir / "inference-rng.pt")
+    state = MethodPaths.from_method_directory(output).model_state
+    state.mkdir(parents=True, exist_ok=True)
+    torch.save(capture_rng(), state / "inference-rng.pt")
     atomic_json(
-        output / "calibration.json",
+        MethodPaths.from_method_directory(output).calibration,
         {
             "threshold": threshold,
             "source": "benign_train",
             "score_unit": "process_reconstruction",
-            "selection_rule": "stability_weighted_train_q80",
-            "selected_epoch": selected_epoch,
+            "rule": "stability_weighted_train_q80",
         },
     )
     atomic_json(
-        model_dir / "model-selection.json",
+        MethodPaths.from_method_directory(output).results / "fit.json",
         {
-            "selection_rule": "native_min_training_loss",
+            "split": "train", "selection_rule": "native_min_training_loss",
             "selected_epoch": selected_epoch,
-            "files": [
-                {
-                    "path": str(path.resolve()),
-                }
-                for path in sorted([*directory.glob("*"), *model_dir.glob("*")])
-                if path.is_file()
-            ],
         },
     )
 
@@ -731,20 +732,23 @@ class OCRAPTTrainer:
                 lr=self.profile["lr"],
                 weight_decay=self.profile["weight_decay"],
             )
-            epochs = log_tqdm(None, f"OCR {name} epochs", total=self.profile["epoch"])
             for epoch in range(self.profile["epoch"]):
                 model.train()
                 total, count = (0.0, 0)
-                for graph in log_tqdm(
-                    graphs, f"OCR {name} epoch {epoch + 1} train", leave=False
-                ):
+                progress = log_tqdm(
+                    graphs, f"OCR {name} epoch {epoch + 1}/{self.profile['epoch']}",
+                    unit="graph", leave=False,
+                )
+                for graph in progress:
                     graph = graph.to(self.model.device)
                     mask = graph.node_type == type_id
                     if mask.any():
                         optimizer.zero_grad()
                         embedding = model(graph.x, graph.edge_index, graph.edge_attr)
                         loss, _ = model.loss_func(embedding[mask], train=True)
-                        total += finite_loss(loss)
+                        value = finite_loss(loss)
+                        total += value
+                        progress.set_postfix(loss=f"{value:.4g}", refresh=False)
                         loss.backward()
                         optimizer.step()
                         count += 1
@@ -761,10 +765,6 @@ class OCRAPTTrainer:
                             "loss_scope": "independent_type_graph_mean",
                         },
                     )
-                epochs.set_postfix(loss=total / count, refresh=False)
-                epochs.update(1)
-                epochs.refresh()
-            epochs.close()
             self.model.freeze_type(type_id)
         self.selection = "fixed_last_epoch"
         return self.model
@@ -773,7 +773,9 @@ class OCRAPTTrainer:
         """在正常验证集上按节点类型分别计算部署分位数阈值。"""
         split = "validation"
         check_features(manifest, self.partition, split)
-        values = self.score(features, manifest)
+        values = ocr_scores(
+            self.model, features, progress_label="OCR validation calibration"
+        )
         q = 1 - self.model.contamination
         self.benign_scores = {
             kind: sorted(
@@ -790,7 +792,7 @@ class OCRAPTTrainer:
             name: float(np.quantile(scores, q))
             for name, scores in self.benign_scores.items()
         }
-        log(f"Calibration complete: {split} Q{q * 100:g}, threshold {self.threshold}")
+        log(f"OCR calibration complete: source={split}, rule=Q{q * 100:g}, score_unit=node_window, threshold={self.threshold}")
         return {
             "threshold": self.threshold,
             "partition": self.partition,
@@ -858,7 +860,8 @@ def prepare_ocr(config):
             path / "fit.json",
             {
                 "split": "train",
-                "selection": getattr(adapter, "selection", "last"),
+                "selection_rule": getattr(adapter, "selection", "last"),
+                "selected_epoch": profile["epoch"],
             },
         )
         organize_training_output(path, store.run)
@@ -893,7 +896,7 @@ def prepare_ocr(config):
             {"weights": weights_key},
             calibrate,
         )
-        calibration = json.loads((calibration_path / "calibration.json").read_text())
+        calibration = json.loads(calibration_path.read_text())
         adapter.threshold = calibration["threshold"]
         adapter.benign_scores = calibration["sorted_benign_scores"]
 
@@ -909,14 +912,6 @@ def prepare_ocr(config):
         "fit_split": "train",
         "calibration_split": calibration_split,
         "production_data": True,
-    }
-    resources = {
-        "weights": {
-            "path": str(weights_path / "weights.pt"),
-        },
-        "calibration": {
-            "path": str(calibration_path / "calibration.json"),
-        },
     }
     runtime = load_yaml(resource_root() / "configs/execution.yaml")[
         "detector_inference"
@@ -937,7 +932,6 @@ def prepare_ocr(config):
             "test_dates": index.get("test_dates", []),
             "relation_vocabulary": list(vocabulary),
             "source_id": index["source_id"],
-            "resources": resources,
             "update_order": "score_before_update",
             "time_bounds": time_bounds,
             "subgraphs": config.get("subgraphs")
