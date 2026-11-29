@@ -68,6 +68,6 @@ OCR-APT 在 Agent 环境中只执行冻结特征变换、分类型模型评分�
 
 ## 节点清单与时延输出
 
-`results/<method>/positive-nodes.csv` 按用户约定只保存 TP（正确检出的攻击节点），不是全部预测阳性节点；`false-positive-nodes.csv` 保存 FP，`false-negative-nodes.csv` 保存 FN。三份清单均按 UUID 跨窗口去重，表头为 `node_uuid`，由现有预测集合与评估范围内标签集合直接求交差集，`metrics.json` 只保存路径引用。图外真实标签仍由 evaluation_scope 单独报告，不算作本次 FN。
+`results/<method>/true-positive-nodes.csv` 按用户约定只保存 TP（正确检出的攻击节点），不是全部预测阳性节点；`false-positive-nodes.csv` 保存 FP，`false-negative-nodes.csv` 保存 FN。三份清单均按 UUID 跨窗口去重，表头为 `node_uuid`，由现有预测集合与评估范围内标签集合直接求交差集，`metrics.json` 只保存路径引用。图外真实标签仍由 evaluation_scope 单独报告，不算作本次 FN。
 
 攻击时延为 `(first_hit.window_end_ns - official_attack_start_ns) / 1e9`。first_hit 是首张包含该攻击任一标注节点、且发布时间不早于攻击起点的异常卡所在发布窗末。该口径按事件时间计算，不包含墙钟推理/排队耗时，也不要求卡内被评分事件本身晚于攻击开始；不能将它描述为严格的首个攻击事件告警时延。未命中为 null。

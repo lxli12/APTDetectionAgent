@@ -571,7 +571,7 @@ def write_effectiveness(out, result):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     details = {
-        "positive_nodes": "positive-nodes.csv",
+        "positive_nodes": "true-positive-nodes.csv",
         "false_positive_nodes": "false-positive-nodes.csv",
         "false_negative_nodes": "false-negative-nodes.csv",
     }
