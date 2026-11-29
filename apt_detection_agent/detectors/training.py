@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
 import fcntl
 from functools import partial
 import json
@@ -20,6 +21,7 @@ import yaml
 
 from apt_detection_agent.detectors.artifacts import (
     load_deployment,
+    publish_deployment,
 )
 from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
 from apt_detection_agent.detectors.inference import (
@@ -74,7 +76,6 @@ from apt_detection_agent.utils.runtime import (
 from apt_detection_agent.utils.storage import (
     ROOT,
     atomic_json,
-    digest,
     load_tensor_artifact,
 )
 
@@ -169,7 +170,12 @@ def jobs(config, datasets_name):
                         "partition": partition,
                         "source": config.partitions[partition].model_dump(mode="json"),
                     }
-                    yield spec, partition, digest(identity), identity
+                    yield (
+                        spec,
+                        partition,
+                        f"{partition}/{config.exp_name}/{spec.template_id}",
+                        identity,
+                    )
 
 
 def state(config, job):
@@ -183,8 +189,13 @@ def state(config, job):
     status, error = recorded.get("status", "missing").upper(), None
     if path.exists():
         try:
-            _, manifest = load_deployment(path)
-            if manifest["resource_id"] != key:
+            load_deployment(path)
+            saved = load_yaml(paths.results / "config.yaml")
+            if (
+                saved["inputs"] != identity["inputs"]
+                or saved["detector"] != spec.model_dump(mode="json")
+                or saved["source"] != identity["source"]
+            ):
                 raise ValueError(
                     "experiment configuration changed; use another experiment name"
                 )
@@ -205,7 +216,7 @@ def state(config, job):
         "template_id": spec.template_id,
         "partition": partition,
         "split_role": "agent_train" if partition in TRAIN_PARTITIONS else "agent_test",
-        "key": key,
+        "job": key,
         "status": status,
         "error": error,
         "manifest": str(path),
@@ -226,10 +237,6 @@ def prepare_one(config, job):
         fcntl.flock(lock, fcntl.LOCK_EX)
         run_path = paths.runtime / "run.json"
         previous = json.loads(run_path.read_text()) if run_path.exists() else {}
-        if previous.get("job_key") not in (None, key):
-            raise ValueError(
-                "experiment configuration changed; use another experiment name"
-            )
         if (root / "deployment.json").exists():
             return state(config, job)
         (paths.results / "config.yaml").write_text(
@@ -239,7 +246,10 @@ def prepare_one(config, job):
                     "exp_name": config.exp_name,
                     "detector": spec.model_dump(mode="json"),
                     "source": config.partitions[partition].model_dump(mode="json"),
-                    "execution": load_yaml(ROOT / "configs/execution.yaml"),
+                    "inputs": identity["inputs"],
+                    "execution": load_yaml(ROOT / "configs/execution.yaml")[
+                        "detector_training"
+                    ],
                 },
                 allow_unicode=True,
                 sort_keys=False,
@@ -248,7 +258,8 @@ def prepare_one(config, job):
         update_run(
             paths.runtime,
             status="running",
-            job_key=key,
+            started_at=previous.get("started_at")
+            or datetime.now(timezone.utc).isoformat(),
         )
         # 临时模型训练工作区只在本次准备期间存在，不作为第二套结果保留。
         with tempfile.TemporaryDirectory(
@@ -273,11 +284,11 @@ def prepare_one(config, job):
                     "split_role": (
                         "agent_train" if partition in TRAIN_PARTITIONS else "agent_test"
                     ),
-                    "registry_hash": config.registry_hash,
                     "artifact": artifact,
                 }
-                manifest["resource_id"] = key
-                atomic_json(root / "deployment.json", manifest)
+                publish_deployment(
+                    root / "deployment.json", manifest, paths.results / "config.yaml"
+                )
                 update_run(paths.runtime, status="prepared")
                 return state(config, job)
             except BaseException as exc:
@@ -841,7 +852,6 @@ def prepare_ocr(config):
             path / "fit.json",
             {
                 "split": "train",
-                "profile": profile,
                 "selection": getattr(adapter, "selection", "last"),
             },
         )

@@ -273,7 +273,7 @@ def finite_loss(loss):
     return float(loss.detach())
 
 
-def record_run(output, config, *, stage, identity, resolved=None):
+def record_run(output, *, stage, resolved=None):
     """保存当前调用的简短配置与运行环境，不扫描源码。"""
 
     def public(value):
@@ -312,9 +312,8 @@ def record_run(output, config, *, stage, identity, resolved=None):
         path,
         {
             "stage": stage,
-            "config": public(config),
+            "config_path": str(Path(output) / "config.yaml"),
             "resolved": public(resolved or {}),
-            "identity": public(identity),
             "python": platform.python_version(),
             "platform": platform.platform(),
             "packages": packages,

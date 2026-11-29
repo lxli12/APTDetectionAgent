@@ -303,7 +303,7 @@ Run this from the source checkout. Use a separate job directory and configuratio
 
 The `glm-5.3` model profile uses the [official BigModel Chat Completion endpoint](https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3), `https://open.bigmodel.cn/api/paas/v4`, with `ZHIPU_API_KEY` supplied through the environment. Select `--model glm-5.3` when preparing the Agent configuration. It uses the official `zai-org/GLM-5.3` tokenizer for input budgeting, enabled thinking and `reasoning_effort: high`. The shared project cap is 32K even though the documented model capacity is 1M. No API key is stored in YAML.
 
-Shared preprocessing indices contain window paths, boundaries and a small reuse identity. They do not contain per-file checksum inventories. Deployment manifests provide the method resource identity and actual loading configuration; ordinary loading does not hash model or feature files. The former checksum-based `detector verify` command is removed; `detector status` reports preparation state. Training configuration, selection rules and resource measurements remain under `results/<method>/`. `runtime/` holds task status, locks and recovery state. Agent calls use run-scoped span IDs and self-contained JSON files under ordinary window/decision paths; detector windows are readable `win-*.json` files, while the latest continuation state uses `state.json` and explicitly named binary files. This format is for new experiments; historical artifacts require their exact archived source.
+Shared preprocessing indices contain window paths, boundaries and a small reuse identity. They do not contain per-file checksum inventories. Deployment manifests reference the single method configuration by a readable file path; ordinary loading does not hash model or feature files. Training task status records its start time rather than a checksum identifier. The former checksum-based `detector verify` command is removed; `detector status` reports preparation state. Training configuration, selection rules and resource measurements remain under `results/<method>/`. `runtime/` holds task status, start time, locks and recovery state. Detector results do not retain Git commits, source checksum inventories or feature hashes; original resource measurements remain in `resources.json`. Agent calls use run-scoped span IDs and self-contained JSON files under ordinary window/decision paths; detector windows are readable `win-*.json` files, while the latest continuation state uses `state.json` and explicitly named binary files. This format is for new experiments; historical artifacts require their exact archived source.
 
 Release training jobs before loading a large local policy. For multi-GPU local inference, set `policy.device_map=balanced` and optionally `policy.max_memory` (for example `{0: 28GiB, 1: 28GiB}`); leave `device_map` unset for the ordinary single-device path. All models use the four numeric limits in `configs/agent.yaml` → `defaults.context`; per-model context settings describe capacity and tokenization only. Advertised capacity never enlarges the shared budget.
 
@@ -426,14 +426,15 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `artifacts/M/features/` | 冻结词向量、词表、正常特征等方法资源 |
 | `artifacts/M/model/` | 冻结权重、模型选择说明；OCR 包含权重与校准资源 |
 | `artifacts/M/calibration.json` | VELOX、ORTHRUS、NODLINK 的正常校准结果 |
-| `artifacts/M/deployment.json` | 唯一冻结装载清单与实际推理参数 |
+| `artifacts/M/deployment.json` | 发布状态和配置文件路径引用；不复制参数或保存源码摘要 |
 | `predictions/M/scores.json`、`windows/<序号>/` | 无标签评分流索引、评分分片及输入引用 |
 | `predictions/agent/investigation.json` | 最终案件、活动告警和告警版本历史 |
 | `traces/agent/decisions/win-*/dec-*.json` | 自包含的实际模型输入、输出、工具反馈或历史压缩调用 |
 | `runtime/M/run.json` | 执行状态；Agent 恢复检查点也在本目录 |
 | `runtime/environment/` | 环境准备资源和已提交的检测器窗口状态 |
 | `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
-| `results/M/config.yaml` | 本方法实际参数快照；不是第二份默认配置 |
+| `results/M/config.yaml` | 本方法训练参数和冻结推理配置的唯一正文 |
+| `results/M/fit.json` | OCR 训练划分与选模规则，不重复保存模型参数 |
 | `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
 | `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |

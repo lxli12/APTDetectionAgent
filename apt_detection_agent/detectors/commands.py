@@ -38,7 +38,6 @@ def detectorctl_main(argv=None):
         else execute(config, args.command, args.datasets_name)
     )
     result = {
-        "registry_hash": config.registry_hash,
         "datasets_name": args.datasets_name,
         "artifacts": artifacts,
     }

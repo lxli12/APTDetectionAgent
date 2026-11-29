@@ -24,6 +24,7 @@ from apt_detection_agent.agent.memory.records import (
 from apt_detection_agent.agent.memory.triggers import TriggerIndex
 from apt_detection_agent.detectors.artifacts import (
     iter_visible_rows,
+    load_deployment,
 )
 from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.inference import validate_reference
@@ -160,8 +161,7 @@ def prepare_agent_environment(
                 / "deployment.json",
             )
         )
-        body = json.loads(path.read_text())
-        artifact = body["artifact"]
+        artifact, _ = load_deployment(path)
         if artifact["partition"] != partition or artifact["template_id"] != detector_id:
             raise ValueError("detector identity differs from requested run")
         artifacts[detector_id] = str(path)
@@ -407,8 +407,7 @@ def execution_resources(config, task):
         raise ValueError("every admitted partition detector must be deployed")
     artifacts = {}
     for key, path in config["detector_artifacts"].items():
-        deployment = read_json(path)
-        body = deployment["artifact"]
+        body, _ = load_deployment(path)
         if Path(body["deployment_manifest"]).resolve() != Path(path).resolve():
             raise ValueError("detector run points to a different deployment")
         artifacts[key] = body

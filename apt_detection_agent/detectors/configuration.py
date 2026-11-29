@@ -18,7 +18,6 @@ from apt_detection_agent.utils.configuration import (
     project_paths,
     resource_root,
 )
-from apt_detection_agent.utils.storage import digest
 
 CALIBRATION_SPLITS = {
     "velox": "validation",
@@ -83,10 +82,6 @@ class DetectorConfig(Strict):
         """按本次必填实验名定位指定数据集和方法。"""
         return MethodPaths(experiment_root(dataset, self.exp_name), method)
 
-    @property
-    def registry_hash(self):
-        """标识当前启用方法的完整配置，用于冻结资源匹配。"""
-        return digest([x.model_dump(mode="json") for x in self.detectors if x.enabled])
 
 
 def load_config(path, exp_name):

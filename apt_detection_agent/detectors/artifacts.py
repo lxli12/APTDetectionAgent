@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from pathlib import Path
+
+import yaml
 
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.storage import (
@@ -149,7 +152,53 @@ def iter_visible_rows(artifact, visible_until_exclusive):
                 yield row
 
 
+def publish_deployment(path, manifest, config_path):
+    """配置只保存一份，部署清单通过可读路径引用冻结推理参数。"""
+    manifest = deepcopy(manifest)
+    artifact = manifest["artifact"]
+    backend = artifact["runtime_backend"]
+    configuration = yaml.safe_load(Path(config_path).read_text())
+    options = dict(backend)
+    options.pop("algorithm", None)
+    options.pop("threshold", None)
+    if "profile" in options:
+        fit = configuration.get("detector", {}).get("fit", {})
+        options["profile"] = {
+            name: value
+            for name, value in options["profile"].items()
+            if name not in fit or value != fit[name]
+        }
+    configuration["inference"] = options
+    Path(config_path).write_text(
+        yaml.safe_dump(configuration, allow_unicode=True, sort_keys=False)
+    )
+    artifact["runtime_backend"] = {"config_path": str(config_path)}
+    artifact.pop("threshold", None)
+    atomic_json(path, manifest)
+
+
 def load_deployment(path):
-    """读取原子发布的部署清单和模型资源，不重复验证正文。"""
+    """启动时读取部署引用和冻结配置，不在逐窗口推理中重复读取。"""
     manifest = json.loads(Path(path).read_text())
-    return manifest["artifact"], manifest
+    artifact = manifest["artifact"]
+    configuration = yaml.safe_load(
+        Path(artifact["runtime_backend"]["config_path"]).read_text()
+    )
+    backend = dict(configuration["inference"])
+    if "profile" in backend:
+        backend["profile"] = {
+            **configuration.get("detector", {}).get("fit", {}),
+            **backend["profile"],
+        }
+    if "algorithm" in configuration:
+        backend["algorithm"] = configuration["algorithm"]
+    artifact["runtime_backend"] = backend
+    calibration = (
+        Path(backend["resources"]["calibration"]["path"])
+        if backend["method"] == "ocr_apt"
+        else Path(backend["training_root"]) / "calibration.json"
+    )
+    artifact["threshold"] = json.loads(calibration.read_text())["threshold"]
+    if backend["method"] != "ocr_apt":
+        backend["threshold"] = artifact["threshold"]
+    return artifact, manifest

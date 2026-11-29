@@ -154,9 +154,7 @@ def train(config):
 
     record_run(
         paths.results,
-        config,
         stage="dec_grpo",
-        identity=identity,
         resolved={
             "optimizer": optimizer.defaults,
             "world_size": 1,

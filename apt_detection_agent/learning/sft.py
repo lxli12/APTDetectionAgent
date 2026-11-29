@@ -162,9 +162,7 @@ def train(config):
 
     record_run(
         paths.results,
-        config,
         stage="sft",
-        identity=identity,
         resolved={
             "optimizer": optimizer.defaults,
             "world_size": 1,
