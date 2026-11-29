@@ -107,7 +107,11 @@ def featurize_velox(store, output, settings, partition):
         )
         graphs = {"train": [], "validation": []}
         for split, target in graphs.items():
-            for _, edges in graph_windows(db, split):
+            for _, edges in log_tqdm(
+                graph_windows(db, split),
+                desc=f"VELOX {split} graph features",
+                unit="window",
+            ):
                 graph, _ = features.encode(edges, nodes)
                 target.append(graph)
     if not all(graphs.values()):

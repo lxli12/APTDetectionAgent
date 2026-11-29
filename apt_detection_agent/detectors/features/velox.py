@@ -19,7 +19,7 @@ from apt_detection_agent.preprocessing.graph_data import (
 )
 from apt_detection_agent.preprocessing.graphs import NATIVE_TYPES, fuse_window
 from apt_detection_agent.utils.configuration import SEED
-from apt_detection_agent.utils.runtime import log_tqdm
+from apt_detection_agent.utils.runtime import log, log_tqdm
 
 
 class VeloxFeatures:
@@ -67,8 +67,10 @@ class VeloxFeatures:
                 total_examples=len(corpus),
                 compute_loss=settings["compute_loss"],
             )
+        log("VELOX word vectors: normalizing and saving")
         self.text.init_sims(replace=True)
         self.text.save(str(path))
+        log("VELOX word vectors: saved; preparing graph features")
         self.vectors.clear()
 
     def encode(self, edges, nodes):

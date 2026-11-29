@@ -58,7 +58,7 @@ class Progress(tqdm):
         )
         kwargs.setdefault("leave", not _progress_stack)
         kwargs.setdefault("position", 0)
-        kwargs.setdefault("ascii", True)
+        kwargs.setdefault("ascii", False)
         kwargs.setdefault(
             "bar_format",
             "{desc}: {percentage:3.0f}%|{bar:12}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
