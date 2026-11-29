@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 按必填数据集与实验名准备、执行或评价 Agent；参数来自统一配置。
+# 按必填数据集、准备目录名与调查实验名准备、执行或评价 Agent；参数来自统一配置。
 set -euo pipefail
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"

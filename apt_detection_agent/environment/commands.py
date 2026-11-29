@@ -12,6 +12,7 @@ from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.utils.configuration import (
     MethodPaths,
     experiment_root,
+    agent_root,
     load_yaml,
     resolve_root_paths,
 )
@@ -60,7 +61,7 @@ def control_main(argv=None):
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     # 分派公开数据准备、预检和输入管理命令。
     if args.command == "preflight":
-        root = experiment_root(args.datasets_name, args.exp_name)
+        root = agent_root(args.datasets_name, args.exp_name)
         config = load_yaml(MethodPaths(root, "agent").results / "config.yaml")
         env, task = build_environment(config["environment"])
         try:

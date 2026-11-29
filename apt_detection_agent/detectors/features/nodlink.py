@@ -285,14 +285,17 @@ def text_id(text):
 
 
 def sanitize_string(s):
-    """按原 Sysdig 方法处理网络地址、标点和疑似随机字符串。"""
+    """沿用 Sysdig 去端口、地址分段的规则，适配映射 IPv6 和短端点。"""
     s = s.strip().encode("ascii", errors="ignore").decode()
-    if re.search("([0-9\\.]*):([0-9]*)->([0-9\\.]*):([0-9]*)", s):
-        split_path = re.split("/|\\.|,|:|-|>", s)
-        split_path = [item for item in filter(lambda x: x != "", split_path)]
-        split_path.pop(4)
-        split_path.pop(8)
-        return split_path
+    endpoints = re.fullmatch(r"([0-9a-fA-F:.]*):[0-9]*->([0-9a-fA-F:.]*):[0-9]*", s)
+    if endpoints:
+        # 每端最后一个冒号分隔端口；映射 IPv6 使用其中的 IPv4 地址。
+        addresses = [
+            re.sub(r"^::ffff:", "", address.lower()) for address in endpoints.groups()
+        ]
+        return [
+            part for address in addresses for part in re.split(r"[.:]", address) if part
+        ]
     for i in s:
         if i in string.punctuation:
             s = s.replace(i, " ")

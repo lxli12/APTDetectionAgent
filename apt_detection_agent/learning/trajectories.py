@@ -34,7 +34,7 @@ from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
     MethodPaths,
     context_settings,
-    experiment_root,
+    agent_root,
     load_yaml,
     resource_root,
     resolve_root_paths,
@@ -158,6 +158,7 @@ def run_attempt(config, output, resume=False):
             "model_name",
             "data_root",
             "exp_name",
+            "prepare_path",
             "evaluation",
             "task",
             "environment",
@@ -307,7 +308,7 @@ def main():
             for row in json.loads(Path(args.episodes).read_text())
             if row["task"]["partition"] == args.datasets_name
         ]
-        output = experiment_root(args.datasets_name, args.exp_name)
+        output = agent_root(args.datasets_name, args.exp_name)
         plan = plan_batch(load_yaml(args.config), episodes, output, args.model)
         print(
             json.dumps(
@@ -334,7 +335,7 @@ def main():
             json.dumps(
                 run_attempt(
                     config,
-                    experiment_root(args.datasets_name, args.exp_name),
+                    agent_root(args.datasets_name, args.exp_name),
                     args.resume,
                 ),
                 ensure_ascii=False,

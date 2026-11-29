@@ -41,10 +41,12 @@ bash scripts/run_detectors.sh status --datasets_name theia_e3 --detector_name ve
 
 ```bash
 bash scripts/eval_det_base.sh --datasets_name theia_e3 --exp_name 26112802 --detector_name velox --gpu 6
-bash scripts/run_agent.sh prepare --datasets_name theia_e3 --exp_name 26112802 --model glm-5.3
-bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name 26112802
-bash scripts/eval_agent.sh --datasets_name theia_e3 --exp_name 26112802
+bash scripts/run_agent.sh prepare --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802 --model glm-5.3
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802
+bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802
 ```
+
+共享图和 detector 继续保存在 `outputs/<datasets_name>/<prepare_path>/`；调查结果独立写入 `outputs/<datasets_name>/agent/<exp_name>/`。`prepare_path` 是必填准备目录名，不是绝对路径。
 
 先完成本次配置启用的 detector。`prepare` 只准备 Agent 任务，`run` 才启动调查；模型凭据由对应环境变量提供。Agent 的 detector 推理并发和设备独立读取 `detector_inference`，不会随某个训练命令的 GPU 参数改变。
 
@@ -53,11 +55,11 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --exp_name 26112802
 ```bash
 # 第 10 窗开始前的检查点，连续跑 1 窗，即只调查第 10 窗。
 bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --exp_name branch_win10 --model glm-5.3 \
-  --source-run outputs/theia_e3/source_run --from-window 10 --window-count 1
-bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name branch_win10
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10 --model glm-5.3 \
+  --source-run outputs/theia_e3/agent/source_run --from-window 10 --window-count 1
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10
 # 同一分支中断后恢复：
-bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name branch_win10 --resume
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10 --resume
 ```
 
 新分支必须使用独立实验名，并保留引用的源检查点和 detector 缓存。只复用线索、从空调查开始时，使用 `--reuse-detectors-from` 替代 `--source-run`。轨迹、检查点和 SFT 关系见 [学习流程](sft-rl.md)。

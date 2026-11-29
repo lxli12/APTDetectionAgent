@@ -32,7 +32,7 @@ from apt_detection_agent.utils.configuration import (
     TEST_PARTITIONS,
     load_yaml,
     MethodPaths,
-    experiment_root,
+    agent_root,
     resolve_root_paths,
 )
 from apt_detection_agent.utils.storage import canonical
@@ -46,14 +46,19 @@ def run(
     config: Annotated[list[Path], typer.Option("--config", dir_okay=False)],
     datasets_name: Annotated[str, typer.Option("--datasets_name")],
     exp_name: Annotated[str, typer.Option("--exp_name")],
+    prepare_path: Annotated[str, typer.Option("--prepare_path")],
     resume: Annotated[bool, typer.Option("--resume")] = False,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
 ):
     """解析运行配置并冻结参数，然后运行或恢复一次 Agent 调查。"""
     config = resolve_root_paths(config)
-    output = experiment_root(datasets_name, exp_name)
+    output = agent_root(datasets_name, exp_name)
     resolved = load_runtime(config, overrides or ())
-    if resolved.task.partition != datasets_name or resolved.exp_name != exp_name:
+    if (resolved.task.partition, resolved.exp_name, resolved.prepare_path) != (
+        datasets_name,
+        exp_name,
+        prepare_path,
+    ):
         raise ValueError("runtime configuration differs from selected experiment")
     frozen = freeze_runtime(resolved, output, resume)
     run_agent(frozen, output, resume)
@@ -95,12 +100,14 @@ def agent_jobs_main(argv=None):
     )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--exp_name", required=True)
+    parser.add_argument("--prepare_path", required=True)
     parser.add_argument("--ablation", action="append", choices=sorted(AGENT_ABLATIONS))
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
         "--datasets_name",
         nargs="+",
         choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)),
+        required=True,
     )
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     raw = load_yaml(args.config)
@@ -111,7 +118,9 @@ def agent_jobs_main(argv=None):
             "partitions": args.datasets_name,
             "tasks": {name: raw["tasks"][name] for name in args.datasets_name},
         }
-    cfg = ExperimentConfig.model_validate({**raw, "exp_name": args.exp_name})
+    cfg = ExperimentConfig.model_validate(
+        {**raw, "exp_name": args.exp_name, "prepare_path": args.prepare_path}
+    )
     result = plan(cfg, args.ablation)
     if args.execute:
         dispatch_plan(result)
@@ -133,6 +142,11 @@ def agent_setup_main(argv=None):
             choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)),
         )
         sub.add_argument("--exp_name", required=True)
+        sub.add_argument(
+            "--prepare_path",
+            required=True,
+            help="准备产物目录名，例如 26112802，读取 outputs/<数据集>/26112802/",
+        )
         if command == "prepare":
             sub.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
             sub.add_argument("--model", required=True)
@@ -167,7 +181,7 @@ def agent_setup_main(argv=None):
         if command == "run":
             sub.add_argument("--resume", action="store_true")
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
-    output = experiment_root(args.datasets_name, args.exp_name)
+    output = agent_root(args.datasets_name, args.exp_name)
     paths = MethodPaths(output, "agent")
     saved = paths.results / "config.yaml"
     if args.command == "prepare":
@@ -183,10 +197,14 @@ def agent_setup_main(argv=None):
         print(json.dumps({"run_id": task.run_id, "config": str(saved)}))
     elif args.command == "run":
         resolved = load_runtime([saved], args.overrides)
+        if resolved.prepare_path != args.prepare_path:
+            raise ValueError("prepare_path differs from the saved Agent configuration")
         frozen = freeze_runtime(resolved, output, args.resume)
         run_agent(frozen, output, args.resume)
     else:
         settings = yaml.safe_load(saved.read_text())
+        if settings["prepare_path"] != args.prepare_path:
+            raise ValueError("prepare_path differs from the saved Agent configuration")
         print(json.dumps(evaluate_agent_output(settings, output)))
 
 

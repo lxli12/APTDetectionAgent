@@ -10,9 +10,9 @@
 
 ```bash
 bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --exp_name glm_win10 --model glm-5.3 \
-  --source-run outputs/theia_e3/source_run --from-window 10 --window-count 1
-bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name glm_win10
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_win10 --model glm-5.3 \
+  --source-run outputs/theia_e3/agent/source_run --from-window 10 --window-count 1
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_win10
 ```
 
 `--source-run` 复用源检查点的调查状态及 detector 线索；`--reuse-detectors-from` 只复用线索，从新调查开始。线索无需重新推理，未来缓存仍不可见。源产物被分支引用时必须保留。
@@ -26,7 +26,7 @@ bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name glm_win10
 批量构造入口：
 
 ```bash
-python -m apt_detection_agent.learning.trajectories checkpoint --run outputs/theia_e3/source_run --window 10 --output /tmp/win10.json
+python -m apt_detection_agent.learning.trajectories checkpoint --run outputs/theia_e3/agent/source_run --window 10 --output /tmp/win10.json
 # 将选定检查点路径写为 JSON 数组 /tmp/paths.json，再生成窗口片段任务。
 python -m apt_detection_agent.learning.trajectories construct --checkpoints /tmp/paths.json --window-count 3 --output /tmp/episodes.json
 ```

@@ -43,31 +43,28 @@
 ## 实验目录
 
 ```text
-outputs/<datasets_name>/<exp_name>/
-├── artifacts/
-│   ├── shared/index.json
-│   ├── shared/events/feature_views.json
-│   ├── shared/events/{train,validation}/<UTC日期>/<起止时间>.json
-│   ├── shared/graphs/graph.sqlite
-│   └── <detector>/
-│       ├── deployment.json         唯一冻结装载入口
-│       ├── features/              方法实际需要的冻结特征资源
-│       ├── model/weights.pt        最终选定权重，四种方法统一
-│       ├── model/state/           ORTHRUS 邻居、NODLINK 随机初始化状态（按需）
-│       └── calibration.json       四种方法统一的校准正文
-├── results/
-│   ├── shared/resources.json       独立共享准备入口首次调用用量
-│   └── <method>/                  config.yaml、资源统计和按需产生的评价结果
-├── logs/<method>/                 训练和推理日志
-├── predictions/<method>/          测试评分或 Agent 最终 investigation.json
-├── traces/agent/decisions/
-│   └── win-000001/dec-000001.json  调查或历史压缩调用及关联事件
-└── runtime/
-    ├── <detector>/run.json         任务状态和开始时间
-    ├── shared/                    共享准备锁
-    ├── environment/windows/       可读 win-*.json 和最新 detector 续算状态
-    └── agent/checkpoints/         各窗口开始调查前的检查点
+outputs/<datasets_name>/
+├── <prepare_path>/               共享准备、检测器训练和独立测试
+│   ├── artifacts/
+│   │   ├── shared/               原有事件、图、universe 和 index，内部布局不变
+│   │   └── <detector>/           deployment.json、features/、model/、calibration.json
+│   ├── results/<method>/         冻结配置、训练指标、资源统计和评价结果
+│   ├── predictions/<detector>/   独立测试评分和节点明细
+│   ├── logs/<method>/            准备、训练和独立测试日志
+│   └── runtime/                  共享准备锁和检测器训练任务状态
+└── agent/<exp_name>/             Agent 调查独立输出
+    ├── results/agent/            config.yaml、资源统计和调查评价
+    ├── predictions/agent/        最终 investigation.json
+    ├── logs/agent/               调查日志
+    ├── logs/<detector>/          本次调查的 detector 推理日志
+    ├── traces/agent/decisions/
+    │   └── win-000001/dec-000001.json
+    └── runtime/
+        ├── environment/windows/ 可读线索和最新 detector 续算状态
+        └── agent/checkpoints/   各窗口开始调查前的检查点
 ```
+
+`run_agent.sh` 的 `--datasets_name`、`--prepare_path` 和 `--exp_name` 必填。`prepare_path` 只填写准备目录名，例如 `26112802`；图和 detector 产物从 `outputs/<datasets_name>/26112802/` 读取，不会在 Agent 目录下重新训练。
 
 `deployment.json` 引用 `results/<detector>/config.yaml` 中的冻结推理配置；阈值正文保存在校准产物，装载时读取。配置不复制到 OCR `fit.json`；训练和推理所需的实际资源仍保留。检测器元数据不包含源码审计清单、Git commit、特征 hash 或 SHA 任务编号。
 

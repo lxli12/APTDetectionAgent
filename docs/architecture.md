@@ -42,7 +42,7 @@
 
 ## 记录、恢复与身份隔离
 
-实验根目录统一为 `outputs/<datasets_name>/<exp_name>/`，exp_name 必须显式指定。数据与冻结中间资源、日志、运行状态及预测分门别类；配置、指标与资源统计集中在 results 下的对应方法目录。
+准备与 detector 实验根目录为 `outputs/<datasets_name>/<exp_name>/`；Agent 调查根目录为 `outputs/<datasets_name>/agent/<exp_name>/`，并用必填 `prepare_path` 引用 `outputs/<datasets_name>/<prepare_path>/` 下的准备资源。exp_name 必须显式指定。数据与冻结中间资源、日志、运行状态及预测分门别类；配置、指标与资源统计集中在 results 下的对应方法目录。
 
 正常决策与摘要 Trace 分别标明调用类型和各自标识，不能以文件目录位置把摘要误计为一次调查决策。窗口检查点位于 runtime/agent/checkpoints，保存窗口开始调查前的状态；恢复复用已提交摘要、记忆与允许的 detector 历史状态，不公开未来缓存，不无条件重新摘要。
 

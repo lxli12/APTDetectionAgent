@@ -24,6 +24,7 @@ class RuntimeConfig(BaseModel):
     model_name: str
     data_root: Path
     exp_name: str
+    prepare_path: str
     evaluation: dict = Field(default_factory=dict)
     task: EpisodeTask
     environment: dict

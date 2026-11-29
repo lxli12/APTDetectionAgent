@@ -20,6 +20,7 @@ from apt_detection_agent.utils.configuration import (
     merge,
     project_paths,
     experiment_root,
+    agent_root,
     resolve_root_paths,
 )
 from apt_detection_agent.utils.storage import (
@@ -58,6 +59,7 @@ class ExperimentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     exp_name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    prepare_path: str
     data_root: Path
     python: Path
     launcher: Path
@@ -159,6 +161,7 @@ def resolve_settings(config, args):
         run_id=f"{args.exp_name}-{args.datasets_name}",
         data_root=str(root),
         exp_name=args.exp_name,
+        prepare_path=args.prepare_path,
         model_profile=args.model,
         detector_configuration=str(args.detector_config.resolve()),
     )
@@ -166,7 +169,7 @@ def resolve_settings(config, args):
     settings["evaluation"] = {
         "source_metadata": str(data_paths["metadata"]),
         "universe": str(
-            experiment_root(args.datasets_name, args.exp_name)
+            experiment_root(args.datasets_name, args.prepare_path)
             / "artifacts/shared/universe.json"
         ),
     }
@@ -207,7 +210,7 @@ def plan(config, selected=None):
             run_id = (
                 f"{config.exp_name}-{variant.policy}-{variant.ablation}-{partition}"
             )
-            root = experiment_root(
+            root = agent_root(
                 partition, f"{config.exp_name}-{variant.policy}-{variant.ablation}"
             )
             agent = deepcopy(agent_template)
@@ -215,6 +218,7 @@ def plan(config, selected=None):
             task.update(run_id=run_id, frozen_config_hash=variant.freeze_hash)
             agent["task"] = task
             agent["exp_name"] = root.name
+            agent["prepare_path"] = config.prepare_path
             agent["ablations"] = {
                 k: False
                 for k in (
@@ -252,6 +256,8 @@ def plan(config, selected=None):
                 partition,
                 "--exp_name",
                 root.name,
+                "--prepare_path",
+                config.prepare_path,
             ]
             rows.append(
                 {

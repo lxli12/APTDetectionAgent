@@ -55,7 +55,7 @@ from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import (
     TRAIN_PARTITIONS,
     MethodPaths,
-    experiment_root,
+    agent_root,
     WINDOW_NS,
     load_yaml,
     resource_root,
@@ -140,7 +140,7 @@ def prepare_agent_environment(
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
     configuration = load_config(
-        settings["detector_configuration"], settings["exp_name"]
+        settings["detector_configuration"], settings["prepare_path"]
     )
     specifications = {
         spec.template_id: spec for spec in configuration.detectors if spec.enabled
@@ -168,7 +168,10 @@ def prepare_agent_environment(
         descriptors[detector_id] = copy.deepcopy(artifact["runtime_backend"])
         if descriptors[detector_id]["kind"] == "native":
             descriptors[detector_id]["log_path"] = str(
-                configuration.paths(partition, detector_id).logs / "agent-inference.log"
+                MethodPaths(
+                    agent_root(partition, settings["exp_name"]), detector_id
+                ).logs
+                / "agent-inference.log"
             )
         templates[detector_id] = specifications[detector_id].public_metadata()
     intervals = list(SourceCalendar.for_partition(partition).intervals)
@@ -262,6 +265,7 @@ def prepare_agent_environment(
             for k in (
                 "data_root",
                 "exp_name",
+                "prepare_path",
                 "evaluation",
                 "policy",
                 "context",
@@ -272,7 +276,7 @@ def prepare_agent_environment(
         },
     }
     destination = (
-        MethodPaths(experiment_root(partition, settings["exp_name"]), "agent").results
+        MethodPaths(agent_root(partition, settings["exp_name"]), "agent").results
         / "config.yaml"
     )
     if destination.exists() and task_inputs(
@@ -290,8 +294,13 @@ def prepare_agent_branch(
     """选择任意模型复用既有线索；从第 x 窗开始跑 n 窗，x=10、n=1 只跑第 10 窗。"""
     source_run = Path(source_run).resolve()
     previous = load_yaml(MethodPaths(source_run, "agent").results / "config.yaml")
-    if previous["task"]["partition"] != settings["partition"]:
-        raise ValueError("source investigation belongs to a different dataset")
+    if (previous["task"]["partition"], previous["prepare_path"]) != (
+        settings["partition"],
+        settings["prepare_path"],
+    ):
+        raise ValueError(
+            "source investigation uses a different dataset or prepare_path"
+        )
     source_checkpoint = None
     if restore_investigation:
         source_checkpoint = (
@@ -323,9 +332,7 @@ def prepare_agent_branch(
         previous["environment"], task.model_dump(), cache_root
     )
     destination = (
-        MethodPaths(
-            experiment_root(task.partition, settings["exp_name"]), "agent"
-        ).results
+        MethodPaths(agent_root(task.partition, settings["exp_name"]), "agent").results
         / "config.yaml"
     )
     if destination.resolve().is_relative_to(source_run):
@@ -341,6 +348,7 @@ def prepare_agent_branch(
             for name in (
                 "data_root",
                 "exp_name",
+                "prepare_path",
                 "policy",
                 "context",
                 "memory",

@@ -20,6 +20,7 @@ from apt_detection_agent.utils.configuration import (
     MethodPaths,
     TEST_PARTITIONS,
     experiment_root,
+    agent_root,
 )
 from apt_detection_agent.utils.storage import (
     atomic_json,
@@ -100,12 +101,10 @@ def evaluate_main():
     submission = json.loads(args.submission.read_text()) if args.submission else None
     usage = json.loads(args.usage.read_text()) if args.usage else {}
     if not run:
-
         summarize_usage(usage)
         if not usage.get("execution_profile"):
             parser.error("usage must identify cold_integrated or warm_cached execution")
     if run:
-
         result = training_signals(run, attacks, universe)
     elif args.node_only:
         result = evaluate_node_submission(universe, attacks, submission)
@@ -135,7 +134,10 @@ def evaluate_main():
             "submission_hash": file_hash(args.submission),
         }
     destination = MethodPaths(
-        experiment_root(partition, args.exp_name), args.method
+        (agent_root if args.method == "agent" else experiment_root)(
+            partition, args.exp_name
+        ),
+        args.method,
     ).results
     atomic_json(destination / "metrics.json", result)
     atomic_json(
@@ -148,7 +150,6 @@ def evaluate_main():
 
 
 if __name__ == "__main__":
-
     if sys.argv[1:2] == ["report"]:
         report_main(sys.argv[2:])
     else:

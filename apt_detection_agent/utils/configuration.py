@@ -168,6 +168,12 @@ def experiment_root(dataset, exp_name):
     return project_paths()["outputs"] / dataset / exp_name
 
 
+def agent_root(dataset, exp_name):
+    """将调查输出独立放入数据集的 agent 目录，准备产物继续使用原目录。"""
+    root = experiment_root(dataset, exp_name)
+    return root.parent / "agent" / root.name
+
+
 def resolve_root_paths(value):
     """展开配置中的逻辑路径；不改写字典键或字符串中间的路径片段。"""
     paths = project_paths()
