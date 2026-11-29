@@ -6,9 +6,14 @@ import argparse
 import json
 from pathlib import Path
 
-from apt_detection_agent.detectors.configuration import DetectorConfig, load_config
+from apt_detection_agent.detectors.configuration import (
+    CALIBRATION_SPLITS,
+    DetectorConfig,
+    load_config,
+)
 from apt_detection_agent.detectors.training import execute, train
-from apt_detection_agent.utils.configuration import resolve_root_paths
+from apt_detection_agent.preprocessing.featurization import prepare_shared
+from apt_detection_agent.utils.configuration import resolve_root_paths, resource_root
 
 
 def detectorctl_main(argv=None):
@@ -16,27 +21,46 @@ def detectorctl_main(argv=None):
     parser = argparse.ArgumentParser(
         description="APT investigation and detector commands"
     )
-    parser.add_argument("command", choices=["train", "status", "schema"])
-    parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "command", choices=["prepare-shared", "train", "status", "schema"]
+    )
+    parser.add_argument(
+        "--config", type=Path, default=resource_root() / "configs/detectors.yaml"
+    )
     parser.add_argument("--datasets_name", nargs="+", help="实际执行的数据集名称")
     parser.add_argument("--exp_name")
+    parser.add_argument(
+        "--detector_name", choices=list(CALIBRATION_SPLITS),
+        help="训练必填，每次指定一个方法",
+    )
+    parser.add_argument(
+        "--gpu", type=int,
+        help="训练必填，直接使用 nvidia-smi GPU 编号，不映射为 cuda:0",
+    )
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     if args.command == "schema":
         print(json.dumps(DetectorConfig.model_json_schema(), indent=2))
         return 0
-    if not args.config:
-        parser.error("--config required for a reproducible resource selection")
-
     if not args.datasets_name:
         parser.error("--datasets_name required")
     if not args.exp_name:
         parser.error("--exp_name required")
+    if args.command == "train":
+        if not args.detector_name:
+            parser.error("train requires --detector_name")
+        if args.gpu is None or args.gpu < 0:
+            parser.error("train requires --gpu with a nonnegative physical GPU index")
+    elif args.gpu is not None:
+        parser.error("--gpu is only used by train")
     config = load_config(args.config, args.exp_name)
-    artifacts = (
-        train(config, args.datasets_name)
-        if args.command == "train"
-        else execute(config, args.command, args.datasets_name)
-    )
+    if args.command == "prepare-shared":
+        artifacts = prepare_shared(config, args.datasets_name)
+    else:
+        artifacts = (
+            train(config, args.datasets_name, args.detector_name, args.gpu)
+            if args.command == "train"
+            else execute(config, args.command, args.datasets_name, args.detector_name)
+        )
     result = {
         "datasets_name": args.datasets_name,
         "artifacts": artifacts,

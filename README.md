@@ -170,7 +170,8 @@ After downloading the datasets and configuring detector settings and model
 credentials, use these entries in order:
 
 ```bash
-bash scripts/run_detectors.sh
+bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
+bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name ocr_apt --gpu 6 --exp_name baseline_v1
 bash scripts/run_agent.sh
 ```
 
@@ -217,19 +218,21 @@ python -m apt_detection_agent export-universe \
   --source /path/to/verified-source-receipt.json
 ```
 
-Prepare one configured task:
+Prepare shared benign windows and the graph once for the experiment:
 
 ```bash
-python -m apt_detection_agent detector train --config /path/to/task.yaml --datasets_name cadets_e3 --exp_name baseline_v1
+bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
 ```
 
-Run the same public command through the shell entry point:
+Then run one method's feature fitting, model training and normal calibration:
 
 ```bash
-bash scripts/run_detectors.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
 ```
 
-Select methods in `configs/detectors.yaml`, their parameters in `configs/detectors/<method>.yaml`, and available data sources in `configs/preprocessing.yaml`; select actual datasets with `--datasets_name`. Training `workers`, devices and thread counts belong to `configs/execution.yaml`. All methods use the fixed random seed 42. The CLI runs independent preparations in a process pool when `workers > 1`; choose the count for your available hardware. Completed artifacts are reused. The repository does not contain a personal-server scheduler, fixed memory thresholds or embedded credentials.
+`--datasets_name`, `--detector_name`, `--gpu` and `--exp_name` are required for training. The GPU is the server's physical index: `--gpu 6` uses `cuda:6`. The training script clears inherited `CUDA_VISIBLE_DEVICES` and sets PCI bus ordering; it does not remap the selected GPU to zero. `--config` optionally chooses a method registry. `configs/detectors.yaml` lists available methods, `configs/detectors/<method>.yaml` contains algorithm parameters, and `configs/preprocessing.yaml` defines data sources. CPU and embedding thread counts remain in `configs/execution.yaml`.
+
+Shared preparation is CPU work and records the first invocation in `results/shared/resources.json` (for an already prepared experiment, this measures reuse overhead). Method training requires the shared stage to exist and never starts a hidden shared rebuild. Each invocation trains one method, with multiple datasets processed sequentially. Separate tmux sessions may train different methods in the same experiment on different GPUs; shared files are reused, method outputs and locks are separate. Re-running a completed method returns its existing deployment. After interruption, select the unfinished method again; its training restarts, while shared preprocessing is reused. This does not introduce epoch-level training recovery. All methods use seed 42. Agent-time concurrency remains controlled independently by `detector_inference.workers` and `detector_inference.devices`.
 
 Default preparation publishes preprocessing resources, selected model weights, method-specific benign calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
@@ -282,22 +285,16 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 
 ### Background execution and GPU allocation
 
-The public commands run in the foreground and return nonzero on failure. On a remote server, detach them with a shell wrapper that preserves both the log and actual exit status:
+Prepare shared resources first, then create one tmux session for each selected method:
 
 ```bash
-mkdir -p /path/to/job
-nohup bash -c '
-  trap '\''status=$?; printf "%s\n" "$status" > /path/to/job/exit-status'\'' EXIT
-  export PYTHON=/path/to/runtime/bin/python
-  export CUDA_VISIBLE_DEVICES=0 PYTHONHASHSEED=42
-  bash scripts/run_detectors.sh train --config /path/to/task.yaml
-' > /path/to/job/run.log 2>&1 < /dev/null &
-echo "$!" > /path/to/job/pid
-tail -f /path/to/job/run.log
+bash scripts/prepare_shared.sh --datasets_name theia_e3 --exp_name baseline_v1
+tmux new -s apt-velox
+bash scripts/run_detectors.sh --datasets_name theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
+# 按 Ctrl+b，松开后按 d，训练会继续运行。
 ```
 
-Run this from the source checkout. Use a separate job directory and configuration for each method. On two GPUs, run two independent jobs with `CUDA_VISIBLE_DEVICES=0` and `1`; each job addresses its assigned GPU as `cuda:0`. A saved PID indicates a launch, not completion: inspect the exit status and the method's completed artifacts; evaluation is a separate explicit action. Replace the wrapped command with the corresponding Agent command for that stage.
-
+In another terminal, use another session name and an available GPU for the next method. Reconnect with `tmux attach -t apt-velox`. The commands run in the foreground inside tmux and return nonzero on failure. A detached session is not proof of completion: inspect the method's status or completed deployment. `bash scripts/run_detectors.sh status --datasets_name theia_e3 --detector_name velox --exp_name baseline_v1` reads status without training or requiring a GPU argument. Evaluation and Agent inference retain their separate GPU configuration.
 
 `defaults.budgets.window_action_limit` defaults to `20`: successful ordinary tools (including empty reads and memory writes) count across all cases in one window; rejected actions do not. At the limit, the final result is shown and only `advance_time` is accepted. Its optional `updates` reuse ordinary `update_investigation` / `manage_alert` arguments and commit atomically before the checkpoint releases the next window. New IDs are returned through `memory_changes`; unresolved tasks and recent action history enter subsequent contexts. The removed phase-based contract is not compatible with old checkpoints: inspect or resume historical runs with their exact archived source.
 
@@ -408,7 +405,8 @@ The organization draws on the explicit task/observation separation in [SWE-agent
 `--datasets_name` 指定实际数据集，`--exp_name` 必填且没有默认值；`--config` 选择方法配置。路径仅在 `configs/paths.yaml` 定义，所有新产物位于 `outputs/<datasets_name>/<exp_name>/`。同一数据集的不同参数或消融使用不同实验名，已有冻结资源按原配置复用，不自动选择最新实验。
 
 ```bash
-bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/prepare_shared.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
 bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --exp_name baseline_v1 --model local
 bash scripts/run_agent.sh run --datasets_name cadets_e3 --exp_name baseline_v1
@@ -434,6 +432,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `runtime/environment/` | 环境准备资源和已提交的检测器窗口状态 |
 | `logs/M/` | 逐轮损失、训练记录与推理工作进程日志 |
 | `results/M/config.yaml` | 本方法训练参数和冻结推理配置的唯一正文 |
+| `results/shared/resources.json` | 共享准备入口首次调用的资源统计；已有产物时为复用开销，后续调用不覆盖原值 |
 | `results/M/fit.json` | OCR 训练划分与选模规则，不重复保存模型参数 |
 | `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |

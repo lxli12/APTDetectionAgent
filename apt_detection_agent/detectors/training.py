@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 import fcntl
-from functools import partial
 import json
 import math
-from multiprocessing import get_context
 from pathlib import Path
 import shutil
 import tempfile
@@ -80,24 +77,21 @@ from apt_detection_agent.utils.storage import (
 )
 
 
-def train(config, datasets_name) -> list[dict]:
-    """统一安排四种方法的训练、校准和冻结发布。"""
-
-    selected = list(jobs(config, datasets_name))
+def train(config, datasets_name, detector_name, gpu) -> list[dict]:
+    """单次调用只训练指定方法，直接使用服务器 GPU 编号，数据集依次执行。"""
+    selected = list(jobs(config, datasets_name, detector_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
-    execution = load_yaml(ROOT / "configs/execution.yaml")["detector_training"]
-    if execution["workers"] == 1:
-        return [prepare_one(config, job) for job in selected]
-    with ProcessPoolExecutor(
-        max_workers=execution["workers"], mp_context=get_context("spawn")
-    ) as pool:
-        return list(pool.map(partial(prepare_one, config), selected))
+    execution = {
+        **load_yaml(ROOT / "configs/execution.yaml")["detector_training"],
+        "device": f"cuda:{gpu}",
+    }
+    return [prepare_one(config, job, execution) for job in selected]
 
 
-def execute(config, command, datasets_name):
+def execute(config, command, datasets_name, detector_name=None):
     """查询所选数据集上已启用检测方法的准备状态。"""
-    selected = list(jobs(config, datasets_name))
+    selected = list(jobs(config, datasets_name, detector_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
     if command == "status":
@@ -140,13 +134,13 @@ def prepare_normal_reference(config, output, adapter=None):
             adapter.close()
 
 
-def jobs(config, datasets_name):
+def jobs(config, datasets_name, detector_name=None):
     """按启用方法和指定数据集展开训练任务及输入身份。"""
     allowed = set(datasets_name)
     if not allowed or not allowed <= config.partitions.keys():
         raise ValueError("select registered datasets with --datasets_name")
     for spec in config.detectors:
-        if spec.enabled:
+        if spec.enabled and (detector_name is None or spec.template_id == detector_name):
             plugin = preparation_method(spec.template_id)
             for partition in spec.supported_partitions:
                 if partition in allowed:
@@ -223,14 +217,13 @@ def state(config, job):
     }
 
 
-def prepare_one(config, job):
+def prepare_one(config, job, execution):
     """锁定单个方法与分区任务，执行准备、验证并发布运行记录。"""
     spec, partition, key, identity = job
     plugin = preparation_method(spec.template_id)
     paths = config.paths(partition, spec.template_id)
     root = paths.artifacts
     root.mkdir(parents=True, exist_ok=True)
-    log(f"Detector {partition}/{spec.template_id}: preparing, training and calibration")
     paths.runtime.mkdir(parents=True, exist_ok=True)
     paths.results.mkdir(parents=True, exist_ok=True)
     with (paths.runtime / ".prepare.lock").open("a") as lock:
@@ -238,7 +231,10 @@ def prepare_one(config, job):
         run_path = paths.runtime / "run.json"
         previous = json.loads(run_path.read_text()) if run_path.exists() else {}
         if (root / "deployment.json").exists():
-            return state(config, job)
+            result = state(config, job)
+            log(f"Detector {partition}/{spec.template_id}: {result['status']} (existing deployment)")
+            return result
+        log(f"Detector {partition}/{spec.template_id}: features, training and calibration")
         (paths.results / "config.yaml").write_text(
             yaml.safe_dump(
                 {
@@ -247,9 +243,7 @@ def prepare_one(config, job):
                     "detector": spec.model_dump(mode="json"),
                     "source": config.partitions[partition].model_dump(mode="json"),
                     "inputs": identity["inputs"],
-                    "execution": load_yaml(ROOT / "configs/execution.yaml")[
-                        "detector_training"
-                    ],
+                    "execution": execution,
                 },
                 allow_unicode=True,
                 sort_keys=False,
@@ -272,6 +266,7 @@ def prepare_one(config, job):
                     config.partitions[partition],
                     config,
                     Path(scratch),
+                    execution,
                 )
                 if (
                     artifact["partition"],
@@ -322,7 +317,7 @@ class GraphPreparation:
             ),
         }
 
-    def prepare(self, spec, partition, source, config, work):
+    def prepare(self, spec, partition, source, config, work, execution):
         """准备共享图，执行所选方法训练，再发布冻结装载描述。"""
         params = _parameters(spec, partition, source)
         root = config.paths(partition, spec.template_id).artifacts
@@ -331,9 +326,7 @@ class GraphPreparation:
             **load_yaml(resource_root() / f"configs/detectors/{method}.yaml")[
                 "training"
             ],
-            **load_yaml(resource_root() / "configs/execution.yaml")[
-                "detector_training"
-            ],
+            **execution,
         }
         with measure_resources("cpu") as preprocessing_cost:
             index_path = prepare_source(params, partition, source, config, work)
@@ -409,9 +402,13 @@ class OCRPreparation:
         params = _parameters(spec, partition, source)
         return input_identity(params, partition, source)
 
-    def prepare(self, spec, partition, source, config, work):
+    def prepare(self, spec, partition, source, config, work, execution):
         """准备固定窗口来源，再顺序构建 OCR 特征、训练和校准产物。"""
-        params = _parameters(spec, partition, source)
+        params = {
+            **_parameters(spec, partition, source),
+            "device": execution["device"],
+            "cpu_threads": execution["cpu_threads"],
+        }
         defaults = load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")[
             "subgraphs"
         ]

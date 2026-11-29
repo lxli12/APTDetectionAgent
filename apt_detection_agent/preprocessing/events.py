@@ -126,8 +126,8 @@ def event_view(edge):
     }
 
 
-def prepare_source(params, partition, source, config, work):
-    """构建或复用当前数据集的正常训练与验证窗口来源。"""
+def prepare_source(params, partition, source, config, work, *, build=False):
+    """复用正常窗口来源；独立共享准备阶段显式允许首次构建。"""
     identity = input_identity(params, partition, source)
     if "source_index" in params:
         index, _ = read_index(
@@ -147,6 +147,10 @@ def prepare_source(params, partition, source, config, work):
 
         def build_views(temporary):
             """在临时目录构建窗口视图及来源索引，成功后统一发布。"""
+            if not build:
+                raise FileNotFoundError(
+                    "shared windows are missing; run scripts/prepare_shared.sh first"
+                )
             index = export_views(
                 {
                     "partition": partition,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 from pathlib import Path
+import tempfile
 
 import torch
 from yacs.config import CfgNode
@@ -25,17 +26,45 @@ from apt_detection_agent.preprocessing.events import (
     DARPA_RELATIONS,
     Edge,
     OPTC_RELATIONS,
+    prepare_source,
 )
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
-from apt_detection_agent.utils.configuration import MethodPaths, load_yaml
-from apt_detection_agent.utils.runtime import log_tqdm
-from apt_detection_agent.utils.storage import ROOT
+from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS, load_yaml
+from apt_detection_agent.utils.runtime import log, log_tqdm, measure_resources
+from apt_detection_agent.utils.storage import ROOT, atomic_json
 
 
-def prepare_graph(index_path, config, partition):
-    """复用已准备的正常窗口图；缺失时一次构建共享 SQLite 图存储。"""
-    index = json.loads(Path(index_path).read_text())
+def prepare_shared(config, datasets_name):
+    """单独发布共享正常窗口与 SQLite 图，供多个方法训练进程复用。"""
+    if not datasets_name or not set(datasets_name) <= config.partitions.keys():
+        raise ValueError("select registered datasets with --datasets_name")
+    execution = load_yaml(ROOT / "configs/execution.yaml")["detector_training"]
+    torch.set_num_threads(execution["cpu_threads"])
+    results = []
+    for partition in datasets_name:
+        source = config.partitions[partition]
+        paths = config.paths(partition, "shared")
+        paths.runtime.mkdir(parents=True, exist_ok=True)
+        params = {"source_export": {"window_ns": WINDOW_NS}, **source.parameters}
+        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=paths.runtime) as work:
+            with measure_resources("cpu") as cost:
+                index = prepare_source(
+                    params, partition, source, config, Path(work), build=True
+                )
+                graph = prepare_graph(index, config, partition, build=True)
+        resource_path = paths.results / "resources.json"
+        if not resource_path.exists():
+            atomic_json(resource_path, {"preprocessing": cost})
+        log(f"Ready {partition}: shared windows and graph")
+        results.append(
+            {"partition": partition, "status": "COMPLETE", "graph": str(graph)}
+        )
+    return results
+
+
+def prepare_graph(index_path, config, partition, *, build=False):
+    """读取共享图；只有独立共享准备入口允许在缺失时构建。"""
     shared = config.paths(partition, "shared").artifacts / "graphs"
     shared.mkdir(parents=True, exist_ok=True)
     graph_store = shared / "graph.sqlite"
@@ -44,6 +73,10 @@ def prepare_graph(index_path, config, partition):
     with (locks / "graphs.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not graph_store.exists():
+            if not build:
+                raise FileNotFoundError(
+                    "shared graph is missing; run scripts/prepare_shared.sh first"
+                )
             temporary = shared / "graph.building.sqlite"
             temporary.unlink(missing_ok=True)
             build_graph_store(index_path, temporary)
