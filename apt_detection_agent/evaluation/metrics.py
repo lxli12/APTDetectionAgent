@@ -556,7 +556,9 @@ def summarize_ranked_scores(
         "evaluation_scope": scope,
         "campaign_hits": sorted(hits),
         "first_hit": {key: first_hits.get(key) for key in sorted(attacks)},
+        "positive_nodes": sorted(predicted & truth),
         "false_positive_nodes": sorted(predicted - truth),
+        "false_negative_nodes": sorted(truth - predicted),
         "candidate_count": card_count,
         **({"curve": curve} if include_curve else {}),
         "selection": "method_native_selection_or_benign_threshold_no_truncation",
@@ -565,17 +567,23 @@ def summarize_ranked_scores(
 
 
 def write_effectiveness(out, result):
-    """小型指标与逐点明细分开保存；单事件阶跃图无额外信息，不再绘制。"""
+    """指标与 TP、FP、FN 节点明细分开保存；positive 文件仅指 TP。"""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    summary = {
-        k: v for k, v in result.items() if k not in ("curve", "false_positive_nodes")
+    details = {
+        "positive_nodes": "positive-nodes.csv",
+        "false_positive_nodes": "false-positive-nodes.csv",
+        "false_negative_nodes": "false-negative-nodes.csv",
     }
-    summary["details"] = {"false_positive_nodes": "false-positive-nodes.csv"}
-    with (out / "false-positive-nodes.csv").open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["node_uuid"])
-        writer.writerows((node,) for node in result["false_positive_nodes"])
+    summary = {
+        k: v for k, v in result.items() if k != "curve" and k not in details
+    }
+    summary["details"] = details
+    for key, filename in details.items():
+        with (out / filename).open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["node_uuid"])
+            writer.writerows((node,) for node in result[key])
     atomic_json(out / "metrics.json", summary, indent=2)
     return summary
 

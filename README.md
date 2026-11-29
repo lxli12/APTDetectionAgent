@@ -437,7 +437,9 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `results/M/metrics.json` | 独立评估效果、攻击命中及检测时延；未检出的延迟为 null |
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
 | `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |
-| `results/M/false-positive-nodes.csv` | 每行一个误报节点 UUID |
+| `results/M/positive-nodes.csv` | TP：正确检出的攻击节点，每行一个 UUID |
+| `results/M/false-positive-nodes.csv` | FP：误报节点，每行一个 UUID |
+| `results/M/false-negative-nodes.csv` | FN：评估节点总体内未检出的攻击节点，每行一个 UUID |
 | `results/M/resources.json` 的 `evaluation_process` | 本方法独立测试的协调进程与子进程开销；各方法分别保存，不写共享统计文件 |
 
 四个 detector 各自在常驻进程中执行，同窗并行、跨窗有序。Agent 在第 k 窗调查时，环境可预取第 k+1 窗，未来评分不进入当前可见数据。15min 是事件时间区间 `[t,t+900s)`，没有等待 900 秒的逻辑。
@@ -456,3 +458,5 @@ Detector clue windows are directly readable at `runtime/environment/windows/win-
 All four detectors publish `model/weights.pt` and a method-root `calibration.json`. ORTHRUS stores its initialization neighbors in `model/state/neighbors.pt`; NODLINK stores inference RNG state in `model/state/inference-rng.pt`. Selection records live only in `results/<method>/fit.json`; deployment never scans epoch directories or a model-selection file. ORTHRUS feature windows use `features/train/win-*.pt` and `features/validation/win-*.pt`.
 
 Training shows the current epoch and completed batches with the latest batch loss, without an extra completion summary per epoch. Normal calibration has its own progress followed by the actual threshold/source/rule. Unknown-length iterators show completed items and elapsed time rather than a fabricated percentage or remaining time.
+
+Detector evaluation exports TP, FP and FN node lists to separate CSV files with a `node_uuid` header; `positive-nodes.csv` means true positives only. Lists are deduplicated across windows and referenced by `metrics.json`, rather than copied into it. FN excludes ground-truth nodes outside the evaluation population. Attack detection delay is event time: the first qualifying anomalous card's window publication boundary minus the official attack start, in seconds; a qualifying card contains at least one node from that campaign and its publication boundary is not earlier than the attack start. Undetected campaigns have null delay. This does not include wall-clock inference or queuing time.
