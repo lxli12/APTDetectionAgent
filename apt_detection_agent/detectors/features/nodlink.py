@@ -20,6 +20,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 from apt_detection_agent.preprocessing.graphs import NATIVE_TYPES, readonly_store
 from apt_detection_agent.utils.configuration import SEED
+from apt_detection_agent.utils.runtime import log, log_tqdm
 from apt_detection_agent.utils.storage import atomic_json
 
 FILE_OPERATIONS = {
@@ -47,6 +48,7 @@ class NodlinkFeatures:
         """依次准备行为语料、拟合两套词向量，再计算权重和进程训练向量。"""
         output = Path(output)
         output.mkdir(parents=True, exist_ok=True)
+        log("NODLINK features: collecting normal process behaviors")
         records = training_behaviors(store)
         if not records:
             raise ValueError("NODLINK requires representable normal process behavior")
@@ -68,7 +70,9 @@ class NodlinkFeatures:
         for name, vector in zip(names, stability_vectors, strict=True):
             grouped[name].append(vector)
         stability = {}
-        for name, values in grouped.items():
+        for name, values in log_tqdm(
+            grouped.items(), "NODLINK process stability", unit="process"
+        ):
             if len(values) > self.config["stability"]["max_samples"]:
                 values = np.asarray(values)[
                     np.random.choice(
@@ -98,17 +102,22 @@ class NodlinkFeatures:
             negative=settings["negative"],
             seed=SEED,
         )
+        log(f"NODLINK {path.name}: building FastText vocabulary")
         model.build_vocab(corpus)
+        log(f"NODLINK {path.name}: training FastText ({settings['epochs']} epochs)")
         model.train(
             corpus, epochs=settings["epochs"], total_examples=model.corpus_count
         )
+        log(f"NODLINK {path.name}: saving FastText")
         model.save(str(path))
         return model
 
     def _object_weights(self, records):
         """按原码的全部行为行统计近义词对象出现的进程集合，并计算逆频率。"""
         names, vectors, frequency = [], [], defaultdict(set)
-        for index, record in enumerate(records):
+        for index, record in enumerate(
+            log_tqdm(records, "NODLINK object vocabulary", unit="process")
+        ):
             for line in record:
                 tokens = sanitize_string(line)
                 if not tokens:
@@ -122,9 +131,12 @@ class NodlinkFeatures:
                         ).tolist()
                     )
                 frequency[name].add(index)
+        log("NODLINK object weights: computing cosine similarity matrix")
         similarities = cosine_similarity(np.asarray(vectors))
         weights = {}
-        for index, name in enumerate(names):
+        for index, name in enumerate(
+            log_tqdm(names, "NODLINK object weights", unit="object")
+        ):
             present = set(frequency[name])
             for neighbor in np.where(
                 similarities[index] > self.config["stability"]["similarity"]
@@ -137,7 +149,7 @@ class NodlinkFeatures:
         """按原码先编码命令，再聚合相邻对象的加权向量，保留记录次序。"""
         mean_weight = np.mean(list(self.weights.values()))
         vectors, names, stability_vectors = [], [], []
-        for record in records:
+        for record in log_tqdm(records, "NODLINK process vectors", unit="process"):
             tokens = [value for line in record if (value := sanitize_string(line))]
             if not tokens:
                 raise ValueError("NODLINK normal behavior has no usable tokens")

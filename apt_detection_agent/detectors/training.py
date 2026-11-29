@@ -467,7 +467,9 @@ def train_velox(prepared, output, settings):
     for epoch in log_tqdm(range(optimization["epochs"]), "VELOX training"):
         network.train()
         losses = []
-        for graph in graphs["train"]:
+        for graph in log_tqdm(
+            graphs["train"], f"VELOX epoch {epoch + 1} train", unit="window"
+        ):
             for batch in features.batches(graph, device):
                 optimizer.zero_grad()
                 loss = network(batch)
@@ -491,7 +493,9 @@ def train_velox(prepared, output, settings):
     with torch.no_grad():
         maximum = max(
             network(batch, inference=True).max().item()
-            for graph in graphs["validation"]
+            for graph in log_tqdm(
+                graphs["validation"], "VELOX validation calibration", unit="window"
+            )
             for batch in features.batches(graph, device)
         )
     atomic_json(
@@ -540,7 +544,9 @@ def train_orthrus(prepared, output, settings):
         model.encoder.reset_state()
         losses = []
         model.train()
-        for graph in train:
+        for graph in log_tqdm(
+            train, f"ORTHRUS epoch {epoch + 1} train", unit="window"
+        ):
             graph.to(device)
             graph_losses = []
             for batch in orthrus.batch_loader_factory(
@@ -571,7 +577,9 @@ def train_orthrus(prepared, output, settings):
     model.eval()
     maximum = -math.inf
     with torch.no_grad():
-        for graph in validation:
+        for graph in log_tqdm(
+            validation, "ORTHRUS validation calibration", unit="window"
+        ):
             graph.to(device)
             for batch in orthrus.batch_loader_factory(
                 cfg, graph, model.graph_reindexer
@@ -661,6 +669,7 @@ def train_nodlink(prepared, output, settings):
     )
     scorer = NodlinkScorer(model, stability)
     # 同一整数编号直接对应进程名，校准与在线评分共用稳定性加权公式。
+    log("NODLINK calibration: scoring normal training processes")
     scores = scorer.score(
         dict(enumerate(vectors)),
         {index: {"newname": name} for index, name in enumerate(names)},

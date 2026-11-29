@@ -30,6 +30,7 @@ from apt_detection_agent.utils.configuration import MethodPaths, SEED
 from apt_detection_agent.utils.runtime import (
     append_metrics,
     finite_loss,
+    log_tqdm,
     plot_metrics,
     record_run,
     resume_metrics,
@@ -99,7 +100,7 @@ def train(config):
     model.enable_input_require_grads()
     model.config.use_cache = False
     lengths = []
-    for s in samples:
+    for s in log_tqdm(samples, "SFT input tokenization", unit="sample"):
         row = tokenize_target(s, tokenizer, 10**9)
         lengths.append(len(row["input_ids"]))
     sequence_length = min(
@@ -215,7 +216,9 @@ def train(config):
     # 按配置轮数平衡采样训练，并在更新后保存恢复状态。
     for epoch in range(config["epochs"]):
         order = balanced_order(eligible, epoch)
-        for begin in range(0, len(order), batch):
+        for begin in log_tqdm(
+            range(0, len(order), batch), f"SFT epoch {epoch + 1} updates", unit="update"
+        ):
             if step < resume_step:
                 step += 1
                 continue

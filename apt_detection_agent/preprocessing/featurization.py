@@ -151,7 +151,7 @@ def featurize_orthrus(store, output, settings):
             directory = feature_dir / target
             directory.mkdir(exist_ok=True)
             for window, edges in log_tqdm(
-                graph_windows(db, split), f"ORTHRUS {split} features"
+                graph_windows(db, split), f"ORTHRUS {split} features", unit="window"
             ):
                 graph, _ = features.encode(edges, nodes)
                 torch.save(graph, directory / f"{window:012d}.pt")
@@ -180,7 +180,10 @@ def featurize_ocr(index, profile):
     """仅拟合正常训练时间范围，按窗口变换训练和验证数据。"""
     views = {
         role: [
-            json.loads(Path(item["path"]).read_text()) for item in index["views"][role]
+            json.loads(Path(item["path"]).read_text())
+            for item in log_tqdm(
+                index["views"][role], f"OCR load {role} windows", unit="window"
+            )
         ]
         for role in ("train", "validation")
     }
@@ -189,6 +192,7 @@ def featurize_ocr(index, profile):
         **profile,
         "num_relations": 2 * len(typed_relation_vocabulary(vocabulary)),
     }
+    log("OCR features: fitting normal training time bounds")
     time_bounds = fit_time_bounds(views["train"])
     features = {
         role: [

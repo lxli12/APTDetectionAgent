@@ -582,7 +582,7 @@ class OrthrusRuntime:
         )
         self.history = vars(full)
         self.history_ids = torch.arange(sum((len(graph.src) for graph in normal)))
-        for graph in log_tqdm(validation, "Initializing observed normal history"):
+        for graph in log_tqdm(validation, "ORTHRUS initialize normal validation history", unit="window"):
             self._score(graph)
         self._compact_history()
         self.initial = self.snapshot()

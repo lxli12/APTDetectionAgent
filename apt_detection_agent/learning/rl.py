@@ -29,6 +29,7 @@ from apt_detection_agent.utils.configuration import MethodPaths, SEED, context_s
 from apt_detection_agent.utils.runtime import (
     append_metrics,
     finite_loss,
+    log_tqdm,
     plot_metrics,
     record_run,
     resume_metrics,
@@ -199,7 +200,9 @@ def train(config):
     # 按配置轮数顺序执行采样组、独立奖励与策略优化。
     for epoch in range(config.get("epochs", 2)):
         # 按预先确定的公开任务清单顺序训练；此处不读取测试标签。
-        for episode_index, episode in enumerate(episodes):
+        for episode_index, episode in enumerate(
+            log_tqdm(episodes, f"RL epoch {epoch + 1} episodes", unit="episode")
+        ):
             if version < resume_version:
                 version += 1
                 continue

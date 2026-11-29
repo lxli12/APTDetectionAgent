@@ -19,7 +19,7 @@ from apt_detection_agent.detectors.features import (
 )
 from apt_detection_agent.preprocessing.graphs import fuse_window
 from apt_detection_agent.utils.configuration import SEED
-from apt_detection_agent.utils.runtime import log_tqdm
+from apt_detection_agent.utils.runtime import log, log_tqdm
 
 rel2id = {
     1: "EVENT_CONNECT",
@@ -99,6 +99,7 @@ class OrthrusFeatures:
             corpus[label] = self.tokens(kind, label)
         corpus = list(corpus.values())
         opts = self.options
+        log("ORTHRUS word vectors: building vocabulary and training first epoch")
         self.text = Word2Vec(
             corpus,
             vector_size=self.cfg.edge_featurization.embed_nodes.emb_dim,
@@ -111,18 +112,24 @@ class OrthrusFeatures:
             negative=opts.negative,
             seed=SEED,
         )
-        for _ in log_tqdm(range(opts.epochs - 1), "ORTHRUS text training"):
+        for _ in log_tqdm(
+            range(opts.epochs - 1),
+            f"ORTHRUS word vectors (epochs 2–{opts.epochs})",
+            unit="epoch",
+        ):
             self.text.train(
                 corpus,
                 epochs=1,
                 total_examples=len(corpus),
                 compute_loss=opts.compute_loss,
             )
+        log("ORTHRUS word vectors: normalizing and saving")
         # 等价于原码 init_sims(replace=True)，训练后将冻结词向量归一化。
         self.text.wv.fill_norms(force=True)
         self.text.wv.vectors = self.text.wv.get_normed_vectors()
         self.text.wv.norms = np.ones(len(self.text.wv), dtype=np.float32)
         self.text.save(str(path))
+        log("ORTHRUS word vectors: saved; preparing window features")
 
     def vector(self, node):
         """按原位置权重计算文本向量，未知词使用零向量。"""

@@ -46,6 +46,7 @@ class VeloxFeatures:
                 seen.add(label)
                 corpus.append(tokenize_label(label, kind))
         settings = self.config["text"]
+        log("VELOX word vectors: building vocabulary and training first epoch")
         self.text = Word2Vec(
             corpus,
             alpha=settings["alpha"],
@@ -59,7 +60,11 @@ class VeloxFeatures:
             negative=settings["negative"],
             seed=SEED,
         )
-        for _ in log_tqdm(range(settings["epochs"] - 1), "VELOX word vectors"):
+        for _ in log_tqdm(
+            range(settings["epochs"] - 1),
+            f"VELOX word vectors (epochs 2–{settings['epochs']})",
+            unit="epoch",
+        ):
             self.text.running_training_loss = 0
             self.text.train(
                 corpus,
