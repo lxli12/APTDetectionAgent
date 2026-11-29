@@ -236,10 +236,10 @@ Shared preparation is CPU work and records the first invocation in `results/shar
 
 Default preparation publishes preprocessing resources, selected model weights, method-specific benign calibration and a verified runtime manifest. It does not run test inference, publish test scores, or calculate label-based metrics. The Agent's detector service computes scores for each released window.
 
-Standalone detector testing loads the existing frozen artifacts and reuses the environment's complete 15-minute windows. It runs all enabled detectors concurrently, without an LLM or retraining. Labels are loaded only after inference finishes:
+Standalone detector testing loads the existing frozen artifacts and reuses the environment's complete 15-minute windows. Each invocation tests only `--detector_name` on the physical `--gpu` index, without an LLM or retraining. Run four independent tmux sessions to test four methods; Agent-time four-detector inference remains unchanged. Labels are loaded only after inference finishes:
 
 ```bash
-bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/eval_det_base.sh --config configs/detectors.yaml --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1 --detector_name velox --gpu 6
 ```
 
 Each experiment uses `outputs/<datasets_name>/<exp_name>/`. Evaluation writes metrics, false positives, window measurements and resource summaries to `results/<method>/`; scores have one copy under `predictions/<method>/`. `--exp_name` is required and has no default. Results include node confusion counts, precision/recall/F1/MCC, per-attack node coverage and hits, first post-start detection delay, window inference time and peak resources. Undetected attacks have a null delay. Window timing includes visible-node lookup, feature transformation, frozen scoring, state update and IPC. Dataset names select execution inputs; the research train/test partition lists remain metadata and learning boundaries.
@@ -407,7 +407,7 @@ The organization draws on the explicit task/observation separation in [SWE-agent
 ```bash
 bash scripts/data_process.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
 bash scripts/run_detectors.sh --datasets_name cadets_e3 theia_e3 --detector_name velox --gpu 6 --exp_name baseline_v1
-bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1
+bash scripts/eval_det_base.sh --datasets_name cadets_e3 theia_e3 --exp_name baseline_v1 --detector_name velox --gpu 6
 bash scripts/run_agent.sh prepare --datasets_name cadets_e3 --exp_name baseline_v1 --model local
 bash scripts/run_agent.sh run --datasets_name cadets_e3 --exp_name baseline_v1
 bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
@@ -438,7 +438,7 @@ bash scripts/eval_agent.sh --datasets_name cadets_e3 --exp_name baseline_v1
 | `results/M/resources.json` | 检测器预处理、训练校准、装载与推理统计；Agent 保存调查用量 |
 | `results/M/windows.json` | 本方法逐窗耗时、工作进程 PID、资源峰值及输入覆盖 |
 | `results/M/false-positive-nodes.csv` | 每行一个误报节点 UUID |
-| `runtime/resources.json` | 整组装载、并行窗口耗时及同时采样 RSS，单独保存一次 |
+| `results/M/resources.json` 的 `evaluation_process` | 本方法独立测试的协调进程与子进程开销；各方法分别保存，不写共享统计文件 |
 
 四个 detector 各自在常驻进程中执行，同窗并行、跨窗有序。Agent 在第 k 窗调查时，环境可预取第 k+1 窗，未来评分不进入当前可见数据。15min 是事件时间区间 `[t,t+900s)`，没有等待 900 秒的逻辑。
 

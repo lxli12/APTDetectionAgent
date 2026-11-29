@@ -12,7 +12,7 @@ from apt_detection_agent.detectors.artifacts import (
     load_deployment,
     write_score_shards,
 )
-from apt_detection_agent.detectors.configuration import load_config
+from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS, load_config
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends
 from apt_detection_agent.environment.apt_env import TimeGatedReplayEngine
 from apt_detection_agent.environment.windows import SourceCalendar, ToolExecution
@@ -26,7 +26,6 @@ from apt_detection_agent.preprocessing.dataset import DatasetAdapter
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import (
     WINDOW_NS,
-    load_yaml,
     project_paths,
     resource_root,
 )
@@ -35,30 +34,46 @@ from apt_detection_agent.utils.storage import atomic_json
 
 
 def main(argv=None):
-    """按明确指定的数据集执行冻结检测器测试，不调用训练或语言模型。"""
+    """按必填数据集、方法和 GPU 执行独立测试，不调用训练或语言模型。"""
     parser = argparse.ArgumentParser(
         description="Test frozen detectors on 15-minute environment windows"
     )
-    parser.add_argument("--config", type=Path, default=Path("configs/detectors.yaml"))
+    parser.add_argument(
+        "--config", type=Path, default=resource_root() / "configs/detectors.yaml"
+    )
     parser.add_argument("--datasets_name", nargs="+", required=True)
     parser.add_argument("--exp_name", required=True)
+    parser.add_argument(
+        "--detector_name", choices=list(CALIBRATION_SPLITS), required=True
+    )
+    parser.add_argument(
+        "--gpu", type=int, required=True,
+        help="服务器原始 GPU 编号，不做可见设备映射",
+    )
     args = parser.parse_args(argv)
+    if args.gpu < 0:
+        parser.error("--gpu must be a nonnegative physical GPU index")
     config = load_config(args.config, args.exp_name)
     if not set(args.datasets_name) <= config.partitions.keys():
         parser.error("unknown dataset")
     for dataset in dict.fromkeys(args.datasets_name):
         print(
-            json.dumps(evaluate_dataset(config, dataset), ensure_ascii=False),
+            json.dumps(
+                evaluate_dataset(config, dataset, args.detector_name, args.gpu),
+                ensure_ascii=False,
+            ),
             flush=True,
         )
 
 
-def evaluate_dataset(config, dataset):
+def evaluate_dataset(config, dataset, detector_name, gpu):
     """先完成无标签推理并保存唯一评分流，再加载标签生成逐方法评估。"""
     selected = {
         spec.template_id: spec
         for spec in config.detectors
-        if spec.enabled and dataset in spec.supported_partitions
+        if spec.enabled
+        and spec.template_id == detector_name
+        and dataset in spec.supported_partitions
     }
     if not selected:
         raise ValueError("no enabled detector for selected dataset")
@@ -67,6 +82,8 @@ def evaluate_dataset(config, dataset):
         name: load_deployment(path.artifacts / "deployment.json")[0]
         for name, path in paths.items()
     }
+    for artifact in artifacts.values():
+        artifact["runtime_backend"]["device"] = f"cuda:{gpu}"
     outputs = {name: path.results for name, path in paths.items()}
     predictions = {name: path.predictions for name, path in paths.items()}
     for name, output in outputs.items():
@@ -95,9 +112,6 @@ def evaluate_dataset(config, dataset):
                 },
                 adapter,
             )
-            execution = load_yaml(resource_root() / "configs/execution.yaml")[
-                "detector_inference"
-            ]
             manager = FrozenDetectorRegistry(
                 dataset,
                 artifacts,
@@ -106,7 +120,7 @@ def evaluate_dataset(config, dataset):
                 backends=backends,
                 measurement_mode=True,
                 concurrency_profile={
-                    "workers": execution["workers"],
+                    "workers": 1,
                     "order": list(selected),
                 },
             )
@@ -123,15 +137,6 @@ def evaluate_dataset(config, dataset):
             backend.close()
         adapter.close()
     # 测试标签只在冻结推理全部结束后读取，不参与模型、阈值或状态选择。
-    shared_path = config.paths(dataset, "shared").root / "runtime/resources.json"
-    atomic_json(
-        shared_path,
-        {
-            "loading": loading,
-            "inference": pipeline,
-            "scope": "shared coordinator and detector children; CPU time and GPU counters belong to coordinator only",
-        },
-    )
     metadata = project_paths(config.data_root)["data"]["metadata"]
     attacks, starts = load_ground_truth(metadata, dataset)
     reports = {}
@@ -159,6 +164,12 @@ def evaluate_dataset(config, dataset):
                 **preparation,
                 "loading": loading_by_method[name],
                 "inference": timing[name],
+                "evaluation_process": {
+                    "device": f"cuda:{gpu}",
+                    "loading": loading,
+                    "inference": pipeline,
+                    "scope": "single detector coordinator and child; CPU time and GPU counters belong to coordinator only",
+                },
             },
         )
         result["metadata"] = {
@@ -171,7 +182,12 @@ def evaluate_dataset(config, dataset):
         }
         write_effectiveness(outputs[name], result)
         reports[name] = str(outputs[name] / "metrics.json")
-    return {"dataset": dataset, "reports": reports, "shared_runtime": str(shared_path)}
+    return {
+        "dataset": dataset,
+        "detector": detector_name,
+        "reports": reports,
+        "resources": str(outputs[detector_name] / "resources.json"),
+    }
 
 
 def infer_windows(replay, manager, artifacts, outputs, predictions):
@@ -180,7 +196,8 @@ def infer_windows(replay, manager, artifacts, outputs, predictions):
     observations = {name: [] for name in artifacts}
     parallel_windows = []
     with measure_resources() as total, Progress(
-        total=len(replay.windows), desc="Detector test windows", unit="window"
+        total=len(replay.windows),
+        desc=f"{next(iter(artifacts)).upper()} test windows", unit="window"
     ) as progress:
         while (window := replay.advance()) is not None:
             telemetry = manager.advance_window(

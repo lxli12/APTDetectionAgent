@@ -40,7 +40,7 @@ bash scripts/run_detectors.sh status --datasets_name theia_e3 --detector_name ve
 ## 独立检测测试与 Agent
 
 ```bash
-bash scripts/eval_det_base.sh --datasets_name theia_e3 --exp_name 26112802
+bash scripts/eval_det_base.sh --datasets_name theia_e3 --exp_name 26112802 --detector_name velox --gpu 6
 bash scripts/run_agent.sh prepare --datasets_name theia_e3 --exp_name 26112802 --model glm-5.3
 bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name 26112802
 bash scripts/eval_agent.sh --datasets_name theia_e3 --exp_name 26112802
@@ -71,3 +71,5 @@ bash scripts/run_agent.sh run --datasets_name theia_e3 --exp_name branch_win10 -
 本地代码、说明和脚本统一提交 `main`；当前 `docs/` 随代码发布，历史 `docs/archive/` 忽略。服务器业务源码应在启动前同步，不对正在运行的任务热改。
 
 训练原位显示当前 epoch 的 batch 进度和最近 batch loss，不逐轮保留结束摘要。正常校准单独显示进度，完成后报告实际阈值、来源和规则。没有已知总数的迭代器只报已处理数量与耗时，不显示 `0%`、`?` 或虚假的剩余时间。
+
+独立测试可在四个 tmux 中分别执行同一脚本，将 `--detector_name` 依次设为 `velox`、`orthrus`、`nodlink`、`ocr_apt`；每条命令均显式提供 `--gpu 6`。无需四份配置文件。每个进程只装载指定方法，测试协调开销写入该方法的 `resources.json`，不覆盖其他方法；Agent 的四路并发配置不变。

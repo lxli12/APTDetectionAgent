@@ -35,7 +35,7 @@
 |---|---|
 | `scripts/data_process.sh` | CPU 共享正常窗口和图准备；数据集、实验名必填。 |
 | `scripts/run_detectors.sh` | 一个指定方法的特征化、训练和校准；数据集、方法、GPU、实验名必填。 |
-| `scripts/eval_det_base.sh` | 已冻结 detector 的独立窗口推理和评价。 |
+| `scripts/eval_det_base.sh` | 指定一个已冻结 detector 的窗口推理和评价；数据集、方法、GPU、实验名必填。 |
 | `scripts/run_agent.sh` | 按模型名准备任务、运行与恢复调查。 |
 | `scripts/eval_agent.sh` | 读取已保存调查进行评价。 |
 | `scripts/train_sft.sh`、`scripts/train_rl.sh` | 独立策略学习阶段。 |
@@ -82,3 +82,5 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 当前文档随代码发布；`docs/archive/` 保存本地历史设计与实验证据，不参与当前运行，也不上传 GitHub。
 
 四种方法的选模规则和轮次统一在 `results/<method>/fit.json`。不再生成 `model-selection.json`，不搜索 `model_epoch_*`。ORTHRUS 的正常特征目录为 `features/train/` 和 `features/validation/`，文件名为 `win-000001.pt` 等。成功发布会清除任务状态里的旧 `error_type`。
+
+独立测试每次只选择一个方法，`--gpu` 使用原始设备编号。四个 tmux 可以分别选择四种方法，评分位于各自 `predictions/<method>/`，评价及协调进程统计位于各自 `results/<method>/`；不再共同写 `runtime/resources.json`。测试不修改冻结配置、模型、校准或 Agent 推理设备。

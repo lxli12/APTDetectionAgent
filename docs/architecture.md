@@ -6,7 +6,7 @@
 
 1. `scripts/data_process.sh` 独立准备数据集正常 train/validation 窗口和共享 SQLite 图。
 2. `scripts/run_detectors.sh` 仅对指定方法做特征化、训练、正常校准和冻结发布。多个 tmux 可以分别训练不同方法，共享准备不在训练中隐式重建。
-3. 独立 detector 测试与 Agent 复用相同的冻结窗口推理服务；每个窗口内按 `detector_inference.workers` 并发，单个 detector 跨窗口保持顺序。
+3. 独立 detector 测试每次指定一个方法和 GPU，与 Agent 复用相同的冻结窗口推理实现；Agent 每个窗口内按 `detector_inference.workers` 并发，单个 detector 跨窗口保持顺序。
 4. Agent 调查当前可见窗口，保存决策、记忆和窗口检查点；标签只进入独立评价及学习奖励。
 
 `preprocessing/dataset.py` 管公开元数据和 Parquet 查询，`events.py` 管窗口导出，`graphs.py` 管图存储，`featurization.py` 管共享准备和方法特征。`detectors/training.py` 管训练与校准，`native.py` 管常驻方法进程，`service.py` 管并发发布。`environment/apt_env.py` 管工具、回放和可见性；`agent/` 管模型、上下文、记忆、决策与恢复；`learning/` 和 `evaluation/` 分别负责学习与独立评价。
