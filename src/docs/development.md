@@ -154,12 +154,11 @@ tar -xf "$DEPLOY_ROOT/APTDetectionAgent-src.tar" -C "$STAGED_CODE"
 mkdir -p "$DEPLOY_ROOT/src"
 rsync -aiI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
 rm -f -- "$DEPLOY_ROOT/APTDetectionAgent-src.tar"
-sed -n '1,24p' "$DEPLOY_ROOT/src/configs/paths.yaml"
 REMOTE
 )
 ```
 
-上传成功后末尾直接显示服务器 `src/configs/paths.yaml`。容器内对应 `/workspace/APTDetectionAgent/src/configs/paths.yaml`；外层遗留的 `configs/paths.yaml` 不是当前源码入口。已经 prepare 的实验在 outputs 中保存了独立配置快照，上传不改写它；要采用新路径，用新实验名重新 prepare，再 run。
+容器内当前配置位于 `/workspace/APTDetectionAgent/src/configs/paths.yaml`；外层遗留的 `configs/paths.yaml` 不是当前源码入口。已经 prepare 的实验在 outputs 中保存了独立配置快照，上传不改写它；要采用新路径，用新实验名重新 prepare，再 run。
 
 只在 `src/` 删除旧文件和替换配置。外层 `.venv`、`.env`、`.cache`、数据和 outputs 都不被同步删除；本地临时归档、索引和服务器上传归档会清理。命令不提交或推送 Git；使用临时索引写入可复用的 Git 对象与树，原暂存内容保留。若宿主机返回 src 权限不足，先处理本项目目录的写权限，不扩大删除范围或更改别人的目录。
 
