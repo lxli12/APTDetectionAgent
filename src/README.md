@@ -6,7 +6,7 @@ An evidence-grounded LLM Agent for streaming provenance investigation, with reus
 
 ## Source and runtime layout
 
-`src/` contains all deployable code, configuration, documentation, licenses and public metadata. Mirror this directory as a unit, including configuration and defaults; remove obsolete files only inside `src/`. Keep `.venv`, `.venv-learning`, `.env`, caches, datasets and outputs in the outer project directory. Deployment commands are in [development.md](docs/development.md#服务器代码替换与运行资源保留).
+`src/` contains all deployable code, configuration, documentation, licenses and public metadata. Mirror this directory as a unit, including configuration and defaults; remove obsolete files only inside `src/`. Keep `.venv`, `.env`, caches, datasets and outputs in the outer project directory. Deployment commands are in [development.md](docs/development.md#服务器代码替换与运行资源保留).
 
 ## Installation
 
@@ -74,8 +74,8 @@ These instructions do not require installing the project in editable mode.
 Launch scripts switch to `src/` before invoking the package and select the environment in its parent directory. `configs/paths.yaml` uses `root: ..`; metadata is published under `src/data/metadata`, while datasets and outputs remain outside the replaceable source tree.
 Install the original tokenizer resources once with `python -m nltk.downloader punkt punkt_tab`; use `NLTK_DATA` when they live in a custom directory.
 
-The selected GPU build is PyTorch 2.8.0 with CUDA 12.6 wheels and matching PyG
-extensions. See the [PyTorch version instructions](https://pytorch.org/get-started/previous-versions/).
+The unified environment uses PyTorch 2.10.0 with CUDA 12.8 wheels and matching PyG
+extensions. `requirements-learning.txt` includes `requirements.txt` and adds local Qwen inference, SFT and RL dependencies to the same `.venv`; follow the staged installation and CUDA validation in [the learning guide](docs/sft-rl.md#统一配置与命名). See the [PyTorch version instructions](https://pytorch.org/get-started/previous-versions/).
 The host NVIDIA driver must support the selected build; installing Python
 packages does not install or upgrade the host driver. The CUDA version shown
 by `nvidia-smi` describes driver capability, not an installed CUDA Toolkit.

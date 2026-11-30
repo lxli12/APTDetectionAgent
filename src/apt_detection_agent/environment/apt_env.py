@@ -91,7 +91,8 @@ def prepare_agent_environment(
     if detector_gpu is not None:
         runtime["devices"] = {name: f"cuda:{detector_gpu}" for name in runtime["devices"]}
     if detector_python is not None:
-        runtime["python"] = str(Path(detector_python).resolve())
+        # 保留虚拟环境入口，不能沿符号链接解析到不含项目依赖的基础解释器。
+        runtime["python"] = str(Path(detector_python).absolute())
     configuration = load_config(settings["detector_configuration"], settings["prepare_path"])
     specifications = {spec.template_id: spec for spec in configuration.detectors if spec.enabled}
     selected = settings["detectors"]

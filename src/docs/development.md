@@ -94,7 +94,6 @@ API 每次请求等待 60 秒，首次失败后最多额外重试 10 次，退�
 APTDetectionAgent/
 ├── src/                     完整发布单元：源码、配置、脚本、文档、许可证、公开元数据
 ├── .venv/                   检测器/Agent 已配置环境
-├── .venv-learning/          独立学习环境（如果已安装）
 ├── .env                     凭据，继续由现有激活配置加载
 ├── .cache/                  下载和工具缓存
 ├── data/                    数据集、SFT 语料和 RL 片段
@@ -102,7 +101,7 @@ APTDetectionAgent/
 └── punkt_tab.zip 等         服务器已有资源，保持原位
 ```
 
-`src/configs/paths.yaml` 的 `root: ..` 指向外层运行根目录，`data.metadata: src/data/metadata` 指向随源码发布的元数据；解释器、数据集和 outputs 按同一 root 解析。model_root 仍按运行根目录解析，保留原模型目录关系。只在这里维护路径，本地与服务器均按相对布局工作，无需各自保存一份默认配置。脚本的默认环境是 `src/` 上一级的 `.venv` 或 `.venv-learning`，`PYTHON` 仍可显式指定解释器。
+`src/configs/paths.yaml` 的 `root: ..` 指向外层运行根目录，`data.metadata: src/data/metadata` 指向随源码发布的元数据；解释器、数据集和 outputs 按同一 root 解析。model_root 仍按运行根目录解析，保留原模型目录关系。只在这里维护路径，本地与服务器均按相对布局工作，无需各自保存一份默认配置。脚本的默认环境是 `src/` 上一级的 `.venv`，`PYTHON` 仍可显式指定解释器。
 
 在本地仓库根目录完成提交后，只打包发布目录：
 
@@ -144,3 +143,311 @@ bash scripts/run_agent.sh run \
 ```
 
 这只是部署和启动说明，不会自动修改服务器或更新其 Python 环境。
+
+## 统一环境迁移与双实验
+
+以下流程统一使用 `.venv`。2026-11-30 只读核对的服务器信息及兼容边界见 [sft-rl.md](sft-rl.md#统一配置与命名)。本节是待执行命令，不表示服务器已经迁移或通过 GPU/模型测试。依赖采用已固定的组合，不执行不受约束的 latest 升级；Torch 2.10.0 来自当前 vLLM 0.19.1 的依赖要求。现有 550 驱动满足 CUDA 12.x 小版本兼容最低要求，但实际 PTX/JIT 路径必须通过下述测试；若失败，停止并让管理员处理驱动，不修改共享驱动或全局 CUDA。
+
+### 1. 每次从本地上传完整 src
+
+在 Mac 的本地终端执行。先提交希望发布的修改；归档使用当前本地已提交的 HEAD，不会自动包含未提交内容，也不依赖服务器有 Git 仓库。更新前结束自己正在使用此源码或 `.venv` 的实验。
+
+```bash
+(
+set -euo pipefail
+cd /Users/llliiix/APTDetectionAgent
+ARCHIVE=$(mktemp /tmp/APTDetectionAgent-src.XXXXXX)
+git archive --format=tar HEAD:src > "$ARCHIVE"
+scp "$ARCHIVE" yuxin-lexin@182.44.36.83:/data1/lexinLi/APTDetectionAgent/APTDetectionAgent-src.tar
+ssh yuxin-lexin@182.44.36.83 'bash -se' <<'REMOTE'
+DEPLOY_ROOT=/data1/lexinLi/APTDetectionAgent
+STAGED_CODE=$(mktemp -d)
+tar -xf "$DEPLOY_ROOT/APTDetectionAgent-src.tar" -C "$STAGED_CODE"
+mkdir -p "$DEPLOY_ROOT/src"
+rsync -aiI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
+rm -r -- "$STAGED_CODE"
+REMOTE
+rm -- "$ARCHIVE"
+)
+```
+
+只在 `src/` 删除旧文件和替换配置。外层 `.venv`、`.env`、`.cache`、数据和 outputs 都不被同步删除。若宿主机返回 src 权限不足，先处理本项目目录的写权限，不扩大删除范围或更改别人的目录。
+
+### 2. 进入指定容器并备份环境（迁移仅执行一次）
+
+在服务器终端执行：
+
+```bash
+ssh yuxin-lexin@182.44.36.83
+sudo /usr/bin/docker exec -it --user 0 --workdir /workspace lexin_docker /bin/bash
+```
+
+以下都在容器内执行。先停止自己旧版本的 Agent/训练作业；不要停止其他人的任务。备份保留原环境和激活时自动读取 `.env` 的配置。
+
+```bash
+cd /workspace/APTDetectionAgent
+ENV_BACKUP="$PWD/.venv.backup-$(date +%Y%m%d-%H%M%S)"
+cp -a .venv "$ENV_BACKUP"
+printf '环境备份：%s\n' "$ENV_BACKUP"
+source .venv/bin/activate
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.free --format=csv
+```
+
+不要把备份当作另一个可直接运行的虚拟环境；其入口仍绑定原路径。恢复时先结束自己的项目进程，再把失败的 `.venv` 移到新的备份名，将上述完整备份放回 `.venv`，使用新终端重新激活。
+
+### 3. 在项目中解包 CUDA 12.8 编译组件
+
+系统 nvcc 12.1 保持原位。以下从 NVIDIA 官方固定版本清单下载构建扩展所需的编译器、头文件及数学库组件，只解包到项目 `.cuda-12.8`，不安装驱动、不调用 apt、不改 `/usr/local/cuda`。这不是第二个 Python 环境。
+
+```bash
+cd /workspace/APTDetectionAgent
+.venv/bin/python - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import urllib.request
+
+root = Path.cwd()
+base = 'https://developer.download.nvidia.com/compute/cuda/redist/'
+with urllib.request.urlopen(base + 'redistrib_12.8.1.json', timeout=60) as response:
+    manifest = json.load(response)
+cache = root / '.cache/cuda-12.8-downloads'
+toolkit = root / '.cuda-12.8'
+cache.mkdir(parents=True, exist_ok=True)
+toolkit.mkdir(exist_ok=True)
+for name in ('cuda_nvcc', 'cuda_cudart', 'cuda_cccl', 'cuda_nvrtc', 'cuda_cuobjdump', 'cuda_cupti', 'cuda_profiler_api', 'libcublas', 'libcusparse', 'libcusolver', 'libcurand', 'libcufft', 'libnvjitlink'):
+    item = manifest[name]['linux-x86_64']
+    archive = cache / Path(item['relative_path']).name
+    subprocess.run(['curl', '-fL', '--retry', '10', '--connect-timeout', '30', '-o', str(archive), base + item['relative_path']], check=True)
+    assert hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest() == item['sha256'], archive
+    subprocess.run(['tar', '-xJf', str(archive), '--strip-components=1', '-C', str(toolkit)], check=True)
+    print('已解包', name, manifest[name]['version'])
+PY
+
+# 只更新本项目 .env 的工具链配置，保留原 Key 和其他内容；不会打印文件内容。
+.venv/bin/python - <<'PY'
+from pathlib import Path
+
+path = Path('.env')
+text = path.read_text() if path.exists() else ''
+begin = '# BEGIN APT PROJECT CUDA\n'
+end = '# END APT PROJECT CUDA\n'
+if begin in text:
+    head, remainder = text.split(begin, 1)
+    _, tail = remainder.split(end, 1)
+    text = head + tail
+block = '''# BEGIN APT PROJECT CUDA
+CUDA_HOME="$VIRTUAL_ENV/../.cuda-12.8"
+PATH="$CUDA_HOME/bin:$PATH"
+TORCH_CUDA_ARCH_LIST="8.0"
+XDG_CACHE_HOME="$VIRTUAL_ENV/../.cache"
+PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
+HF_HOME="$XDG_CACHE_HOME/huggingface"
+TORCH_HOME="$XDG_CACHE_HOME/torch"
+TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
+TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/torchinductor"
+CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda"
+# END APT PROJECT CUDA
+'''
+path.write_text(text.rstrip('\n') + '\n' + block)
+path.chmod(0o600)
+PY
+mkdir -p .cache/{pip,huggingface,torch,triton,torchinductor,cuda}
+source .venv/bin/activate
+nvcc --version
+```
+
+这里的 SHA256 是安装时按官方清单核对下载包，不进入 Agent、训练或检测器热路径。`TORCH_CUDA_ARCH_LIST=8.0` 对应本机 A800，只影响本项目扩展构建，不缩减可见 GPU。现有 activate 已确认会读取项目 `.env`，因此后续每次激活都会设置工具链；下载、编译及 CUDA 缓存也限定在本项目 `.cache`。
+
+### 4. 安装统一依赖
+
+先安装 Torch 和构建工具，再安装需编译的扩展；直接将旧 pt28 扩展留下会导致 ABI 不匹配。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+cd src
+python -m pip install --upgrade pip wheel packaging ninja 'setuptools>=77.0.3,<81' 'cmake>=3.26.1'
+TORCH_REQUIREMENT=$(python -c 'from pathlib import Path; print(next(line for line in Path("requirements.txt").read_text().splitlines() if line.startswith("torch==")))')
+python -m pip install "$TORCH_REQUIREMENT" --index-url https://download.pytorch.org/whl/cu128
+python -m pip uninstall -y torch-scatter torch-sparse
+python -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+  torch-scatter==2.1.2 torch-sparse==0.6.18 \
+  --no-index --find-links 'https://data.pyg.org/whl/torch-2.10.0+cu128.html'
+export MAX_JOBS=8
+python -m pip install --no-build-isolation -r requirements-learning.txt
+python -m pip check
+)
+```
+
+若缺少 C++ 编译器、Python 开发头文件、构建失败或依赖冲突，本步骤将退出；不要继续启动实验，也不要用 `--no-deps` 强行安装整套依赖。若只有 nostril GitHub 下载失败，可按 README 中固定源码归档的方式处理；不要更改依赖版本来绕过问题。
+
+### 5. CUDA、PyG 和训练扩展预检
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+cd src
+python - <<'PY'
+from importlib.metadata import version
+import torch
+from torch_scatter import scatter
+from torch_sparse import SparseTensor
+import gensim
+import swift
+import flash_attn
+import fla
+import causal_conv1d
+import trl
+
+for name in ('torch', 'torch-geometric', 'torch-scatter', 'torch-sparse', 'numpy', 'gensim', 'transformers', 'ms-swift', 'vllm'):
+    print(name, version(name))
+for gpu in (4, 5, 6):
+    device = f'cuda:{gpu}'
+    x = torch.randn(256, 256, device=device, dtype=torch.bfloat16)
+    assert torch.isfinite(x @ x).all()
+    index = torch.tensor([0, 1, 0], device=device)
+    result = scatter(torch.ones(3, device=device), index, dim=0)
+    assert result.tolist() == [2.0, 1.0]
+    matrix = SparseTensor(row=index, col=torch.tensor([0, 1, 1], device=device), value=torch.ones(3, device=device), sparse_sizes=(2, 2))
+    assert matrix.matmul(torch.ones(2, 1, device=device)).flatten().tolist() == [2.0, 1.0]
+    torch.cuda.synchronize(gpu)
+    print('CUDA/PyG 实际计算通过：', gpu, torch.cuda.get_device_name(gpu))
+print('包导入和基础 CUDA 扩展检查通过；尚不代表完整训练已验证。')
+PY
+)
+```
+
+### 6. RL 后端短生成检查
+
+只在这一个进程中把物理 GPU 4 映射为可见设备 0；进程退出释放显存。它检查 vLLM 的真实模型加载、编译/生成路径，不运行 SFT/RL 优化步骤，不替代完整训练验证。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+cd src
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4 python - <<'PY'
+from vllm import LLM, SamplingParams
+from transformers import AutoTokenizer
+from apt_detection_agent.agent.model_adapter import render_chat, template_options
+
+model = '/workspace/llm-models/Qwen3.5-9B'
+tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+prompt = render_chat(tokenizer, [{'role': 'user', 'content': '请直接回答：连接正常。'}], template_options({}, False), tokenize=False)
+llm = LLM(model=model, dtype='bfloat16', max_model_len=32768, gpu_memory_utilization=0.5, max_num_seqs=1, limit_mm_per_prompt={'image': 0, 'video': 0})
+result = llm.generate([prompt], SamplingParams(temperature=0, max_tokens=64))
+assert result[0].outputs[0].text.strip(), 'vLLM 返回空结果'
+print('vLLM 实际生成通过：', result[0].outputs[0].text)
+PY
+)
+```
+
+若出现 `unsupported PTX`、`CUDA driver`、`no kernel image` 等错误，到此停止；将实际错误交给管理员核对驱动升级，不能用系统检查、pip check 或 torch.cuda.is_available() 为真替代此测试。不要在升级驱动前自行替换系统 libcuda 或 glibc。
+
+### 7. tmux 一：GLM-5.3 + 四检测器 GPU 5
+
+以上迁移和 GPU 检查均通过后，在容器中创建会话：
+
+```bash
+tmux new-session -s apt_glm53
+```
+
+在该 tmux 内粘贴下述完整块。预检使用真实项目 API 客户端及 GLM tokenizer；单次等待 60 秒、最多重试 10 次沿用统一配置。失败后不会执行 prepare/run。不打印 Key。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+cd src
+python - <<'PY'
+from apt_detection_agent.agent.experiments import model_settings
+from apt_detection_agent.agent.factory import get_model
+from apt_detection_agent.agent.model_adapter import chat_messages
+from apt_detection_agent.utils.configuration import load_yaml
+
+config = model_settings(load_yaml('configs/agent.yaml'), 'glm-5.3')
+policy, builder = get_model(config)
+response = policy.act({'messages': chat_messages('只返回一个 JSON 对象。', {'request': '请返回 {"ok": true}'}), 'max_output_tokens': 1024})
+assert response.decision == {'ok': True}, response.decision
+print('GLM API 与 tokenizer 预检通过；实际模型：', response.raw_response.get('model'))
+PY
+bash scripts/run_agent.sh prepare \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name glm-5-3_test_26113002 --model glm-5.3 \
+  --detector-gpu 5 \
+  --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name glm-5-3_test_26113002
+)
+```
+
+按 Ctrl-b，再按 d 脱离会话，任务继续运行。
+
+### 8. tmux 二：Qwen3.5-9B GPU 4 + 四检测器 GPU 6
+
+回到容器原终端，创建第二个会话：
+
+```bash
+tmux new-session -s apt_qwen35
+```
+
+Qwen 路径是容器可见路径；只在该实验的最终配置中覆盖，不改共享 models.yaml。LLM 显式绑定原始编号 `cuda:4`，检测器四个进程显式绑定 `cuda:6`，不设置整个 Agent 的 CUDA_VISIBLE_DEVICES=4。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+cd src
+python - <<'PY'
+from apt_detection_agent.agent.experiments import model_settings
+from apt_detection_agent.agent.factory import get_model
+from apt_detection_agent.agent.model_adapter import chat_messages
+from apt_detection_agent.utils.configuration import load_yaml
+
+config = model_settings(load_yaml('configs/agent.yaml'), 'local')
+config['policy'].update(base_model_path='/workspace/llm-models/Qwen3.5-9B', device='cuda:4')
+policy, builder = get_model(config)
+response = policy.act({'messages': chat_messages('只返回一个 JSON 对象。', {'request': '请返回 {"ok": true}'}), 'max_output_tokens': 1024})
+assert response.decision == {'ok': True}, response.decision
+print('Qwen 真实权重、官方模板与项目 LocalPolicy 生成通过：', policy.model.device)
+print('统一上下文预算：', builder.model_context['context_window'])
+PY
+bash scripts/run_agent.sh prepare \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen3-5-9b_test_26113002 --model local \
+  --detector-gpu 6 \
+  --detector-python /workspace/APTDetectionAgent/.venv/bin/python \
+  --set policy.base_model_path=/workspace/llm-models/Qwen3.5-9B \
+  --set policy.device=cuda:4
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen3-5-9b_test_26113002
+)
+```
+
+两次实验均采用配置中的四个检测器及 workers=4。准备资源继续读取外层 `outputs/theia_e3/26112802`，新实验分别写入 `outputs/theia_e3/agent/<exp_name>`，不会覆盖旧实验。实验名已存在时使用新的名字，不在旧配置上强行重新 prepare。短生成只能验证短输入路径，完整 32K 调查和 SFT/RL 的显存与训练结果仍须由真实运行确认。
+
+```bash
+tmux ls
+tmux attach-session -t apt_glm53
+# 从会话脱离后再进入另一个。
+tmux attach-session -t apt_qwen35
+```

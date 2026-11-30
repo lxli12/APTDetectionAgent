@@ -6,4 +6,4 @@ set -euo pipefail
 DEFAULT_ARGS=(--config "configs/learning/rl.yaml")
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SOURCE_ROOT"
-exec "${PYTHON:-$SOURCE_ROOT/../.venv-learning/bin/python}" -m apt_detection_agent.learning.rl "${DEFAULT_ARGS[@]}" "$@"
+exec "${PYTHON:-$SOURCE_ROOT/../.venv/bin/python}" -m apt_detection_agent.learning.rl "${DEFAULT_ARGS[@]}" "$@"

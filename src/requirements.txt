@@ -1,20 +1,20 @@
 # 运行依赖；使用 python -m pip install -r requirements.txt 安装。
 --index-url https://pypi.org/simple
---extra-index-url https://download.pytorch.org/whl/cu126
---find-links https://data.pyg.org/whl/torch-2.8.0+cu126.html
+--extra-index-url https://download.pytorch.org/whl/cu128
+--find-links https://data.pyg.org/whl/torch-2.10.0+cu128.html
 
 -r requirements-agent.txt
 
 # 检测器的模型与原生特征依赖
-numpy==1.26.4
+numpy==2.2.6
 # FLASH 使用 PyG NeighborLoader/SAGEConv、Gensim；邻居采样后端使用下方 torch-sparse。
 # MAGIC 使用 PyTorch/PyG 类型图与 scikit-learn kNN；不需要 DGL、XGBoost 或额外词向量包。
-torch==2.8.0+cu126
+torch==2.10.0+cu128
 torch-geometric==2.8.1
 # 不强制预编译 wheel 后缀，允许旧 glibc 系统复用按本机环境编译的同版本扩展。
 torch-scatter==2.1.2
 torch-sparse==0.6.18
-gensim==4.3.3
+gensim==4.4.0
 networkx==3.4.2
 nltk==3.10.4
 yacs==0.1.8

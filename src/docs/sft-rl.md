@@ -4,18 +4,19 @@
 
 ## 统一配置与命名
 
-以下命令从 `src/` 执行；两种环境均放在外层项目目录，更新 src 不重建环境。数据、语料和 outputs 也在外层，路径由 configs/paths.yaml 统一解析。
+以下命令从 `src/` 执行；检测器、API/本地调查、SFT 和 RL 均使用外层 `.venv`，数据、语料和 outputs 也在外层。更新 src 不重建环境，路径由 configs/paths.yaml 统一解析。
 
-检测器环境继续使用 `requirements.txt`（Torch 2.8/CUDA 12.6）；学习与本地学生推理使用独立 `.venv-learning`。学习环境固定 ms-swift 4.6.1、vLLM 0.19.1、Torch 2.10 和 Transformers 5.20.2。vLLM 0.17 的包依赖限制 Transformers <5，因此这里采用同样使用 Torch 2.10、允许 Transformers 5 的 0.19.1。共用 Python 依赖集中在 `requirements-agent.txt`，两种环境各自维护数值计算和 Torch 版本。
+基础依赖及其版本在 `requirements.txt` 唯一维护；`requirements-learning.txt` 引用它，再追加 ms-swift 4.6.1、vLLM 0.19.1、FLA、FlashAttention 和 causal-conv1d。统一使用 Python 3.11、Torch 2.10.0/CUDA 12.8、对应 PyG 扩展和 NumPy 2.2.6。Gensim 改为支持 NumPy 2 的 4.4.0；旧检测器产物仍须经过实际加载和窗口推理验证，不能由包安装成功推断实验等价。
 
-```bash
-python3.12 -m venv ../.venv-learning
-# CUDA 扩展构建前需要已有 Torch；版本直接读取依赖文件。
-../.venv-learning/bin/python -m pip install wheel packaging ninja "$(../.venv-learning/bin/python -c 'from pathlib import Path; print(next(x for x in Path("requirements-learning.txt").read_text().splitlines() if x.startswith("torch==")))')"
-../.venv-learning/bin/python -m pip install --no-build-isolation -r requirements-learning.txt
-```
+2026-11-30 对学校服务器的只读检查：容器 Ubuntu 20.04.5、glibc 2.31、Python 3.11.18，A800 80GB，宿主驱动 550.90.12，系统 nvcc 12.1；现有 `.venv` 为 Torch 2.8.0+cu126、NumPy 1.26.4，尚未安装 ms-swift/vLLM。glibc 满足 vLLM 0.19.1 默认 manylinux_2_31 wheel；不要选择需要更高 glibc 的 CUDA 13 变体。CUDA 12.x 小版本兼容的最低驱动要求与本机相符，但 PTX/JIT 和新驱动功能存在限制，不等于完整 RL 已验证。系统 nvcc 12.1 也不能作为本方案 CUDA 12.8 扩展构建环境。迁移只在项目目录解包所需 CUDA 编译组件，不改系统 CUDA、驱动或全局库。
 
-训练脚本默认使用 `../.venv-learning/bin/python`；运行学生本地推理时设置 `PYTHON="$PWD/../.venv-learning/bin/python"`。依赖文件包含 FLA、Liger、FlashAttention 2 和 causal-conv1d；CUDA 扩展须具备匹配的编译工具链。学习只引用已生成的窗口缓存；缓存不能覆盖所选片段时，应先在检测器环境补齐源运行。缓存读取不会导入原生 detector worker 或 OCR/PyG 模型，它不在学习进程中补算检测器。
+先备份原 `.venv`，安装匹配 Torch 后重装 torch-scatter/torch-sparse，再安装完整依赖。原生扩展的公开版本号虽没变化，其二进制必须从 pt28 切换到 pt210；仅执行一次普通 pip install 不足以保证替换。详细上传、备份、安装、CUDA 与模型预检及双 tmux 命令见 [development.md](development.md#统一环境迁移与双实验)。
+
+训练和调查脚本默认使用同一个 `../.venv/bin/python`，`PYTHON` 可显式指定解释器。学习只引用已生成的窗口缓存；缓存不能覆盖所选片段时，应先补齐源运行。缓存读取不会在学习进程中补算原生检测器。
+
+验证分三层：pip 依赖解析与 import、CUDA/扩展实际计算、真实模型和窗口执行。前两层通过也不等于 SFT/RL 训练或完整实验通过。若出现 PTX 版本或 driver mismatch 错误，保留备份并停止运行，交由管理员处理驱动；不得修改共享服务器的驱动来绕过失败。
+
+依据：[vLLM 固定 Torch 依赖](https://github.com/vllm-project/vllm/blob/v0.19.1/requirements/cuda.txt)、[vLLM 0.19.1 发布文件](https://github.com/vllm-project/vllm/releases/expanded_assets/v0.19.1)、[PyTorch 安装版本](https://pytorch.org/get-started/previous-versions/)、[CUDA 小版本兼容边界](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。
 
 thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 

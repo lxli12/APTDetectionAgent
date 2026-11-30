@@ -1,6 +1,5 @@
-# 独立 Linux/CUDA 学习环境，使用 Python 3.12；不安装检测器和 PyG 扩展。
---index-url https://pypi.org/simple
--r requirements-agent.txt
+# 在同一个 Python 3.11 .venv 中追加本地推理、SFT 和 RL；基础依赖及版本只在 requirements.txt 维护。
+-r requirements.txt
 
 # 原生 scheduler/优势扩展绑定此 ms-swift 版本。
 ms-swift==4.6.1
@@ -8,10 +7,8 @@ trl==0.29.1
 datasets==4.8.4
 huggingface-hub==1.33.0
 vllm==0.19.1
-torch==2.10.0
-numpy==2.2.6
-torchaudio==2.10.0
-torchvision==0.25.0
+torchaudio==2.10.0+cu128
+torchvision==0.25.0+cu128
 qwen-vl-utils==0.0.14
 decord==0.6.0
 liger-kernel==0.8.5
