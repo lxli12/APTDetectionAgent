@@ -1,6 +1,7 @@
 """统一聊天消息、供应商请求、本地模板及训练响应的适配转换。"""
 
 import json
+import re
 
 
 def chat_messages(system, body):
@@ -43,12 +44,6 @@ def chat_payload(context, model, temperature, max_tokens, response_mode, generat
     }
     if seed is not None:
         payload["seed"] = seed
-    if context.get("enable_thinking") is False:
-        if "enable_thinking" in payload:
-            payload["enable_thinking"] = False
-        if "thinking" in payload:
-            payload["thinking"] = {"type": "disabled"}
-        payload.pop("thinking_budget", None)
     if generation.get("thinking") == {"type": "enabled"}:
         payload.pop("temperature")
     if response_mode == "json_schema":
@@ -104,11 +99,16 @@ def parse_generation(text, *, thinking=False, limit_reached=False):
 
 
 def parse_decision(text):
-    """只接受完整 JSON 对象，其余输出保留为格式错误。"""
+    """解析完整 JSON 对象或单个完整代码块，保留其他输出为格式错误。"""
+    original = text
+    if isinstance(text, str):
+        fenced = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", text, flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced[1]
     try:
         value = json.loads(text)
         if not isinstance(value, dict):
-            return {"invalid_raw_response": text}
+            return {"invalid_raw_response": original}
         return value
     except (json.JSONDecodeError, TypeError):
-        return {"invalid_raw_response": text}
+        return {"invalid_raw_response": original}

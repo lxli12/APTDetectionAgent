@@ -330,6 +330,8 @@ class APTDetectionAgent:
                 if context["serialized_token_count"] <= self.builder.token_budget * self.builder.compaction["target_ratio"]:
                     break
                 history_size = self.builder.count(json.dumps(context["body"]["investigation"].get("history", [])))
+        if env.done:
+            return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
         if not env.invocation():
             return
@@ -344,14 +346,6 @@ class APTDetectionAgent:
         stage = "policy"
         policy_started = time.perf_counter()
         policy_seconds = None
-        logger.info(
-            "窗口 %s/%s｜决策 %s｜正在请求 %s｜输入 token=%s",
-            env.replay.sequence,
-            len(env.replay.windows),
-            env.decisions - run.initial_decisions,
-            self.model_name,
-            context["serialized_token_count"],
-        )
         try:
             output = self.policy.act(context)
             memory.record_display({**context["display_receipt"], "context_path": str(recorder.active_path.resolve())})
@@ -483,7 +477,8 @@ class APTDetectionAgent:
                         "policy_seconds": elapsed,
                     },
                 )
-                state["retry_after"] = self.env.decisions + self.builder.compaction["failure_cooldown_decisions"]
+                logger.error("历史压缩模型请求失败，实验停止：%s", exc)
+                run.observation = self._error_observation("policy_error", exc)
                 return False
             elapsed = time.perf_counter() - started
             run.compaction_seconds += elapsed
@@ -549,7 +544,7 @@ class APTDetectionAgent:
             if result and result.status == "ok":
                 alerts = [op for op in decision.memory_ops if op.op == "manage_alert"]
                 for alert in alerts:
-                    logger.warning("⚠️ %s: %s", alert.op, json.dumps(alert.arguments.model_dump(), ensure_ascii=False))
+                    logger.info("告警操作成功｜案件=%s｜操作=%s", alert.arguments.case_id, alert.arguments.operation)
         if result and result.status == "tool_error":
             logger.error("Tool execution failed: %s %s", result.tool_name, result.error)
 

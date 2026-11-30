@@ -371,7 +371,7 @@ class LocalPolicy(StatelessPolicy):
     def act(self, context):
         """按前缀缓存和分块预填充生成决策，返回实际 token 与用量。"""
         prompt = render_chat(
-            self.tokenizer, context["messages"], template_options(self.chat_template_kwargs, context.get("enable_thinking")), tokenize=False
+            self.tokenizer, context["messages"], self.chat_template_kwargs, tokenize=False
         )
         inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(self.model.device)
         self.model.eval()
@@ -443,7 +443,7 @@ class LocalPolicy(StatelessPolicy):
         # Qwen 的 thinking 起始标记可能已在输入模板中；只有闭合后才解析最终答案。
         decision = parse_generation(
             text,
-            thinking=context.get("enable_thinking", self.enable_thinking),
+            thinking=self.enable_thinking,
             limit_reached=len(record["output_ids"]) >= context.get("max_output_tokens", self.max_new_tokens),
         )
         return ModelResponse(

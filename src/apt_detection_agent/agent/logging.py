@@ -19,7 +19,8 @@ class SecretFilter(logging.Filter):
             record.exc_info = None
             record.exc_text = None
         message = re.sub(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?\S+", r"\1[REDACTED]", message)
-        message = re.sub(r"(?i)((?:api_key|password|token)\s*[:=]\s*)\S+", r"\1[REDACTED]", message)
+        message = re.sub(r"(?i)((?:api_key|password|access_token|refresh_token|auth_token)\s*[:=]\s*)\S+", r"\1[REDACTED]", message)
+        message = re.sub(r"(?i)(\btoken\s*[:=]\s*)(\S+)", lambda match: match[0] if re.fullmatch(r"\d+(?:/\d+)?", match[2]) else match[1] + "[REDACTED]", message)
         record.msg, record.args = message, ()
         return True
 

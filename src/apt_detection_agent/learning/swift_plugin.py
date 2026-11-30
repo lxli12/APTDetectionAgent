@@ -24,7 +24,7 @@ from transformers import Trainer as TransformersTrainer
 from apt_detection_agent.agent.factory import get_agent, get_context_builder, get_environment
 from apt_detection_agent.agent.policy import ModelResponse, StatelessPolicy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.model_adapter import parse_generation, template_options, training_messages
+from apt_detection_agent.agent.model_adapter import parse_generation, training_messages
 from apt_detection_agent.agent.trace import investigation_completed, run_metadata_path
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.learning.commands import training_paths
@@ -90,9 +90,7 @@ class SwiftRolloutPolicy(StatelessPolicy):
         request = RolloutInferRequest(
             messages=deepcopy(context["messages"]),
             uuid=self.request.uuid,
-            chat_template_kwargs=template_options(
-                self.runtime["context"]["tokenizer"]["chat_template_kwargs"], context.get("enable_thinking")
-            ),
+            chat_template_kwargs=dict(self.runtime["context"]["tokenizer"]["chat_template_kwargs"]),
         )
         config = deepcopy(self.request_config)
         config.max_tokens = context.get("max_output_tokens", self.runtime["context"]["max_output_tokens"])

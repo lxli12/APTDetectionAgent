@@ -533,7 +533,6 @@ class ContextBuilder:
             "serialized_token_count": actual,
             "token_budget": self.compaction_input_limit,
             "max_output_tokens": self.compaction["max_output_tokens"],
-            "enable_thinking": False,
         }
         return context
 
