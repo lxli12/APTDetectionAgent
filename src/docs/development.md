@@ -129,10 +129,10 @@ bash scripts/run_agent.sh run \
 
 ### 1. 每次从本地上传完整 src
 
-在 Mac 的本地终端执行。编辑器先保存文件；命令会把**当前工作区 src**中未被当前 Git 忽略规则排除的内容上传，包含已暂存、未暂存修改和新增文件，**无需 git commit 或 git push**。`git archive HEAD:src` 只包含最后一次提交，不能用于这类日常同步。更新前结束自己正在使用此源码或 `.venv` 的实验。
+在 Mac 的本地终端完整粘贴执行，从 `bash <<'UPLOAD'` 到最后的 `UPLOAD`。显式使用 Bash，不依赖 zsh 交互注释设置。编辑器先保存文件；命令会把**当前工作区 src**中未被当前 Git 忽略规则排除的内容上传，包含已暂存、未暂存修改和新增文件，**无需 git commit 或 git push**。`git archive HEAD:src` 只包含最后一次提交，不能用于这类日常同步。更新前结束自己正在使用此源码或 `.venv` 的实验。
 
 ```bash
-(
+bash <<'UPLOAD'
 set -euo pipefail
 cd /Users/llliiix/APTDetectionAgent
 ARCHIVE=$(mktemp /tmp/APTDetectionAgent-src.XXXXXX)
@@ -140,7 +140,6 @@ UPLOAD_INDEX=$(mktemp /tmp/APTDetectionAgent-index.XXXXXX)
 trap 'rm -f -- "$ARCHIVE" "$UPLOAD_INDEX" "$UPLOAD_INDEX.lock"' EXIT
 rm -- "$UPLOAD_INDEX"
 
-# 临时索引读取当前工作区并遵守当前忽略规则，不改真实暂存区。
 GIT_INDEX_FILE="$UPLOAD_INDEX" git add -A -- src
 SNAPSHOT=$(GIT_INDEX_FILE="$UPLOAD_INDEX" git write-tree)
 git archive --format=tar "$SNAPSHOT:src" > "$ARCHIVE"
@@ -155,7 +154,7 @@ mkdir -p "$DEPLOY_ROOT/src"
 rsync -aiI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
 rm -f -- "$DEPLOY_ROOT/APTDetectionAgent-src.tar"
 REMOTE
-)
+UPLOAD
 ```
 
 容器内当前配置位于 `/workspace/APTDetectionAgent/src/configs/paths.yaml`；外层遗留的 `configs/paths.yaml` 不是当前源码入口。已经 prepare 的实验在 outputs 中保存了独立配置快照，上传不改写它；要采用新路径，用新实验名重新 prepare，再 run。
