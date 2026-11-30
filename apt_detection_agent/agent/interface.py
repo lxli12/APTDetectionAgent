@@ -82,6 +82,14 @@ class Memory(Protocol):
         """生成指定时间之后的隔离调查视图，用于记忆消融。"""
         ...
 
+    def context_preview(self):
+        """创建不提交分页状态的上下文候选。"""
+        ...
+
+    def related_cases(self, nodes) -> list[dict]:
+        """查询实体与当前提醒相关的案件入口。"""
+        ...
+
     def set_focus(self, case_id: str, now: int) -> None:
         """更新已验证案件焦点。"""
         ...
@@ -149,6 +157,10 @@ class Memory(Protocol):
         """按新窗口证据唤醒已登记的调查条件。"""
         ...
 
+    def save_summary(self, row: dict, end: int) -> None:
+        """提交已接受的历史摘要及其覆盖范围。"""
+        ...
+
     def active_alerts(self):
         """读取当前有效正式告警。"""
         ...
@@ -182,6 +194,10 @@ class Environment(Protocol):
     window_started_monotonic: float
     previous_window_finished_monotonic: float | None
     detector_window_timings: list[dict]
+
+    def record_display(self, receipt: dict) -> None:
+        """提交模型实际获得的环境续页回执。"""
+        ...
 
     def configure_investigation(
         self, ablations: dict[str, bool], memory_reader: Callable | None = None

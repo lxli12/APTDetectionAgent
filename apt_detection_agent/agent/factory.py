@@ -117,6 +117,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         "model_info",
         "tokenizer",
         "safety_margin_tokens",
+        "compaction",
         "model_info_timeout_seconds",
         "estimated_message_overhead_tokens",
         "estimated_reply_overhead_tokens",
@@ -284,6 +285,15 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         method = "tiktoken_content_estimate"
     else:
         raise ValueError("tokenizer backend must be huggingface or tiktoken")
+
+    def count_text(text):
+        """对组件与摘要正文使用同一模型的真实分词计数。"""
+        return (
+            len(tokenizer.encode(text, add_special_tokens=False))
+            if backend == "huggingface"
+            else len(encoder.encode(text, disallowed_special=()))
+        )
+
     resolved = {
         "context_window": capacity,
         "max_input_tokens": input_limit,
@@ -305,7 +315,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         ContextBuilder(
             input_limit,
             message_counter=counter,
+            token_counter=count_text,
             model_context=resolved,
+            compaction=options["compaction"],
             **components,
         ),
         output,

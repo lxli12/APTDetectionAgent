@@ -104,6 +104,7 @@ def memory_schemas():
                         "priority": {"type": "integer", "minimum": 0, "maximum": 10},
                     },
                 ),
+                branch("reopen", {}),
                 branch(
                     "close",
                     {
@@ -256,6 +257,7 @@ def default_registry(limits=None):
                 {
                     **query,
                     "detector_id": STRING,
+                    "node_uuids": STRINGS,
                     "entity_types": {
                         "type": "array",
                         "items": {"enum": ["subject", "file", "netflow"]},
@@ -265,7 +267,7 @@ def default_registry(limits=None):
                 },
                 ("detector_id",),
             ),
-            "Read published anomaly scores with entity properties and event summaries. Page size is configured; page_token continues the identical query.",
+            "Read ranked anomaly leads, or provide node_uuids to retrieve published scores for known entities including non-anomalous scores. Scores retain their original node/edge/graph granularity. No new inference. page_token continues the same query.",
         ),
         "read_audit_events": (
             "provenance",
@@ -399,16 +401,24 @@ def default_registry(limits=None):
             "control",
             schema,
             {
-                "manage_case": "Open, update or close an investigation case.",
+                "manage_case": "Open, update, explicitly reopen or close an investigation case.",
                 "update_investigation": "Save changed findings/hypotheses, an unresolved question with readiness or wake conditions, or a case link. Unchanged state needs no rewrite.",
                 "manage_alert": "Publish, replace or retract evidence-supported malicious nodes, including processes, files and flows.",
             }[name],
         )
     outputs = {
-        "query_detector": object_schema(
-            {"records": {"type": "array"}, "processing": {"type": "object"}},
-            ("records", "processing"),
-        ),
+        "query_detector": {
+            "oneOf": [
+                object_schema(
+                    {"records": {"type": "array"}, "processing": {"type": "object"}},
+                    ("records", "processing"),
+                ),
+                object_schema(
+                    {"scores": {"type": "array"}, "score_status": STRING},
+                    ("scores", "score_status"),
+                ),
+            ]
+        },
         "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
         "read_memory": object_schema(
             {

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 from threading import Lock
 import uuid
@@ -102,9 +103,11 @@ class EventRecorder:
         """选择实际回放窗口编号；新窗口内的调用从 call-000001 开始。"""
         self.window_index = index
         self.window = {
-            key: utc_time(value)
-            if key in {"window_start", "window_end", "visible_until_exclusive"}
-            else value
+            key: (
+                utc_time(value)
+                if key in {"window_start", "window_end", "visible_until_exclusive"}
+                else value
+            )
             for key, value in (window or {}).items()
         }
         self.active_path = self.active_document = None
@@ -185,11 +188,13 @@ class EventRecorder:
                 self.active_document["status"] = (
                     "failed"
                     if "execution_error" in self.active_document
-                    else "rejected"
-                    if "validation_error" in self.active_document
-                    or kind == "context_compaction"
-                    and not payload["accepted"]
-                    else "completed"
+                    else (
+                        "rejected"
+                        if "validation_error" in self.active_document
+                        or kind == "context_compaction"
+                        and not payload["accepted"]
+                        else "completed"
+                    )
                 )
             durable_json(self.active_path, self.active_document)
             if kind in {"decision_end", "context_compaction"}:
@@ -270,6 +275,15 @@ class DetectorWindowStore:
             durable_json(manifest, identity)
         path = self.root / "latest.json"
         self.latest = json.loads(path.read_text()) if path.exists() else None
+        self.score_index = self.root / "scores.sqlite"
+        with sqlite3.connect(self.score_index) as db:
+            db.executescript(
+                "CREATE TABLE IF NOT EXISTS scores (id INTEGER PRIMARY KEY, window INTEGER, detector TEXT, event INTEGER, available INTEGER, position INTEGER); CREATE INDEX IF NOT EXISTS score_time ON scores(detector,event,available); CREATE TABLE IF NOT EXISTS members (node TEXT, score INTEGER, PRIMARY KEY(node,score));"
+            )
+            indexed = {r[0] for r in db.execute("SELECT DISTINCT window FROM scores")}
+        for sequence in range(1, (self.latest or {}).get("sequence", 0) + 1):
+            if sequence not in indexed:
+                self._index_scores(sequence, self.window(sequence))
 
     def window(self, sequence):
         """读取已提交窗口并维护至多两个窗口的缓存。"""
@@ -287,6 +301,7 @@ class DetectorWindowStore:
         state_store = StateStore(self.root / "state" / name)
         state_store.save(state)
         durable_json(self.root / f"{name}.json", window)
+        self._index_scores(sequence, window)
         self.window_bounds[name] = {
             "path": f"{name}.json",
             "start": window["manifest"]["window_start"],
@@ -315,18 +330,46 @@ class DetectorWindowStore:
         path = self.root / self.latest["state"]
         return StateStore(path.parent).load(path.name)
 
-    def rows(self, detector, start, end, visible):
-        """只读取查询范围内已提交窗口；后台位置不改变调用者的可见性。"""
-        sequence = self.latest["sequence"] if self.latest else 0
-        for index in range(1, sequence + 1):
-            meta = self.window_bounds[f"win-{index:06d}"]
-            if meta["end"] > visible or meta["end"] <= start or meta["start"] >= end:
-                continue
-            window = self.window(index)
-            if window["manifest"]["window_end"] <= visible:
-                for row in window["scores"].get(detector, []):
-                    if start <= row.get("score_event_time", row["event_ns"]) < end:
-                        yield row
+    def _index_scores(self, sequence, window):
+        """发布时一次索引评分与实体归属，查询不再扫描全部历史窗口。"""
+        with sqlite3.connect(self.score_index) as db:
+            db.execute(
+                "DELETE FROM members WHERE score IN (SELECT id FROM scores WHERE window=?)",
+                (sequence,),
+            )
+            db.execute("DELETE FROM scores WHERE window=?", (sequence,))
+            for detector, rows in window["scores"].items():
+                for position, row in enumerate(rows):
+                    cursor = db.execute(
+                        "INSERT INTO scores(window,detector,event,available,position) VALUES (?,?,?,?,?)",
+                        (
+                            sequence,
+                            detector,
+                            row.get("score_event_time", row["event_ns"]),
+                            window["manifest"]["window_end"],
+                            position,
+                        ),
+                    )
+                    db.executemany(
+                        "INSERT INTO members VALUES (?,?)",
+                        ((node, cursor.lastrowid) for node in set(row["node_uuids"])),
+                    )
+
+    def rows(self, detector, start, end, visible, node_uuids=None):
+        """按已发布时间与可选实体索引读取评分。"""
+        sql = "SELECT window,position FROM scores WHERE detector=? AND event>=? AND event<? AND available<=? AND window<=?"
+        params = [detector, start, end, visible, (self.latest or {}).get("sequence", 0)]
+        if node_uuids:
+            sql += (
+                " AND id IN (SELECT score FROM members WHERE node IN ("
+                + ",".join("?" for _ in node_uuids)
+                + "))"
+            )
+            params.extend(node_uuids)
+        with sqlite3.connect(self.score_index) as db:
+            locations = db.execute(sql + " ORDER BY window,position", params).fetchall()
+        for sequence, position in locations:
+            yield self.window(sequence)["scores"][detector][position]
 
     def close(self):
         """清空窗口缓存，释放已加载评分。"""

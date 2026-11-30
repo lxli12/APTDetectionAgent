@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from collections import ChainMap
 import logging
 from pathlib import Path
 import platform
@@ -1344,7 +1345,8 @@ class APTStreamEnv:
             raise ValueError("presentation limit must be a positive integer")
         self.validate(ToolCall(**action))
         shown = copy.deepcopy(result)
-        records = shown.get("payload", {}).get("records", [])
+        result_field = "scores" if "scores" in shown.get("payload", {}) else "records"
+        records = shown.get("payload", {}).get(result_field, [])
         name = action["tool_name"]
         arguments = action["arguments"]
         page = shown.get("page", {})
@@ -1355,7 +1357,7 @@ class APTStreamEnv:
             """裁剪当前展示页并为剩余证据生成继续读取游标。"""
             if name == "query_detector" and len(records) > limit:
                 offset = env._page_token(arguments)
-                shown["payload"]["records"] = records[:limit]
+                shown["payload"][result_field] = records[:limit]
                 page.update(
                     end=offset + limit,
                     next_page_token=env._page_token(arguments, offset + limit),
@@ -1398,7 +1400,22 @@ class APTStreamEnv:
                         page["end"] = page["start"] + limit - 1
             return shown
 
-        return self.execute_query(ToolCall(**action), "context_projection", project)
+        preview = copy.copy(self)
+        preview.page_queries = ChainMap({}, self.page_queries)
+        preview.page_keys = ChainMap({}, self.page_keys)
+        result = preview.execute_query(
+            ToolCall(**action), "context_projection", project
+        )
+        result["_display_receipt"] = {
+            "query_pages": preview.page_queries.maps[0],
+            "page_keys": preview.page_keys.maps[0],
+        }
+        return result
+
+    def record_display(self, receipt):
+        """实际交付后提交候选结果页的续读位置。"""
+        self.page_queries.update(receipt.get("query_pages", {}))
+        self.page_keys.update(receipt.get("page_keys", {}))
 
     def _advance_window(self):
         """接收完整检测窗口并更新当前调查视图及计时。"""
@@ -1480,7 +1497,13 @@ class APTStreamEnv:
                 identity = f"Q{len(self.page_queries) + 1:06d}"
                 self.page_keys[key] = identity
                 self.page_queries[identity] = descriptor
-        descriptor = self.page_queries[identity]
+        descriptor = {
+            **self.page_queries[identity],
+            "issued_offsets": list(
+                self.page_queries[identity].get("issued_offsets", [])
+            ),
+        }
+        self.page_queries[identity] = descriptor
         if offset not in descriptor.setdefault("issued_offsets", []):
             descriptor["issued_offsets"].append(offset)
         return f"{identity}:{offset}"

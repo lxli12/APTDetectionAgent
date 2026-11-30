@@ -131,6 +131,7 @@ def context_settings(options=None):
         **tokenizer.get("chat_template_kwargs", {}),
     }
     merged["tokenizer"] = tokenizer
+    merged["compaction"] = {**defaults["compaction"], **merged.get("compaction", {})}
     for name in (
         "context_window_tokens",
         "max_input_tokens",

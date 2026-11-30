@@ -128,9 +128,14 @@ class SwiftRolloutPolicy(StatelessPolicy):
         request = RolloutInferRequest(
             messages=deepcopy(context["messages"]),
             uuid=self.request.uuid,
-            chat_template_kwargs=self.runtime["context"]["tokenizer"][
-                "chat_template_kwargs"
-            ],
+            chat_template_kwargs={
+                **self.runtime["context"]["tokenizer"]["chat_template_kwargs"],
+                **(
+                    {"enable_thinking": context["enable_thinking"]}
+                    if "enable_thinking" in context
+                    else {}
+                ),
+            },
         )
         config = deepcopy(self.request_config)
         config.max_tokens = context.get(

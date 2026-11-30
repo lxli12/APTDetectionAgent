@@ -31,7 +31,7 @@ from apt_detection_agent.environment.tools.feedback import (
 from apt_detection_agent.environment.tools.interface import ToolCall
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.runtime import ResourceMeter, timed
-from apt_detection_agent.utils.storage import digest, durable_json
+from apt_detection_agent.utils.storage import digest, durable_json, utc_time
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -157,6 +157,7 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_budget": self.builder.token_budget,
+            "compaction": self.builder.compaction,
             "model_context": self.builder.model_context,
             "memory": self.memory_config,
             "memory_contract": memory.capabilities(),
@@ -360,10 +361,56 @@ class APTDetectionAgent:
                         env.registry,
                         result_presenter=env.present_result,
                         allow_paging=True,
+                        omit_history=True,
+                    )
+                    recorder.append(
+                        "context_fallback",
+                        {"reason": "summary_unavailable", "semantic_summary": False},
                     )
                 except ContextBudgetExceeded:
                     env.stop("context_budget", "token")
                     return
+        if (
+            not self.builder.disable_compaction
+            and context["serialized_token_count"]
+            >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+        ):
+            history_size = self.builder.count(
+                json.dumps(context["body"]["investigation"].get("history", []))
+            )
+            while history_size > context[
+                "serialized_token_count"
+            ] - self.builder.token_budget * self.builder.compaction[
+                "target_ratio"
+            ] and self._summarize_context(
+                run
+            ):
+                before_tokens = context["serialized_token_count"]
+                context = self.builder.build(
+                    observation,
+                    memory,
+                    env.registry,
+                    result_presenter=env.present_result,
+                    allow_paging=True,
+                )
+                recorder.append(
+                    "context_compaction_effect",
+                    {
+                        "before_tokens": before_tokens,
+                        "after_tokens": context["serialized_token_count"],
+                        "released_tokens": before_tokens
+                        - context["serialized_token_count"],
+                    },
+                )
+                if (
+                    context["serialized_token_count"]
+                    <= self.builder.token_budget
+                    * self.builder.compaction["target_ratio"]
+                ):
+                    break
+                history_size = self.builder.count(
+                    json.dumps(context["body"]["investigation"].get("history", []))
+                )
         context_seconds = (
             time.perf_counter() - started - (run.compaction_seconds - compaction_before)
         )
@@ -387,12 +434,23 @@ class APTDetectionAgent:
         policy_seconds = None
         try:
             output = self.policy.act(context)
-            memory.record_display(context["display_receipt"])
+            memory.record_display(
+                {
+                    **context["display_receipt"],
+                    "context_path": str(recorder.active_path.resolve()),
+                }
+            )
+            env.record_display(context["display_receipt"]["environment"])
             policy_seconds = time.perf_counter() - policy_started
             response = output.decision
             policy_meta = output.usage
             self._record_model_response(recorder, output, parent)
-            if not env.record_input_tokens(policy_meta.get("input_tokens", 0)):
+            charged_input = policy_meta.get("input_tokens")
+            if not env.record_input_tokens(
+                context["serialized_token_count"]
+                if charged_input is None
+                else charged_input
+            ):
                 raise ValueError("input token budget exceeded")
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
@@ -500,6 +558,11 @@ class APTDetectionAgent:
         if self.builder.disable_compaction or self.builder.disable_history:
             return False
         memory = run.memory
+        state = memory.summaries.setdefault(
+            "history", {"count": 0, "segments": [], "calls": 0, "retry_after": 0}
+        )
+        if self.env.decisions < state["retry_after"]:
+            return False
         prepared = self.builder.build_compaction(
             {
                 **run.observation,
@@ -526,12 +589,11 @@ class APTDetectionAgent:
                 else None
             ),
         }
-        for attempt in range(2):
-            if (
-                context["serialized_token_count"] > self.builder.token_budget
-                or context["serialized_token_count"]
-                > self.env.remaining()["input_tokens"]
-            ):
+        for attempt in range(self.builder.compaction["retry_limit"] + 1):
+            state["calls"] += 1
+            provenance["summary_id"] = f"SUMMARY-{state['calls']:06}"
+            provenance["call_type"] = "summary"
+            if context["serialized_token_count"] > context["token_budget"]:
                 return False
             started = time.perf_counter()
             try:
@@ -551,7 +613,10 @@ class APTDetectionAgent:
                         "policy_seconds": elapsed,
                     },
                 )
-                self._error_observation("policy_error", exc)
+                state["retry_after"] = (
+                    self.env.decisions
+                    + self.builder.compaction["failure_cooldown_decisions"]
+                )
                 return False
             elapsed = time.perf_counter() - started
             run.compaction_seconds += elapsed
@@ -560,6 +625,8 @@ class APTDetectionAgent:
                 isinstance(response, dict)
                 and set(response) == {"summary"}
                 and isinstance(response["summary"], str)
+                and self.builder.count(response["summary"])
+                <= self.builder.compaction["max_summary_tokens"]
             )
             error = None if accepted else 'Expected exactly {"summary": string}.'
             run.recorder.append(
@@ -577,20 +644,21 @@ class APTDetectionAgent:
                     "policy_seconds": elapsed,
                 },
             )
-            budget_ok = self.env.record_input_tokens(
-                output.usage.get("input_tokens", context["serialized_token_count"])
-            )
             if accepted:
-                memory.summaries["history"] = {
-                    **provenance,
-                    "count": end,
-                    "text": response["summary"],
-                }
-                return budget_ok
-            if not budget_ok:
-                return False
-            if attempt == 0:
+                memory.save_summary(
+                    {
+                        **provenance,
+                        "scope": context["body"]["scope"],
+                        "text": response["summary"],
+                    },
+                    end,
+                )
+                return True
+            if attempt < self.builder.compaction["retry_limit"]:
                 context = self.builder.compaction_retry(context, error)
+        state["retry_after"] = (
+            self.env.decisions + self.builder.compaction["failure_cooldown_decisions"]
+        )
         return False
 
     def _error_observation(self, reason, original):
@@ -903,6 +971,11 @@ class APTDetectionAgent:
             measurement_scope="current_process_segment" if run.resumed else "full_run",
         )
         telemetry.update(token_usage)
+        telemetry["summary_calls"] = totals["summary_calls"]
+        telemetry["summary_failures"] = totals["summary_failures"]
+        telemetry["summary_usage"] = totals["summary_usage"]
+        telemetry["compaction_effects"] = totals["compaction_effects"]
+        telemetry["decision_input_tokens"] = counters["input_tokens"]
         metrics = {
             "runtime": telemetry,
             "tools": counters,
@@ -929,6 +1002,10 @@ class APTDetectionAgent:
         self._print_window_summary(run)
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
+        self.paths.predictions.mkdir(parents=True, exist_ok=True)
+        (self.paths.predictions / "report.md").write_text(
+            render_report(run.memory), encoding="utf-8"
+        )
         for name, report in reports.items():
             directory = {
                 "investigation.json": self.paths.predictions,
@@ -942,7 +1019,15 @@ class APTDetectionAgent:
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
         totals = {
-            "usage": {"output_tokens": 0, "cached_input_tokens": 0},
+            "usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
+            "summary_usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_input_tokens": 0,
+            },
+            "summary_calls": 0,
+            "summary_failures": 0,
+            "compaction_effects": [],
             "memory_write_operations": 0,
             "context_seconds": [],
             "policy_seconds": [],
@@ -952,9 +1037,26 @@ class APTDetectionAgent:
             payload, kind = event["payload"], event["kind"]
             if kind in {"llm", "context_compaction"}:
                 for key in totals["usage"]:
-                    totals["usage"][key] += payload.get("usage", {}).get(key, 0)
+                    value = payload.get("usage", {}).get(key)
+                    if value is None or totals["usage"][key] is None:
+                        totals["usage"][key] = None
+                    else:
+                        totals["usage"][key] += value
+                if kind == "context_compaction":
+                    totals["summary_calls"] += 1
+                    totals["summary_failures"] += not payload["accepted"]
+                    for key in totals["summary_usage"]:
+                        value = payload.get("usage", {}).get(key)
+                        prior = totals["summary_usage"][key]
+                        totals["summary_usage"][key] = (
+                            prior + value
+                            if prior is not None and value is not None
+                            else None
+                        )
                 if kind == "context_compaction" and "policy_seconds" in payload:
                     totals["policy_seconds"].append(payload["policy_seconds"])
+            elif kind == "context_compaction_effect":
+                totals["compaction_effects"].append(payload)
             elif kind == "memory_transaction":
                 totals["memory_write_operations"] += len(payload["operations"])
             elif kind == "decision_end":
@@ -969,3 +1071,70 @@ class APTDetectionAgent:
                     }
                 )
         return totals
+
+
+def render_report(memory):
+    """从已提交案件及有效告警生成报告，不重新调用模型。"""
+    sections = []
+    for case in sorted(
+        memory.cases.values(), key=lambda c: c.get("report_number", float("inf"))
+    ):
+        cid = case["case_id"]
+        title = (
+            f"Attack {case['report_number']}"
+            if "report_number" in case
+            else f"Case {cid}"
+        )
+        lines = [
+            f"# {title}",
+            "",
+            f"Case: {cid} — {case['status']}",
+            "",
+            case["question"],
+        ]
+        if case.get("event_time_start") is not None:
+            lines += ["", f"Investigation starts: {utc_time(case['event_time_start'])}"]
+        for note in memory.notes.values():
+            if note["case_id"] == cid:
+                lines += [
+                    "",
+                    f"{note['kind']} ({note['note_id']}, {note['status']}, {note['judgment']}): {note['text']}",
+                    "Sources: "
+                    + ", ".join(ref["record_id"] for ref in note["sources"]),
+                ]
+        alerts = [
+            a
+            for a in memory.alerts.values()
+            if a["case_id"] == cid and a["status"] == "active"
+        ]
+        if not alerts and "report_number" in case:
+            lines += ["", "No active alert; previous reporting has been withdrawn."]
+        for alert in alerts:
+            lines += [
+                "",
+                f"## Alert {alert['alert_id']}",
+                "",
+                alert["summary"],
+                "",
+                "| UUID | Role | Evidence |",
+                "|---|---|---|",
+            ]
+            for node in alert["nodes"]:
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        [
+                            node["node_uuid"],
+                            node["reason"].replace("|", "\\|"),
+                            ", ".join(s["record_id"] for s in node["sources"]),
+                        ]
+                    )
+                    + " |"
+                )
+        for link in case.get("links", []):
+            lines += ["", f"Related case {link['related_case_id']}: {link['reason']}"]
+        for task in memory.tasks.values():
+            if task["case_id"] == cid and task["state"] in {"ready", "waiting"}:
+                lines += ["", f"Open question ({task['state']}): {task['question']}"]
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections) + "\n"

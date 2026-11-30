@@ -234,6 +234,12 @@ class APIClient(StatelessPolicy):
         if self.supports_seed:
             payload["seed"] = SEED
         payload.update(self.generation_options)
+        if context.get("enable_thinking") is False:
+            if "enable_thinking" in payload:
+                payload["enable_thinking"] = False
+            if "thinking" in payload:
+                payload["thinking"] = {"type": "disabled"}
+            payload.pop("thinking_budget", None)
         if self.generation_options.get("thinking") == {"type": "enabled"}:
             payload.pop("temperature")
         if self.response_mode == "json_schema":
@@ -288,11 +294,11 @@ class APIClient(StatelessPolicy):
             provider_metadata=self.last_response,
             raw_response=body,
             usage={
-                "input_tokens": usage.get("prompt_tokens", 0),
-                "output_tokens": usage.get("completion_tokens", 0),
+                "input_tokens": usage.get("prompt_tokens"),
+                "output_tokens": usage.get("completion_tokens"),
                 "cached_input_tokens": usage.get("prompt_tokens_details", {}).get(
                     "cached_tokens",
-                    usage.get("prompt_cache_hit_tokens", 0),
+                    usage.get("prompt_cache_hit_tokens"),
                 ),
             },
         )
@@ -330,11 +336,11 @@ class LocalPolicy(StatelessPolicy):
         if type(enable_thinking) is not bool:
             raise ValueError("enable_thinking must be boolean")
         self.enable_thinking = enable_thinking
-        self._prefix_cache = None
+        self._prefix_cache = {}
 
     def reset(self, task):
         """清空前缀缓存并重置本次运行的显存峰值统计。"""
-        self._prefix_cache = None
+        self._prefix_cache = {}
         if self.model is not None and self.model.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.model.device)
 
@@ -353,7 +359,7 @@ class LocalPolicy(StatelessPolicy):
         """恢复采样状态，重新建立推理前缀缓存。"""
         if state is None:
             raise ValueError("checkpoint lacks policy sampling state")
-        self._prefix_cache = None
+        self._prefix_cache = {}
         torch.set_rng_state(torch.tensor(state["cpu_rng"], dtype=torch.uint8))
         if state["cuda_rng"]:
             torch.cuda.set_rng_state_all(
@@ -366,7 +372,7 @@ class LocalPolicy(StatelessPolicy):
             context["messages"],
             tokenize=False,
             add_generation_prompt=True,
-            enable_thinking=self.enable_thinking,
+            enable_thinking=context.get("enable_thinking", self.enable_thinking),
         )
         inputs = self.tokenizer(
             prompt,
@@ -384,8 +390,9 @@ class LocalPolicy(StatelessPolicy):
             cache = None
             chunk_size = self.model.generation_config.prefill_chunk_size
             reused = 0
-            if chunk_size and self._prefix_cache is not None:
-                prefix, frozen = self._prefix_cache
+            cache_key = context.get("purpose", "decision")
+            if chunk_size and cache_key in self._prefix_cache:
+                prefix, frozen = self._prefix_cache[cache_key]
                 if prefix.size(1) < inputs.input_ids.size(1) and torch.equal(
                     prefix, inputs.input_ids[:, : prefix.size(1)]
                 ):
@@ -410,7 +417,7 @@ class LocalPolicy(StatelessPolicy):
                     prefilled = self.model(**prepared, return_dict=True)
                     cache = prefilled.past_key_values
                     if end == chunk_size:
-                        self._prefix_cache = (
+                        self._prefix_cache[cache_key] = (
                             inputs.input_ids[:, :end].clone(),
                             deepcopy(cache),
                         )

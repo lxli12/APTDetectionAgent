@@ -13,28 +13,52 @@ def query_detector(env, call, call_id):
     visible = env.query_visible
     tr = a["time_range"]
     offset = env._page_token(a)
-    cards, total = env.detectors.query(
+    identity = "detector-query:" + digest(
+        {k: v for k, v in a.items() if k != "page_token"}
+    )
+    saved = env.page_queries.get(identity)
+    if saved is None:
+        if a.get("node_uuids"):
+            scores = env.detectors.entity_scores(
+                a["detector_id"], tr["start"], tr["end"], visible, a["node_uuids"]
+            )
+            if a.get("entity_types"):
+                scores = [
+                    row
+                    for row in scores
+                    if any(
+                        env.adapter.node_attributes(n).node_type in a["entity_types"]
+                        for n in set(row["node_uuids"]) & set(a["node_uuids"])
+                    )
+                ]
+            saved = {"scores": scores}
+        else:
+            saved = {}
+        env.page_queries[identity] = saved
+    if "scores" in saved:
+        rows = saved["scores"]
+        selected_scores = rows[offset : offset + a["anomaly_cards_per_page"]]
+        return (
+            {
+                "scores": selected_scores,
+                "score_status": "available" if rows else "no_score_in_published_range",
+            },
+            result_page(env, a, len(rows), offset, len(selected_scores), "scores"),
+            [],
+            [],
+        )
+    selected, total = env.detectors.query(
         a["detector_id"],
         tr["start"],
         tr["end"],
         visible,
         call_id,
-        limit=(
-            None if a.get("entity_types") else offset + a["anomaly_cards_per_page"] + 1
-        ),
+        limit=a["anomaly_cards_per_page"],
+        offset=offset,
         include_total=True,
+        entity_types=a.get("entity_types"),
+        node_type=lambda n: env.adapter.node_attributes(n).node_type,
     )
-    if a.get("entity_types"):
-        cards = [
-            c
-            for c in cards
-            if any(
-                env.adapter.node_attributes(n).node_type in a["entity_types"]
-                for n in c.node_uuids
-            )
-        ]
-        total = len(cards)
-    selected = cards[offset : offset + a["anomaly_cards_per_page"]]
     page = result_page(env, a, total, offset, len(selected), "anomaly_cards")
     selected = [env.anomalies.get(c.record_id, c) for c in selected]
     views = []

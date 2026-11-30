@@ -48,7 +48,7 @@ def semantic_signature(calls):
             }
         if isinstance(value, list):
             return [normalize(v, key) for v in value]
-        if key == "attack_id":
+        if key == "campaign_id":
             return value
         if isinstance(value, str) and (
             key.endswith("_id")

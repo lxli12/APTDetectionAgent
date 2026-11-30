@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import ChainMap
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -12,7 +13,11 @@ from apt_detection_agent.agent.memory.records import (
     rebuild_views,
     record_heads,
 )
-from apt_detection_agent.agent.memory.retrieval import memory_page, read_memory
+from apt_detection_agent.agent.memory.retrieval import (
+    MemoryIndex,
+    memory_page,
+    read_memory,
+)
 from apt_detection_agent.agent.memory.triggers import (
     TriggerIndex,
     TriggerLimits,
@@ -29,13 +34,10 @@ from apt_detection_agent.utils.storage import digest
 
 
 class RetrievalConfig(BaseModel):
-    """定义记忆检索的 BM25 参数和命中片段范围。"""
+    """定义全文检索命中片段的长度。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    bm25_k1: float = Field(gt=0)
-    bm25_b: float = Field(ge=0, le=1)
-    snippet_before_chars: int = Field(ge=0)
-    snippet_after_chars: int = Field(gt=0)
+    snippet_tokens: int = Field(gt=0, le=64)
 
 
 class MemoryController:
@@ -54,9 +56,11 @@ class MemoryController:
             trigger_limits or {}
         ).model_dump()
         self._trigger_index = TriggerIndex()
+        self._search = MemoryIndex()
         self.committed_decisions = {}
         self.version = 0
         self.focus = None
+        self.review_matches = {}
         self.cases = {}
         self.summaries = {}
         self.query_pages = {}
@@ -88,6 +92,7 @@ class MemoryController:
                     continue
                 changed = True
                 store[key] = card.model_dump()
+                self._search.put(key, kind, store[key])
         if changed:
             self.version += 1
 
@@ -181,6 +186,7 @@ class MemoryController:
         result = env.match_triggers(self._trigger_index.records)
         self._trigger_index = TriggerIndex(result["records"])
         matches = result["matches"]
+        self.review_matches = matches
         for cid, hits in matches.items():
             for hit in hits:
                 owner = result["records"][hit["trigger_id"]]["owner"]
@@ -191,7 +197,6 @@ class MemoryController:
                     task.pop("wake", None)
                     task.pop("waiting_since", None)
             self.cases[cid].update(
-                status="ready_for_review",
                 wake_reasons=sorted({h["wake_reason"] for h in hits}),
                 wake_matches=hits,
             )
@@ -207,7 +212,13 @@ class MemoryController:
                 {
                     k: v
                     for k, v in vars(self).items()
-                    if k not in {"_trigger_index", "_record_heads", "presented_records"}
+                    if k
+                    not in {
+                        "_trigger_index",
+                        "_record_heads",
+                        "_search",
+                        "presented_records",
+                    }
                 }
             ),
             "presented_records": sorted(self.presented_records),
@@ -218,9 +229,9 @@ class MemoryController:
         """校验运行身份与当前合同，恢复状态并重建版本和触发索引。"""
         if data["run_id"] != self.run_id or data["partition"] != self.partition:
             raise ValueError("cross-run memory restore")
-        if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads"}) | {
-            "trigger_records"
-        }:
+        if set(data) != (
+            set(vars(self)) - {"_trigger_index", "_record_heads", "_search"}
+        ) | {"trigger_records"}:
             raise ValueError("memory snapshot fields differ from the current contract")
         views = rebuild_views(data["investigation_records"])
         if any(views[name] != data[name] for name in views):
@@ -231,6 +242,16 @@ class MemoryController:
         self._record_heads = record_heads(self.investigation_records)
         self.presented_records = set(data["presented_records"])
         self._trigger_index = TriggerIndex(data["trigger_records"])
+        self._search = MemoryIndex()
+        for kind in ("evidence", "anomalies"):
+            for key, value in getattr(self, kind).items():
+                self._search.put(key, kind, value)
+        for cid in self.cases:
+            self._search.update_case(self, cid)
+        for row in self.summaries.get("history", {}).get("segments", []):
+            self._search.put(
+                row["summary_id"], "summaries", {"record_id": row["summary_id"], **row}
+            )
 
     def context_view(self, start):
         """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
@@ -257,12 +278,23 @@ class MemoryController:
             q for q in memory.queries if q["visible_until_exclusive"] > start
         ]
         summary = self.summaries.get("history")
-        if summary and summary.get("window_start") == start:
-            count = summary["count"] - summary["start_index"]
+        if summary:
+            offset = len(self.queries) - len(memory.queries)
             memory.summaries["history"] = {
                 **summary,
-                "count": count,
+                "count": max(0, summary["count"] - offset),
+                "segments": [
+                    row
+                    for row in summary["segments"]
+                    if row["scope"]["visible_until_exclusive"] > start
+                ],
             }
+        memory._search = MemoryIndex()
+        memory.review_matches = {
+            c: hits for c, hits in memory.review_matches.items() if c in memory.cases
+        }
+        for cid in memory.cases:
+            memory._search.update_case(memory, cid)
         return memory
 
     def case_record(self, case_id):
@@ -313,6 +345,33 @@ class MemoryController:
         """使用统一检索入口读取案件、任务或搜索结果。"""
         return read_memory(self, arguments, size)
 
+    def related_cases(self, nodes):
+        """提供当前实体、告警新活动与显式案件关系的有界查询入口。"""
+        related = self._search.related(nodes)
+        for cid in self.review_matches:
+            related.setdefault(cid, [])
+        if self.focus in self.cases:
+            for link in self.cases[self.focus].get("links", []):
+                related.setdefault(link["related_case_id"], [])
+        return [
+            {
+                "case_id": cid,
+                "report_number": self.cases[cid].get("report_number"),
+                "question": self.cases[cid]["question"],
+                "status": self.cases[cid]["status"],
+                "shared_entities": shared,
+                "wake_matches": self.review_matches.get(cid, []),
+            }
+            for cid, shared in related.items()
+        ]
+
+    def context_preview(self):
+        """建立共享只读记录的分页候选，展示交付前不写持久状态。"""
+        view = copy.copy(self)
+        view.query_pages = ChainMap({}, self.query_pages)
+        view.page_keys = ChainMap({}, self.page_keys)
+        return view
+
     def page_records(self, arguments, rows, size):
         """冻结已选定记录并复用内容相同的分页结果。"""
         key = digest([self.run_id, arguments, rows])
@@ -339,6 +398,10 @@ class MemoryController:
 
     def record_display(self, receipt: dict) -> None:
         """提交实际展示覆盖，扩大已读成员集合而不篡改原始记录。"""
+        self.query_pages.update(receipt.get("query_pages", {}))
+        self.page_keys.update(receipt.get("page_keys", {}))
+        if self.queries and receipt.get("context_path"):
+            self.queries[-1]["context_path"] = receipt["context_path"]
         if self.queries and receipt["limit"] is not None:
             self.queries[-1].update(
                 display_limit=receipt["limit"], display_page=receipt["page"]
@@ -419,6 +482,15 @@ class MemoryController:
             }
         )
 
+    def save_summary(self, row, end):
+        """提交已接受摘要及覆盖位置，并供按案读取和全文检索。"""
+        state = self.summaries["history"]
+        state["segments"].append(row)
+        state["count"] = end
+        self._search.put(
+            row["summary_id"], "summaries", {"record_id": row["summary_id"], **row}
+        )
+
     def active_alerts(self):
         """返回独立的有效告警视图。"""
         return [
@@ -456,6 +528,7 @@ class MemoryController:
 
     def _publish_views(self, source, event_time, case_ids):
         """只为本次受影响案件追加实际内容变化的记录版本。"""
+        start = len(self.investigation_records)
         append_versions(
             self.investigation_records,
             self,
@@ -463,3 +536,5 @@ class MemoryController:
             event_time=event_time,
             case_ids=case_ids,
         )
+        for cid in case_ids:
+            self._search.update_case(self, cid, self.investigation_records[start:])

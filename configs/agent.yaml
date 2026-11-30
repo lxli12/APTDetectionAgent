@@ -55,6 +55,19 @@ defaults:
       # 每页返回的调查记忆条目或搜索命中数。
       memory_entries_per_page: 10
   context:
+    # 历史摘要独立于调查决策预算；保留数不影响最新工具反馈。
+    compaction:
+      keep_recent_decisions: 0
+      trigger_ratio: 0.75
+      target_ratio: 0.60
+      max_input_tokens: 8192
+      input_ratio: 0.40
+      max_output_tokens: 2048
+      max_summary_tokens: 1024
+      max_context_tokens: 2048
+      context_ratio: 0.12
+      retry_limit: 1
+      failure_cooldown_decisions: 4
     tokenizer:
       chat_template_kwargs:
         # 训练、轨迹采集与推理共用的思考模式默认值。
@@ -82,14 +95,8 @@ defaults:
       # 整次运行最多允许的活动任务触发订阅数。
       per_run: 4096
     retrieval:
-      # 词频饱和系数；正数。
-      bm25_k1: 1.2
-      # 文档长度归一化强度；0～1。
-      bm25_b: 0.75
-      # 命中位置前保留的字符数；非负整数。
-      snippet_before_chars: 60
-      # 命中位置起保留的字符数；正整数。
-      snippet_after_chars: 260
+      # 全文检索片段最多保留的词数。
+      snippet_tokens: 32
   ablations:
     # 关闭跨窗口调查记忆输入和唤醒，保留原始审计及本窗记忆操作。
     disable_memory: false

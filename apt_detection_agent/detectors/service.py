@@ -5,7 +5,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from importlib import import_module
-import heapq
 import json
 import math
 from pathlib import Path
@@ -130,6 +129,7 @@ class FrozenDetectorRegistry:
         """清空已发布窗口并恢复各后端初始状态。"""
         self.end = None
         self.failed = False
+        self._query_boundary, self._query_candidates = None, {}
         self.windows = []
         self.rows = {k: [] for k in self.artifacts}
         for stream in getattr(self, "_score_streams", {}).values():
@@ -271,6 +271,42 @@ class FrozenDetectorRegistry:
         release_gpu_cache(torch)
         return telemetry
 
+    def entity_scores(self, detector_id, start, end, visible, node_uuids):
+        """读取指定实体的已发布评分，保留正常分数与真实评分粒度。"""
+        rows = (
+            self.score_store.rows(detector_id, start, end, visible.event_ns, node_uuids)
+            if getattr(self, "score_store", None)
+            else self.rows[detector_id]
+        )
+        artifact = self.artifacts[detector_id]
+        result = []
+        wanted = set(node_uuids)
+        for row in rows:
+            event = row.get("score_event_time", row["event_ns"])
+            if (
+                start <= event < end
+                and row["available_ns"] <= visible.event_ns
+                and wanted.intersection(row["node_uuids"])
+            ):
+                threshold = row.get("threshold", artifact["threshold"])
+                if isinstance(threshold, dict):
+                    threshold = threshold[row["node_type"]]
+                result.append(
+                    {
+                        "detector_id": detector_id,
+                        "granularity": self.templates[detector_id]["granularity"],
+                        "event_ns": event,
+                        "event_time_min": row.get("event_time_min", event),
+                        "event_time_max": row.get("event_time_max", event),
+                        "node_uuids": sorted(wanted.intersection(row["node_uuids"])),
+                        "scored_node_count": len(row["node_uuids"]),
+                        "score": row["score"],
+                        "threshold": threshold,
+                        "is_anomalous": score_is_anomalous(row, artifact["threshold"]),
+                    }
+                )
+        return sorted(result, key=lambda row: (-row["score"], row["event_ns"]))
+
     def query(
         self,
         detector_id,
@@ -281,6 +317,9 @@ class FrozenDetectorRegistry:
         *,
         limit=None,
         include_total=False,
+        offset=0,
+        entity_types=None,
+        node_type=None,
     ):
         """从已发布评分中筛选时间范围和异常结果，再按分数生成告警卡。"""
         if self.measurement_mode:
@@ -292,34 +331,44 @@ class FrozenDetectorRegistry:
             raise FileNotFoundError("detector not deployed")
         meta = self.templates[detector_id]
         artifact = self.artifacts[detector_id]
-        rows = (
-            self.score_store.rows(detector_id, start, end, boundary)
-            if getattr(self, "score_store", None) is not None
-            else self.rows[detector_id]
-        )
-        candidates = []
-        for row in rows:
-            event = row.get("score_event_time", row["event_ns"])
-            if not start <= event < end or row["available_ns"] > boundary:
-                continue
-            if not score_is_anomalous(row, artifact["threshold"]):
-                continue
-            anomaly_id = (
-                "ANOM-"
-                + digest(
-                    {
-                        "detector": detector_id,
-                        "artifact": self.artifact_hashes[detector_id],
-                        "row": row,
-                    }
-                )[7:27]
+        cache_key = (detector_id, start, end, boundary, tuple(entity_types or ()))
+        if getattr(self, "_query_boundary", None) != boundary:
+            self._query_boundary, self._query_candidates = boundary, {}
+        if cache_key not in self._query_candidates:
+            rows = (
+                self.score_store.rows(detector_id, start, end, boundary)
+                if getattr(self, "score_store", None) is not None
+                else self.rows[detector_id]
             )
-            candidates.append((-row["score"], anomaly_id, row))
+            candidates = []
+            for row in rows:
+                event = row.get("score_event_time", row["event_ns"])
+                if not start <= event < end or row["available_ns"] > boundary:
+                    continue
+                if not score_is_anomalous(row, artifact["threshold"]):
+                    continue
+                if entity_types and not any(
+                    node_type(n) in entity_types for n in row["node_uuids"]
+                ):
+                    continue
+                anomaly_id = (
+                    "ANOM-"
+                    + digest(
+                        {
+                            "detector": detector_id,
+                            "artifact": self.artifact_hashes[detector_id],
+                            "row": row,
+                        }
+                    )[7:27]
+                )
+                candidates.append((-row["score"], anomaly_id, row))
+            self._query_candidates[cache_key] = sorted(candidates, key=lambda x: x[:2])
+        candidates = self._query_candidates[cache_key]
         with measured("detector.query_rank_materialize"):
             ranked = (
-                heapq.nsmallest(limit, candidates, key=lambda x: x[:2])
+                candidates[offset : offset + limit]
                 if limit is not None
-                else sorted(candidates, key=lambda x: x[:2])
+                else candidates[offset:]
             )
             cards = []
             for _, anomaly_id, row in ranked:

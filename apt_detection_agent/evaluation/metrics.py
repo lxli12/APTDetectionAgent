@@ -107,7 +107,9 @@ def _history_by_lineage(history):
     return grouped
 
 
-def time_to_detection(attacks, active_alerts, history, attack_starts):
+def time_to_detection(
+    attacks, active_alerts, history, attack_starts, campaign_ends=None
+):
     """计算持续到最终状态的有效命中起点，排除后来失效的旧命中。"""
     grouped = _history_by_lineage(history)
     rows = []
@@ -126,9 +128,9 @@ def time_to_detection(attacks, active_alerts, history, attack_starts):
         ):
             raise ValueError("final alert does not match its latest history version")
     # 分别计算每个真实攻击的持续命中起点与延迟。
-    for attack_id, nodes in sorted(attacks.items()):
-        if attack_id not in attack_starts or not isinstance(
-            attack_starts[attack_id], int
+    for campaign_id, nodes in sorted(attacks.items()):
+        if campaign_id not in attack_starts or not isinstance(
+            attack_starts[campaign_id], int
         ):
             raise ValueError(
                 "every attack requires its official start in integer nanoseconds"
@@ -145,39 +147,63 @@ def time_to_detection(attacks, active_alerts, history, attack_starts):
                 and set(versions[suffix - 1]["predicted_malicious_nodes"]) & nodes
             ):
                 suffix -= 1
-            first = versions[suffix]
-            candidates.append(
-                (first["updated_at"], alert["alert_id"], first["version"])
-            )
+            for version in versions[suffix:]:
+                start = attack_starts[campaign_id]
+                end = (campaign_ends or {}).get(campaign_id)
+                supported = any(
+                    edge["event_ns"] >= start
+                    and (end is None or edge["event_ns"] < end)
+                    and {edge["src_uuid"], edge["dst_uuid"]}
+                    & nodes
+                    & set(version["predicted_malicious_nodes"])
+                    for edge in version.get("evidence_edges", [])
+                )
+                if version["updated_at"] >= start and supported:
+                    candidates.append(
+                        (version["updated_at"], alert["alert_id"], version["version"])
+                    )
+                    break
         if candidates:
             timestamp, lineage, version = min(candidates)
             rows.append(
                 {
-                    "attack_id": attack_id,
+                    "campaign_id": campaign_id,
                     "detected": True,
+                    "basis": "temporal_node_overlap_not_campaign_identity",
                     "alert_id": lineage,
                     "alert_version": version,
                     "first_valid_emitted_at_ns": timestamp,
-                    "official_attack_start_ns": attack_starts[attack_id],
-                    "ttd_seconds": (timestamp - attack_starts[attack_id]) / 1e9,
+                    "official_attack_start_ns": attack_starts[campaign_id],
+                    "ttd_seconds": (timestamp - attack_starts[campaign_id]) / 1e9,
                 }
             )
         else:
             rows.append(
                 {
-                    "attack_id": attack_id,
+                    "campaign_id": campaign_id,
                     "detected": False,
+                    "status": (
+                        "indeterminate"
+                        if any(
+                            set(a["predicted_malicious_nodes"]) & nodes
+                            for a in active_alerts
+                        )
+                        else "not_detected"
+                    ),
                     "alert_id": None,
                     "alert_version": None,
                     "first_valid_emitted_at_ns": None,
-                    "official_attack_start_ns": attack_starts[attack_id],
+                    "official_attack_start_ns": attack_starts[campaign_id],
                     "ttd_seconds": None,
                 }
             )
     timings = distribution([row["ttd_seconds"] for row in rows if row["detected"]])
     summary = {"ttd_" + name + "_seconds": value for name, value in timings.items()}
     summary["detected_attacks_with_ttd"] = sum(row["detected"] for row in rows)
-    summary["missed_attacks"] = len(rows) - summary["detected_attacks_with_ttd"]
+    summary["missed_attacks"] = sum(row.get("status") == "not_detected" for row in rows)
+    summary["indeterminate_campaigns"] = sum(
+        row.get("status") == "indeterminate" for row in rows
+    )
     return summary, rows
 
 
@@ -195,7 +221,13 @@ def _evidence_size(alert):
 
 
 def evaluate_run(
-    universe, attacks, final_alerts, alert_history, attack_starts, usage=None
+    universe,
+    attacks,
+    final_alerts,
+    alert_history,
+    attack_starts,
+    usage=None,
+    campaign_ends=None,
 ):
     """在固定节点总体上计算节点、攻击、告警图及检测延迟，标签不进入 Agent。"""
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
@@ -211,12 +243,13 @@ def evaluate_run(
     active = _alerts(final_alerts)
     universe = set(universe)
     truth, scope = evaluation_scope(universe, attacks)
+    truth = set().union(*attacks.values()) if attacks else set()
     predictions = [set(a["predicted_malicious_nodes"]) for a in active]
     prediction = set().union(*predictions) if predictions else set()
     node = node_metrics(universe, truth, prediction)
     attack_rows = [
         {
-            "attack_id": key,
+            "campaign_id": key,
             "detected": bool(prediction & nodes),
             "node_coverage": len(prediction & nodes) / len(nodes),
         }
@@ -231,8 +264,8 @@ def evaluate_run(
             sum(row["node_coverage"] for row in attack_rows), len(attacks)
         ),
     }
-    attack_ids = sorted(attacks)
-    matches = graph_matching(predictions, [attacks[key] for key in attack_ids])
+    campaign_ids = sorted(attacks)
+    matches = graph_matching(predictions, [attacks[key] for key in campaign_ids])
     tp, fp, fn = len(matches), len(active) - len(matches), len(attacks) - len(matches)
     burdens = [_evidence_size(a) for a in active]
     node_burden = distribution([len(n) for n, _ in burdens])
@@ -258,7 +291,7 @@ def evaluate_run(
         ),
     }
     streaming, ttd_rows = time_to_detection(
-        attacks, active, alert_history, attack_starts
+        attacks, active, alert_history, attack_starts, campaign_ends
     )
     history = [_record(a) for a in alert_history]
     diagnostics = {
@@ -269,6 +302,8 @@ def evaluate_run(
     }
     result = {
         "evaluation_scope": scope,
+        "prediction_policy": "final_active_alert_node_union",
+        "campaign_metric_basis": "node_overlap_not_attack_identity",
         "node": node,
         "attack": attack,
         "alert_graph": graph,
@@ -276,7 +311,7 @@ def evaluate_run(
         "per_attack": attack_rows,
         "per_attack_ttd": ttd_rows,
         "alert_graph_matching": [
-            {"alert_id": active[i]["alert_id"], "attack_id": attack_ids[j]}
+            {"alert_id": active[i]["alert_id"], "campaign_id": campaign_ids[j]}
             for i, j in matches
         ],
         "diagnostics": diagnostics,
@@ -306,7 +341,7 @@ def evaluate_node_submission(universe, attacks, predicted_nodes):
     node = node_metrics(universe, truth, predicted)
     rows = [
         {
-            "attack_id": key,
+            "campaign_id": key,
             "detected": bool(value & predicted),
             "node_coverage": len(value & predicted) / len(value),
         }
@@ -315,6 +350,7 @@ def evaluate_node_submission(universe, attacks, predicted_nodes):
     detected = sum(row["detected"] for row in rows)
     return {
         "evaluation_scope": scope,
+        "campaign_metric_basis": "node_overlap_not_attack_identity",
         "node": node,
         "attack": {
             "detected": detected,
@@ -554,6 +590,7 @@ def summarize_ranked_scores(
         "attack": effectiveness["attack"],
         "per_attack": effectiveness["per_attack"],
         "evaluation_scope": scope,
+        "campaign_metric_basis": "node_overlap_not_attack_identity",
         "campaign_hits": sorted(hits),
         "first_hit": {key: first_hits.get(key) for key in sorted(attacks)},
         "positive_nodes": sorted(predicted & truth),
@@ -575,9 +612,7 @@ def write_effectiveness(out, result):
         "false_positive_nodes": "false-positive-nodes.csv",
         "false_negative_nodes": "false-negative-nodes.csv",
     }
-    summary = {
-        k: v for k, v in result.items() if k != "curve" and k not in details
-    }
+    summary = {k: v for k, v in result.items() if k != "curve" and k not in details}
     summary["details"] = details
     for key, filename in details.items():
         with (out / filename).open("w", newline="") as handle:
@@ -805,4 +840,8 @@ def summarize_usage(usage):
     efficiency["phase_accounting"] = (
         "nested timings; do not sum phases as end-to-end wall time"
     )
+    cost["summary_calls"] = usage.get("summary_calls")
+    cost["summary_failures"] = usage.get("summary_failures")
+    cost["summary_usage"] = usage.get("summary_usage")
+    cost["compaction_effects"] = usage.get("compaction_effects", [])
     return cost, efficiency

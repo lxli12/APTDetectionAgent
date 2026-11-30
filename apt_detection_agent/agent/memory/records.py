@@ -283,6 +283,7 @@ def model_view(value):
         return value
     hidden = {
         "dataset",
+        "campaign_id",
         "partition",
         "supported_partitions",
         "run_id",
@@ -348,9 +349,9 @@ def model_view(value):
             for k, v in result["event_fields"].items()
         }
     if "event_fields" in result and "event_time" in result["event_fields"]:
-        result["event_fields"]["event_time"] = (
-            "UTC event time, up to nine fractional digits"
-        )
+        result["event_fields"][
+            "event_time"
+        ] = "UTC event time, up to nine fractional digits"
     if result.get("entities"):
         result.pop("node_uuids", None)
     if result.get("events"):

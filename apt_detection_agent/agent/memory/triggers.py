@@ -121,9 +121,12 @@ class TriggerIndex:
         result = defaultdict(list)
         for key, refs in sorted(hits.items()):
             row = self.records[key]
-            self._transition(row, "matched", now)
-            if row["predicate"]["type"] == "entity_activity":
-                self.entities[row["predicate"]["node_uuid"]].discard(key)
+            if row["owner"].startswith("alert:"):
+                row["activated_at"] = now
+            else:
+                self._transition(row, "matched", now)
+                if row["predicate"]["type"] == "entity_activity":
+                    self.entities[row["predicate"]["node_uuid"]].discard(key)
             result[row["case_id"]].append(
                 {
                     "trigger_id": key,

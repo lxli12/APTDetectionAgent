@@ -16,7 +16,7 @@ from apt_detection_agent.agent.trace import (
     run_metadata_path,
     trace_path,
 )
-from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest
 from apt_detection_agent.evaluation.metrics import (
     confusion_metrics,
     evaluate_run,
@@ -251,6 +251,13 @@ def evaluate_agent_output(settings, output):
         if file_hash(universe["path"]) != universe["hash"]:
             raise ValueError("evaluation universe changed")
         universe = json.loads(Path(universe["path"]).read_text())
+    campaigns = next(
+        p["campaigns"]
+        for p in load_label_manifest(settings["evaluation"]["source_metadata"])[
+            "partitions"
+        ]
+        if p["partition"] == settings["task"]["partition"]
+    )
     investigation = read_investigation(output)
     results = MethodPaths(Path(output), "agent").results
     current = json.loads((results / "resources.json").read_text())
@@ -262,6 +269,7 @@ def evaluate_agent_output(settings, output):
         investigation["alert_history"],
         starts,
         usage,
+        campaign_ends={c["campaign_id"]: c["attack_end_ns"] for c in campaigns},
     )
     manifest = json.loads(run_metadata_path(output).read_text())
     result["metadata"] = {

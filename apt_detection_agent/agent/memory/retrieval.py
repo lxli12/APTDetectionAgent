@@ -1,17 +1,15 @@
 """维护显式调查焦点、记忆搜索及可恢复的冻结分页。"""
 
-from collections import Counter
 import copy
 import json
-import math
 import re
+import sqlite3
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, model_view
 from apt_detection_agent.environment.tools.feedback import PublicValidationError
 from apt_detection_agent.environment.tools.registry import restore_page_arguments
 from apt_detection_agent.environment.tools.interface import parse_page_token
 from apt_detection_agent.utils.configuration import agent_defaults
-from apt_detection_agent.utils.storage import digest
 
 
 def task_ready(task, now):
@@ -32,22 +30,159 @@ class Scheduler:
     """保留仍可调查的当前焦点，其他案件通过目录交由 Agent 选择。"""
 
     def select(self, memory, now):
-        """在未关闭、未纯等待的案件中保留已有焦点。"""
-        cases = [
-            c for c in memory.cases.values() if c["status"] not in CLOSED_CASE_STATUSES
-        ]
-        cases = [
-            c
-            for c in cases
-            if current_task(memory, c["case_id"], now)
-            or not any(
-                t["case_id"] == c["case_id"] and t["state"] == "waiting"
-                for t in memory.tasks.values()
+        """保留未关闭案件焦点，等待任务不改变归属。"""
+        case = memory.cases.get(memory.focus)
+        return (
+            memory.focus
+            if case and case["status"] not in CLOSED_CASE_STATUSES
+            else None
+        )
+
+
+class MemoryIndex:
+    """用 SQLite 全文索引保存可重建的检索投影，提交时增量更新。"""
+
+    def __init__(self):
+        """创建记录定位与全文查询索引。"""
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute(
+            "CREATE VIRTUAL TABLE documents USING fts5(identifier UNINDEXED, kind UNINDEXED, case_id UNINDEXED, timestamp UNINDEXED, text)"
+        )
+        self.db.execute(
+            "CREATE TABLE identifiers (id INTEGER PRIMARY KEY, identifier TEXT UNIQUE)"
+        )
+        self.db.execute(
+            "CREATE TABLE entities (node TEXT, case_id TEXT, PRIMARY KEY(node, case_id))"
+        )
+
+    def __deepcopy__(self, memo):
+        """为隔离视图复制派生索引，不共享写入状态。"""
+        result = type(self)()
+        self.db.commit()
+        self.db.backup(result.db)
+        return result
+
+    def put(self, identifier, kind, value):
+        """更新一条已变化记录的模型可见文本。"""
+        self.db.execute(
+            "INSERT OR IGNORE INTO identifiers(identifier) VALUES (?)", (identifier,)
+        )
+        rowid = self.db.execute(
+            "SELECT id FROM identifiers WHERE identifier=?", (identifier,)
+        ).fetchone()[0]
+        self.db.execute("DELETE FROM documents WHERE rowid=?", (rowid,))
+        stamp = value.get(
+            "event_time_max", value.get("updated_at", value.get("last_review", 0))
+        )
+        self.db.execute(
+            "INSERT INTO documents(rowid,identifier,kind,case_id,timestamp,text) VALUES (?,?,?,?,?,?)",
+            (
+                rowid,
+                identifier,
+                kind,
+                value.get("case_id"),
+                stamp,
+                json.dumps(model_view(value), ensure_ascii=False),
+            ),
+        )
+
+    def update_case(self, memory, cid, changes=None):
+        """更新指定案件的文本和有依据的实体关联。"""
+        case = memory.cases[cid]
+        if changes is None:
+            self.put(cid, "cases", case)
+        else:
+            for change in changes:
+                value = change["value"]
+                if value and (value.get("case_id") == cid):
+                    self.put(change["record_id"], change["collection"], value)
+        nodes = set(case.get("seed_entities", []))
+        for kind in ("notes", "tasks", "alerts"):
+            for key, value in getattr(memory, kind).items():
+                if value["case_id"] != cid:
+                    continue
+                if changes is None:
+                    self.put(key, kind, value)
+                if kind == "alerts" and value["status"] == "active":
+                    nodes.update(value["predicted_malicious_nodes"])
+                if kind == "notes" and value.get("status") == "supported":
+                    for ref in value.get("sources", []):
+                        nodes.update(
+                            memory.presented_members.get(ref["record_id"], {}).get(
+                                "node_uuids", []
+                            )
+                        )
+        self.db.execute("DELETE FROM entities WHERE case_id=?", (cid,))
+        self.db.executemany(
+            "INSERT INTO entities VALUES (?,?)", ((n, cid) for n in nodes)
+        )
+
+    def related(self, nodes):
+        """按精确实体查找相关案件，不遍历历史案件正文。"""
+        result = {}
+        for node in set(nodes):
+            for (cid,) in self.db.execute(
+                "SELECT case_id FROM entities WHERE node=?", (node,)
+            ):
+                result.setdefault(cid, []).append(node)
+        return result
+
+    def search(self, arguments, case_refs=(), *, snippet_tokens):
+        """按案件和时间筛选全文命中，返回可继续分页的定位结果。"""
+        query = arguments["query"]
+        tokens = re.findall(r"[\w./:@-]+", query)
+        if not tokens:
+            return []
+        expression = " OR ".join(
+            '"' + token.replace('"', '""') + '"' for token in tokens
+        )
+        conditions, params = ["documents MATCH ?"], [expression]
+        if arguments.get("case_id"):
+            conditions.append(
+                "(case_id=? OR identifier IN ("
+                + ",".join("?" for _ in case_refs)
+                + "))"
             )
+            params.extend([arguments["case_id"], *case_refs])
+        if arguments.get("time_range"):
+            conditions.append(
+                "CAST(timestamp AS INTEGER)>=? AND CAST(timestamp AS INTEGER)<?"
+            )
+            params.extend(arguments["time_range"][k] for k in ("start", "end"))
+        sql = (
+            "SELECT identifier,kind,case_id,timestamp,snippet(documents,4,'','', ' … ',?) FROM documents WHERE "
+            + " AND ".join(conditions)
+            + " ORDER BY identifier=? DESC, rank"
+        )
+        matches = [
+            dict(record_id=r[0], kind=r[1], case_id=r[2], timestamp=r[3], snippet=r[4])
+            for r in self.db.execute(sql, (snippet_tokens, *params, query))
         ]
-        if memory.focus in {c["case_id"] for c in cases}:
-            return memory.focus
-        return None  # 其他 ready 任务通过目录交付，由 Agent 明确选择。
+        related = self.related([query])
+        if not related:
+            return matches
+        # 实体索引可定位正文未重复写入 UUID 的案件，优先返回这些精确关联。
+        exact = []
+        for cid in related:
+            if arguments.get("case_id") not in {None, cid}:
+                continue
+            row = self.db.execute(
+                "SELECT identifier,kind,case_id,timestamp FROM documents WHERE rowid=(SELECT id FROM identifiers WHERE identifier=?)",
+                (cid,),
+            ).fetchone()
+            tr = arguments.get("time_range")
+            if row and (not tr or tr["start"] <= row[3] < tr["end"]):
+                exact.append(
+                    dict(
+                        record_id=row[0],
+                        kind=row[1],
+                        case_id=row[2],
+                        timestamp=row[3],
+                        snippet=f"Shared entity: {query}",
+                    )
+                )
+        ids = {row["record_id"] for row in exact}
+        return exact + [row for row in matches if row["record_id"] not in ids]
 
 
 def read_memory(self, arguments, size=None):
@@ -108,109 +243,36 @@ def read_memory(self, arguments, size=None):
                 if x["case_id"] == cid
             ]
         )
+        rows.extend(
+            {
+                "kind": "summary",
+                "record_id": row["summary_id"],
+                "scope": row["scope"],
+                "summary": row["text"],
+            }
+            for row in self.summaries.get("history", {}).get("segments", [])
+            if cid in row["scope"]["case_ids"]
+        )
         result = {
             "case_id": cid,
             "question": case["question"],
             "state": case["status"],
         }
     else:
-        query = arguments["query"].casefold()
-
-        def terms(text):
-            """提取英文标识、路径及中文字符作为检索词项。"""
-            return re.findall(r"[a-z0-9_./:@-]+|[\u4e00-\u9fff]", text.casefold())
-
-        case_refs = (
+        refs = (
             self.case_record_ids(arguments["case_id"])
             if arguments.get("case_id")
-            else set()
+            else ()
         )
-        query_terms = set(terms(query))
-        documents = []
-        for kind in ("cases", "notes", "tasks", "alerts", "evidence", "anomalies"):
-            for key, value in getattr(self, kind).items():
-                if (
-                    arguments.get("case_id")
-                    and value.get("case_id") != arguments["case_id"]
-                    and key not in case_refs
-                ):
-                    continue
-                tr = arguments.get("time_range")
-                timestamp = value.get(
-                    "event_time_max",
-                    value.get("updated_at", value.get("last_review")),
-                )
-                if tr and (
-                    timestamp is None or not tr["start"] <= timestamp < tr["end"]
-                ):
-                    continue
-                # 排序和片段都使用模型可见字段；原记录及其哈希仍用于身份和版本核验。
-                text = json.dumps(model_view(value), ensure_ascii=False, sort_keys=True)
-                documents.append((key, kind, value, text, Counter(terms(text))))
-        frequencies = Counter(token for *_, counts in documents for token in counts)
-        average = sum(sum(d[-1].values()) for d in documents) / max(1, len(documents))
-        k1, b = self.retrieval["bm25_k1"], self.retrieval["bm25_b"]
-        ranked = []
-        for key, kind, value, text, counts in documents:
-            score = 0.0
-            for token in query_terms:
-                frequency = counts[token]
-                if frequency:
-                    idf = math.log(
-                        1
-                        + (len(documents) - frequencies[token] + 0.5)
-                        / (frequencies[token] + 0.5)
-                    )
-                    score += (
-                        idf
-                        * frequency
-                        * (k1 + 1)
-                        / (
-                            frequency
-                            + k1 * (1 - b + b * sum(counts.values()) / max(average, 1))
-                        )
-                    )
-            exact = query == key.casefold() or query in text.casefold()
-            if exact or score > 0:
-                pos = text.casefold().find(query)
-                if pos < 0:
-                    pos = next(
-                        (
-                            text.casefold().find(t)
-                            for t in terms(query)
-                            if t in text.casefold()
-                        ),
-                        0,
-                    )
-                ranked.append(
-                    (
-                        not exact,
-                        -score,
-                        key,
-                        {
-                            "record_id": key,
-                            "content_hash": digest(value),
-                            "kind": kind,
-                            "snippet": text[
-                                max(
-                                    0, pos - self.retrieval["snippet_before_chars"]
-                                ) : pos + self.retrieval["snippet_after_chars"]
-                            ],
-                            **{
-                                k: value[k]
-                                for k in (
-                                    "case_id",
-                                    "question",
-                                    "source",
-                                    "event_time_min",
-                                    "event_time_max",
-                                )
-                                if k in value
-                            },
-                        },
-                    )
-                )
-        rows = [row[-1] for row in sorted(ranked, key=lambda row: row[:3])]
+        refs = set(refs)
+        refs.update(
+            row["summary_id"]
+            for row in self.summaries.get("history", {}).get("segments", [])
+            if arguments.get("case_id") in row["scope"]["case_ids"]
+        )
+        rows = self._search.search(
+            arguments, refs, snippet_tokens=self.retrieval["snippet_tokens"]
+        )
         result = {}
     self.query_pages.setdefault(
         identity,
@@ -239,6 +301,8 @@ def memory_page(self, identity, offset, size):
         },
     }
     if offset + size < len(rows):
+        saved = {**saved, "issued_offsets": list(saved.get("issued_offsets", []))}
+        self.query_pages[identity] = saved
         if offset + size not in saved.setdefault("issued_offsets", []):
             saved["issued_offsets"].append(offset + size)
         result["next_page_token"] = f"{identity}:{offset + size}"

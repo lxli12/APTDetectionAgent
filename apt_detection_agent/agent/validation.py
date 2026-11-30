@@ -279,6 +279,7 @@ class ActionValidator:
             if (
                 name != "query_detector"
                 or continuation
+                or args.get("node_uuids")
                 or args.get("time_range")
                 != {"start": window["window_start"], "end": window["window_end"]}
             ):

@@ -55,7 +55,10 @@ def apply_public(memory, op, env):
 def update_case(memory, case, operation, a, env):
     """修改案件问题与优先级，或在任务和结论满足条件后结案。"""
     cid = case["case_id"]
-    if operation == "update":
+    if operation == "reopen":
+        case["status"] = "investigating"
+        memory.focus = cid
+    elif operation == "update":
         changes = {k: a[k] for k in ("question", "priority") if k in a}
         if not changes:
             raise PublicValidationError("empty_case_update")
@@ -234,6 +237,10 @@ def update_alert(memory, case, operation, a, env):
             version=prior["version"] + 1 if prior else 1,
         ).model_dump()
         alert["nodes"] = a["nodes"]
+    if operation == "publish" and "report_number" not in case:
+        case["report_number"] = 1 + max(
+            (c.get("report_number", 0) for c in memory.cases.values()), default=0
+        )
     memory.alerts[aid] = alert
     memory.alert_history.append(deepcopy(alert))
     case["status"] = "alerted" if operation != "retract" else "investigating"
