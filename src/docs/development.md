@@ -403,6 +403,7 @@ from causal_conv1d import causal_conv1d_fn
 for name in ('torch', 'torch-geometric', 'torch-scatter', 'torch-sparse', 'numpy', 'gensim', 'transformers', 'ms-swift', 'vllm'):
     print(name, version(name))
 for gpu in (4, 5, 6):
+    torch.cuda.set_device(gpu)
     device = f'cuda:{gpu}'
     x = torch.randn(256, 256, device=device, dtype=torch.bfloat16)
     assert torch.isfinite(x @ x).all()
@@ -413,6 +414,7 @@ for gpu in (4, 5, 6):
     assert matrix.matmul(torch.ones(2, 1, device=device)).flatten().tolist() == [2.0, 1.0]
     torch.cuda.synchronize(gpu)
     print('CUDA/PyG 实际计算通过：', gpu, torch.cuda.get_device_name(gpu))
+torch.cuda.set_device(4)
 q = torch.randn(1, 32, 2, 64, device='cuda:4', dtype=torch.bfloat16)
 assert torch.isfinite(flash_attn_func(q, q, q, causal=True)).all()
 x = torch.randn(1, 16, 32, device='cuda:4', dtype=torch.bfloat16)
@@ -566,3 +568,58 @@ tmux attach-session -t apt_glm53
 # 从会话脱离后再进入另一个。
 tmux attach-session -t apt_qwen35
 ```
+
+### 9. 新环境安装期间临时使用旧备份跑 GLM
+
+2026-11-30 在指定容器只读确认备份 `.venv.backup-20261130-095848` 存在；其 Python 前缀与 torch 路径均属于备份目录，Torch 2.8.0+cu126、NumPy 1.26.4、Gensim 4.3.3 的导入和 GPU 5 的 scatter/sparse 实际运算已通过，当前命令入口和四个 detector deployment 路径可用。完整 Agent 实验未代为运行。备份没有 ms-swift/vLLM，本节只用于 GLM API 调查。
+
+打开另一个连接到同一容器的终端，创建独立会话；不停止正在进行的安装：
+
+```bash
+tmux new-session -s apt_glm_oldenv
+```
+
+备份由 cp -a 创建，activate 中仍保存原 `.venv` 路径，不能通过 source 备份 activate 选择旧包。下面显式指定旧 Python 和四个检测器的旧解释器，使用 GPU 5 与独立实验名；当前 `.venv` 可继续安装。Python 和动态库目录来自备份，数据与源码仍使用当前项目，实验期间不要再覆盖正在使用的源码或删除备份。
+
+```bash
+bash <<'OLD_RUN'
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+OLD_ENV="$PWD/.venv.backup-20261130-095848"
+export VIRTUAL_ENV="$OLD_ENV"
+export PATH="$OLD_ENV/bin:$PATH"
+export PYTHON="$OLD_ENV/bin/python"
+set -a
+source .env
+set +a
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+cd src
+EXP_NAME="glm-5-3_oldenv_$(TZ=Asia/Shanghai date +%y%m%d_%H%M%S)"
+printf '旧环境实验名：%s\n' "$EXP_NAME"
+
+"$PYTHON" - <<'PY'
+from apt_detection_agent.agent.experiments import model_settings
+from apt_detection_agent.agent.factory import get_model
+from apt_detection_agent.agent.model_adapter import chat_messages
+from apt_detection_agent.utils.configuration import load_yaml
+
+config = model_settings(load_yaml('configs/agent.yaml'), 'glm-5.3')
+policy, builder = get_model(config)
+response = policy.act({'messages': chat_messages('只返回一个 JSON 对象。', {'request': '请返回 {"ok": true}'}), 'max_output_tokens': 1024})
+assert response.decision == {'ok': True}, response.decision
+print('旧环境 GLM API 与 tokenizer 预检通过')
+PY
+
+bash scripts/run_agent.sh prepare \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name "$EXP_NAME" --model glm-5.3 \
+  --detector-gpu 5 --detector-python "$OLD_ENV/bin/python"
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name "$EXP_NAME"
+OLD_RUN
+```
+
+按 Ctrl-b、d 脱离后任务继续运行。此实验使用旧依赖组合，以独立名称保存；与新环境实验比较时须保留该环境差异。安装与调查仍共享 CPU、内存和磁盘，可能互相减速。GLM 网络预检失败会停止，不创建后续调查。
+
+第 5 节的多 GPU 计算测试需要先设置当前设备，再创建或使用该设备上的扩展张量；实际 DetectorWorker 在启动时也设置当前设备。仅传入 cuda:N 而不切换当前 CUDA 设备，旧扩展可能给出错误的 CSR 结果，不能据此判定备份损坏。
