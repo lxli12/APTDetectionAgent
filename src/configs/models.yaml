@@ -1,0 +1,126 @@
+# 模型接入与容量元数据；运行统一预算始终来自 agent.yaml。
+models:
+  deepseek-v4-pro:
+    policy:
+      # 模型推理后端，只可选择 api 或 local。
+      kind: api
+      thinking_parameter: thinking
+      # 服务 API 基础地址。
+      base_url: https://api.deepseek.com
+      # 推理模型名称。
+      model: DeepSeek-V4-Pro
+      # 实际发送给供应商 API 的模型名。
+      wire_model: deepseek-v4-pro
+      # 预期的响应模型名称，用于核对身份。
+      reported_model: deepseek-v4-pro
+      # 不可变模型版本；null 表示未获得固定版本。
+      snapshot: null
+      # 模型版本性质，例如 rolling_api 表示滚动 API。
+      version_kind: rolling_api
+      # 保存 API 密钥的环境变量名；配置不写密钥值。
+      api_key_env: DEEPSEEK_API_KEY
+      # 供应商是否接受 seed 参数；false 时不发送。
+      supports_seed: false
+      # 模型响应格式模式，例如 json_object。
+      response_mode: json_object
+      generation_options:
+        # 供应商支持的推理强度档位。
+        reasoning_effort: high
+      version_evidence:
+        # 模型或来源配置的官方依据地址。
+        source_url: https://api-docs.deepseek.com/api/create-chat-completion/
+        # 版本证据核对日期。
+        verified_on: '2026-10-16'
+        # 该版本证据或服务的已知限制。
+        limitation: Provider alias is rolling; record actual response model and fingerprint.
+    context:
+      tokenizer:
+        # backend：tokenizer 实现后端。
+        backend: huggingface
+        # 分词器模型名或编码名称。
+        name: deepseek-ai/DeepSeek-V4-Pro
+        # 加载模型或分词器时使用的版本，可固定到提交哈希。
+        revision: main
+  glm-5.3:
+    policy:
+      kind: api
+      thinking_parameter: thinking
+      # 通用模型 API 地址；控制台页面不用于发送推理请求。
+      base_url: https://open.bigmodel.cn/api/paas/v4
+      model: GLM-5.3
+      wire_model: glm-5.3
+      reported_model: glm-5.3
+      snapshot: null
+      version_kind: rolling_api
+      # 仅从环境变量读取密钥，不把密钥值写入配置。
+      api_key_env: ZHIPU_API_KEY
+      supports_seed: false
+      response_mode: json_object
+      # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
+      generation_options:
+        reasoning_effort: high
+      version_evidence:
+        source_url: https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
+        verified_on: '2026-11-29'
+        limitation: Rolling API alias; provider usage is authoritative for token counts.
+    context:
+      # 官方模型容量上限；本项目仍使用 defaults.context 中的 32K 预算。
+      model_info:
+        context_window: 1048576
+        max_output_tokens: 131072
+      # 使用预先上传的官方分词器，不在学校服务器下载；路径相对于 paths.yaml 的 model_root。
+      tokenizer:
+        backend: huggingface
+        name: '@model_root/llm-models/glm-5.3-tokenizer'
+        revision: null
+        chat_template_kwargs:
+          clear_thinking: true
+  # 所有模型通过名称选择，不区分教师或学生。
+  qwen3.5-397b-a17b:
+    policy:
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      version_evidence:
+        official_model_version: Qwen3.5-397B-A17B
+        dated_serving_revision: null
+        verified_on: '2026-09-23'
+        source_url: https://help.aliyun.com/zh/model-studio/deep-thinking
+        limitation: API serving weight revision is not disclosed.
+      model: Qwen3.5-397B-A17B
+      wire_model: qwen3.5-397b-a17b
+      reported_model: qwen3.5-397b-a17b
+      snapshot: null
+      version_kind: rolling_api
+      api_key_env: DASHSCOPE_API_KEY
+      temperature: 0.7
+      response_mode: json_object
+      supports_seed: false
+      generation_options:
+        top_p: 0.8
+      kind: api
+      thinking_parameter: enable_thinking
+    context:
+      tokenizer:
+        backend: huggingface
+        name: Qwen/Qwen3.5-397B-A17B
+        revision: main
+  local:
+    policy:
+      # 模型推理后端，只可选择 api 或 local。
+      kind: local
+      # 本地基础模型路径；运行前必须指定真实路径。
+      base_model_path: '@models.student'
+      model_type: qwen3_5
+      # 可选 SFT/RL 适配器路径；null 使用基础模型。
+      adapter_path: null
+      # 执行设备，例如 cuda、cuda:0 或 cpu。
+      device: cuda
+      # 模型权重及计算使用的数据类型。
+      dtype: bfloat16
+      # 本地模型注意力实现；null 使用模型默认实现。
+      attn_implementation: null
+      # 模型分片设备映射；null 使用指定 device。
+      device_map: null
+      # 设备映射时各设备的内存上限；null 不额外指定。
+      max_memory: null
+    context:
+      tokenizer: {}

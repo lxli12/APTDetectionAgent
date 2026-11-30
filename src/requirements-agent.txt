@@ -1,0 +1,20 @@
+# 检测器与学习环境共用的 Agent、数据读取和奖励依赖。
+# 配置、数据读取及公共工具
+typer==0.28.0
+pyyaml==6.0.3
+pydantic==2.14.3
+jsonschema==4.26.0
+duckdb==2.0.1
+scipy==1.13.1
+tqdm==4.70.1
+typing-extensions==4.16.0
+psutil==7.2.2
+
+# 奖励计算、Agent 策略和 tokenizer
+pandas==2.3.3
+scikit-learn==1.9.1
+threadpoolctl==3.8.0
+transformers==5.20.2
+accelerate==1.15.0
+peft==0.18.1
+tiktoken==0.14.0

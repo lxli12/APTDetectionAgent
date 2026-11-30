@@ -1,8 +1,0 @@
-Summarize the supplied historical investigation batch. scope defines its bounds; retained_memory is the authoritative current state and will be available separately. actions contain actual proposals, results and evidence. Do not execute tools or invent missing record contents.
-
-Return exactly {"summary":"<historical handoff>"}. Keep useful information not already preserved in retained_memory, in this order: Evidence (observations, cited record IDs, supported relationships, competing explanations and counterevidence); Gaps (unresolved branches and missing evidence); Execution (actual query coverage, unread pages, failures and correction outcomes). Omit empty sections. An empty summary is valid when nothing useful would be lost.
-
-Separate facts from hypotheses, historical conclusions from current state, and separate cases from unproven relationships. A shared entity does not establish the same attack. Failed queries and unread pages are not negative evidence. Scores are leads, not proof. Preserve time and visibility bounds; do not invent cursors. Be concise and complete the JSON within the output limit. No prose outside JSON, Markdown fences or tool tags.
---- RETRY ---
-The summary was rejected: {{error}}
-Return only {"summary":"<supported handoff>"}, using the same supplied history and output limit.

@@ -1,0 +1,450 @@
+"""工具合同与模型目录共用同一名称；执行器仅在同名入口内分派子操作。"""
+
+from copy import deepcopy
+
+from .detector import anomaly_view, query_detector
+from .graph import query_graph, search_observed_entities
+from .reference import compare_normal_profile
+import jsonschema
+
+from apt_detection_agent.agent.memory.records import evidence_view
+from apt_detection_agent.detectors.inference import BASELINE_FEATURES
+from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError
+from apt_detection_agent.environment.tools.interface import ToolSpec, parse_page_token
+from apt_detection_agent.environment.windows import default_tool_limits
+from apt_detection_agent.utils.storage import digest
+
+
+def object_schema(properties, required=()):
+    """建立拒绝额外字段的对象合同。"""
+    return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+STRING = {"type": "string", "minLength": 1}
+STRINGS = {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True}
+TIME = {
+    "description": "Use current, an observed record_id with actual event bounds, or UTC start/end strings in YYYY-MM-DDTHH:MM:SS[.fraction][Z] format. Ranges are [start,end); end is excluded and must be within released data.",
+    "oneOf": [
+        {"enum": ["current"]},
+        object_schema({"start": STRING, "end": STRING}, ("start", "end")),
+        object_schema({"record_id": STRING}, ("record_id",)),
+    ],
+}
+SOURCE = object_schema(
+    {
+        "record_id": {
+            **STRING,
+            "description": "Copy an already supplied record ID; a node UUID, event ID, file path or unexpanded search hit is not an evidence record body.",
+        }
+    },
+    ("record_id",),
+)
+SOURCES = {"type": "array", "items": SOURCE, "minItems": 1}
+
+
+def memory_schemas():
+    """仅暴露实际由事务与恢复上下文消费的字段。"""
+    case = {"case_id": STRING}
+    note = object_schema(
+        {
+            "note_id": STRING,
+            "kind": {"enum": ["hypothesis", "finding"]},
+            "text": STRING,
+            "judgment": {"enum": ["unknown", "benign", "malicious"]},
+            "status": {"enum": ["open", "supported", "refuted"]},
+            "sources": SOURCES,
+        },
+        ("text",),
+    )
+    node = object_schema(
+        {
+            "node_uuid": STRING,
+            "attack_stage": {"enum": ["delivery", "execution", "control", "scanning", "persistence", "exfiltration", "other"]},
+            "reason": STRING,
+            "sources": SOURCES,
+        },
+        ("node_uuid", "reason", "sources"),
+    )
+
+    def branch(operation, fields, required=()):
+        """为指定记忆操作构建判别分支及必填字段。"""
+        return object_schema({**case, "operation": {"const": operation}, **fields}, ("operation", *required))
+
+    return {
+        "manage_case": {
+            "oneOf": [
+                branch("open", {"question": STRING, "sources": SOURCES}, ("question", "sources")),
+                branch("update", {"question": STRING}),
+                branch("reopen", {}),
+                branch(
+                    "close",
+                    {"outcome": {"enum": ["benign", "malicious", "inconclusive"]}, "conclusion_note_id": STRING},
+                    ("outcome", "conclusion_note_id"),
+                ),
+            ]
+        },
+        "update_investigation": {
+            "oneOf": [
+                branch("note", {"notes": {"type": "array", "items": note, "minItems": 1}}, ("notes",)),
+                branch(
+                    "task",
+                    {
+                        "task_id": STRING,
+                        "question": STRING,
+                        "hypothesis_ids": STRINGS,
+                        "state": {"enum": ["ready", "waiting", "done", "cancelled"]},
+                        "wake": {
+                            "oneOf": [object_schema({"after": STRING}, ("after",)), object_schema({"node_uuid": STRING}, ("node_uuid",))]
+                        },
+                        "reason": STRING,
+                        "completion_note_id": STRING,
+                    },
+                ),
+                branch("link", {"related_case_id": STRING, "reason": STRING, "sources": SOURCES}, ("related_case_id", "reason", "sources")),
+            ]
+        },
+        "manage_alert": {
+            "oneOf": [
+                branch("publish", {"summary": STRING, "nodes": {"type": "array", "items": node, "minItems": 1}}, ("summary", "nodes")),
+                branch(
+                    "update",
+                    {"alert_id": STRING, "summary": STRING, "nodes": {"type": "array", "items": node, "minItems": 1}},
+                    ("alert_id", "summary", "nodes"),
+                ),
+                branch("retract", {"alert_id": STRING, "reason": STRING}, ("alert_id", "reason")),
+            ]
+        },
+    }
+
+
+MEMORY_TOOLS = frozenset(memory_schemas())
+
+
+class ToolRegistry:
+    """统一持有公开工具合同、复用校验器及执行器。"""
+
+    def __init__(self, specs, executors=None):
+        """检查唯一工具名和合同结构，编译各工具校验器并固定注册表身份。"""
+        self.specs = {s.name: s for s in specs}
+        self.executors = dict(executors or {})
+        if len(self.specs) != len(specs) or self.executors.keys() - self.specs.keys():
+            raise ValueError("invalid tool registry")
+        for spec in specs:
+            jsonschema.Draft202012Validator.check_schema(spec.input_schema)
+            jsonschema.Draft202012Validator.check_schema(spec.output_schema)
+        self.validators = {s.name: jsonschema.Draft202012Validator(s.input_schema) for s in specs}
+        self.result_validators = {s.name: jsonschema.Draft202012Validator(s.output_schema) for s in specs}
+        self.hash = digest([s.model_dump() for s in sorted(specs, key=lambda s: s.name)])
+
+    def validate(self, call):
+        """剔除环境解析的时间与预算字段，再校验模型提交参数。"""
+        if call.tool_name not in self.specs:
+            raise ContractError("unknown_tool")
+
+        args = {k: v for k, v in call.arguments.items() if k not in {"time_range", *default_tool_limits().get(call.tool_name, {})}}
+        if "page_token" in args and len(args) > 1:
+            args.pop("page_token")
+        self.validators[call.tool_name].validate(args)
+
+    def validate_result(self, name, payload):
+        """复用对应工具的输出校验器，检查执行反馈合同。"""
+        self.result_validators[name].validate(payload)
+
+    def execute(self, env, call, call_id):
+        """通过环境的统一查询入口执行已注册工具。"""
+        return env.execute_query(call, call_id, self.executors[call.tool_name])
+
+    def filtered(self, names):
+        """按指定名称创建工具及执行器一致的子集。"""
+        names = set(names)
+        return ToolRegistry([s for n, s in self.specs.items() if n in names], {n: f for n, f in self.executors.items() if n in names})
+
+    def for_investigation(self, ablations):
+        """根据消融配置确定当前调查可见的工具集合。"""
+        return self.filtered(
+            n
+            for n, s in self.specs.items()
+            if not (
+                (ablations.get("disable_detector") and s.category == "detector")
+                or (ablations.get("disable_memory") and n in {"read_memory"})
+            )
+        )
+
+
+def default_registry(limits=None):
+    """组装固定公开工具合同，统一首次查询和令牌续页形式。"""
+    limits = default_tool_limits() if limits is None else limits
+    query = {"time": TIME, "page_token": STRING}
+    definitions = {
+        "query_detector": (
+            "detector",
+            object_schema(
+                {
+                    **query,
+                    "detector_id": STRING,
+                    "node_uuids": STRINGS,
+                    "entity_types": {
+                        "type": "array",
+                        "items": {"enum": ["subject", "file", "netflow"]},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                },
+                ("detector_id",),
+            ),
+            "Purpose: discover ranked leads from one detector, or retrieve published scores for known node_uuids. Input: detector_id from environment.detector_catalog; optional time defaults to current, and entity_types narrows the entities. Omit node_uuids for discovery; include observed UUIDs for directed lookup, including below-threshold scores. Result: discovery returns anomaly records; directed lookup returns scores and score_status, retaining node/edge/graph granularity. A graph score is not an independent score for each member. No new inference or cross-detector fusion. Follow up with raw evidence; a score alone is not maliciousness. Continue with page_token alone.",
+        ),
+        "read_audit_events": (
+            "provenance",
+            object_schema(
+                {
+                    **query,
+                    "event_ids": STRINGS,
+                    "relation_types": STRINGS,
+                    "dst_addr": STRING,
+                    "exclude_dst_ports": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": 65535},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                    "node_types": {"type": "array", "items": {"enum": ["subject", "file", "netflow"]}, "minItems": 1, "uniqueItems": True},
+                }
+            ),
+            "Purpose: inspect raw visible interactions when an event or a specific activity interval is known. Input: event_ids already observed, supplied alone; do not combine exact IDs with time or other filters. Exact lookup uses the released history. Otherwise query a time interval and optional relation_types, node_types, dst_addr or exclude_dst_ports. Omitted time means the current window. Result: chronological event evidence with endpoint properties and page coverage. An empty filtered page applies only to that query scope. Use relevant events to test a causal explanation; continue with page_token alone.",
+        ),
+        "query_entity_events": (
+            "provenance",
+            object_schema(
+                {
+                    **query,
+                    "operation": {"enum": ["entities", "events", "neighbors"]},
+                    "node_uuid": STRING,
+                    "direction": {"enum": ["outgoing", "incoming", "both"]},
+                    "relation_types": STRINGS,
+                },
+                ("operation", "node_uuid"),
+            ),
+            "Purpose: investigate one observed node_uuid. Input: operation=entities reads its properties using only operation and node_uuid; operation=events reads its chronological interactions; operation=neighbors summarizes one-hop activity. For events/neighbors, optional direction is outgoing, incoming or both; time defaults to current and relation_types can narrow the query. Result: evidence records, entity properties and coverage. Neighbor relation counts cover the requested visible range, but example event_ids are bounded and are not a complete timeline. Neighbor pages count entities; event pages count events. Reuse supplied properties; inspect selected events when exact order matters. Continue with page_token alone.",
+        ),
+        "compare_normal_profile": (
+            "provenance",
+            object_schema(
+                {
+                    "time": TIME,
+                    "node_uuid": STRING,
+                    "feature_set": {"type": "array", "items": {"enum": list(BASELINE_FEATURES)}, "minItems": 1, "uniqueItems": True},
+                },
+                ("node_uuid",),
+            ),
+            "Purpose: test whether one observed node differs from the available frozen normal-training reference. Input: node_uuid, optional time (current by default), and optional feature_set from the listed feature names. Result: measured features, comparison availability and coverage; outgoing activity is accumulated across pages. Partial or incomparable coverage does not support a complete percentile or a benign conclusion. Continue with page_token alone when more observations remain, or keep the comparison unresolved if a usable reference is absent.",
+        ),
+        "search_observed_entities": (
+            "provenance",
+            object_schema({**query, "attribute_name": STRING, "attribute_value": STRING}, ("attribute_name", "attribute_value")),
+            "Purpose: locate a visible entity when an exact property value is known but its UUID is not. Input: attribute_name from environment.schema, exact attribute_value, and optional time (current by default). This is not substring or semantic search. Result: matching entity evidence and page coverage, not a maliciousness judgment. Use a returned node_uuid for targeted event queries; continue with page_token alone.",
+        ),
+        "read_records": (
+            "memory_read",
+            object_schema({"record_ids": STRINGS, "page_token": STRING}, ("record_ids",)),
+            "Purpose: retrieve already saved evidence or anomaly records by record_ids from actual results or memory locators. Input: record_ids; record type is inferred. Case, note, task and alert records are read through read_memory, not this tool. Result: record bodies and member-page coverage; a partial page is not the full saved record. Read the relevant members before citing them. Continue with page_token alone.",
+        ),
+        "read_memory": (
+            "memory_read",
+            {
+                "oneOf": [
+                    object_schema({"operation": {"enum": ["tasks", "cases"]}}, ("operation",)),
+                    object_schema({"operation": {"const": "task"}, "task_id": STRING}, ("operation", "task_id")),
+                    object_schema({"operation": {"const": "case"}, "case_id": STRING, "page_token": STRING}, ("operation",)),
+                    object_schema(
+                        {"operation": {"const": "search"}, "query": STRING, "case_id": STRING, "time": TIME, "page_token": STRING},
+                        ("operation", "query"),
+                    ),
+                ]
+            },
+            "Purpose: recover committed investigation state or locate prior work. Input: operation=cases lists open cases; operation=tasks lists unfinished tasks; operation=case reads case_id (or current focus); operation=task requires task_id and includes its investigation basis; operation=search requires query and supports case_id/time restrictions. Result: investigation records or search locators, with available pagination. Search does not itself create evidence. Read evidence/anomaly bodies through read_records and investigation records through a case read. Continue a paged query with page_token alone.",
+        ),
+        "advance_time": (
+            "control",
+            object_schema(
+                {
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                object_schema(
+                                    {"tool_name": {"const": name}, "arguments": memory_schemas()[name]}, ("tool_name", "arguments")
+                                )
+                                for name in ("update_investigation", "manage_alert")
+                            ]
+                        },
+                    }
+                }
+            ),
+            "Purpose: commit the current window and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; {} is valid when no state changes are needed. Explain the submission reason in decision_summary. Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime commits and checkpoints before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
+        ),
+    }
+    for name, schema in memory_schemas().items():
+        definitions[name] = (
+            "control",
+            schema,
+            {
+                "manage_case": "Purpose: manage an evidence-backed investigation question. Input: operation=open requires question and already supplied sources; operation=update changes question; operation=reopen explicitly reactivates an existing case; operation=close requires outcome and a conclusion_note_id from the same case; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
+                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note saves findings or hypotheses with supplied sources and supported judgments; operation=task creates or changes an actionable question: a new task needs question, waiting needs reason and wake (future after time or an observed node_uuid), done needs a same-case completion_note_id, and cancelled needs reason; operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed operation and memory changes with generated IDs. Use those returned IDs in subsequent actions. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
+                "manage_alert": "Purpose: submit or revise supported attack participants. Input: operation=publish requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. operation=update also requires alert_id and replaces the complete node set, so first read any missing current alert members. operation=retract requires alert_id and reason. Select case_id or current focus. Result: committed alert changes and returned IDs. Include supported processes, files and flows, including legitimate objects used in the attack; exclude unsupported neighbors. An active alert is a retained conclusion, not proof of continuing activity.",
+            }[name],
+        )
+    outputs = {
+        "query_detector": {
+            "oneOf": [
+                object_schema({"records": {"type": "array"}, "processing": {"type": "object"}}, ("records", "processing")),
+                object_schema({"scores": {"type": "array"}, "score_status": STRING}, ("scores", "score_status")),
+            ]
+        },
+        "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
+        "read_memory": object_schema({"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING}, ("records",)),
+        "advance_time": object_schema(
+            {"advance_pending": {"type": "boolean"}, "window": {"type": ["object", "null"]}, "detector_processing": {"type": "object"}},
+            ("advance_pending", "window", "detector_processing"),
+        ),
+    }
+    for name in MEMORY_TOOLS:
+        outputs[name] = object_schema({"operation": STRING, "case_id": STRING}, ("operation", "case_id"))
+
+    def initial_schema(schema):
+        """从首次查询合同移除续页字段，避免重复提供两套查询参数。"""
+        schema = deepcopy(schema)
+        if "oneOf" in schema:
+            schema["oneOf"] = [initial_schema(branch) for branch in schema["oneOf"]]
+        schema.get("properties", {}).pop("page_token", None)
+        return schema
+
+    for name in (
+        "query_detector",
+        "read_audit_events",
+        "query_entity_events",
+        "compare_normal_profile",
+        "search_observed_entities",
+        "read_records",
+        "read_memory",
+    ):
+        category, schema, description = definitions[name]
+        definitions[name] = (
+            category,
+            {"oneOf": [initial_schema(schema), object_schema({"page_token": STRING}, ("page_token",))]},
+            description.replace("continues the identical query", "alone continues the frozen query"),
+        )
+    specs = [
+        ToolSpec(
+            name=name,
+            category=category,
+            description=description
+            + (
+                " Configured page limits: " + ", ".join(f"{key}={value}" for key, value in limits[name].items()) + "."
+                if name in limits
+                else ""
+            ),
+            input_schema=schema,
+            output_schema=outputs.get(name, object_schema({"records": {"type": "array"}}, ("records",))),
+        )
+        for name, (category, schema, description) in definitions.items()
+    ]
+    return ToolRegistry(specs, {n: DEFAULT_EXECUTORS[n] for n in definitions})
+
+
+def model_tools(registry, submission_required=False):
+    """从实际注册表导出模型工具目录，必要时只允许结束当前窗口。"""
+    return [
+        {"name": s.name, "description": s.description, "parameters": deepcopy(s.input_schema)}
+        for s in registry.specs.values()
+        if not submission_required or s.name == "advance_time"
+    ]
+
+
+def restore_page_arguments(arguments, pages):
+    """从已保存分页状态恢复查询，避免在令牌中重复携带参数。"""
+    if set(arguments) != {"page_token"}:
+        return arguments
+    try:
+        identity, _ = parse_page_token(arguments["page_token"])
+        query = pages[identity]["arguments"]
+        return {**query, "page_token": arguments["page_token"]}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PublicValidationError("invalid_page_token: use next_page_token from the previous result") from None
+
+
+def advance_time(env, call, call_id):
+    """记录推进请求，当前决策提交后再发布下一完整窗口。"""
+    page = {"next_page_token": None, "truncated": False}
+    env.pending_advance = True
+    return (
+        {
+            "window": env.manifest,
+            "advance_pending": True,
+            "detector_processing": (env.detector_window_timings[-1].get("processing", {}) if env.manifest else {}),
+        },
+        page,
+        [],
+        [],
+    )
+
+
+def read_records(env, call, call_id):
+    """读取已取得证据或告警记录，按成员页返回原始内容。"""
+    a = dict(call.arguments)
+    offset = env._page_token(a)
+    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
+    cards = []
+    more = False
+    for key in a["record_ids"]:
+        card = env.evidence.get(key) or env.anomalies.get(key)
+        if card is None:
+            raise PublicValidationError("unknown_retrieval_record: use existing record IDs and the returned page token")
+        raw = card.model_dump()
+        if raw["kind"] == "evidence" and offset:
+            observation = raw["observation"]
+            members = observation.get("neighbors", observation.get("events") or observation.get("entities", []))
+            if offset >= len(members):
+                continue
+        view = anomaly_view(env, raw, offset, limit) if raw["kind"] == "anomaly" else evidence_view(raw, offset, limit)
+        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
+            continue
+        more |= view.get("page", {}).get("next_offset") is not None
+        cards.append(view)
+    return ({"records": cards}, {"next_page_token": env._page_token(a, offset + limit) if more else None, "truncated": more}, [], [])
+
+
+def read_memory(env, call, call_id):
+    """调用绑定的记忆读取接口，返回当前查询页。"""
+    if env.memory_reader is None:
+        raise PublicValidationError("memory_reader_unavailable: use existing record IDs and the returned page token")
+    payload = env.memory_reader(call.arguments)
+    token = payload.pop("next_page_token", None)
+    page = payload.pop("page", {})
+    return payload, {**page, "next_page_token": token, "truncated": bool(token)}, [], []
+
+
+def memory_receipt(env, call, call_id):
+    # Agent负责事务；工具进程只记录同名操作的预算和回执。
+    """返回已经由记忆事务提交的操作回执。"""
+    return (
+        {"operation": call.arguments["operation"], "case_id": call.arguments.get("case_id")},
+        {"next_page_token": None, "truncated": False},
+        [],
+        [],
+    )
+
+
+DEFAULT_EXECUTORS = {
+    "advance_time": advance_time,
+    "query_detector": query_detector,
+    "read_records": read_records,
+    "read_memory": read_memory,
+    "compare_normal_profile": compare_normal_profile,
+    "search_observed_entities": search_observed_entities,
+    "read_audit_events": query_graph,
+    "query_entity_events": query_graph,
+    "manage_case": memory_receipt,
+    "update_investigation": memory_receipt,
+    "manage_alert": memory_receipt,
+}
