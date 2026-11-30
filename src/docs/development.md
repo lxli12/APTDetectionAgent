@@ -101,30 +101,9 @@ APTDetectionAgent/
 └── punkt_tab.zip 等         服务器已有资源，保持原位
 ```
 
-`src/configs/paths.yaml` 的 `root: ..` 指向外层运行根目录，`data.metadata: src/data/metadata` 指向随源码发布的元数据；解释器、数据集和 outputs 按同一 root 解析。model_root 仍按运行根目录解析，保留原模型目录关系。只在这里维护路径，本地与服务器均按相对布局工作，无需各自保存一份默认配置。脚本的默认环境是 `src/` 上一级的 `.venv`，`PYTHON` 仍可显式指定解释器。
+`src/configs/paths.yaml` 的 `root: ..` 指向外层运行根目录；metadata 的位置由同一文件的 `data.metadata` 指定，解释器、数据集和 outputs 也按该 root 解析。model_root 仍按运行根目录解析，保留原模型目录关系。只在这里维护路径，本地与服务器均按相对布局工作，无需各自保存一份默认配置。脚本的默认环境是 `src/` 上一级的 `.venv`，`PYTHON` 仍可显式指定解释器。
 
-在本地仓库根目录完成提交后，只打包发布目录：
-
-```bash
-git archive --format=tar HEAD:src > /tmp/APTDetectionAgent-src.tar
-scp /tmp/APTDetectionAgent-src.tar \
-  yuxin-lexin@182.44.36.83:/data1/lexinLi/APTDetectionAgent/APTDetectionAgent-src.tar
-```
-
-归档只包含已提交内容；提交前的修改不会自动进入归档。上传不会执行安装、改动环境或删除实验。随后在服务器宿主机执行；暂存目录只用来解包本次源码，正式删除范围明确限定为 `src/`：
-
-```bash
-DEPLOY_ROOT=/data1/lexinLi/APTDetectionAgent
-STAGED_CODE=$(mktemp -d)
-tar -xf "$DEPLOY_ROOT/APTDetectionAgent-src.tar" -C "$STAGED_CODE"
-mkdir -p "$DEPLOY_ROOT/src"
-
-# 预览新增、修改和删除，确认目标仅为 src。
-rsync -aniI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
-
-# 确认预览后同步完整源码及配置，清除其中的旧文件名。
-rsync -aiI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
-```
+日常更新使用下文[“每次从本地上传完整 src”](#1-每次从本地上传完整-src)的唯一上传命令：打包当前已保存的工作区内容，包含已暂存、未暂存及未忽略的新增文件，无需先提交。当前 `.gitignore` 生效；已删除或已改名的旧文件不再进入归档，并在服务器 src 内同步删除。临时索引不会改变真实 Git 暂存区、HEAD 或分支。
 
 `-I` 强制传输全部发布文件，避免大小和修改时间相同时跳过实际内容不同的文件。不要把目标改为整个 APTDetectionAgent，也不要向归档里加入 `.venv`、`.env` 或产物。源码更新前结束相关任务；旧实验原始产物和精确历史源码继续保留，不用新版代码原地恢复旧协议实验。原先外层遗留的旧源码和配置不会被此同步删除；从 `src/` 启动，检测器工作进程也从当前源码目录导入，不再使用旧入口。外层旧文件若仍被历史产物引用，不在此次迁移中清理。
 
@@ -150,28 +129,39 @@ bash scripts/run_agent.sh run \
 
 ### 1. 每次从本地上传完整 src
 
-在 Mac 的本地终端执行。先提交希望发布的修改；归档使用当前本地已提交的 HEAD，不会自动包含未提交内容，也不依赖服务器有 Git 仓库。更新前结束自己正在使用此源码或 `.venv` 的实验。
+在 Mac 的本地终端执行。编辑器先保存文件；命令会把**当前工作区 src**中未被当前 Git 忽略规则排除的内容上传，包含已暂存、未暂存修改和新增文件，**无需 git commit 或 git push**。`git archive HEAD:src` 只包含最后一次提交，不能用于这类日常同步。更新前结束自己正在使用此源码或 `.venv` 的实验。
 
 ```bash
 (
 set -euo pipefail
 cd /Users/llliiix/APTDetectionAgent
 ARCHIVE=$(mktemp /tmp/APTDetectionAgent-src.XXXXXX)
-git archive --format=tar HEAD:src > "$ARCHIVE"
+UPLOAD_INDEX=$(mktemp /tmp/APTDetectionAgent-index.XXXXXX)
+trap 'rm -f -- "$ARCHIVE" "$UPLOAD_INDEX" "$UPLOAD_INDEX.lock"' EXIT
+rm -- "$UPLOAD_INDEX"
+
+# 临时索引读取当前工作区并遵守当前忽略规则，不改真实暂存区。
+GIT_INDEX_FILE="$UPLOAD_INDEX" git add -A -- src
+SNAPSHOT=$(GIT_INDEX_FILE="$UPLOAD_INDEX" git write-tree)
+git archive --format=tar "$SNAPSHOT:src" > "$ARCHIVE"
+
 scp "$ARCHIVE" yuxin-lexin@182.44.36.83:/data1/lexinLi/APTDetectionAgent/APTDetectionAgent-src.tar
 ssh yuxin-lexin@182.44.36.83 'bash -se' <<'REMOTE'
 DEPLOY_ROOT=/data1/lexinLi/APTDetectionAgent
 STAGED_CODE=$(mktemp -d)
+trap 'rm -rf -- "$STAGED_CODE"' EXIT
 tar -xf "$DEPLOY_ROOT/APTDetectionAgent-src.tar" -C "$STAGED_CODE"
 mkdir -p "$DEPLOY_ROOT/src"
 rsync -aiI --delete "$STAGED_CODE/" "$DEPLOY_ROOT/src/"
-rm -r -- "$STAGED_CODE"
+rm -f -- "$DEPLOY_ROOT/APTDetectionAgent-src.tar"
+sed -n '1,24p' "$DEPLOY_ROOT/src/configs/paths.yaml"
 REMOTE
-rm -- "$ARCHIVE"
 )
 ```
 
-只在 `src/` 删除旧文件和替换配置。外层 `.venv`、`.env`、`.cache`、数据和 outputs 都不被同步删除。若宿主机返回 src 权限不足，先处理本项目目录的写权限，不扩大删除范围或更改别人的目录。
+上传成功后末尾直接显示服务器 `src/configs/paths.yaml`。容器内对应 `/workspace/APTDetectionAgent/src/configs/paths.yaml`；外层遗留的 `configs/paths.yaml` 不是当前源码入口。已经 prepare 的实验在 outputs 中保存了独立配置快照，上传不改写它；要采用新路径，用新实验名重新 prepare，再 run。
+
+只在 `src/` 删除旧文件和替换配置。外层 `.venv`、`.env`、`.cache`、数据和 outputs 都不被同步删除；本地临时归档、索引和服务器上传归档会清理。命令不提交或推送 Git；使用临时索引写入可复用的 Git 对象与树，原暂存内容保留。若宿主机返回 src 权限不足，先处理本项目目录的写权限，不扩大删除范围或更改别人的目录。
 
 ### 2. 进入指定容器并备份环境（迁移仅执行一次）
 
