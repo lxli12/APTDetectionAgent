@@ -212,6 +212,18 @@ brew install --cask docker-desktop
 open -a Docker
 ```
 
+如果 Homebrew 在写入 `com.apple.metadata:kMDItemAlternateNames` 时出现 `xattr: Operation not permitted` 并回滚删除 Docker.app，改用已下载 DMG 中的官方安装器，避开 Homebrew 的附加元数据步骤，不必重复下载或修改系统保护：
+
+```bash
+DOCKER_DMG=$(brew --cache --cask docker-desktop)
+hdiutil attach "$DOCKER_DMG" -nobrowse
+sudo /Volumes/Docker/Docker.app/Contents/MacOS/install
+hdiutil detach /Volumes/Docker
+open -a Docker
+```
+
+`sudo` 在本机终端输入 Mac 管理员密码。安装器必须成功后再继续；若卷已挂载，使用现有 `/Volumes/Docker`，不重复挂载。此方式直接安装 Docker Desktop，后续不以 Homebrew cask 列表是否存在判断是否安装成功。
+
 在 Docker Desktop 界面完成首次设置，等引擎启动后，再回终端执行：
 
 ```bash
