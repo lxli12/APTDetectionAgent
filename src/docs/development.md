@@ -146,7 +146,7 @@ bash scripts/run_agent.sh run \
 
 ## 统一环境迁移与双实验
 
-以下流程统一使用 `.venv`。学校服务器按离线部署，依赖、源码和工具链全部在可联网的本地准备并上传；模型 API 单独做端点连通性测试。2026-11-30 只读核对的服务器信息及兼容边界见 [sft-rl.md](sft-rl.md#统一配置与命名)。本节是待执行命令，不表示服务器已经迁移或通过 GPU/模型测试。依赖采用已固定的组合，不执行不受约束的 latest 升级；Torch 2.10.0 来自当前 vLLM 0.19.1 的依赖要求。现有 550 驱动满足 CUDA 12.x 小版本兼容最低要求，但实际 PTX/JIT 路径必须通过下述测试；若失败，停止并让管理员处理驱动，不修改共享驱动或全局 CUDA。
+以下流程统一使用 `.venv`。学校服务器可访问国内网络，但不能依赖 GitHub 等境外站点：普通依赖走已实测的国内镜像，境外专用包才在本地准备并上传；模型 API 单独做端点连通性测试。2026-11-30 只读核对的服务器信息及兼容边界见 [sft-rl.md](sft-rl.md#统一配置与命名)。本节是待执行命令，不表示服务器已经迁移或通过 GPU/模型测试。依赖采用已固定的组合，不执行不受约束的 latest 升级；Torch 2.10.0 来自当前 vLLM 0.19.1 的依赖要求。现有 550 驱动满足 CUDA 12.x 小版本兼容最低要求，但实际 PTX/JIT 路径必须通过下述测试；若失败，停止并让管理员处理驱动，不修改共享驱动或全局 CUDA。
 
 ### 1. 每次从本地上传完整 src
 
@@ -197,88 +197,82 @@ nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.free --form
 
 不要把备份当作另一个可直接运行的虚拟环境；其入口仍绑定原路径。恢复时先结束自己的项目进程，再把失败的 `.venv` 移到新的备份名，将上述完整备份放回 `.venv`，使用新终端重新激活。
 
-### 3. 在可联网的本地准备完整离线包
+### 3. 从 Mac 上传三个境外依赖包
 
-学校服务器不能依赖外网。下面所有下载、apt、pip wheel 和 Docker 镜像拉取命令都在**可联网的本地构建机器**执行；服务器只接收最终归档。不再让服务器克隆 nostril，也不在服务器用带外链的原始 requirements 继续安装。
+学校服务器可以访问国内网络，但不能依赖 GitHub 等境外站点。2026-11-30 已在指定容器实测：清华、阿里、中科大 PyPI 镜像均返回 200；清华镜像中 ms-swift 4.6.1、FlashAttention 2.8.3.post2、causal-conv1d 1.7.0 的对应文件地址也返回 200。
 
-当前截图说明 pt210cu128 的 torch-scatter/torch-sparse 已安装，安装事务随后停在 nostril 的 GitHub 克隆；不能由这两项成功推断 ms-swift、vLLM 等已安装。恢复时保留原备份和已生效的项目 CUDA 12.8，准备本节离线包后执行第 4 节，无需再卸载正确版本的 PyG；已匹配离线清单的包会被 pip 复用。已有原环境备份时也不必重做第 2 节。
+因此正常流程使用国内镜像，不构建本地 Docker 镜像、不制作全量离线包。保留已安装的项目 CUDA 12.8、Torch 2.10.0+cu128 及 pt210cu128 PyG。此前安装失败是 nostril 的 GitHub 克隆失败；原环境里的 nostril 虽仍为 1.2.0，仍需从 requirements 中消除克隆地址，避免再次触发 Git。
 
-构建目标固定为 Linux x86_64、Ubuntu 20.04/glibc 2.31、Python 3.11、Torch 2.10.0+cu128、A800/sm80。CUDA 扩展不能直接用 macOS Python 构建。以下使用本地 Docker 的 Linux/amd64 CUDA 构建容器，不需要构建机器有 NVIDIA GPU；Mac 必须先具备可用 Docker。Apple Silicon 的 amd64 仿真编译可能很慢，若仿真或资源不足，改在可联网的 Linux x86_64 构建机器执行同一流程。在其他 Linux 构建机器上，将命令中的本地仓库路径替换为该机器的实际 checkout 路径；其余构建目标不变。不要把学校服务器当作联网构建机器。
+本地 `.cache/server-install/` 已准备好以下三个包，共约 15 MB：固定提交构建的 `nostril-1.2.0-py3-none-any.whl`、Linux/Python 3.11 的 torchaudio 2.10.0+cu128、torchvision 0.25.0+cu128。后两项的 `+cu128` 专用版本不依赖国内镜像提供。nostril 的 wheel 是纯 Python 通用包，其余两个明确使用 Linux x86_64 wheel，不能替换为 Mac wheel。
 
-**3.1 在 Mac 本地终端构建临时工具镜像。** 若提示 `zsh: command not found: docker`，说明当前终端尚不能使用 Docker，镜像构建还没有开始。在已安装 Homebrew 的 Mac 上先执行：
-
-```bash
-brew install --cask docker-desktop
-open -a Docker
-```
-
-如果 Homebrew 在写入 `com.apple.metadata:kMDItemAlternateNames` 时出现 `xattr: Operation not permitted` 并回滚删除 Docker.app，改用已下载 DMG 中的官方安装器，避开 Homebrew 的附加元数据步骤，不必重复下载或修改系统保护：
-
-```bash
-DOCKER_DMG=$(brew --cache --cask docker-desktop)
-hdiutil attach "$DOCKER_DMG" -nobrowse
-sudo /Volumes/Docker/Docker.app/Contents/MacOS/install
-hdiutil detach /Volumes/Docker
-open -a Docker
-```
-
-`sudo` 在本机终端输入 Mac 管理员密码。安装器必须成功后再继续；若卷已挂载，使用现有 `/Volumes/Docker`，不重复挂载。此方式直接安装 Docker Desktop，后续不以 Homebrew cask 列表是否存在判断是否安装成功。
-
-在 Docker Desktop 界面完成首次设置，等引擎启动后，再回终端执行：
-
-```bash
-export PATH="/Applications/Docker.app/Contents/Resources/bin:$HOME/.docker/bin:$PATH"
-docker version
-docker info
-```
-
-`docker version` 应显示 Client 和 Server，`docker info` 应成功。若只有 Client 或提示无法连接 daemon，继续等待或检查 Docker Desktop，不执行后续构建；不要只安装 Docker CLI。安装方法见 [Homebrew Docker Desktop](https://formulae.brew.sh/cask/docker-desktop) 和 [Docker 官方 Mac 安装说明](https://docs.docker.com/desktop/setup/install/mac-install/)。
-
-确认引擎可用后，**重新完整执行下面的镜像构建块**，从 `cd` 到 `DOCKERFILE` 一起复制。后续容器中的 apt 只改临时镜像，不改学校服务器。Torch 等版本读取仓库依赖文件；完整运行依赖仍只由原 requirements 维护。
-
-```bash
-cd /Users/llliiix/APTDetectionAgent
-docker version
-docker build --platform linux/amd64 -t apt-offline-builder:cu128-py311 -f - src <<'DOCKERFILE'
-FROM nvidia/cuda:12.8.1-devel-ubuntu20.04
-ENV DEBIAN_FRONTEND=noninteractive UV_PYTHON_INSTALL_DIR=/opt/python
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
-RUN python3 -m pip install uv && uv venv --python 3.11.18 --seed /opt/buildenv
-ENV PATH=/opt/buildenv/bin:$PATH CUDA_HOME=/usr/local/cuda
-ENV TORCH_CUDA_ARCH_LIST=8.0 FLASH_ATTN_CUDA_ARCHS=80 MAX_JOBS=2
-ENV FLASH_ATTENTION_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE
-COPY requirements*.txt /opt/requirements/
-RUN python -m pip install --upgrade pip wheel packaging ninja 'setuptools>=77.0.3,<81' 'cmake>=3.26.1'
-RUN python - <<'PY'
-from pathlib import Path
-import subprocess
-
-rows = []
-for name in ('requirements.txt', 'requirements-agent.txt'):
-    rows.extend(line.strip() for line in (Path('/opt/requirements') / name).read_text().splitlines() if line.startswith(('torch==', 'numpy==', 'psutil==')))
-subprocess.run(['python', '-m', 'pip', 'install', '--extra-index-url', 'https://download.pytorch.org/whl/cu128', *rows], check=True)
-PY
-DOCKERFILE
-```
-
-**3.2 生成 wheelhouse 和无外链的安装清单。** 每次生成独立目录，避免旧包混入。nostril 的提交号从原 requirements 读取，通过固定提交归档准备，不克隆整个 Git 仓库。FlashAttention、causal-conv1d 强制在联网构建容器编译，服务器收到 wheel 后不再触发其 GitHub 预编译包探测。
+**当前这次恢复，只在 Mac 本地执行下面的上传块即可。** 不需要再安装或启动 Docker，不用重做环境备份与 CUDA 安装。
 
 ```bash
 (
 set -euo pipefail
 cd /Users/llliiix/APTDetectionAgent
-BUNDLE="$PWD/.cache/offline-agent-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BUNDLE"
-git rev-parse HEAD > "$BUNDLE/source-commit.txt"
-docker run --rm -i --platform linux/amd64 --entrypoint /bin/bash \
-  -v "$PWD/src:/source:ro" -v "$BUNDLE:/bundle" \
-  apt-offline-builder:cu128-py311 -se <<'BUILD'
-mkdir -p /bundle/wheels /bundle/bootstrap /bundle/sources
-python - <<'PY'
+tar -C .cache/server-install -cf .cache/APTDetectionAgent-install-fix.tar .
+scp .cache/APTDetectionAgent-install-fix.tar \
+  yuxin-lexin@182.44.36.83:/data1/lexinLi/APTDetectionAgent/APTDetectionAgent-install-fix.tar
+)
+```
+
+<details>
+<summary>只有本地这三个包不存在时，才执行以下准备命令</summary>
+
+以下下载和 nostril 纯 Python 构建均在可访问境外网站的 Mac 执行。临时准备环境留在 `.cache`，不会更改服务器 `.venv`；CUDA 扩展不在 Mac 编译。
+
+```bash
+(
+set -euo pipefail
+cd /Users/llliiix/APTDetectionAgent
+mkdir -p .cache/server-install .cache/nostril-source
+python3 -m venv .cache/package-preparer
+PREP="$PWD/.cache/package-preparer/bin/python"
+"$PREP" -m pip install wheel 'setuptools>=77.0.3,<81'
+"$PREP" - <<'PY'
 from pathlib import Path
 import subprocess
+import sys
 
-pending = [Path('/source/requirements-learning.txt')]
+requirements = Path('src/requirements.txt').read_text().splitlines()
+line = next(line for line in requirements if line.startswith('nostril @ git+'))
+commit = line.rsplit('@', 1)[1]
+archive = Path('.cache/nostril-source') / f'nostril-{commit}.zip'
+if not archive.exists():
+    subprocess.run(['curl', '-fL', '--retry', '3', '--connect-timeout', '30', '-o', str(archive), f'https://codeload.github.com/casics/nostril/zip/{commit}'], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-index', '--no-deps', '--no-build-isolation', '--wheel-dir', '.cache/server-install', str(archive)], check=True)
+rows = [line for line in Path('src/requirements-learning.txt').read_text().splitlines() if line.startswith(('torchaudio==', 'torchvision=='))]
+subprocess.run([sys.executable, '-m', 'pip', 'download', '--no-deps', '--only-binary=:all:', '--python-version', '3.11', '--implementation', 'cp', '--abi', 'cp311', '--platform', 'manylinux_2_28_x86_64', '--index-url', 'https://download.pytorch.org/whl/cu128', '--dest', '.cache/server-install', *rows], check=True)
+PY
+)
+```
+
+准备成功后执行上面的上传块。
+
+</details>
+
+### 4. 服务器使用国内镜像恢复安装
+
+在指定学校容器内一次粘贴执行。命令只改本项目 `.venv` 和 `.cache`；保留原备份，不重复卸载已正确安装的 Torch/PyG。已有激活配置会加载项目 CUDA 12.8。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+mkdir -p .cache/server-install
+tar -xf APTDetectionAgent-install-fix.tar -C .cache/server-install
+
+# 展开三层依赖文件，替换 Git 依赖，并去掉境外索引和 find-links。
+python - <<'PY'
+from pathlib import Path
+
+packages = Path('.cache/server-install').absolute()
+nostril = packages / 'nostril-1.2.0-py3-none-any.whl'
+if not nostril.is_file():
+    raise FileNotFoundError(nostril)
+pending = [Path('src/requirements-learning.txt')]
 seen, rows = set(), []
 while pending:
     path = pending.pop()
@@ -291,128 +285,41 @@ while pending:
             continue
         if line.startswith('-r '):
             pending.append(path.parent / line[3:].strip())
+        elif line.startswith(('--index-url', '--extra-index-url', '--find-links')):
             continue
-        if line.startswith('nostril @ git+'):
-            commit = line.rsplit('@', 1)[1]
-            archive = Path('/bundle/sources') / f'nostril-{commit}.zip'
-            subprocess.run(['curl', '-fL', '--retry', '10', '--connect-timeout', '30', '-o', str(archive), f'https://codeload.github.com/casics/nostril/zip/{commit}'], check=True)
-            line = 'nostril @ ' + archive.as_uri()
-        rows.append(line)
-Path('/bundle/requirements-build.txt').write_text('\n'.join(rows) + '\n')
+        elif line.startswith('nostril @ git+'):
+            rows.append(str(nostril))
+        else:
+            rows.append(line)
+Path('.cache/requirements-school.txt').write_text('\n'.join(rows) + '\n')
 PY
-python -m pip wheel --no-build-isolation --wheel-dir /bundle/wheels -r /bundle/requirements-build.txt
-python -m pip download --only-binary=:all: --dest /bundle/bootstrap pip wheel 'setuptools>=77.0.3,<81'
-python -m pip freeze --all > /bundle/build-environment.txt
-python - <<'PY'
-from pathlib import Path
-from packaging.utils import parse_wheel_filename
-from packaging.requirements import Requirement
-from zipfile import ZipFile
-from email.parser import BytesParser
 
-packages = {}
-for path in sorted(Path('/bundle/wheels').glob('*.whl')):
-    name, version, _, _ = parse_wheel_filename(path.name)
-    if name in packages and packages[name] != str(version):
-        raise ValueError(f'离线目录包含同一包的多个版本：{name}')
-    packages[name] = str(version)
-    with ZipFile(path) as archive:
-        metadata = next(name for name in archive.namelist() if name.endswith('.dist-info/METADATA'))
-        requirements = BytesParser().parsebytes(archive.read(metadata)).get_all('Requires-Dist', [])
-        if any(Requirement(requirement).url for requirement in requirements):
-            raise ValueError(f'wheel 元数据仍含直接地址依赖，须先补齐并重建：{path.name}')
-Path('/bundle/offline.lock').write_text(''.join(f'{name}=={version}\n' for name, version in sorted(packages.items())))
-print('生成无 Git/URL 的离线安装清单，包数：', len(packages))
-PY
-BUILD
+INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+PACKAGES="$PWD/.cache/server-install"
+python -m pip install -i "$INDEX" wheel packaging ninja 'setuptools>=77.0.3,<81' 'cmake>=3.26.1'
+python -m pip install --no-index --no-deps --force-reinstall "$PACKAGES/nostril-1.2.0-py3-none-any.whl"
 
-# 在禁网容器的新环境中检查离线依赖闭环；不运行 GPU 内核。
-docker run --rm -i --network none --platform linux/amd64 --entrypoint /bin/bash \
-  -v "$BUNDLE:/bundle:ro" apt-offline-builder:cu128-py311 -se <<'CHECK'
-python -m venv /tmp/offline-check
-/tmp/offline-check/bin/python -m pip install --no-index --find-links=/bundle/bootstrap --upgrade pip wheel 'setuptools>=77.0.3,<81'
-/tmp/offline-check/bin/python -m pip install --no-index --find-links=/bundle/wheels --only-binary=:all: -r /bundle/offline.lock
-/tmp/offline-check/bin/python -m pip check
-/tmp/offline-check/bin/python -c 'import nostril; print("nostril 离线导入通过")'
-CHECK
-
-# 当前服务器已能使用项目内 nvcc 12.8，无需重新打包 CUDA；全新部署时改为 1。
-INCLUDE_CUDA=0
-FILES=(wheels bootstrap offline.lock build-environment.txt source-commit.txt)
-if [ "$INCLUDE_CUDA" = 1 ]; then
-  docker run --rm --platform linux/amd64 --entrypoint /bin/tar \
-    apt-offline-builder:cu128-py311 -C /usr/local/cuda -cf - . > "$BUNDLE/cuda-12.8.tar"
-  FILES+=(cuda-12.8.tar)
-fi
-tar -C "$BUNDLE" -cf "$PWD/.cache/APTDetectionAgent-offline.tar" "${FILES[@]}"
-scp "$PWD/.cache/APTDetectionAgent-offline.tar" \
-  yuxin-lexin@182.44.36.83:/data1/lexinLi/APTDetectionAgent/APTDetectionAgent-offline.tar
-printf '离线包目录：%s\n' "$BUNDLE"
-)
-```
-
-离线包可能很大；构建和传输完成后再进入服务器。镜像构建、wheel 构建或禁网安装任一步失败，都不能声称完整包已准备好。构建容器不做 GPU 验证，服务器第 5、6 节仍须执行。若额外运行时内核或模型资源需要下载，也应在联网机器准备并上传，不在学校服务器重试外网请求。
-
-### 4. 在服务器从离线包恢复安装
-
-以下在指定学校容器内执行，保留第 2 节的原环境备份。包目录留在外层 `.cache`，不会被源码同步删除。截图中的 nostril 失败可直接从这里恢复，**不要再次执行原始 requirements 的联网安装命令**。
-
-```bash
-(
-set -euo pipefail
-cd /workspace/APTDetectionAgent
-mkdir -p .cache/offline-agent
-tar -xf APTDetectionAgent-offline.tar -C .cache/offline-agent
-BUNDLE="$PWD/.cache/offline-agent"
-if [ -f "$BUNDLE/cuda-12.8.tar" ]; then
-  mkdir -p .cuda-12.8
-  tar -xf "$BUNDLE/cuda-12.8.tar" -C .cuda-12.8
-fi
-test -x "$PWD/.cuda-12.8/bin/nvcc"
-
-# 保留 Key 和其他配置，仅维护项目工具链及缓存块；不打印 .env。
-.venv/bin/python - <<'PY'
-from pathlib import Path
-
-path = Path('.env')
-text = path.read_text() if path.exists() else ''
-begin = '# BEGIN APT PROJECT CUDA\n'
-end = '# END APT PROJECT CUDA\n'
-if begin in text:
-    head, remainder = text.split(begin, 1)
-    _, tail = remainder.split(end, 1)
-    text = head + tail
-block = '''# BEGIN APT PROJECT CUDA
-CUDA_HOME="$VIRTUAL_ENV/../.cuda-12.8"
-PATH="$CUDA_HOME/bin:$PATH"
-TORCH_CUDA_ARCH_LIST="8.0"
-XDG_CACHE_HOME="$VIRTUAL_ENV/../.cache"
-PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
-HF_HOME="$XDG_CACHE_HOME/huggingface"
-TORCH_HOME="$XDG_CACHE_HOME/torch"
-TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
-TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/torchinductor"
-CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda"
-# END APT PROJECT CUDA
-'''
-path.write_text(text.rstrip('\n') + '\n' + block)
-path.chmod(0o600)
-PY
-mkdir -p .cache/{pip,huggingface,torch,triton,torchinductor,cuda}
-source .venv/bin/activate
-nvcc --version
-python -m pip install --no-index --find-links="$BUNDLE/bootstrap" --upgrade pip wheel 'setuptools>=77.0.3,<81'
-python -m pip install --no-index --find-links="$BUNDLE/wheels" --only-binary=:all: -r "$BUNDLE/offline.lock"
+# 源码编译使用服务器已有项目 CUDA，跳过扩展构建器对 GitHub wheel 的探测。
+export TORCH_CUDA_ARCH_LIST=8.0
+export FLASH_ATTN_CUDA_ARCHS=80
+export FLASH_ATTENTION_FORCE_BUILD=TRUE
+export CAUSAL_CONV1D_FORCE_BUILD=TRUE
+export MAX_JOBS=8
+export NVCC_THREADS=2
+python -m pip install -i "$INDEX" --find-links="$PACKAGES" --prefer-binary --no-build-isolation \
+  -r .cache/requirements-school.txt
 python -m pip check
-python -c 'import nostril; print("nostril 离线安装通过")'
+python -c 'import nostril; print("nostril 导入通过")'
 )
 ```
 
-安装清单只包含包名和准确版本，无 `-r`、索引、Git 或 URL；运行时所有依赖从本地 wheelhouse 获取。不能只给原 requirements 加 `--no-index`：其 VCS/直接地址仍可触发联网。`--only-binary=:all:` 保证服务器不临时构建源码或探测 GitHub 预编译包。完整离线安装和 pip check 成功后，再执行第 5 节。
+`requirements-school.txt` 是临时安装输入，不是第二份版本配置；包版本仍从原 requirements 派生。国内镜像提供普通包和扩展源码，本地目录提供 nostril 和两个专用 CUDA wheel；服务器不会再执行 nostril 的 GitHub 克隆。FlashAttention、causal-conv1d 在服务器本地编译，可能耗时，命令未退出前等待，不因暂时没有新日志重复启动。
 
-若提示某个包无匹配版本，不删除对应依赖、不改版本、不去服务器联网重试；检查上传包是否完整，以及 wheel 是否匹配 Linux x86_64、Python 3.11 和目标 glibc。若构建记录显示 Torch/CUDA 不同，也应回到本地重建匹配包。
+若清华镜像临时异常，可将同一命令块中的 INDEX 换成已实测可访问的 `https://mirrors.aliyun.com/pypi/simple/`。不改版本，不全局修改 pip 配置，不建议在服务器重试 GitHub。其他境外专用包缺失时，只为该包本地准备并上传，不把整个环境改成全离线构建。
 
-依据：[pip wheel 的依赖打包方式](https://pip.pypa.io/en/stable/cli/pip_wheel/)、[FlashAttention 固定版本构建开关](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/setup.py)、[causal-conv1d 固定版本构建开关](https://github.com/Dao-AILab/causal-conv1d/blob/v1.7.0/setup.py)。
+安装和 pip check 成功后继续第 5 节。若报 CUDA 构建错误，保留具体错误再定位；国内网络可用不等于 CUDA 编译或完整训练已验证。
+
+依据：[FlashAttention 关闭 GitHub wheel 探测的构建开关](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/setup.py)、[causal-conv1d 对应构建开关](https://github.com/Dao-AILab/causal-conv1d/blob/v1.7.0/setup.py)。
 
 ### 5. CUDA、PyG 和训练扩展预检
 

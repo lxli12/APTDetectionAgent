@@ -10,19 +10,15 @@ An evidence-grounded LLM Agent for streaming provenance investigation, with reus
 
 ## Installation
 
-Unless a block states otherwise, preparation commands below run from `src/` on the connected preparation machine.
+The school server has domestic network access; GitHub and other overseas downloads must not be assumed reachable. Use the tested domestic PyPI mirror for ordinary dependencies, and upload only the unavailable source or platform-specific packages from the Mac. Model API connectivity is tested separately.
 
-The school server is an offline deployment target. Prepare dependencies, source archives, model/tokenizer resources and any CUDA tools on an internet-connected build machine, then upload them. Do not run GitHub cloning, pip index downloads, model downloads or NLTK downloads on the school server.
+### 1. Resume the unified environment installation
 
-### 1. Install the unified environment offline
+Follow the [short recovery commands](docs/development.md#统一环境迁移与双实验), sections 3–4. The existing school `.venv`, project CUDA 12.8, Torch 2.10.0+cu128 and matching PyG are retained. Upload the three prepared wheels (nostril, torchaudio and torchvision), generate a temporary requirements file without overseas indexes or Git URLs, then install the remaining dependencies from the tested domestic mirror. No local Docker build or full offline bundle is required.
 
-Use the [complete offline deployment commands](docs/development.md#统一环境迁移与双实验): back up the existing outer `.venv`, prepare a Linux x86_64/Python 3.11/CUDA wheelhouse on the connected build machine, verify it in a network-disabled container, upload it and install from the local `offline.lock`. The guide also covers recovery from a failed nostril GitHub clone. The existing school interpreter is Python 3.11.18; keep it and the environment activation hook that loads the outer `.env`.
+The original `requirements-learning.txt` includes `requirements.txt`; versions stay in these files. The generated server installation input recursively expands them, substitutes the fixed-commit nostril wheel and removes overseas index links. FlashAttention and causal-conv1d are compiled on the server with their GitHub wheel probes disabled. This uses the existing project CUDA toolkit and does not change the shared driver or system CUDA.
 
-The unified target is Torch 2.10.0+cu128 with matching PyG extensions. `requirements-learning.txt` includes `requirements.txt` and adds local Qwen inference, SFT and RL dependencies to the same `.venv`; configuration versions stay in the original requirements. Those original files contain online source/index references and are used only on the connected build machine. Server installation uses the generated local wheelhouse and URL-free lock, not the original requirements with only `--no-index` appended.
-
-Build CUDA wheels inside the documented Linux/amd64 CUDA container or on a compatible connected Linux machine. macOS wheels are not Linux installation artifacts. Dependency resolution and a network-disabled installation check do not establish GPU execution; run the server CUDA and model checks in the guide after installation.
-
-Scripts switch to `src/` and use the outer `.venv`. `configs/paths.yaml` keeps datasets and outputs outside the replaceable source tree. Model weights, tokenizers, NLTK resources and caches must also be staged locally before transfer; set `NLTK_DATA` to the uploaded NLTK resource directory when needed. The host driver and system CUDA are not modified by source synchronization or wheel installation.
+Scripts use `src/` with the outer `.venv`. Model/tokenizer files and NLTK resources that cannot be obtained domestically are prepared locally and uploaded; set `NLTK_DATA` to the uploaded resource directory when needed. Installation success does not replace the CUDA and model checks in sections 5–6.
 
 ### 2. Download datasets
 
