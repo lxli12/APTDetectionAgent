@@ -357,6 +357,37 @@ python -m pip check
 
 修复成功应输出 `No broken requirements found.`，然后继续第 5 节。此修复只针对上述已核对的同一 wheel，不适用于任意二进制 ABI 不兼容，也不替代 CUDA 或模型测试。依据：[decord 的 ctypes 加载方式](https://github.com/dmlc/decord/blob/v0.6.0/python/decord/_ffi/base.py)、[wheel pack 会重建 RECORD](https://wheel.readthedocs.io/en/stable/reference/wheel_pack.html)。
 
+#### 4.2 PyG 提示 GLIBC_2.32 not found
+
+容器 glibc 为 2.31，而实际下载的 pt210cu128 预编译扩展需要 GLIBC_2.32；其 `linux_x86_64` 文件名并不承诺兼容 glibc 2.31。仅匹配 Torch/CUDA 版本不足以保证此 wheel 可用。保留系统 glibc 和已安装 Torch，在同一服务器用项目 CUDA 12.8 编译两个扩展。
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+unset CUDA_VISIBLE_DEVICES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_HOME="$PWD/.cuda-12.8"
+export PATH="$CUDA_HOME/bin:$PATH"
+export TORCH_CUDA_ARCH_LIST=8.0
+export FORCE_CUDA=1
+export MAX_JOBS=8
+nvcc --version
+
+# 必须使用源码，不复用已知不兼容的预编译包或 wheel 缓存；不更换 Torch 和其他依赖。
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  --no-cache-dir --no-binary=torch-scatter --no-build-isolation --no-deps --force-reinstall \
+  torch-scatter==2.1.2
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  --no-cache-dir --no-binary=torch-sparse --no-build-isolation --no-deps --force-reinstall \
+  torch-sparse==0.6.18
+python -m pip check
+)
+```
+
+编译可能耗时；两项安装完成后执行第 5 节实际 CUDA 运算。不升级系统 glibc，不复制其他系统的 libc.so.6，也不再覆盖安装原来的 pt210 预编译 wheel。源码编译版不一定带 `+pt210cu128` 版本后缀，实际 CUDA 计算通过才是验证依据。`FORCE_CUDA=1` 来自 [scatter](https://github.com/rusty1s/pytorch_scatter/blob/2.1.2/setup.py) 与 [sparse](https://github.com/rusty1s/pytorch_sparse/blob/0.6.18/setup.py) 官方构建入口。
+
 ### 5. CUDA、PyG 和训练扩展预检
 
 ```bash
@@ -378,6 +409,8 @@ import flash_attn
 import fla
 import causal_conv1d
 import trl
+from flash_attn import flash_attn_func
+from causal_conv1d import causal_conv1d_fn
 
 for name in ('torch', 'torch-geometric', 'torch-scatter', 'torch-sparse', 'numpy', 'gensim', 'transformers', 'ms-swift', 'vllm'):
     print(name, version(name))
@@ -392,6 +425,13 @@ for gpu in (4, 5, 6):
     assert matrix.matmul(torch.ones(2, 1, device=device)).flatten().tolist() == [2.0, 1.0]
     torch.cuda.synchronize(gpu)
     print('CUDA/PyG 实际计算通过：', gpu, torch.cuda.get_device_name(gpu))
+q = torch.randn(1, 32, 2, 64, device='cuda:4', dtype=torch.bfloat16)
+assert torch.isfinite(flash_attn_func(q, q, q, causal=True)).all()
+x = torch.randn(1, 16, 32, device='cuda:4', dtype=torch.bfloat16)
+w = torch.randn(16, 4, device='cuda:4', dtype=torch.bfloat16)
+assert torch.isfinite(causal_conv1d_fn(x, w)).all()
+torch.cuda.synchronize(4)
+print('FlashAttention 与 causal-conv1d 实际计算通过：GPU 4')
 print('包导入和基础 CUDA 扩展检查通过；尚不代表完整训练已验证。')
 PY
 )
@@ -399,31 +439,48 @@ PY
 
 ### 6. RL 后端短生成检查
 
-只在这一个进程中把物理 GPU 4 映射为可见设备 0；进程退出释放显存。它检查 vLLM 的真实模型加载、编译/生成路径，不运行 SFT/RL 优化步骤，不替代完整训练验证。
+只在此测试进程及其子进程中把物理 GPU 4 映射为可见设备 0。vLLM 使用 spawn 时必须从可重新导入的真实文件启动，并将模型初始化放在 main 入口保护内；不能用 `python - <<'PY'` 直接运行，否则子进程会尝试读取不存在的 `<stdin>`。下面只在外层 `.cache` 生成临时预检文件，不增加公开源码。
 
 ```bash
 (
 set -euo pipefail
 cd /workspace/APTDetectionAgent
 source .venv/bin/activate
-cd src
-CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4 python - <<'PY'
+mkdir -p .cache
+cat > .cache/check_vllm_qwen.py <<'PY'
+"""通过真实文件入口验证本地 Qwen 的 vLLM 短生成。"""
+
 from vllm import LLM, SamplingParams
 from transformers import AutoTokenizer
 from apt_detection_agent.agent.model_adapter import render_chat, template_options
 
-model = '/workspace/llm-models/Qwen3.5-9B'
-tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
-prompt = render_chat(tokenizer, [{'role': 'user', 'content': '请直接回答：连接正常。'}], template_options({}, False), tokenize=False)
-llm = LLM(model=model, dtype='bfloat16', max_model_len=32768, gpu_memory_utilization=0.5, max_num_seqs=1, limit_mm_per_prompt={'image': 0, 'video': 0})
-result = llm.generate([prompt], SamplingParams(temperature=0, max_tokens=64))
-assert result[0].outputs[0].text.strip(), 'vLLM 返回空结果'
-print('vLLM 实际生成通过：', result[0].outputs[0].text)
+
+def main():
+    """加载本地权重并执行一次短生成；子进程导入时不再次创建引擎。"""
+    model = '/workspace/llm-models/Qwen3.5-9B'
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    messages = [{'role': 'user', 'content': '请直接回答：连接正常。'}]
+    prompt = render_chat(tokenizer, messages, template_options({}, False), tokenize=False)
+    llm = LLM(model=model, dtype='bfloat16', max_model_len=32768, gpu_memory_utilization=0.5,
+              max_num_seqs=1, limit_mm_per_prompt={'image': 0, 'video': 0})
+    result = llm.generate([prompt], SamplingParams(temperature=0, max_tokens=64))
+    text = result[0].outputs[0].text.strip()
+    assert text, 'vLLM 返回空结果'
+    print('vLLM 实际生成通过：', text)
+
+
+if __name__ == '__main__':
+    main()
 PY
+cd src
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn HF_HUB_OFFLINE=1 \
+python ../.cache/check_vllm_qwen.py
 )
 ```
 
-若出现 `unsupported PTX`、`CUDA driver`、`no kernel image` 等错误，到此停止；将实际错误交给管理员核对驱动升级，不能用系统检查、pip check 或 torch.cuda.is_available() 为真替代此测试。不要在升级驱动前自行替换系统 libcuda 或 glibc。
+出现“vLLM 实际生成通过”才算完成本项预检；短生成不等于 SFT/RL 优化步骤或完整实验已通过。`spawn` 文件入口要求见 [Python 官方说明](https://docs.python.org/3.11/library/multiprocessing.html#the-spawn-and-forkserver-start-methods)。若随后出现 PTX、驱动或其他 CUDA 内核错误，保留新的根因继续定位，不把它们归因于已修复的 stdin 问题，也不自行替换系统驱动、libcuda 或 glibc。
 
 ### 7. tmux 一：GLM-5.3 + 四检测器 GPU 5
 

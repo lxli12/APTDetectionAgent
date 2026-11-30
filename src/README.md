@@ -14,7 +14,7 @@ The school server has domestic network access; GitHub and other overseas downloa
 
 ### 1. Resume the unified environment installation
 
-Follow the [short recovery commands](docs/development.md#统一环境迁移与双实验), sections 3–4. The existing school `.venv`, project CUDA 12.8, Torch 2.10.0+cu128 and matching PyG are retained. Upload the three prepared wheels (nostril, torchaudio and torchvision), generate a temporary requirements file without overseas indexes or Git URLs, then install the remaining dependencies from the tested domestic mirror. No local Docker build or full offline bundle is required.
+Follow the [short recovery commands](docs/development.md#统一环境迁移与双实验), sections 3–4. The existing school `.venv`, project CUDA 12.8 and Torch 2.10.0+cu128 are retained. PyG extensions that require GLIBC_2.32 must be rebuilt on the school server (glibc 2.31); section 4.2 gives the targeted source-build commands. Upload the three prepared wheels (nostril, torchaudio and torchvision), generate a temporary requirements file without overseas indexes or Git URLs, then install the remaining dependencies from the tested domestic mirror. No local Docker build or full offline bundle is required.
 
 The original `requirements-learning.txt` includes `requirements.txt`; versions stay in these files. The generated server installation input recursively expands them, substitutes the fixed-commit nostril wheel and removes overseas index links. FlashAttention and causal-conv1d are compiled on the server with their GitHub wheel probes disabled. This uses the existing project CUDA toolkit and does not change the shared driver or system CUDA.
 
