@@ -321,6 +321,42 @@ python -c 'import nostril; print("nostril 导入通过")'
 
 依据：[FlashAttention 关闭 GitHub wheel 探测的构建开关](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/setup.py)、[causal-conv1d 对应构建开关](https://github.com/Dao-AILab/causal-conv1d/blob/v1.7.0/setup.py)。
 
+#### 4.1 pip check 只剩 decord 平台标签错误
+
+若唯一剩余输出为 `decord 0.6.0 is not supported on this platform`，对应官方 Linux wheel 的文件名为 `py3-none-manylinux2010_x86_64`，但内部 WHEEL 标成 `cp36-cp36m-manylinux2010_x86_64`。2026-11-30 已核对国内镜像文件与 PyPI 官方 SHA256 一致，服务器 Python 3.11 的 `import decord` 正常；modelscope、qwen-vl-utils 依赖它，不应直接删除。以下对同一版本重打包修正元数据，代码与 libdecord.so 保持不变；wheel pack 重新生成 RECORD 哈希，不直接修改已安装包的标签来掩盖错误。
+
+在服务器容器已激活的项目环境执行一次：
+
+```bash
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+mkdir -p .cache/decord-tag-fix/{original,unpacked,fixed}
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple wheel
+python -m pip download -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  --no-deps --only-binary=:all: -d .cache/decord-tag-fix/original decord==0.6.0
+python - <<'PY'
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path('.cache/decord-tag-fix')
+work = root / 'unpacked/decord-0.6.0'
+with ZipFile(root / 'original/decord-0.6.0-py3-none-manylinux2010_x86_64.whl') as archive:
+    archive.extractall(work)
+metadata = work / 'decord-0.6.0.dist-info/WHEEL'
+metadata.write_text(metadata.read_text().replace('Tag: cp36-cp36m-', 'Tag: py3-none-'))
+PY
+python -m wheel pack --build-number 1 -d .cache/decord-tag-fix/fixed \
+  .cache/decord-tag-fix/unpacked/decord-0.6.0
+python -m pip install --no-index --no-deps --force-reinstall \
+  .cache/decord-tag-fix/fixed/decord-0.6.0-1-py3-none-manylinux2010_x86_64.whl
+python -m pip check
+)
+```
+
+修复成功应输出 `No broken requirements found.`，然后继续第 5 节。此修复只针对上述已核对的同一 wheel，不适用于任意二进制 ABI 不兼容，也不替代 CUDA 或模型测试。依据：[decord 的 ctypes 加载方式](https://github.com/dmlc/decord/blob/v0.6.0/python/decord/_ffi/base.py)、[wheel pack 会重建 RECORD](https://wheel.readthedocs.io/en/stable/reference/wheel_pack.html)。
+
 ### 5. CUDA、PyG 和训练扩展预检
 
 ```bash
