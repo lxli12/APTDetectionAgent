@@ -205,7 +205,24 @@ nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.free --form
 
 构建目标固定为 Linux x86_64、Ubuntu 20.04/glibc 2.31、Python 3.11、Torch 2.10.0+cu128、A800/sm80。CUDA 扩展不能直接用 macOS Python 构建。以下使用本地 Docker 的 Linux/amd64 CUDA 构建容器，不需要构建机器有 NVIDIA GPU；Mac 必须先具备可用 Docker。Apple Silicon 的 amd64 仿真编译可能很慢，若仿真或资源不足，改在可联网的 Linux x86_64 构建机器执行同一流程。在其他 Linux 构建机器上，将命令中的本地仓库路径替换为该机器的实际 checkout 路径；其余构建目标不变。不要把学校服务器当作联网构建机器。
 
-**3.1 在 Mac 本地终端构建临时工具镜像。** 后续容器中的 apt 只改临时镜像，不改学校服务器。Torch 等版本读取仓库依赖文件；完整运行依赖仍只由原 requirements 维护。
+**3.1 在 Mac 本地终端构建临时工具镜像。** 若提示 `zsh: command not found: docker`，说明当前终端尚不能使用 Docker，镜像构建还没有开始。在已安装 Homebrew 的 Mac 上先执行：
+
+```bash
+brew install --cask docker-desktop
+open -a Docker
+```
+
+在 Docker Desktop 界面完成首次设置，等引擎启动后，再回终端执行：
+
+```bash
+export PATH="/Applications/Docker.app/Contents/Resources/bin:$HOME/.docker/bin:$PATH"
+docker version
+docker info
+```
+
+`docker version` 应显示 Client 和 Server，`docker info` 应成功。若只有 Client 或提示无法连接 daemon，继续等待或检查 Docker Desktop，不执行后续构建；不要只安装 Docker CLI。安装方法见 [Homebrew Docker Desktop](https://formulae.brew.sh/cask/docker-desktop) 和 [Docker 官方 Mac 安装说明](https://docs.docker.com/desktop/setup/install/mac-install/)。
+
+确认引擎可用后，**重新完整执行下面的镜像构建块**，从 `cd` 到 `DOCKERFILE` 一起复制。后续容器中的 apt 只改临时镜像，不改学校服务器。Torch 等版本读取仓库依赖文件；完整运行依赖仍只由原 requirements 维护。
 
 ```bash
 cd /Users/llliiix/APTDetectionAgent
