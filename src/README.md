@@ -10,77 +10,23 @@ An evidence-grounded LLM Agent for streaming provenance investigation, with reus
 
 ## Installation
 
-Run installation commands inside the working container. Start in the
-APTDetectionAgent checkout, then enter `src/`. All commands below run from this source directory; environments, datasets, caches and experiment outputs stay in its parent. Choose either the administrator or ordinary-user
-installation method below, according to the permissions available to you.
+Unless a block states otherwise, preparation commands below run from `src/` on the connected preparation machine.
 
-### 1. Install Python 3.11 and project dependencies
+The school server is an offline deployment target. Prepare dependencies, source archives, model/tokenizer resources and any CUDA tools on an internet-connected build machine, then upload them. Do not run GitHub cloning, pip index downloads, model downloads or NLTK downloads on the school server.
 
-**With administrator access:** on Ubuntu releases whose configured repositories
-provide Python 3.11, install the interpreter and venv support:
+### 1. Install the unified environment offline
 
-```bash
-sudo apt update
-sudo apt install python3.11 python3.11-venv
-```
+Use the [complete offline deployment commands](docs/development.md#统一环境迁移与双实验): back up the existing outer `.venv`, prepare a Linux x86_64/Python 3.11/CUDA wheelhouse on the connected build machine, verify it in a network-disabled container, upload it and install from the local `offline.lock`. The guide also covers recovery from a failed nostril GitHub clone. The existing school interpreter is Python 3.11.18; keep it and the environment activation hook that loads the outer `.env`.
 
-Ubuntu 20.04's default repositories do not provide Python 3.11. Alternatively,
-use the ordinary-user method used in the school container below. It needs an
-existing Python with pip and a writable `/workspace`; replace that prefix with
-your own writable location when deploying elsewhere.
+The unified target is Torch 2.10.0+cu128 with matching PyG extensions. `requirements-learning.txt` includes `requirements.txt` and adds local Qwen inference, SFT and RL dependencies to the same `.venv`; configuration versions stay in the original requirements. Those original files contain online source/index references and are used only on the connected build machine. Server installation uses the generated local wheelhouse and URL-free lock, not the original requirements with only `--no-index` appended.
 
-```bash
-python3 -m pip install --no-cache-dir --target "$PWD/../.cache/uv-tool" uv
-export UV_PYTHON_INSTALL_DIR=/workspace/python
-export UV_PYTHON_BIN_DIR=/workspace/bin
-export UV_CACHE_DIR="$PWD/../.cache/uv"
-"$PWD/../.cache/uv-tool/bin/uv" python install 3.11.18
-export PATH="/workspace/bin:$PATH"
-```
+Build CUDA wheels inside the documented Linux/amd64 CUDA container or on a compatible connected Linux machine. macOS wheels are not Linux installation artifacts. Dependency resolution and a network-disabled installation check do not establish GPU execution; run the server CUDA and model checks in the guide after installation.
 
-For either method, create the project environment and install dependencies:
-
-```bash
-python3.11 -m venv ../.venv
-source ../.venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-If GitHub cloning stalls on the pinned nostril dependency, download its exact
-source archive and use a temporary requirements file instead:
-
-```bash
-mkdir -p ../.cache
-curl -fL --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-  -o ../.cache/nostril.zip \
-  https://codeload.github.com/casics/nostril/zip/fbc0c91249283a9fbc9036206391ce1138826fd3
-python - <<'PYTHON'
-from pathlib import Path
-source = Path("requirements.txt")
-archive = Path("../.cache/nostril.zip").resolve()
-lines = [str(archive) if line.strip().startswith("nostril @") else line
-         for line in source.read_text().splitlines()]
-lines = ["-r " + str(Path(line[3:]).resolve()) if line.startswith("-r ") else line
-         for line in lines]
-Path("../.cache/requirements-local.txt").write_text("\n".join(lines) + "\n")
-PYTHON
-python -m pip install --no-cache-dir -r ../.cache/requirements-local.txt
-```
-
-Repeat `source ../.venv/bin/activate` in each new terminal before running Python
-commands. A setup script run with `bash` cannot activate the parent terminal.
-Python dependencies and their download locations are declared in requirements.txt.
-These instructions do not require installing the project in editable mode.
-Launch scripts switch to `src/` before invoking the package and select the environment in its parent directory. `configs/paths.yaml` uses `root: ..`; metadata is published under `src/data/metadata`, while datasets and outputs remain outside the replaceable source tree.
-Install the original tokenizer resources once with `python -m nltk.downloader punkt punkt_tab`; use `NLTK_DATA` when they live in a custom directory.
-
-The unified environment uses PyTorch 2.10.0 with CUDA 12.8 wheels and matching PyG
-extensions. `requirements-learning.txt` includes `requirements.txt` and adds local Qwen inference, SFT and RL dependencies to the same `.venv`; follow the staged installation and CUDA validation in [the learning guide](docs/sft-rl.md#统一配置与命名). See the [PyTorch version instructions](https://pytorch.org/get-started/previous-versions/).
-The host NVIDIA driver must support the selected build; installing Python
-packages does not install or upgrade the host driver. The CUDA version shown
-by `nvidia-smi` describes driver capability, not an installed CUDA Toolkit.
+Scripts switch to `src/` and use the outer `.venv`. `configs/paths.yaml` keeps datasets and outputs outside the replaceable source tree. Model weights, tokenizers, NLTK resources and caches must also be staged locally before transfer; set `NLTK_DATA` to the uploaded NLTK resource directory when needed. The host driver and system CUDA are not modified by source synchronization or wheel installation.
 
 ### 2. Download datasets
+
+Run the downloads below on an internet-connected preparation machine, then transfer the dataset directory to the server at the path defined in `configs/paths.yaml`. These are not school-server commands.
 
 The experiment inputs are PIDSMaker's preprocessed provenance datasets, published
 as Parquet files in the
