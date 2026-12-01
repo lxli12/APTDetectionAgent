@@ -88,6 +88,7 @@ def model_settings(config, model_name, models_config=None):
         settings["policy"].setdefault(target, settings["generation"][source])
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
     settings.pop("api")
+    settings.pop("mini_agent_defaults")
     settings["ablations"] = ablation_settings(settings.get("ablations"))
     settings["model_name"] = model_name
     return settings
@@ -96,27 +97,20 @@ def model_settings(config, model_name, models_config=None):
 def resolve_settings(config, args):
     """选择模型和本次实验，数值 context 预算始终由统一配置控制。"""
     settings = model_settings(config, args.model, args.models_config)
-    generation_fields = {"temperature": "temperature"}
-    for assignment in args.overrides:
-        key, separator, value = assignment.partition("=")
-        if not separator:
-            raise ValueError("--set requires dotted.key=value")
-        target = settings
-        parts = key.split(".")
-        for part in parts[:-1]:
-            if not isinstance(target.get(part), dict):
-                raise ValueError("unknown configuration key: " + key)
-            target = target[part]
-        if parts[-1] not in target:
-            raise ValueError("unknown configuration key: " + key)
-        target[parts[-1]] = yaml.safe_load(value)
-        if len(parts) == 2 and parts[0] == "generation":
-            if parts[1] not in generation_fields:
-                raise ValueError("generation option does not apply to this policy: " + key)
-            settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
+    mini_name = getattr(args, "mini_agent_model", None)
+    settings["mini_agent"] = None
+    if mini_name:
+        mini = model_settings(config, mini_name, args.models_config)
+        settings["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
+    apply_setting_overrides(settings, args.overrides)
     settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
+    if settings["mini_agent"]:
+        capacity = getattr(args, "mini_agent_context_window_tokens", None)
+        configure_mini_context(settings["mini_agent"], settings["context"], capacity)
+    elif getattr(args, "mini_agent_context_window_tokens", None) is not None:
+        raise ValueError("INVALID_ARGUMENT: '--mini-agent-context-window-tokens' requires '--mini-agent-model'.")
     settings = resolve_root_paths(settings)
     root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
     settings.update(
@@ -135,6 +129,44 @@ def resolve_settings(config, args):
     }
     path_component(settings["run_id"])
     return settings
+
+
+def apply_setting_overrides(settings, assignments):
+    """对已声明字段应用命令行覆盖，调查与学习复用同一解析规则。"""
+    generation_fields = {"temperature": "temperature"}
+    for assignment in assignments:
+        key, separator, value = assignment.partition("=")
+        if not separator:
+            raise ValueError("--set requires dotted.key=value")
+        if key == "mini_agent_gpu":
+            raise ValueError("INVALID_ARGUMENT: use '--mini-agent-gpu' to select the physical execution device.")
+        if key.startswith("mini_agent.context.") and key.split(".")[2] not in {"model_info", "tokenizer"}:
+            raise ValueError("INVALID_ARGUMENT: use '--mini-agent-context-window-tokens' for capacity and parent 'context' for shared ratios; mini-agent absolute limits are derived.")
+        if key in {"policy.max_tokens", "mini_agent.policy.max_tokens"}:
+            raise ValueError("INVALID_ARGUMENT: output limits are derived from 'context', do not override 'policy.max_tokens'.")
+        target = settings
+        parts = key.split(".")
+        for part in parts[:-1]:
+            if not isinstance(target.get(part), dict):
+                raise ValueError("unknown configuration key: " + key)
+            target = target[part]
+        if parts[-1] not in target:
+            raise ValueError("unknown configuration key: " + key)
+        target[parts[-1]] = yaml.safe_load(value)
+        if len(parts) == 2 and parts[0] == "generation":
+            if parts[1] not in generation_fields:
+                raise ValueError("generation option does not apply to this policy: " + key)
+            settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
+
+
+def configure_mini_context(mini, parent, capacity=None):
+    """复用主策略比例，按mini-agent自身总容量重新派生绝对额度。"""
+    for key in ("output_ratio", "safety_margin_tokens", "compaction"):
+        mini["context"][key] = deepcopy(parent[key])
+    mini["context"].update(context_window_tokens=agent_defaults()["mini_agent_defaults"]["context_window_tokens"] if capacity is None else capacity, max_input_tokens=None, max_output_tokens=None)
+    for key in ("max_input_tokens", "max_output_tokens", "max_summary_tokens"):
+        mini["context"]["compaction"][key] = None
+    mini["policy"]["max_tokens"] = context_budgets(mini["context"])["max_output_tokens"]
 
 
 def plan(config, selected=None):

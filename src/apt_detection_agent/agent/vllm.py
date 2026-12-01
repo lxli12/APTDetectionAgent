@@ -12,7 +12,9 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Optional
 import urllib.request
+from urllib.parse import urlparse
 from urllib.error import HTTPError, URLError
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,16 +22,19 @@ from transformers import AutoConfig, AutoTokenizer
 
 from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, receive_vllm_stream, vllm_payload, generation_stops
 from apt_detection_agent.agent.policy import APIClient
-from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment
+from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices
 from apt_detection_agent.utils.storage import local_policy_reference
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
 
 class VLLMSettings(BaseModel):
-    """约束专属单卡服务选项，默认值只在模型配置维护。"""
+    """约束模型分片、共享端点及服务资源，默认值只在模型配置维护。"""
 
     model_config = ConfigDict(extra="forbid")
+    tensor_parallel_size: int = Field(gt=0)
+    service_url: Optional[str]
+    served_model_name: str = Field(min_length=1)
     gpu_memory_utilization: float = Field(gt=0, lt=1)
     max_num_seqs: int = Field(gt=0)
     max_num_batched_tokens: int = Field(gt=0)
@@ -54,18 +59,25 @@ def load_vllm_resources(options):
 
 
 def local_execution_policy(config, gpu):
-    """仅为本次vLLM子服务指定物理卡，不改变冻结模型配置。"""
-    return {**config, "device": f"cuda:{gpu}"}
+    """派生本次模型物理卡列表，外部服务只连接而不获得选卡权限。"""
+    devices = local_model_devices(config, gpu)
+    return {**config, "device": devices[0] if devices else config["device"], "devices": devices}
 
 
 class VLLMPolicy(APIClient):
-    """复用响应合同，通过专属单卡服务生成，不恢复服务内KV缓存。"""
+    """复用响应合同，通过单卡、多卡或独立共享服务生成。"""
 
-    def __init__(self, options, builder, output_limit, output, tokenizer, model_config):
+    def __init__(self, options, builder, output_limit, output, tokenizer, model_config, *, serve=False):
         """冻结模型与服务参数，在空CUDA可见范围的协调进程中启动子服务。"""
         if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
             raise ValueError("UNAVAILABLE: the vLLM Agent coordinator must have no visible CUDA devices.")
         self.settings = VLLMSettings.model_validate(options["vllm"])
+        endpoint = self.settings.service_url
+        self.external = bool(endpoint and not serve)
+        if endpoint:
+            address = urlparse(endpoint)
+            if address.scheme != "http" or address.hostname not in {"127.0.0.1", "localhost"} or address.port is None or address.path.rstrip("/") != "/v1" or address.query or address.fragment or address.username:
+                raise ValueError("service_url must be a local http://127.0.0.1:<port>/v1 endpoint")
         self.process = None
         self.log_file = None
         self.terminate_handler = None
@@ -78,12 +90,17 @@ class VLLMPolicy(APIClient):
         reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
         if options.get("policy_ref") and options["policy_ref"] != reference:
             raise ValueError("INVALID_ARGUMENT: inference model paths differ from the frozen policy.")
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-        self.served_model = "apt-local"
+        if endpoint:
+            port = address.port
+        else:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+        self.served_model = self.settings.served_model_name
+        if options.get("adapter_path") and self.external:
+            self.served_model = "apt-adapter"
         super().__init__(
-            base_url=f"http://127.0.0.1:{port}/v1",
+            base_url=endpoint.rstrip("/") if endpoint else f"http://127.0.0.1:{port}/v1",
             model=self.served_model,
             snapshot=self.served_model,
             api_key_env="",
@@ -111,9 +128,15 @@ class VLLMPolicy(APIClient):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log_path = log_path
         try:
+            if self.external:
+                logger.info("连接独立vLLM服务：%s；模型=%s；请求容量=%s", self.base_url, self.served_model, self.capacity)
+                self._wait_ready()
+                return
             self.terminate_handler = signal.signal(signal.SIGTERM, self._terminate)
             self.log_file = log_path.open("ab", buffering=0)
-            scope = cuda_process_environment([options["device"]])
+            scope = cuda_process_environment(options["devices"])
+            if len(options["devices"]) != self.settings.tensor_parallel_size:
+                raise ValueError("tensor parallel size must match the selected physical GPU count")
             environment = {
                 **os.environ,
                 **scope,
@@ -121,7 +144,7 @@ class VLLMPolicy(APIClient):
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
             }
-            logger.info("正在启动vLLM服务：物理卡=%s；容量=%s；详细日志=%s", options["device"], self.capacity, log_path)
+            logger.info("正在启动vLLM服务：物理卡=%s；TP=%s；容量=%s；详细日志=%s", options["devices"], self.settings.tensor_parallel_size, self.capacity, log_path)
             self.process = subprocess.Popen(self._command(port), env=environment, stdout=self.log_file, stderr=subprocess.STDOUT, start_new_session=True)
             self._wait_ready()
         except BaseException:
@@ -129,14 +152,14 @@ class VLLMPolicy(APIClient):
             raise
 
     def _command(self, port):
-        """从冻结选项生成官方启动命令，单卡执行范围由子进程环境保证。"""
+        """从冻结选项生成官方启动命令，分片与物理卡顺序由本次选卡确定。"""
         options, settings = self.options, self.settings
         command = [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(Path(options["base_model_path"]).resolve()),
             "--served-model-name", self.served_model,
             "--host", "127.0.0.1", "--port", str(port),
-            "--tensor-parallel-size", "1", "--dtype", options["dtype"],
+            "--tensor-parallel-size", str(settings.tensor_parallel_size), "--dtype", options["dtype"],
             "--max-model-len", str(self.capacity),
             "--gpu-memory-utilization", str(settings.gpu_memory_utilization),
             "--max-num-seqs", str(settings.max_num_seqs),
@@ -164,13 +187,16 @@ class VLLMPolicy(APIClient):
         started = time.monotonic()
         progress = started
         while time.monotonic() - started < self.settings.startup_timeout_seconds:
-            if self.process.poll() is not None:
+            if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(f"STARTUP_ERROR: vLLM exited with status {self.process.returncode}; inspect {self.log_path}.")
             try:
                 with urllib.request.urlopen(self.base_url + "/models", timeout=1) as response:
-                    json.load(response)
+                    records = json.load(response)["data"]
                 if self.options.get("adapter_path"):
                     self.wire_model = self.reported_model = "apt-adapter"
+                record = next((row for row in records if row["id"] == self.wire_model), None)
+                if record is None or record.get("max_model_len", 0) < self.capacity:
+                    raise ValueError("vLLM service model name or capacity differs from the frozen configuration")
                 logger.info("vLLM服务就绪；正在装配调查环境")
                 return
             except (URLError, TimeoutError):

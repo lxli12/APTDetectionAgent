@@ -2,6 +2,10 @@
 
 更新日期：2026-11-30。执行步骤见 [开发与实验流程](development.md)，算法边界见 [Detector 协议](detector-experiment-protocol.md)。
 
+## mini-agent角色目录
+
+[tool_route方案](tool-route-plan.md)沿用同一实验根outputs/<dataset>/agent/<exp_name>/，只将分类目录下的角色切换为mini-agent，例如traces/mini-agent、runtime/mini-agent、logs/mini-agent和results/mini-agent。共享environment不复制，主Agent正式告警仍在predictions/agent；mini-agent选择结果不是恶意节点预测。配置、检查、清理和恢复须覆盖两种角色，不扩大实验根删除范围。
+
 ## 发布目录与运行目录
 
 仓库根目录保留 Git 管理文件、本地协作要求、环境和运行资源；所有可发布内容位于 `src/`，包括配置及默认值。服务器可以精确覆盖整个 src，而 `.venv`、`.env`、缓存、data/datasets 和 outputs 保持在外层。`configs/paths.yaml` 的 root 指向外层运行根目录，公开元数据位于 src/data/metadata。发布命令和容器启动方式见 development.md。

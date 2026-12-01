@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, append_versions, rebuild_views, record_heads
 from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory
-from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions
+from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions, wake_view
 from apt_detection_agent.agent.memory.updates import apply_public
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, validate_references
 from apt_detection_agent.utils.configuration import agent_defaults
@@ -46,6 +46,7 @@ class MemoryController:
         self.tasks = {}
         self.presented_records = set()
         self.presented_members = {}
+        self.material_views = {}
         self.alerts = {}
         self.evidence = {}
         self.anomalies = {}
@@ -139,15 +140,17 @@ class MemoryController:
         matches = result["matches"]
         self.review_matches = matches
         for cid, hits in matches.items():
+            hits = [{**hit, "window_start": env.manifest["window_start"], "window_end": env.manifest["window_end"]} for hit in hits]
+            matches[cid] = hits
             for hit in hits:
                 owner = result["records"][hit["trigger_id"]]["owner"]
                 if owner.startswith("task:"):
                     task = self.tasks[owner.removeprefix("task:")]
                     task["state"] = "ready"
-                    task.setdefault("wake_matches", []).append(copy.deepcopy(hit))
+                    task.setdefault("wake_matches", []).append(wake_view(hit))
                     task.pop("wake", None)
                     task.pop("waiting_since", None)
-            self.cases[cid].update(wake_reasons=sorted({h["wake_reason"] for h in hits}), wake_matches=hits)
+            self.cases[cid].update(wake_reasons=sorted({h["wake_reason"] for h in hits}), wake_matches=[wake_view(hit) for hit in hits])
             self.version += 1
         if matches:
             self._publish_views("trigger", env.visible_until, set(matches))
@@ -228,13 +231,13 @@ class MemoryController:
         """使用统一检索入口读取案件、任务或搜索结果。"""
         return read_memory(self, arguments, size)
 
-    def related_cases(self, nodes):
+    def related_cases(self, nodes, focus_case_id):
         """提供当前实体、告警新活动与显式案件关系的有界查询入口。"""
         related = self._search.related(nodes)
         for cid in self.review_matches:
             related.setdefault(cid, [])
-        if self.focus in self.cases:
-            for link in self.cases[self.focus].get("links", []):
+        if focus_case_id in self.cases:
+            for link in self.cases[focus_case_id].get("links", []):
                 related.setdefault(link["related_case_id"], [])
         return [
             {
@@ -243,10 +246,45 @@ class MemoryController:
                 "question": self.cases[cid]["question"],
                 "status": self.cases[cid]["status"],
                 "shared_entities": shared,
-                "wake_matches": self.review_matches.get(cid, []),
+                "wake_matches": [wake_view(hit) for hit in self.review_matches.get(cid, [])],
             }
-            for cid, shared in related.items()
+            for cid, shared in related.items() if cid != focus_case_id
         ]
+
+    def detector_queries(self, visible_until=None, current_records=None):
+        """分页导航只保存查询定位和共享成员数量，不展开逐事件关联目录。"""
+        current_records = current_records or {}
+        current_nodes = {node for record in current_records.values() for node in record.get("node_uuids", [])}
+        current_edges = {edge for record in current_records.values() for edge in record.get("edge_ids", [])}
+        rows = []
+        for query in reversed(self.queries):
+            if (
+                query.get("tool") != "query_detector"
+                or visible_until is not None and query["visible_until_exclusive"] != visible_until
+            ):
+                continue
+            arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
+            refs = [key for key in query.get("card_refs", []) if key in self.presented_records or key in current_records]
+            row = {
+                "kind": "detector_query",
+                "decision_id": query.get("decision_id"),
+                "call_id": query.get("call_id"),
+                "detector_id": arguments.get("detector_id"),
+                "time_range": arguments.get("time_range"),
+                "visible_until_exclusive": query["visible_until_exclusive"],
+                "status": query.get("status"),
+                "record_ids": list(dict.fromkeys(refs)),
+                "raw_read": copy.deepcopy(query.get("raw_read")),
+                "page": {key: copy.deepcopy(value) for key, value in (query.get("display_page") or query.get("page") or {}).items() if key != "query_id"},
+                "error": query.get("error"),
+            }
+            previous = [self.presented_members[key] for key in refs if key not in current_records and key in self.presented_members]
+            if previous and current_records:
+                nodes = {node for record in previous for node in record.get("node_uuids", [])}
+                edges = {edge for record in previous for edge in record.get("edge_ids", [])}
+                row["shared_with_current_result"] = {"nodes": len(nodes & current_nodes), "events": len(edges & current_edges)}
+            rows.append(row)
+        return rows
 
     def context_preview(self):
         """建立共享只读记录的分页候选，展示交付前不写持久状态。"""
@@ -285,6 +323,7 @@ class MemoryController:
             self.queries[-1].update(display_limit=receipt["limit"], display_page=receipt["page"])
         self.presented_pages.update(receipt["pages"])
         self.presented_records.update(receipt["records"])
+        self.material_views.update(copy.deepcopy(receipt.get("material_views", {})))
         for key, members in receipt["records"].items():
             coverage = self.presented_members.setdefault(key, {})
             for field, values in members.items():
@@ -322,6 +361,7 @@ class MemoryController:
                 "arguments": action.get("arguments", decision.action.arguments if decision else {}),
                 "requested_decision": requested,
                 "result_ref": result_ref,
+                "raw_read": copy.deepcopy((result.payload.get("selection") or {}).get("raw_read")) if result else None,
                 "memory_changes": memory_changes or [],
                 "resolved_action": (decision.action.model_dump() if decision else None),
                 "error": result.error if result else None,
@@ -341,9 +381,11 @@ class MemoryController:
         )
 
     def save_summary(self, row, end):
-        """提交已接受摘要及覆盖位置，并供按案读取和全文检索。"""
+        """替换活动累计摘要及覆盖位置，历史版本仍留在调用产物中。"""
         state = self.summaries["history"]
-        state["segments"].append(row)
+        for previous in state["segments"]:
+            self._search.remove(previous["summary_id"])
+        state["segments"] = [row]
         state["count"] = end
         self._search.put(row["summary_id"], "summaries", {"record_id": row["summary_id"], **row})
 

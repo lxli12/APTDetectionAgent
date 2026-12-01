@@ -55,6 +55,8 @@ models:
       # 仅从环境变量读取密钥，不把密钥值写入配置。
       api_key_env: ZHIPU_API_KEY
       supports_seed: false
+      # 单次网络请求等待秒数，覆盖通用 API 默认值。
+      request_timeout_seconds: 600
       # 单次逻辑请求最多尝试30次：首次请求加最多29次网络重试。
       retry_limit: 29
       summary_response_mode: json_object
@@ -105,8 +107,8 @@ models:
         backend: huggingface
         name: Qwen/Qwen3.5-397B-A17B
         revision: main
-  local:
-    policy:
+  local: &local_model
+    policy: &local_policy
       # 模型来源类型；本地模型统一使用vLLM。
       kind: local
       # 普通Agent生成后端；vllm由run管理本机独立服务，恢复时保持冻结值。
@@ -115,14 +117,19 @@ models:
       base_model_path: '@models.student'
       # 可选 SFT/RL 适配器路径；null 使用基础模型。
       adapter_path: null
-      # 保存模型放置配置；公开运行入口必须用--llm-gpu指定本次物理卡。
+      # 保存模型放置类型；自管服务用--llm-gpu明确指定本次物理卡列表。
       device: cuda
       # 模型权重及计算使用的数据类型。
       dtype: bfloat16
       vllm:
+        # 张量并行分片数；本次命令行选卡数量必须一致。
+        tensor_parallel_size: 1
+        # 非空时连接独立常驻服务，调查进程不启动或关闭该服务。
+        service_url: null
+        served_model_name: apt-local
         # 本次LLM卡的显存比例；检测器同卡时需给其留出实际余量。
         gpu_memory_utilization: 0.8
-        # 首版每个实验串行调用调查和摘要，不并发生成。
+        # 单实验默认串行；共享mini-agent可显式增加并发容量。
         max_num_seqs: 1
         # 分块预填充每步调度token额度，不是总context容量。
         max_num_batched_tokens: 8192
@@ -142,3 +149,18 @@ models:
         shutdown_timeout_seconds: 15
     context:
       tokenizer: {}
+  qwen3.5-27b:
+    <<: *local_model
+    policy:
+      <<: *local_policy
+      base_model_path: '@models.qwen35_27b'
+  qwen3.5-35b-a3b:
+    <<: *local_model
+    policy:
+      <<: *local_policy
+      base_model_path: '@models.qwen35_35b'
+  qwen3.5-4b:
+    <<: *local_model
+    policy:
+      <<: *local_policy
+      base_model_path: '@models.qwen35_4b'

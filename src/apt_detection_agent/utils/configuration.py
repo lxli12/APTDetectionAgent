@@ -94,12 +94,31 @@ def cuda_device(device):
     return f"cuda:{visible.split(',').index(physical)}"
 
 
-def agent_cuda_roles(config, llm_gpu, detector_gpu, *, model_only=False):
+def local_model_devices(policy, gpus):
+    """在启动时解析模型选卡，核对分片数且不为外部服务暴露设备。"""
+    selected = [] if gpus is None else ([gpus] if isinstance(gpus, int) else list(gpus))
+    if policy.get("vllm", {}).get("service_url"):
+        if selected:
+            raise ValueError("external vLLM services select GPUs in 'serve-model'; omit client GPU arguments")
+        return []
+    expected = policy["vllm"]["tensor_parallel_size"]
+    if len(selected) != expected or len(set(selected)) != len(selected) or any(type(gpu) is not int or gpu < 0 for gpu in selected):
+        raise ValueError(f"local model requires {expected} distinct nonnegative GPU indices, got {selected}")
+    return [f"cuda:{gpu}" for gpu in selected]
+
+
+def agent_cuda_roles(config, llm_gpu, detector_gpu, *, model_only=False, mini_agent_gpu=None):
     """分别约束实际启动的角色，独立模型预检不启动检测器。"""
     local = config["policy"].get("kind", "api") == "local"
     native = not model_only and config["environment"]["execution"]["profile"] == "cold_integrated"
     devices = []
-    for name, active, gpu in (("llm", local, llm_gpu), ("detector", native, detector_gpu)):
+    mini = config.get("mini_agent")
+    for name, policy, gpu in (("llm", config["policy"], llm_gpu), ("mini-agent", mini["policy"] if mini else {}, mini_agent_gpu)):
+        if policy.get("kind") == "local":
+            devices.extend(local_model_devices(policy, gpu))
+        elif gpu is not None:
+            raise ValueError(f"no local {name} GPU role; omit --{name}-gpu")
+    for name, active, gpu in (("detector", native, detector_gpu),):
         if active and (gpu is None or gpu < 0):
             raise ValueError(f"--{name}-gpu is required for the active {name} role")
         if not active and gpu is not None:
@@ -143,7 +162,8 @@ def bootstrap_cuda_environment():
     action = argv.pop(0) if module == "apt_detection_agent" and argv else module.rsplit(".", 1)[-1]
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--gpu", "--gpus", nargs="+", type=int)
-    parser.add_argument("--llm-gpu", type=int)
+    parser.add_argument("--llm-gpu", nargs="+", action="extend", type=int)
+    parser.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int)
     parser.add_argument("--detector-gpu", type=int)
     parser.add_argument("--train-gpus", nargs="+", type=int)
     parser.add_argument("--rollout-gpus", nargs="+", type=int)
@@ -156,18 +176,30 @@ def bootstrap_cuda_environment():
     parser.add_argument("--models-config", default=MODELS_CONFIG)
     parser.add_argument("--episodes")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--role", choices=("main", "mini-agent"), default="mini-agent")
     args, _ = parser.parse_known_args(argv)
     requested = [f"cuda:{gpu}" for gpu in args.gpu or ()]
-    if any(gpu < 0 for gpu in args.gpu or ()) or any(gpu is not None and gpu < 0 for gpu in (args.llm_gpu, args.detector_gpu)):
+    if any(gpu < 0 for gpu in [*(args.gpu or []), *(args.llm_gpu or []), *(args.mini_agent_gpu or [])]) or (args.detector_gpu is not None and args.detector_gpu < 0):
         raise ValueError("GPU arguments must be nonnegative physical indices")
     process_devices, allowed_devices = [], requested.copy()
     help_only = any(value in {"-h", "--help"} for value in argv)
-    if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] in {"run", "check-model"})):
+    if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] in {"run", "check-model", "serve-model"})):
         paths = args.config if action == "agent" else [MethodPaths(agent_root(args.datasets_name, args.exp_name), "agent").results / "config.yaml"]
         config = load_configuration(paths, args.overrides)
         if requested:
             raise ValueError("Agent roles require separate --llm-gpu and --detector-gpu, not --gpu")
-        process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, model_only=action == "agent-jobs" and argv[0] == "check-model")
+        if action == "agent-jobs" and argv[0] == "serve-model":
+            role = config if args.role == "main" else config.get("mini_agent")
+            if not role or role["policy"].get("kind") != "local":
+                raise ValueError("serve-model requires an active local model role")
+            policy = copy.deepcopy(role["policy"])
+            policy["vllm"]["service_url"] = None
+            selected = args.llm_gpu if args.role == "main" else args.mini_agent_gpu
+            if args.detector_gpu is not None or (args.mini_agent_gpu if args.role == "main" else args.llm_gpu) is not None:
+                raise ValueError("serve-model accepts only the selected role's GPU arguments")
+            allowed_devices = local_model_devices(policy, selected)
+        else:
+            process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, model_only=action == "agent-jobs" and argv[0] == "check-model", mini_agent_gpu=args.mini_agent_gpu)
     elif not help_only and action == "detector" and argv and argv[0] == "train":
         if not requested:
             raise ValueError("Detector training requires --gpu")
@@ -176,13 +208,18 @@ def bootstrap_cuda_environment():
         if requested:
             raise ValueError("training and rollout require separate --train-gpus or --rollout-gpus")
         allowed_devices = learning_cuda_roles(action, args.mode, args.train_gpus, args.rollout_gpus)
+        if args.mini_agent_gpu is not None:
+            if action != "rl":
+                raise ValueError("INVALID_ARGUMENT: '--mini-agent-gpu' is only valid for an active RL mini-agent service.")
+            allowed_devices.extend(f"cuda:{gpu}" for gpu in args.mini_agent_gpu)
     elif not help_only and action == "trajectories" and argv and argv[0] in {"generate", "batch"}:
         models = model_registry(args.models_config)
         if argv[0] == "generate":
             config = load_configuration(args.config)
             config["policy"] = models[args.model[0]]["policy"]
-            process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu)
+            process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu)
         elif args.execute:
+            config = load_configuration(args.config)
             episodes = json.loads(Path(args.episodes).read_text())
             local_policies = [models[name]["policy"] for name in args.model if models[name]["policy"].get("kind", "api") == "local"]
             local = bool(local_policies)
@@ -192,8 +229,10 @@ def bootstrap_cuda_environment():
                 and not episode["environment"]["execution"].get("cache_root")
                 for episode in episodes
             )
-            roles = {"policy": {"kind": "local" if local else "api"}, "environment": {"execution": {"profile": "cold_integrated" if native else "warm_cached"}}}
-            process_devices, allowed_devices = agent_cuda_roles(roles, args.llm_gpu, args.detector_gpu)
+            roles = {"mini_agent": config.get("mini_agent"), "policy": local_policies[0] if local else {"kind": "api"}, "environment": {"execution": {"profile": "cold_integrated" if native else "warm_cached"}}}
+            process_devices, allowed_devices = agent_cuda_roles(roles, args.llm_gpu, args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu)
+            for policy in local_policies[1:]:
+                local_model_devices(policy, args.llm_gpu)
     if help_only:
         allowed_devices = []
     scope = cuda_process_environment(allowed_devices)

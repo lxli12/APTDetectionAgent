@@ -2,6 +2,10 @@
 
 更新日期：2026-12-02。当前 GPU 入口必须分别指定本地模型 `--llm-gpu`、检测器 `--detector-gpu`、训练 `--train-gpus` 或 rollout `--rollout-gpus`；独立检测器仍使用 `--gpu`。本页较早的模型预检和命令记录保留当时写法，当前启动与续跑以 README 和 docs/sft-rl.md 的角色参数为准；无设备声明的库导入默认隐藏全部 GPU。历史日志保留在本地 `archive/`，不作为当前实验结论。
 
+## mini-agent新增配置与验证
+
+参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，比例复用主配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
+
 ## 准备输入与共享产物
 
 在发布源码目录 `src/` 执行。先在外层激活现有环境，再进入源码目录；脚本也会自行定位 `src/`。配置实际数据路径和来源，使用现有 `dataset_public.json`、`labels-manifest.json` 与标签 CSV；不重新生成元数据。正常训练和验证日期由公开元数据提供。
@@ -793,3 +797,198 @@ tmux attach-session -t apt_theia_qwen27_v2
 GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limit=29 表示首次请求加最多 29 次重试。调查和摘要共用该策略；其他 API 保留默认 10 次重试，本地 vLLM 不增加重试。鉴权、参数等不可重试错误仍立即停止；失败尝试保留实际错误与 request_attempts，不伪装成多个调查决策。
 
 此次离线检查从现有实验的 147 条工具调用提取 18 种成功返回／分页变体，并执行工具分支回归，覆盖正常画像有／无参考、空结果、定向 detector 分数、实体搜索、成员分页、案件结案／重开和记忆续页。修复仅补齐 read_memory 已实际返回的 conclusion 与 conclusion_sources，不放宽其他字段，也不向运行热路径新增校验。该检查不等于真实全天调查效果验证。
+
+## 2026-12-02主/mini-agent默认容量与恢复边界
+
+新实验主Agent默认256K、mini-agent独立默认128K；统一比例仍在configs/agent.yaml维护，容量可独立覆盖。历史命令中显式指定的128K属于对应实验冻结值，不随默认值变化。
+
+检查点合同4.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存mini-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
+
+本地实际调用及中断恢复回归已通过；模型响应和外部检测器数据源为本地替身，未修改服务器或运行真实GPU/完整RL实验。
+
+## 三卡双实验与共享mini-agent
+
+2026-12-02。以下为新实验操作说明；保留26112802的冻结检测器，不重跑数据准备或训练。模型分片数、显存比例、并发容量及共享端点在prepare时冻结；物理GPU由check-model/run/serve-model的命令行明确指定。这里只接入现有vLLM，不新增Agent循环或训练框架。
+
+| 设备 | 模型与职责 | 服务设置 |
+|---|---|---|
+| GPU 4 | 27B主Agent，256K | TP=1，显存比例0.95，最多1条序列 |
+| GPU 5、6 | 35B-A3B主Agent，256K | TP=2，每卡显存比例0.60，最多1条序列 |
+| GPU 5 | 共享4B mini-agent，128K | TP=1，显存比例0.30，最多2条序列 |
+| GPU 6 | 两个实验各自的四路detector | 复用26112802的权重，各自维护运行状态 |
+
+### 配置合同与边界
+
+- `policy.vllm.tensor_parallel_size`通过现有`--set`配置，真正传给vLLM；`--llm-gpu 5 6`指定有序物理卡。自管mini-agent同理使用`--mini-agent-gpu`。卡数必须等于TP，且不能超出外层白名单。
+- 模型名为`qwen3.5-27b`、`qwen3.5-35b-a3b`和`qwen3.5-4b`，复用`local`公共默认值。路径只在`configs/paths.yaml`维护。
+- `mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1`表示连接独立服务；客户端不传`--mini-agent-gpu`，不加载第二份4B权重，也不关闭服务。两个客户端独立计数、恢复和保存轨迹。
+- `serve-model`读取某个已prepare实验的冻结角色配置，独立持有服务。其日志位于`runtime/services/mini-agent/logs/vllm.log`，不在普通run重置的`runtime/mini-agent`内。
+- 端点当前限定本机HTTP服务；启动连接时一次核对服务模型名与容量，不增加逐事件或逐窗口检查。模型权重与服务运行配置由服务启动命令保证，`/models`不是权重内容证明。
+- 共享服务允许两个实验并发，不保证每时每刻都有两条请求；每个主Agent仍顺序执行自己的工具链。共享调度和TP可能改变浮点计算与采样结果，不承诺跨并发顺序逐token复现。
+- 本地验证不加载Torch/vLLM内核。先前手工服务的显存截图和并发指标只证明那个阶段；没有把它当作修改后完整THEIA调查或detector峰值已通过。
+
+本轮本地执行了10项针对性回归（配置副本、TP命令、设备数量/顺序、外层白名单、共享客户端独立计数、关闭边界、服务身份/容量、独立服务所有权、普通入口与服务入口的CUDA隔离）；另外执行真实prepare预算/覆盖、客户端请求与SSE解析及恢复、CLI参数消费检查，传输与进程使用受控响应。全仓库86个Python文件语法、YAML配置及本节12个Bash代码块语法通过。这些不代表真实vLLM引擎、完整CUDA调查或训练验证。
+
+### 1. 上传当前工作区
+
+先结束自己正在使用这套源码的实验及之前的三个手工测试服务；在对应终端按Ctrl+C，不使用全局pkill。执行本文[每次从本地上传完整src](#1-每次从本地上传完整-src)中的完整上传块，源为当前Mac工作区，目标为宿主机`/data1/lexinLi/APTDetectionAgent/src/`。只同步src，不删除外层环境、模型、缓存、数据或outputs；无需在学校服务器访问GitHub。
+
+### 2. 容器环境与数据盘缓存
+
+在宿主机执行：
+
+```bash
+sudo /usr/bin/docker exec -it --user 0 --workdir /workspace lexin_docker /bin/bash
+```
+
+进入容器后执行。后面每个新终端及新tmux会话也执行此环境块，不依赖既有tmux服务器继承环境。
+
+```bash
+source /workspace/APTDetectionAgent/.venv/bin/activate
+cd /workspace/APTDetectionAgent/src
+export CUDA_VISIBLE_DEVICES=4,5,6
+export XDG_CACHE_HOME=/workspace/APTDetectionAgent/.cache
+export HF_HOME="$XDG_CACHE_HOME/huggingface"
+export VLLM_CACHE_ROOT="$XDG_CACHE_HOME/vllm"
+export TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
+export TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/torchinductor"
+export CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda"
+export TMPDIR="$XDG_CACHE_HOME/tmp"
+export PYTHONDONTWRITEBYTECODE=1
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" \
+  "$TORCHINDUCTOR_CACHE_DIR" "$CUDA_CACHE_PATH" "$TMPDIR"
+```
+
+保留现有`.venv`，本次不安装或升级依赖。容器`/workspace`已通过宿主标记确认对应`/data1/lexinLi`，所以缓存与产物均写入宿主数据盘。
+
+### 3. 准备两个全新实验
+
+以下块在Bash中整体执行。两个模型的主预算均为256K，mini-agent均为128K。只引用26112802的detector产物，从第1窗重新调查全部THEIA公开回放窗口，不恢复旧Agent历史。
+
+```bash
+(
+set -e
+COMMON=(
+  --datasets_name theia_e3 --prepare_path 26112802
+  --mini-agent-model qwen3.5-4b
+  --mini-agent-context-window-tokens 131072
+  --set context.context_window_tokens=262144
+  --set mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1
+  --set mini_agent.policy.vllm.served_model_name=mini4
+  --set mini_agent.policy.vllm.tensor_parallel_size=1
+  --set mini_agent.policy.vllm.max_num_seqs=2
+  --set mini_agent.policy.vllm.gpu_memory_utilization=0.30
+)
+bash scripts/run_agent.sh prepare "${COMMON[@]}" \
+  --exp_name qwen35_27b_mini4_256k_26120203 --model qwen3.5-27b \
+  --set policy.vllm.tensor_parallel_size=1 \
+  --set policy.vllm.gpu_memory_utilization=0.95
+bash scripts/run_agent.sh prepare "${COMMON[@]}" \
+  --exp_name qwen35_35b_mini4_256k_26120203 --model qwen3.5-35b-a3b \
+  --set policy.vllm.tensor_parallel_size=2 \
+  --set policy.vllm.gpu_memory_utilization=0.60
+)
+```
+
+准备失败就停在报错处。不要用相同名字覆盖已有不同配置；如果这些新名字已经使用过，两个名字同时换成新的后缀，后续命令同步替换。
+
+### 4. 独立启动共享4B服务
+
+先新建服务会话：
+
+```bash
+tmux new -s mini4_shared
+```
+
+在该会话执行：
+
+```bash
+cd /workspace/APTDetectionAgent/src
+bash scripts/run_agent.sh serve-model \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_27b_mini4_256k_26120203 \
+  --role mini-agent --mini-agent-gpu 5
+```
+
+等到`service_ready`后，按Ctrl+b再按d脱离，保持该会话运行。独立日志可在另一个容器终端查看：
+
+```bash
+tail -f ../outputs/theia_e3/agent/qwen35_27b_mini4_256k_26120203/runtime/services/mini-agent/logs/vllm.log
+```
+
+Ctrl+C只退出tail。共享服务的两个客户端都连接8043端口。
+
+### 5. 启动35B实验
+
+在脱离后的容器终端新建会话，不在旧tmux里嵌套：
+
+```bash
+tmux new -s theia35_mini4
+```
+
+会话中执行。check-model检查实际工具调用、摘要与mini-agent选择；失败则不启动正式调查。预检会临时加载35B，完成后释放，再由run重新加载；共享4B始终保留。
+
+```bash
+(
+set -e
+cd /workspace/APTDetectionAgent/src
+bash scripts/run_agent.sh check-model \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_35b_mini4_256k_26120203 --llm-gpu 5 6
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_35b_mini4_256k_26120203 \
+  --llm-gpu 5 6 --detector-gpu 6
+)
+```
+
+看到正式run服务就绪、检测器初始化完成后，Ctrl+b再按d脱离。
+
+### 6. 启动27B实验
+
+```bash
+tmux new -s theia27_mini4
+```
+
+会话中执行：
+
+```bash
+(
+set -e
+cd /workspace/APTDetectionAgent/src
+bash scripts/run_agent.sh check-model \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_27b_mini4_256k_26120203 --llm-gpu 4
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_27b_mini4_256k_26120203 \
+  --llm-gpu 4 --detector-gpu 6
+)
+```
+
+### 7. 监控、恢复和评价
+
+在另一个容器终端执行：
+
+```bash
+nvidia-smi -i 4,5,6 --query-gpu=index,memory.used,memory.free,utilization.gpu --format=csv
+curl -fsS http://127.0.0.1:8043/metrics \
+  | grep -E '^vllm:(num_requests_running|num_requests_waiting|kv_cache_usage_perc|num_preemptions_total)'
+```
+
+detector的运行显存仍需通过这次真实数据实验观察，不能只凭启动预分配确认无OOM。两个Agent的筛选请求可能错峰，mini-agent不一直运行两条请求是正常的。
+
+中断恢复先确保共享服务在线；若服务已停止，重新执行第4步。仅在本次新实验的run命令末尾添加`--resume`，不要重新prepare或修改冻结模型、TP、服务设置和预算。选卡可显式重新指定，但卡数仍须匹配已冻结TP。
+
+两个实验分别结束后执行：
+
+```bash
+bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_27b_mini4_256k_26120203
+bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_35b_mini4_256k_26120203
+```
+
+仅在两个实验都不再使用4B时，进入`mini4_shared`会话按Ctrl+C关闭共享服务。

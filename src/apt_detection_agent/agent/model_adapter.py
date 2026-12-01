@@ -131,7 +131,7 @@ def native_tool_message(parser, message, tools, *, reasoning_parser=None):
 
 def tools_for_context(context):
     """调查声明实际工具，摘要不传入任何调查工具。"""
-    return None if context.get("purpose") == "history_compaction" else context["tools"]
+    return None if context.get("purpose") in {"history_compaction", "material_selection"} else context["tools"]
 
 
 def tool_request(context):
@@ -261,9 +261,15 @@ def provider_generation(options, parameter, thinking):
 def chat_payload(context, model, temperature, max_tokens, summary_response_mode, generation, seed=None):
     """把统一上下文转换为 Chat Completion 请求，供应商差异只在此处处理。"""
     generation = dict(generation)
-    if context.get("purpose") == "history_compaction":
+    if "chat_template_kwargs" in generation:
+        generation["chat_template_kwargs"] = template_options(generation["chat_template_kwargs"], context.get("thinking"))
+    if context.get("purpose") in {"history_compaction", "material_selection"}:
         if model.lower().startswith("glm-5.3"):
-            generation.update(thinking={"type": "enabled"}, reasoning_effort="low")
+            generation["thinking"] = {"type": "enabled"}
+            if context.get("purpose") == "history_compaction":
+                generation["reasoning_effort"] = "low"
+            else:
+                generation.setdefault("reasoning_effort", "low")
         elif "enable_thinking" in generation:
             generation["enable_thinking"] = False
         elif "thinking" in generation:
@@ -279,7 +285,7 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
         payload["seed"] = seed
     if generation.get("thinking") == {"type": "enabled"}:
         payload.pop("temperature")
-    if context.get("purpose") == "history_compaction":
+    if context.get("purpose") in {"history_compaction", "material_selection"}:
         payload["response_format"] = {"type": summary_response_mode}
         if summary_response_mode == "json_schema":
             payload["response_format"]["json_schema"] = {"name": "summary", "strict": True, "schema": context["decision_schema"]}

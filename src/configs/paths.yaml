@@ -8,6 +8,8 @@ models:
   student: llm-models/Qwen3.5-9B
   # 27B 调查通过 --set policy.base_model_path 引用，不改变训练学生模型。
   qwen35_27b: llm-models/Qwen3.5-27B
+  qwen35_35b: llm-models/Qwen3.5-35B-A3B
+  qwen35_4b: llm-models/Qwen3.5-4B
 data:
   datasets: data/datasets
   metadata: data/metadata

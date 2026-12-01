@@ -2,6 +2,10 @@
 
 更新日期：2026-12-02。本文与 [Memory 与 Context](memory.md)、[工具设计](tools.md) 构成统一设计，对应本地实现。命令与产物操作另见 development.md 和 repository-layout.md。
 
+## tool_route与mini-agent实施边界
+
+本次增加的需求驱动筛选设计见[tool_route方案](tool-route-plan.md)，实施状态以该方案及实际代码为准。原工具负责硬查询，tool_route根据操作规则开放information_need并调度mini-agent，程序投影原始内容，主Agent判断并提交memory。路由位于工具执行与模型可见结果之间，schema与执行许可共用规则；不新增独立select_material工具或第二套调查循环。
+
 ## 阶段与职责
 
 配置与数据 → 共享图准备 → 四个 detector 各自特征化、训练与正常校准 → 冻结装载 → 按窗推理与发布 → Agent 调查与提交 → 独立评价。
@@ -14,7 +18,7 @@
 
 `agent/model_adapter.py` 是模型和训练框架的统一格式适配边界。Context 生成固定的 system/user 消息；API 请求转换、供应商思考参数映射、官方 tokenizer 模板调用、回答解析和训练 assistant 消息转换由该模块维护。策略客户端负责传输或生成，学习模块负责样本与 rollout，不各自复制模板转换逻辑。
 
-普通本地Agent统一使用vLLM专属服务。`agent/vllm.py`只负责服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`model_adapter.py`维护，工具执行与调查流程不进入服务进程。vLLM模式下协调进程不暴露GPU，服务与检测器分别由命令行指定设备。后端与生成设置首次运行冻结，恢复不跨后端转换随机状态，KV缓存不属于调查检查点。具体参数和验证边界见[部署细节](context-memory-plan.md#14-普通agent的vllm后端)。
+普通本地Agent统一使用vLLM服务。`agent/vllm.py`只负责自管/独立共享服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`model_adapter.py`维护，工具执行与调查流程不进入服务进程。模型用`policy.vllm.tensor_parallel_size`指定分片数，`--llm-gpu 5 6`指定有序物理卡；检测器另选卡。配置`service_url`时客户端不加载权重，独立`serve-model`进程持有服务，两个实验各自保留历史、请求序号与轨迹。协调进程不暴露GPU。后端、服务设置和生成预算首次运行冻结，KV缓存不属于调查检查点。完整三卡命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
 
 ## Agent 核心与执行顺序
 
@@ -46,7 +50,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 
-历史保留由 `defaults.context.compaction.keep_recent_decisions` 唯一配置，默认保护最近五条完整决策；不删除最新工具反馈或正式记忆，也不强制每轮摘要，恢复实验仍使用原冻结值。触发按输入压力和实际历史贡献判断；若压力来自任务、笔记或工具页，处理相应工作集。具体输入输出限额、触发和失败规则统一见 memory.md，不在本文件维护第二份默认值。
+历史保留由 `defaults.context.compaction.keep_recent_decisions` 唯一配置，默认保护最近一条完整决策；不删除最新工具反馈或正式记忆，也不强制每轮摘要，恢复实验仍使用原冻结值。触发按输入压力和实际历史贡献判断；若压力来自任务、笔记或工具页，处理相应工作集。具体输入输出限额、触发和失败规则统一见 memory.md，不在本文件维护第二份默认值。
 
 摘要调用不占正常 step_index、窗口动作数或主决策 token 总额度，拥有独立标识和用量，实验总成本仍包含摘要与失败重试。学习模块不把摘要当作调查动作目标。摘要复用同一已装载模型，独立管理前缀缓存，不增加常驻权重；缓存命中不减少上下文 token 占用。
 

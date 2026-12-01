@@ -238,6 +238,19 @@ def evidence_view(card, offset=0, limit=None):
     return view
 
 
+def case_view(case):
+    """案件目录只提供保留材料的计数与回读入口，不携带工作集正文。"""
+    result = {key: copy.deepcopy(value) for key, value in case.items() if key != "retained_materials"}
+    materials = case.get("retained_materials", {})
+    if materials:
+        result["retained_materials"] = {
+            "record_count": len(materials),
+            "page_count": sum(len(pages) for pages in materials.values()),
+            "read": {"tool_name": "read_memory", "arguments": {"operation": "materials", "case_id": case["case_id"]}},
+        }
+    return result
+
+
 def model_view(value):
     """只投影模型所需语义字段；原记录与执行审计不改写。"""
     if isinstance(value, list):

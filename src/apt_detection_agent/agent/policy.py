@@ -148,7 +148,7 @@ class APIClient(StatelessPolicy):
         self.reported_model = reported_model or snapshot
         self.supports_seed = supports_seed
         self.generation_options = dict(generation_options or {})
-        allowed = {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort", "top_p"}
+        allowed = {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort", "top_p", "chat_template_kwargs", "stop_token_ids", "ignore_eos"}
         if set(self.generation_options) - allowed:
             raise ValueError("unsupported provider generation option")
         if "enable_thinking" in self.generation_options and type(self.generation_options["enable_thinking"]) is not bool:
@@ -273,7 +273,7 @@ class APIClient(StatelessPolicy):
         request = urllib.request.Request(
             self.base_url + "/chat/completions",
             data=json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(),
-            headers={"Authorization": "Bearer " + os.environ[self.key_env], "Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **({"Authorization": "Bearer " + os.environ[self.key_env]} if self.key_env else {})},
         )
         return payload, request
 

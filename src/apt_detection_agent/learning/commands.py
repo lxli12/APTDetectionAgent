@@ -1,6 +1,7 @@
 """准备 ms-swift 原生配置、路径清单和训练入口，不扫描或哈希模型权重。"""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -8,8 +9,11 @@ from pathlib import Path
 
 import yaml
 
-from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_settings, experiment_root, load_yaml, resource_root, CUDA_ALLOWED_ENV, cuda_process_environment, learning_cuda_roles, context_budgets
+from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_settings, experiment_root, load_yaml, resource_root, CUDA_ALLOWED_ENV, cuda_process_environment, learning_cuda_roles, context_budgets, resolve_root_paths
 from apt_detection_agent.utils.storage import atomic_json
+from apt_detection_agent.agent.experiments import model_settings, configure_mini_context, apply_setting_overrides
+from apt_detection_agent.agent.factory import get_model
+from apt_detection_agent.agent.vllm import local_execution_policy
 
 TRAINING_SCHEMA_VERSION = "2.0"
 SWIFT_VERSION = "4.6.1"
@@ -25,9 +29,33 @@ def run_training_cli(train, method):
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--train-gpus", nargs="+", type=int, help="SFT/RL 训练必填的物理 GPU 列表")
     parser.add_argument("--rollout-gpus", nargs="+", type=int, help="RL rollout 服务必填的物理 GPU 列表")
+    parser.add_argument("--mini-agent-model", help="RL筛选模型；省略则不启用mini-agent")
+    parser.add_argument("--mini-agent-context-window-tokens", type=int)
+    parser.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int, help="RL mini-agent服务专用物理卡列表，不与训练/rollout卡重叠")
+    parser.add_argument("--set", dest="overrides", action="append", default=[], help="覆盖已声明配置，例如mini_agent.policy.base_model_path")
     args = parser.parse_args()
     config = load_yaml(args.config)
     config.update(datasets_name=args.datasets_name, exp_name=args.exp_name, method=method, mode=args.mode)
+    config["mini_agent"] = None
+    config["mini_agent_gpu"] = args.mini_agent_gpu
+    if args.mini_agent_model:
+        if method != "rl":
+            raise ValueError("UNAVAILABLE: mini-agent is a rollout reader, not an SFT training model.")
+        mini = model_settings({}, args.mini_agent_model)
+        config["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
+    elif args.mini_agent_gpu is not None or args.mini_agent_context_window_tokens is not None:
+        raise ValueError("INVALID_ARGUMENT: mini-agent options require '--mini-agent-model'.")
+    apply_setting_overrides(config, args.overrides)
+    if config["mini_agent"]:
+        configure_mini_context(config["mini_agent"], context_settings(config.get("context")), args.mini_agent_context_window_tokens)
+        local = config["mini_agent"]["policy"]["kind"] == "local"
+        if not local and args.mini_agent_gpu is not None:
+            raise ValueError("INVALID_ARGUMENT: API mini-agent does not use '--mini-agent-gpu'.")
+        if local and args.mode == "rollout" and args.mini_agent_gpu is None and not config["mini_agent"]["policy"]["vllm"]["service_url"]:
+            raise ValueError("INVALID_ARGUMENT: local RL mini-agent requires '--mini-agent-gpu'.")
+        if set(args.mini_agent_gpu or []) & set((args.train_gpus or []) + (args.rollout_gpus or [])):
+            raise ValueError("INVALID_ARGUMENT: RL mini-agent requires a dedicated GPU outside train/rollout devices.")
+    config = resolve_root_paths(config)
     scope = cuda_process_environment(learning_cuda_roles(method, args.mode, args.train_gpus, args.rollout_gpus))
     if args.mode == "rollout":
         config["rollout"]["env"] = {**config["rollout"].get("env", {}), "CUDA_VISIBLE_DEVICES": scope["CUDA_VISIBLE_DEVICES"]}
@@ -118,4 +146,16 @@ def launch_swift(config, native_config, command):
         CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
         "APT_SWIFT_CONFIG": str((training_paths(config).results / "config.yaml").resolve()),
     }
-    subprocess.run([sys.executable, "-m", "swift.cli.main", command, str(native_config)], env=env, check=True)
+    mini_policy = None
+    try:
+        mini = config.get("mini_agent")
+        if mini and mini["policy"]["kind"] == "local" and command == "rollout":
+            mini_paths = MethodPaths(training_paths(config).root, "mini-agent")
+            options = local_execution_policy(mini["policy"], config["mini_agent_gpu"])
+            mini_policy, builder = get_model({**mini, "policy": options}, output=mini_paths.runtime)
+            env["APT_MINI_AGENT_SERVICE"] = json.dumps({"base_url": mini_policy.base_url, "served_model": mini_policy.reported_model, "model_name": mini["model_name"], "policy": mini["policy"], "context_window": builder.model_context["context_window"], "stop_token_ids": mini_policy.stop_token_ids})
+            atomic_json(mini_paths.runtime / "execution.json", {"llm": config["mini_agent_gpu"], "role": "rollout-mini-agent-service"})
+        subprocess.run([sys.executable, "-m", "swift.cli.main", command, str(native_config)], env=env, check=True)
+    finally:
+        if mini_policy:
+            mini_policy.close()

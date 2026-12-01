@@ -79,7 +79,7 @@ bash scripts/run_agent.sh run \
 
 模型默认路径只在路径配置维护。首次prepare／run可用`--thinking on|off`和真实支持的`--reasoning-effort`设置模型行为；不为只有开关的本地Qwen3.5伪造强度档位。
 
-本地模型统一使用vLLM，由项目自动启动专属单卡服务。无需另开终端运行`vllm serve`或设置`CUDA_VISIBLE_DEVICES`：
+本地模型统一使用vLLM，默认由项目自动启动单卡服务；`policy.vllm.tensor_parallel_size`可配置TP，`--llm-gpu 5 6`明确指定分片物理卡。跨实验共享mini-agent时配置`service_url`，使用独立`serve-model`命令启动一次；调查只连接服务。三卡双实验完整流程见[开发说明](docs/development.md#三卡双实验与共享mini-agent)。默认自管单卡示例：
 
 ```bash
 bash scripts/run_agent.sh prepare \
@@ -111,7 +111,7 @@ bash scripts/run_agent.sh run \
 
 | 入口／角色 | 必填参数 |
 |---|---|
-| 本地Agent模型 | `--llm-gpu N` |
+| 本地Agent模型 | `--llm-gpu N [M ...]`，卡数等于TP |
 | 原生检测器 | `--detector-gpu M` |
 | 独立检测器训练／评估 | `--gpu N` |
 | SFT／RL训练 | `--train-gpus N [M ...]` |

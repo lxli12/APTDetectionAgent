@@ -43,6 +43,7 @@ def train(config):
             if episode["task"]["split_role"] != "agent_train":
                 raise ValueError("RL cannot use Agent-Test")
             runtime = deepcopy(episode)
+            runtime["mini_agent"] = deepcopy(config.get("mini_agent"))
             runtime["context"] = context_settings(config.get("context"))
             runtime["policy"] = {"kind": "local", "base_model_path": config["model_path"]}
             runtime["model_name"] = Path(config["model_path"]).name

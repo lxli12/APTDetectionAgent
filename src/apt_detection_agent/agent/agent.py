@@ -20,6 +20,8 @@ from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
 from apt_detection_agent.environment.event_store import EventRecorder
+from apt_detection_agent.agent.tool_route import route_specs
+from apt_detection_agent.environment.tools.registry import ToolRegistry
 from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, ablation_settings, summary_target_tokens
 from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error
 from apt_detection_agent.environment.tools.interface import ToolCall
@@ -119,7 +121,11 @@ class APTDetectionAgent:
                 self._recorder.close()
         finally:
             try:
-                self.policy.close()
+                try:
+                    if getattr(self.env, "tool_route", None):
+                        self.env.tool_route.close()
+                finally:
+                    self.policy.close()
             finally:
                 self.env.close()
 
@@ -141,9 +147,10 @@ class APTDetectionAgent:
             "memory": self.memory_config,
             "memory_contract": memory.capabilities(),
             "memory_implementation": type(memory).__module__ + "." + type(memory).__qualname__,
+            "mini_agent": self.env.tool_route.config if getattr(self.env, "tool_route", None) else None,
         }
         try:
-            state = json.loads(checkpoint.read_text()) if resume else None
+            state = load_checkpoint(checkpoint) if resume else None
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise ResumeStateMismatch("checkpoint is unreadable") from error
         if resume:
@@ -172,7 +179,7 @@ class APTDetectionAgent:
         if resume:
             logger.info("正在恢复检测器与环境状态")
             try:
-                env.restore(state["environment"])
+                env.restore(state["environment"], retry_execution_error=True)
                 logger.info("环境状态恢复完成；正在恢复调查记忆")
                 memory.restore(state["memory"])
                 logger.info("调查记忆恢复完成；正在恢复策略随机状态与调查进度")
@@ -221,6 +228,12 @@ class APTDetectionAgent:
         env.configure_investigation(
             self.ablations, lambda arguments: memory.read_memory(arguments, task.tool_limits["read_memory"]["memory_entries_per_page"])
         )
+        if getattr(env, "tool_route", None):
+            env.registry = ToolRegistry(route_specs(env.registry.specs.values()), env.registry.executors)
+            route_state = state.get("tool_route") if state else None
+            if route_state and not resume:
+                route_state = {**route_state, "trace_sequence": None, "sequence": 0, "policy_state": None}
+            env.tool_route.start(task, route_state)
         self.policy.reset(task)
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
@@ -298,12 +311,12 @@ class APTDetectionAgent:
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
         try:
-            context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result)
+            context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
         except ContextBudgetExceeded as exceeded:
             before_tokens = exceeded.serialized_token_count
             while self._summarize_context(run):
                 try:
-                    context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result)
+                    context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
                     self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
                     break
                 except ContextBudgetExceeded as exceeded:
@@ -455,8 +468,8 @@ class APTDetectionAgent:
         if prepared is None:
             return False
         context, end, first_index = prepared
-        first = memory.queries[first_index]["decision_id"]
-        last = memory.queries[end - 1]["decision_id"]
+        first = context["body"]["scope"]["first_decision_id"]
+        last = context["body"]["scope"]["last_decision_id"]
         provenance = {
             "first_decision_id": first,
             "last_decision_id": last,
@@ -503,7 +516,11 @@ class APTDetectionAgent:
                 and isinstance(response["summary"], str)
                 and self.builder.count(response["summary"]) <= self.builder.compaction["max_summary_tokens"]
             )
-            if accepted:
+            previous = memory.summaries.get("history", {}).get("segments", [])
+            if accepted and end == first_index and self.builder.count(response["summary"]) >= sum(self.builder.count(row["text"]) for row in previous):
+                accepted = False
+                error = "LENGTH_LIMIT: recompressing 'previous_summary' must reduce its token count, remove repetition and preserve unresolved work."
+            elif accepted:
                 error = None
             elif isinstance(response, dict) and set(response) == {"summary"} and isinstance(response["summary"], str):
                 target = summary_target_tokens(self.builder.compaction)
@@ -595,11 +612,10 @@ class APTDetectionAgent:
                 logger.info("案件%s｜状态=%s｜问题=%s", case["case_id"], case["status"], case["question"])
         if result and result.status == "invalid":
             logger.warning("动作被拒绝：%s", result.error)
+        run.observation = env.observe()
+        self._save_checkpoint(run)
         if result and result.tool_name == "advance_time" and result.status == "ok":
-            self._save_checkpoint(run)
             self._open_next_window(run)
-        observation = env.observe()
-        run.observation = observation
 
     def _commit_memory(self, run, decision, context, parent):
         """提交已预演的事务并记录本轮记忆变更及其调用依据。"""
@@ -664,7 +680,7 @@ class APTDetectionAgent:
             "trace_sequence": recorder.sequence,
             "run_root": str(self.output.resolve()),
             "window_index": env.replay.sequence,
-            "phase": "window_start" if window_start else "window_completed",
+            "phase": "window_start" if window_start else "window_completed" if env.pending_advance else "decision_completed",
             "initial_counters": run.initial_counters,
             "environment": env.snapshot(),
             "memory": memory.snapshot(),
@@ -672,6 +688,7 @@ class APTDetectionAgent:
             "initial_decisions": initial_decisions,
             "policy_state": self.policy.snapshot(),
             "loop_control": run.loop_control.snapshot(),
+            "tool_route": self.env.tool_route.snapshot() if getattr(self.env, "tool_route", None) else None,
         }
 
         if window_start:

@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, model_view
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, case_view, model_view
 from apt_detection_agent.environment.tools.feedback import PublicValidationError
 from apt_detection_agent.environment.tools.registry import restore_page_arguments
 from apt_detection_agent.environment.tools.interface import parse_page_token
@@ -54,6 +54,8 @@ class MemoryIndex:
 
     def put(self, identifier, kind, value):
         """更新一条已变化记录的模型可见文本。"""
+        if kind == "cases":
+            value = case_view(value)
         self.db.execute("INSERT OR IGNORE INTO identifiers(identifier) VALUES (?)", (identifier,))
         rowid = self.db.execute("SELECT id FROM identifiers WHERE identifier=?", (identifier,)).fetchone()[0]
         self.db.execute("DELETE FROM documents WHERE rowid=?", (rowid,))
@@ -62,6 +64,10 @@ class MemoryIndex:
             "INSERT INTO documents(rowid,identifier,kind,case_id,timestamp,text) VALUES (?,?,?,?,?,?)",
             (rowid, identifier, kind, value.get("case_id"), stamp, json.dumps(model_view(value), ensure_ascii=False)),
         )
+
+    def remove(self, identifier):
+        """撤下被累计摘要替代的活动索引项，原版本仍保存在轨迹中。"""
+        self.db.execute("DELETE FROM documents WHERE identifier=?", (identifier,))
 
     def update_case(self, memory, cid, changes=None):
         """更新指定案件的文本和有依据的实体关联。"""
@@ -157,8 +163,21 @@ def read_memory(self, arguments, size=None):
             raise PublicValidationError("invalid_memory_page_token: use next_page_token from the previous result") from None
     identity = f"M{len(self.query_pages) + 1:06d}"
     if arguments["operation"] == "cases":
-        rows = [copy.deepcopy(c) for c in self.cases.values() if not c["status"].startswith("closed_")]
+        rows = [case_view(c) for c in self.cases.values() if not c["status"].startswith("closed_")]
         result = {}
+    elif arguments["operation"] == "detector_queries":
+        rows = self.detector_queries()
+        result = {}
+    elif arguments["operation"] == "materials":
+        case = self.case_record(arguments["case_id"])
+        retained = case.get("retained_materials", {})
+        keys = arguments.get("record_ids", retained)
+        rows = []
+        for key in keys:
+            if key not in retained:
+                raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify materials retained in this case, read the case material directory first.")
+            rows.extend({**copy.deepcopy(page["record"]), "retention": {k: page[k] for k in ("task_id", "reason")}} for page in retained[key].values())
+        result = {"case_id": case["case_id"]}
     elif arguments["operation"] == "tasks":
         rows = [copy.deepcopy(t) for t in self.tasks.values() if t["state"] not in {"done", "cancelled"}]
         result = {}
@@ -180,6 +199,8 @@ def read_memory(self, arguments, size=None):
             if cid in row["scope"]["case_ids"]
         )
         result = {"case_id": cid, "question": case["question"], "state": case["status"], **{key: copy.deepcopy(case[key]) for key in ("conclusion", "conclusion_sources") if key in case}}
+        if case.get("retained_materials"):
+            result["retained_materials"] = case_view(case)["retained_materials"]
     else:
         refs = self.case_record_ids(arguments["case_id"]) if arguments.get("case_id") else ()
         refs = set(refs)

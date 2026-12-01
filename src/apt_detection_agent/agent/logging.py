@@ -61,9 +61,10 @@ def configure_logging(*, console_level=logging.INFO):
     return logger
 
 
-def attach_file_handler(path, *, level=logging.DEBUG, max_bytes=10_000_000, backup_count=3):
+def attach_file_handler(path, *, level=logging.DEBUG, max_bytes=10_000_000, backup_count=3, logger_name="apt_detection_agent"):
     """动态挂载实验文件；同一路径不会重复注册，调用者负责 detach。"""
-    logger = configure_logging()
+    configure_logging()
+    logger = logging.getLogger(logger_name)
     path = Path(path).resolve()
     for handler in logger.handlers:
         if getattr(handler, "baseFilename", None) == str(path):
@@ -77,6 +78,7 @@ def attach_file_handler(path, *, level=logging.DEBUG, max_bytes=10_000_000, back
     sink = handler
     handler = QueueHandler(queue)
     handler.baseFilename = str(path)
+    handler._apt_logger_name = logger_name
     handler.setLevel(level)
     handler.addFilter(SecretFilter())
     handler._listener = QueueListener(queue, sink, respect_handler_level=True)
@@ -88,7 +90,7 @@ def attach_file_handler(path, *, level=logging.DEBUG, max_bytes=10_000_000, back
 
 def detach_file_handler(handler):
     """移除文件队列处理器，等待写入结束并关闭文件。"""
-    logging.getLogger("apt_detection_agent").removeHandler(handler)
+    logging.getLogger(handler._apt_logger_name).removeHandler(handler)
     handler._listener.stop()
     handler._sink.close()
     handler.close()

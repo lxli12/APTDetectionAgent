@@ -182,7 +182,7 @@ def prepare_agent_environment(
         "environment": env,
         **{
             k: settings[k]
-            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations")
+            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations", "mini_agent")
             if k in settings
         },
     }
@@ -233,7 +233,7 @@ def prepare_agent_branch(settings, source_run, start_window, window_count, *, re
         "source_checkpoint": str(source_checkpoint) if source_checkpoint else None,
         "task_family_id": previous.get("task_family_id") or str(source_run.resolve()),
         "evaluation": previous["evaluation"],
-        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations")},
+        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent")},
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
@@ -1050,6 +1050,8 @@ class APTStreamEnv:
         if type(limit) is not int or limit < 1:
             raise ValueError("presentation limit must be a positive integer")
         self.validate(ToolCall(**action))
+        if getattr(self, "tool_route", None) and result.get("payload", {}).get("selection", {}).get("selected_ref"):
+            return self.tool_route.present(self, result, limit, action)
         shown = copy.deepcopy(result)
         result_field = "scores" if "scores" in shown.get("payload", {}) else "records"
         records = shown.get("payload", {}).get(result_field, [])

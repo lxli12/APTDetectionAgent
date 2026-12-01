@@ -2,6 +2,10 @@
 
 更新日期：2026-12-02。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
 
+## mini-agent接入约束
+
+[tool_route方案](tool-route-plan.md)要求轨迹保留主Agent当时真实工具schema、information_need和已展示原文；不能用最终记忆或事后筛选回填输入。mini-agent独立请求记录在同一实验的traces/mini-agent，不拼成主Agent的assistant生成目标。RL、从中间状态重跑和恢复必须携带同一候选来源、选择进度、交付范围及冻结配置，不能只在普通run入口接入。mini-agent不独立训练，额外模型用量计入实验开销。
+
 ## 统一配置与命名
 
 以下命令从 `src/` 执行；检测器、API/本地调查、SFT 和 RL 均使用外层 `.venv`，数据、语料和 outputs 也在外层。更新 src 不重建环境，路径由 configs/paths.yaml 统一解析。
@@ -22,7 +26,7 @@
 
 thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 
-模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；统一 256K 预算仍由 Agent 配置维护。`agent/model_adapter.py` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
+模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、mini-agent 128K 默认预算仍由 Agent 配置维护。`agent/model_adapter.py` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
 
 | 名称 | 含义与范围 |
 | --- | --- |
@@ -124,7 +128,7 @@ python -m apt_detection_agent.learning.trajectories batch \
 | 数据并行 | 8 个预处理进程、4 个加载 worker、长度分组 | 8 个预处理进程、4 个加载 worker |
 | rollout | — | 异步引擎、prefix cache、显存比例 0.85、最多 8 条序列、RPC timeout 7200 秒 |
 
-`all-linear` 覆盖 Qwen3.5 GatedDeltaNet 的 in_proj_qkv/z/a/b 等投影；冻结视觉塔和对齐层使用框架默认值。新实验默认256K容量上限，微批仍从1起步；256K训练显存尚未验证，不把容量声明当作可运行证明。先保留微批1，避免在未测显存时承诺更大 batch。packing/padding_free 保持关闭；它们依赖 Qwen 混合注意力内核，不能直接照搬纯 Transformer 配置。CPU 和主存充足可支持所选数据加载并行度；GPU batch 的上调须以后续峰值显存和有效 token/s 实测为依据。
+`all-linear` 覆盖 Qwen3.5 GatedDeltaNet 的 in_proj_qkv/z/a/b 等投影；冻结视觉塔和对齐层使用框架默认值。新实验主模型默认256K容量上限，微批仍从1起步；完整256K训练显存尚未验证，不把容量声明当作可运行证明。先保留微批1，避免在未测显存时承诺更大 batch。packing/padding_free 保持关闭；它们依赖 Qwen 混合注意力内核，不能直接照搬纯 Transformer 配置。CPU 和主存充足可支持所选数据加载并行度；GPU batch 的上调须以后续峰值显存和有效 token/s 实测为依据。
 
 ## SFT：按决策步监督真实输出
 

@@ -11,7 +11,7 @@ from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, load_yaml
 from apt_detection_agent.environment.windows import task_inputs
 
-CHECKPOINT_SCHEMA_VERSION = "2.0"
+CHECKPOINT_SCHEMA_VERSION = "4.0"
 EXECUTION_RECORD = "execution.json"
 
 
@@ -48,6 +48,8 @@ def reset_agent_output(config, output):
     """覆盖本次调查产物，保留配置和作为输入的外部检测器缓存。"""
     paths = MethodPaths(Path(output), "agent")
     directories = [paths.runtime, paths.traces, paths.predictions, paths.logs]
+    mini = MethodPaths(Path(output), "mini-agent")
+    directories.extend((mini.runtime, mini.traces, mini.predictions, mini.logs))
     if not config["environment"]["execution"].get("cache_root"):
         directories.append(Path(output) / "runtime/environment/windows")
     for directory in directories:
@@ -61,6 +63,8 @@ def reset_agent_output(config, output):
                 shutil.rmtree(path)
             else:
                 path.unlink()
+    if mini.results.is_dir():
+        shutil.rmtree(mini.results)
 
 
 def completed_agent_output(paths, execution_devices):
@@ -169,7 +173,10 @@ def export_checkpoint(run_root, window_index, output):
 
 def load_checkpoint(path):
     """直接读取指定窗口检查点；来源状态只读，续跑写入新实验。"""
-    return checkpoint_document(path)[1]
+    state = checkpoint_document(path)[1]
+    if state.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        raise ResumeStateMismatch(f"checkpoint schema {state.get('schema_version')!r} differs from {CHECKPOINT_SCHEMA_VERSION!r}; use its exact historical source or start a new experiment")
+    return state
 
 
 def checkpoint_document(path):

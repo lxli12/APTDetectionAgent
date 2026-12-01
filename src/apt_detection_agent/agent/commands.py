@@ -16,15 +16,16 @@ import yaml
 from apt_detection_agent.agent.configuration import freeze_runtime, load_runtime
 from apt_detection_agent.agent.context import load_prompt
 from apt_detection_agent.agent.experiments import ExperimentConfig, plan, resolve_settings
-from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
+from apt_detection_agent.agent.factory import get_agent, get_environment, get_model, get_tool_route, get_context_builder
 from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
 from apt_detection_agent.agent.model_adapter import chat_messages, configure_thinking, tool_definitions, validate_resume_options
-from apt_detection_agent.agent.vllm import local_execution_policy
+from apt_detection_agent.agent.vllm import local_execution_policy, VLLMPolicy, load_vllm_resources
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import iter_artifact_records, prepare_agent_run, record_execution_devices
 from apt_detection_agent.environment.apt_env import prepare_agent_environment
 from apt_detection_agent.environment.event_store import export_readable
-from apt_detection_agent.environment.tools.registry import default_registry, model_tools
+from apt_detection_agent.environment.tools.registry import default_registry, model_tools, ToolRegistry
+from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.evaluation.eval_agent import evaluate_agent_output
 from apt_detection_agent.utils.configuration import MODELS_CONFIG, TRAIN_PARTITIONS, TEST_PARTITIONS, load_yaml, MethodPaths, agent_root, resolve_root_paths, agent_cuda_roles, ABLATION_FLAGS, select_ablations, ablation_settings
@@ -42,7 +43,8 @@ def run(
     exp_name: Annotated[str, typer.Option("--exp_name")],
     prepare_path: Annotated[str, typer.Option("--prepare_path")],
     resume: Annotated[bool, typer.Option("--resume")] = False,
-    llm_gpu: Annotated[int | None, typer.Option("--llm-gpu", min=0, help="本地 LLM 必填的物理 GPU 编号；API 不使用")] = None,
+    llm_gpu: Annotated[list[int] | None, typer.Option("--llm-gpu", min=0, help="模型物理卡；Typer入口重复该选项，数量等于TP")] = None,
+    mini_agent_gpu: Annotated[list[int] | None, typer.Option("--mini-agent-gpu", min=0, help="自管mini-agent物理卡；独立共享服务不传")] = None,
     detector_gpu: Annotated[int | None, typer.Option("--detector-gpu", min=0, help="原生检测器运行时必填的物理 GPU 编号")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
     thinking: Annotated[str | None, typer.Option("--thinking")] = None,
@@ -62,7 +64,7 @@ def run(
         resolved = type(resolved).model_validate(settings)
     if (resolved.task.partition, resolved.exp_name, resolved.prepare_path) != (datasets_name, exp_name, prepare_path):
         raise ValueError("runtime configuration differs from selected experiment")
-    execute_agent_run(resolved, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu)
+    execute_agent_run(resolved, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu, mini_agent_gpu=mini_agent_gpu)
 
 
 @export_app.command()
@@ -89,7 +91,7 @@ def agent_jobs_main(argv=None):
                 print(readable_json(value))
         return
     # 同一入口处理 Agent-Train 准备、独立评价与 Agent-Test 实验计划。
-    if argv and argv[0] in {"prepare", "check-model", "run", "evaluate"}:
+    if argv and argv[0] in {"prepare", "check-model", "run", "evaluate", "serve-model"}:
         return agent_setup_main(argv)
     parser = argparse.ArgumentParser(description="APT investigation and detector commands")
     parser.add_argument("--config", type=Path, required=True)
@@ -128,7 +130,7 @@ def agent_setup_main(argv=None):
     """按必填数据集和实验名准备、执行或评价同一调查。"""
     parser = argparse.ArgumentParser(description="Prepare, run or evaluate an Agent experiment")
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for command in ("prepare", "check-model", "run", "evaluate"):
+    for command in ("prepare", "check-model", "run", "evaluate", "serve-model"):
         sub = subcommands.add_parser(command)
         sub.add_argument("--datasets_name", required=True, choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)))
         sub.add_argument("--exp_name", required=True)
@@ -136,6 +138,8 @@ def agent_setup_main(argv=None):
         if command == "prepare":
             sub.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
             sub.add_argument("--model", required=True)
+            sub.add_argument("--mini-agent-model", help="明确启用mini-agent并选择注册模型；省略则关闭需求筛选")
+            sub.add_argument("--mini-agent-context-window-tokens", type=int, help="mini-agent总容量；比例复用主Agent，默认取agent.yaml的mini_agent_defaults")
             sub.add_argument("--models-config", type=Path, default=MODELS_CONFIG)
             sub.add_argument("--detector-config", type=Path, default=Path("configs/detectors.yaml"))
             sub.add_argument("--detector-python", type=Path, help="本次原生检测器的 Python；默认沿用 execution.yaml 或部署产物")
@@ -153,8 +157,11 @@ def agent_setup_main(argv=None):
             sub.add_argument("--detector-gpu", type=int, help="本次所有原生检测器使用的物理 GPU 编号；run 中实际启动检测器时必填")
         if command == "run":
             sub.add_argument("--resume", action="store_true")
-        if command in {"check-model", "run"}:
-            sub.add_argument("--llm-gpu", type=int, help="本地 LLM 必填的物理 GPU 编号；API 不接受此参数")
+        if command in {"check-model", "run", "serve-model"}:
+            sub.add_argument("--llm-gpu", nargs="+", action="extend", type=int, help="模型物理卡列表，数量等于policy.vllm.tensor_parallel_size")
+            sub.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int, help="自管mini-agent物理卡列表；连接共享服务时省略")
+        if command == "serve-model":
+            sub.add_argument("--role", choices=("main", "mini-agent"), default="mini-agent", help="独立启动已冻结角色的常驻服务")
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     output = agent_root(args.datasets_name, args.exp_name)
     paths = MethodPaths(output, "agent")
@@ -174,11 +181,16 @@ def agent_setup_main(argv=None):
             detector_python=args.detector_python,
         )
         print(json.dumps({"run_id": task.run_id, "config": str(saved)}))
+    elif args.command == "serve-model":
+        config = load_runtime([saved]).model_dump(mode="python")
+        if config["prepare_path"] != args.prepare_path:
+            raise ValueError("prepare_path differs from the saved Agent configuration")
+        serve_model(config, output, args.role, llm_gpu=args.llm_gpu, mini_agent_gpu=args.mini_agent_gpu)
     elif args.command == "check-model":
         config = load_runtime([saved]).model_dump(mode="python")
         if config["prepare_path"] != args.prepare_path:
             raise ValueError("prepare_path differs from the saved Agent configuration")
-        check_model(config, output, llm_gpu=args.llm_gpu)
+        check_model(config, output, llm_gpu=args.llm_gpu, mini_agent_gpu=args.mini_agent_gpu)
     elif args.command == "run":
         validate_resume_options(args.resume, args.thinking, args.reasoning_effort, args.overrides)
         resolved = load_runtime([saved], args.overrides)
@@ -190,7 +202,7 @@ def agent_setup_main(argv=None):
             resolved = type(resolved).model_validate(settings)
         if resolved.prepare_path != args.prepare_path:
             raise ValueError("prepare_path differs from the saved Agent configuration")
-        execute_agent_run(resolved, output, args.resume, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu)
+        execute_agent_run(resolved, output, args.resume, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu)
     else:
         settings = yaml.safe_load(saved.read_text())
         if settings["prepare_path"] != args.prepare_path:
@@ -198,18 +210,22 @@ def agent_setup_main(argv=None):
         print(json.dumps(evaluate_agent_output(settings, output)))
 
 
-def check_model(config, output, *, llm_gpu=None):
+def check_model(config, output, *, llm_gpu=None, mini_agent_gpu=None):
     """独立验证真实模型的工具调用与摘要，不执行工具或启动检测器。"""
-    devices, _ = agent_cuda_roles(config, llm_gpu, None, model_only=True)
+    devices, _ = agent_cuda_roles(config, llm_gpu, None, model_only=True, mini_agent_gpu=mini_agent_gpu)
     configure_cuda_devices(devices, restart=True)
     local = config["policy"].get("kind", "api") == "local"
     options = local_execution_policy(config["policy"], llm_gpu) if local else config["policy"]
     paths = MethodPaths(Path(output), "agent")
     policy, builder = get_model({**config, "policy": options}, output=paths.runtime / "model-check")
+    route = None
     report = {"model_name": config["model_name"], "llm_gpu": llm_gpu, "checks": [], "passed": False}
     try:
         registry = default_registry(config["task"]["tool_limits"]).for_investigation(ablation_settings(config.get("ablations")))
         expected = {"action": {"tool_name": "read_audit_events", "arguments": {"exclude_dst_ports": [22, 443]}}}
+        if config.get("mini_agent"):
+            registry = ToolRegistry(route_specs(registry.specs.values()), registry.executors)
+            expected["action"]["arguments"]["information_need"] = "Select relevant network interactions and their necessary context."
         requests = [
             {
                 "messages": chat_messages(load_prompt("system"), {
@@ -235,31 +251,66 @@ def check_model(config, output, *, llm_gpu=None):
                 valid = decision == expected
             if not valid:
                 raise ValueError(f"model preflight failed: {decision}")
+        route = get_tool_route(config, policy, builder, output, mini_agent_gpu=mini_agent_gpu)
+        if route:
+            context = route.request("Select entries containing the word network.", [{"content": {"text": "network activity"}}, {"content": {"text": "ordinary file read"}}])
+            response = route.policy.act(context)
+            child_report = {"model": route.config["model_name"], "mini_agent_gpu": mini_agent_gpu, "context_window": route.builder.model_context["context_window"], "checks": [{"purpose": "material_selection", "decision": response.decision, "raw_response": response.raw_response, "usage": response.usage}], "passed": response.decision == {"selected_indices": [0]}}
+            atomic_json(route.paths.results / "model-check.json", child_report)
+            if not child_report["passed"]:
+                raise ValueError("FORMAT_ERROR: mini-agent preflight did not select the requested original entry.")
         report["passed"] = True
-        print(json.dumps({"status": "model_check_passed", "model": config["model_name"], "llm_gpu": llm_gpu, "context_window": builder.model_context["context_window"], "report": str(paths.results / "model-check.json")}))
+        print(json.dumps({"status": "model_check_passed", "model": config["model_name"], "llm_gpu": llm_gpu, "mini_agent": route.config["model_name"] if route else None, "mini_agent_gpu": mini_agent_gpu, "context_window": builder.model_context["context_window"], "report": str(paths.results / "model-check.json")}))
     finally:
+        if route:
+            route.close()
         policy.close()
         atomic_json(paths.results / "model-check.json", report)
 
 
-def execute_agent_run(resolved, output, resume=False, *, llm_gpu=None, detector_gpu=None):
+def serve_model(config, output, role, *, llm_gpu=None, mini_agent_gpu=None):
+    """独立持有共享服务生命周期，调查客户端结束不关闭服务。"""
+    selected = config if role == "main" else config.get("mini_agent")
+    if not selected or selected["policy"].get("kind") != "local" or not selected["policy"]["vllm"]["service_url"]:
+        raise ValueError("serve-model requires a local role with an explicit policy.vllm.service_url")
+    gpu = llm_gpu if role == "main" else mini_agent_gpu
+    if (mini_agent_gpu if role == "main" else llm_gpu) is not None:
+        raise ValueError("serve-model accepts only the selected role's GPU arguments")
+    configured = selected["policy"]
+    options = local_execution_policy({**configured, "vllm": {**configured["vllm"], "service_url": None}}, gpu)
+    options["vllm"] = configured["vllm"]
+    tokenizer, model_config = load_vllm_resources(options)
+    builder = get_context_builder(selected, tokenizer, model_config)
+    service_root = Path(output) / "runtime/services" / role
+    policy = VLLMPolicy(options, builder, builder.model_context["max_output_tokens"], service_root, tokenizer, model_config, serve=True)
+    try:
+        atomic_json(service_root / "execution.json", {"gpus": gpu, "tensor_parallel_size": policy.settings.tensor_parallel_size, "base_url": policy.base_url, "served_model": policy.served_model})
+        print(json.dumps({"status": "service_ready", "role": role, "base_url": policy.base_url, "model": policy.served_model, "gpus": gpu, "log": str(policy.log_path)}), flush=True)
+        status = policy.process.wait()
+        if status:
+            raise RuntimeError(f"vLLM service exited with status {status}; inspect {policy.log_path}")
+    finally:
+        policy.close()
+
+
+def execute_agent_run(resolved, output, resume=False, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
     """按完整产物判定复用、续跑或覆盖，然后保存并执行本次配置。"""
     config = resolved.model_dump(mode="json")
-    agent_cuda_roles(config, llm_gpu, detector_gpu)
+    agent_cuda_roles(config, llm_gpu, detector_gpu, mini_agent_gpu=mini_agent_gpu)
     ablation_settings(config.get("ablations"))
-    devices = {"llm": llm_gpu, "detector": detector_gpu}
+    devices = {"llm": llm_gpu, "detector": detector_gpu, "mini-agent": mini_agent_gpu}
     complete, resume = prepare_agent_run(config, output, resume, execution_devices=devices)
     if complete:
         print(json.dumps({"run_id": config["task"]["run_id"], "status": "complete", "output": str(output)}))
         return
     frozen = freeze_runtime(resolved, output, resume)
-    run_agent(frozen, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu)
+    run_agent(frozen, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu, mini_agent_gpu=mini_agent_gpu)
     record_execution_devices(output, devices)
 
 
-def run_agent(config, output, resume=False, *, llm_gpu=None, detector_gpu=None):
+def run_agent(config, output, resume=False, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
     """保留冻结实验配置，仅在本次模型和检测器装载时覆盖执行设备。"""
-    devices, _ = agent_cuda_roles(config, llm_gpu, detector_gpu)
+    devices, _ = agent_cuda_roles(config, llm_gpu, detector_gpu, mini_agent_gpu=mini_agent_gpu)
     local = config["policy"].get("kind", "api") == "local"
     policy_options = local_execution_policy(config["policy"], llm_gpu) if local else config["policy"]
     configure_cuda_devices(devices, restart=True)
@@ -278,7 +329,7 @@ def run_agent(config, output, resume=False, *, llm_gpu=None, detector_gpu=None):
             policy_options["device"] if local else "API",
             f"cuda:{detector_gpu}" if detector_gpu is not None else "沿用已保存配置",
         )
-        agent = get_agent(config, env=env, policy=policy, output=output, builder=builder)
+        agent = get_agent(config, env=env, policy=policy, output=output, builder=builder, mini_agent_gpu=mini_agent_gpu)
         result = AgentRunner(agent=agent).run(task, resume=resume, source_checkpoint=None if resume else config.get("source_checkpoint"))
         reason = result["environment"]["counters"]["reason"]
         print(json.dumps({"run_id": task.run_id, "termination_reason": reason, "active_alerts": len(result["alerts"])}))

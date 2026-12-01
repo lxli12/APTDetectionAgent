@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from apt_detection_agent.agent.memory.records import IncidentAlert
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
+from apt_detection_agent.utils.storage import digest
 
 
 def apply_public(memory, op, env):
@@ -65,7 +66,21 @@ def update_case(memory, case, operation, a, env):
 def update_investigation(memory, case, operation, a, env):
     """更新有来源依据的笔记、任务或双向案件关联。"""
     cid, now = case["case_id"], env.visible_until
-    if operation in {"note", "revise_note"}:
+    if operation in {"retain_material", "release_material"}:
+        retained = case.setdefault("retained_materials", {})
+        for key in a["record_ids"]:
+            if operation == "retain_material":
+                if key not in memory.material_views:
+                    raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify already displayed material pages, read the required page first.")
+                record = memory.material_views[key]
+                task_id = case.get("current_task_id")
+                page_key = digest([task_id, record.get("node_uuids"), record.get("edge_ids"), record.get("observation", record.get("entities"))])
+                retained.setdefault(key, {})[page_key] = {"reason": a["reason"], "task_id": task_id, "record": deepcopy(record)}
+            else:
+                if key not in retained:
+                    raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify material retained in this case.")
+                del retained[key]
+    elif operation in {"note", "revise_note"}:
         seen = set()
         for item in a["notes"]:
             nid = item["note_id"] if operation == "revise_note" else f"NOTE-{env.decisions:06}-{len(memory.notes):06}"

@@ -3,13 +3,22 @@
 import logging
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.agent.trace import same_run_configuration
 from apt_detection_agent.utils.configuration import context_settings, MethodPaths, load_configuration
+
+
+class MiniAgentConfig(BaseModel):
+    """冻结显式选定的筛选模型及独立容量，不接受半定义启用状态。"""
+
+    model_config = ConfigDict(extra="forbid")
+    model_name: str
+    policy: dict
+    context: dict
 
 
 class RuntimeConfig(BaseModel):
@@ -25,10 +34,23 @@ class RuntimeConfig(BaseModel):
     environment: dict
     policy: dict
     context: dict = Field(default_factory=dict)
+    mini_agent: MiniAgentConfig | None = None
     memory: MemorySettings = Field(default_factory=MemorySettings)
     ablations: dict[str, bool] = Field(default_factory=dict)
     source_checkpoint: str | None = None
     task_family_id: str | None = None
+
+    @model_validator(mode="after")
+    def mini_budget_policy(self):
+        """在配置入口拒绝两角色比例分叉，绝对容量保持独立。"""
+        if self.mini_agent:
+            parent = context_settings(self.context)
+            child = context_settings(self.mini_agent.context)
+            shared = ("output_ratio", "safety_margin_tokens")
+            compaction = set(parent["compaction"]) - {"max_input_tokens", "max_output_tokens", "max_summary_tokens"}
+            if any(parent[key] != child[key] for key in shared) or any(parent["compaction"][key] != child["compaction"][key] for key in compaction):
+                raise ValueError("INVALID_ARGUMENT: mini-agent budget ratios must match 'context', configure the shared parent policy and prepare a new experiment.")
+        return self
 
 
 def load_runtime(paths, overrides=()):

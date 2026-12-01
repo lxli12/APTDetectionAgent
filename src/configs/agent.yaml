@@ -1,5 +1,8 @@
 # 模型无关的 Agent 默认值；--set 覆盖值会写入实验的最终配置。
 defaults:
+  mini_agent_defaults:
+    # 临时筛选模型默认容量独立于主Agent；显式命令行容量覆盖此值。
+    context_window_tokens: 131072
   progress:
     # 进度日志显示时区；不改变数据的 UTC 时间边界。
     timezone: Asia/Shanghai
@@ -64,17 +67,17 @@ defaults:
   context:
     # 历史摘要使用独立输入与输出额度；最新工具结果仍保留在调查观察中。
     compaction:
-      keep_recent_decisions: 5
+      keep_recent_decisions: 1
       trigger_ratio: 0.8
-      target_ratio: 0.5
+      target_ratio: 0.4
       max_input_tokens: null
       max_output_tokens: null
       output_ratio: 0.05
       max_summary_tokens: null
       summary_target_ratio: 0.8
       summary_limit_ratio: 0.9
-      # 总共3次调用：首次1次，加长度或格式纠正重试2次。
-      retry_limit: 2
+      # 总共最多5次调用：首次1次，加长度或格式纠正重试最多4次。
+      retry_limit: 4
       batch_shrink_factor: 2
       retained_memory_ratio: 0.25
     tokenizer:
@@ -87,7 +90,7 @@ defaults:
     estimated_message_overhead_tokens: 4
     # 无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
-    # 运行总容量上限；新实验默认总容量256K；扣除安全余量后按用途输出比例派生输入与输出上限。
+    # 主Agent新实验默认总容量256K；扣除安全余量后按用途输出比例派生输入与输出上限。
     context_window_tokens: 262144
     # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: null

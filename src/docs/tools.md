@@ -2,6 +2,14 @@
 
 更新日期：2026-12-02。本文规定当前统一工具设计及对应本地实现。上下文排列与摘要规则统一见 [Memory 与 Context](memory.md)。
 
+## tool_route与information_need新增合同
+
+完整操作矩阵和协议见[tool_route方案](tool-route-plan.md)。本节描述本次新增合同，不表示旧实验已经使用。原工具名不变，按时间/条件读取事件、实体events/neighbors、检测器发现及实体搜索走mini-agent；精确event_ids、record_ids、定向分数、实体属性、正常比较、记忆和控制操作直接返回。语义路由不以context将满为触发条件。
+
+`information_need`与其他参数一样在注册表唯一维护类型和英文description，推荐描述：`The investigation information needed from the candidate results. State the behaviors, relationships, context or counterexamples to retain. This guides relevance selection only; it does not expand the query scope or establish maliciousness. Required for a first semantic-selection request; omitted for direct reads and page_token-only continuation.` 文档中文含义是：说明本次调查要从候选结果中获得什么信息、保留哪些行为/关系/上下文/反例；不改变硬查询条件，不构成恶意判断。
+
+按ID命中也有明确边界：node_uuid用于events/neighbors时只界定候选集合，仍需information_need进行内容选择；精确event_ids与record_ids表示明确回读，不接受information_need；检测器node_uuids定向分数不筛掉请求对象；属性搜索仍先执行原精确属性匹配，再在匹配结果中筛选，不变成全库自然语言搜索。续页只提交page_token，程序恢复原需求与边界。输出保留原始内容和来源，单独声明候选范围、mini-agent阅读范围、主Agent展示范围及原文回读入口。
+
 ## 唯一动作协议
 
 
@@ -77,7 +85,7 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 
 工具反馈统一进入正常决策的 observation，依次组织动作、status、feedback、payload、page。payload 保存实际结果与记录引用；page 保存查询范围、已展示位置和可靠续页信息。错误反馈说明失败字段、执行与提交状态，以及可操作的修正方式；拒绝动作不伪装成执行成功或空结果。
 
-续页传回上次返回的 page_token，复用冻结查询参数与可见边界，不扩大到后来窗口。读取记忆返回的正文与取证返回一样放在 observation.payload，不在上下文末尾追加第二套记忆区。后续工作集由 investigation 和 history 的固定位置承接，记录正文不重复。investigation 的 alerts 位于 notes 后，related_cases 位于 alerts 后、open_questions 前；提醒和相关案件在此呈现，原始证据正文仍只进入 observation.payload，历史摘要仍只进入 history.summaries。
+续页传回上次返回的 page_token，复用冻结查询参数与可见边界，不扩大到后来窗口。读取记忆返回的正文与取证返回一样放在 observation.payload，不在上下文末尾追加第二套记忆区。后续工作集由 investigation 和 history 的固定位置承接，记录正文不重复。investigation 的 alerts 位于 notes 后，related_cases 位于 alerts 后、open_questions 前；提醒和相关案件在此呈现，新返回的证据正文进入 observation.payload，明确保留的已读页进入 investigation.materials，历史摘要仍只进入 history.summaries。
 
 ## 实现与评价边界
 
@@ -104,3 +112,5 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 当前工具描述和参数schema保持唯一来源，适配层只添加OpenAI兼容接口的function包装。调查只接收一个原生工具调用并映射成内部action；不要求额外的动作摘要，也不新增工具参数。嵌套advance_time更新继续走原有子操作合同。校验、错误大类、单行反馈和执行计数保持现有规则，仅格式纠正文字从正文JSON改成原生调用要求。
 
 GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调用或新调查决策；单次逻辑请求最多尝试 30 次，成功取得响应后的格式或参数拒绝仍按原工具反馈与预算处理，不混入网络重试。
+
+案件目录不返回retained_materials正文；read_memory新增materials显式分页读取保留页（可选record_ids），detector_queries分页读取检测器查询定位。两者复用read_memory续页合同，均不调用mini-agent。retain_material在同一记录下加入多个已读页；release_material释放所选记录全部保留页。

@@ -79,7 +79,11 @@ class Memory(Protocol):
         """创建不提交分页状态的上下文候选。"""
         ...
 
-    def related_cases(self, nodes) -> list[dict]:
+    def detector_queries(self, visible_until=None, current_records=None) -> list[dict]:
+        """返回可分页的检测器查询定位与有界关联信息。"""
+        ...
+
+    def related_cases(self, nodes, focus_case_id) -> list[dict]:
         """查询实体与当前提醒相关的案件入口。"""
         ...
 

@@ -99,10 +99,9 @@ class TriggerIndex:
                 if row["predicate"]["type"] == "entity_activity":
                     self.entities[row["predicate"]["node_uuid"]].discard(key)
             result[row["case_id"]].append(
-                {"trigger_id": key, "wake_reason": row["predicate"]["type"], "matched_observation_refs": sorted(refs), "read_hint": "Read entity_activity event IDs with read_audit_events(event_ids=[...]); do not pass them as record_ids."}
+                {"trigger_id": key, "wake_reason": row["predicate"]["type"], "node_uuid": row["predicate"].get("node_uuid"), "matched_count": len(refs), "matched_observation_refs": sorted(refs), "read_hint": "Use the supplied matched window bounds to review this activity or due task; matches are review leads, not evidence of maliciousness."}
             )
         return dict(result)
-
     def _index(self, key, row):
         """将活动订阅加入实体索引或时间堆。"""
         p = row["predicate"]
@@ -116,6 +115,11 @@ class TriggerIndex:
         """保存订阅状态变化并推进版本和结束时间。"""
         row.setdefault("history", []).append({"status": row["status"], "version": row["version"], "until": now})
         row.update(status=status, ended_at=None if status == "active" else now, version=row["version"] + 1)
+
+
+def wake_view(hit):
+    """只向调查状态投影唤醒原因和实体定位，不展开全部事件ID。"""
+    return {key: value for key, value in hit.items() if key != "matched_observation_refs"}
 
 
 def subscriptions(alerts, tasks):

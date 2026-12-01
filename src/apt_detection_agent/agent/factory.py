@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import json
 import os
 import urllib.request
+from pathlib import Path
+
+import yaml
 
 from pydantic import BaseModel, ConfigDict, Field
 import tiktoken
@@ -19,9 +22,11 @@ from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.agent.model_adapter import provider_generation, render_chat, template_options
 from apt_detection_agent.agent.validation import ActionValidator
-from apt_detection_agent.agent.vllm import VLLMPolicy, load_vllm_resources
+from apt_detection_agent.agent.tool_route import ToolRoute
+from apt_detection_agent.agent.vllm import VLLMPolicy, load_vllm_resources, local_execution_policy
 from apt_detection_agent.environment.apt_env import build_environment
-from apt_detection_agent.utils.configuration import agent_defaults, context_settings, context_budgets, ablation_settings
+from apt_detection_agent.utils.configuration import MethodPaths, agent_defaults, context_settings, context_budgets, ablation_settings
+from apt_detection_agent.utils.storage import atomic_json
 
 
 class MemorySettings(BaseModel):
@@ -33,7 +38,7 @@ class MemorySettings(BaseModel):
 
 
 def get_model(config, *, output=None):
-    """API使用远程客户端，本地模型统一由专属vLLM服务生成。"""
+    """API使用远程客户端，本地模型使用自管或独立共享的vLLM服务。"""
     kind = config["policy"].get("kind", "api")
     components = _context_components(config)
     if kind == "local":
@@ -58,12 +63,16 @@ def get_context_builder(config, tokenizer, model_config):
     return builder
 
 
-def get_agent(config, *, env, policy, output, builder, memory_factory=None):
+def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini_agent_gpu=None):
     """保留 MemoryFactory 接口便于消融替换，不暴露没有备选实现的 kind。"""
     builder.ablations = ablation_settings(config.get("ablations"))
     with ExitStack() as cleanup:
         cleanup.callback(env.close)
         cleanup.callback(policy.close)
+        route = get_tool_route(config, policy, builder, output, mini_agent_gpu=mini_agent_gpu)
+        if route:
+            cleanup.callback(route.close)
+        env.tool_route = route
         options = MemorySettings.model_validate(config.get("memory", {})).model_dump()
         if memory_factory is None:
 
@@ -84,6 +93,55 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None):
         )
         cleanup.pop_all()
         return agent
+
+
+def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
+    """装配明确启用的mini-agent，兼容服务复用且独立派生请求预算。"""
+    mini = config.get("mini_agent")
+    if not mini:
+        return None
+    local = mini["policy"]["kind"] == "local"
+    options = local_execution_policy(mini["policy"], mini_agent_gpu) if local else mini["policy"]
+    base = {k: v for k, v in getattr(policy, "options", config["policy"]).items() if k != "max_tokens"}
+    target = {k: v for k, v in options.items() if k != "max_tokens"}
+    shared = target == base and mini["context"]["context_window_tokens"] <= builder.model_context["context_window"]
+    paths = MethodPaths(Path(output), "mini-agent")
+    service = json.loads(os.environ["APT_MINI_AGENT_SERVICE"]) if local and os.environ.get("APT_MINI_AGENT_SERVICE") else None
+    if service:
+        tokenizer, model_config = load_vllm_resources(options)
+        child_builder = get_context_builder(mini, tokenizer, model_config)
+        if service["model_name"] != mini["model_name"] or service["policy"] != mini["policy"] or service["context_window"] < child_builder.model_context["context_window"]:
+            raise ValueError("STATE_CONFLICT: mini-agent service differs from the frozen rollout configuration.")
+        child = APIClient(
+            base_url=service["base_url"],
+            model=service["served_model"],
+            snapshot=service["served_model"],
+            reported_model=service["served_model"],
+            api_key_env="",
+            max_tokens=child_builder.model_context["max_output_tokens"],
+            request_timeout_seconds=options["vllm"]["request_timeout_seconds"],
+            supports_seed=True,
+            generation_options={"chat_template_kwargs": child_builder.model_context["chat_template_kwargs"], "stop_token_ids": service["stop_token_ids"], "ignore_eos": False},
+        )
+        shared = False
+    elif shared:
+        if local:
+            tokenizer, model_config = load_vllm_resources(options)
+            child_builder = get_context_builder(mini, tokenizer, model_config)
+        else:
+            child_builder, _ = resolve_context(mini, options, **_context_components(mini))
+        child = policy
+    else:
+        child, child_builder = get_model({**mini, "policy": options}, output=paths.runtime)
+    try:
+        paths.results.mkdir(parents=True, exist_ok=True)
+        (paths.results / "config.yaml").write_text(yaml.safe_dump(mini, allow_unicode=True, sort_keys=False))
+        atomic_json(paths.runtime / "execution.json", {"llm": mini_agent_gpu if local else None, "service_shared": shared, "external_service": bool(service) or bool(options.get("vllm", {}).get("service_url"))})
+        return ToolRoute(child, child_builder, output, mini, shared=shared)
+    except Exception:
+        if not shared:
+            child.close()
+        raise
 
 
 def resolve_context(config, policy_config, tokenizer=None, model=None, **components):

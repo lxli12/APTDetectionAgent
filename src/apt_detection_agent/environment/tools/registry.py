@@ -105,6 +105,8 @@ def memory_schemas():
                     {"task_id": {**STRING, "description": "Omit to revise the current task; select a returned existing task ID only for another task."}, **task_fields},
                 ),
                 branch("link", {"related_case_id": STRING, "reason": STRING, "sources": SOURCES}, ("related_case_id", "reason", "sources")),
+                branch("retain_material", {"record_ids": {**STRINGS, "description": "Already displayed evidence/anomaly record IDs. Adds each record's latest displayed member page alongside its previously retained pages; excludes unexpanded members."}, "reason": {**STRING, "description": "Explain why these exact material pages are needed for ongoing comparison."}}, ("record_ids", "reason")),
+                branch("release_material", {"record_ids": {**STRINGS, "description": "Retained record IDs whose complete set of retained pages should be removed from the case workspace; original records remain readable."}}, ("record_ids",)),
             ]
         },
         "manage_alert": {
@@ -158,6 +160,9 @@ class ToolRegistry:
 
     def execute(self, env, call, call_id):
         """通过环境的统一查询入口执行已注册工具。"""
+        route = getattr(env, "tool_route", None)
+        if route is not None:
+            return route.invoke(env, call, call_id, self.executors[call.tool_name])
         return env.execute_query(call, call_id, self.executors[call.tool_name])
 
     def filtered(self, names):
@@ -214,7 +219,7 @@ def default_registry(limits=None):
                 {
                     **query,
                     "detector_id": STRING,
-                    "node_uuids": STRINGS,
+                    "node_uuids": {**STRINGS, "description": "Observed node UUIDs for exact directed score lookup. Returns all requested score states without relevance selection; omit for anomaly discovery."},
                     "entity_types": {
                         "type": "array",
                         "items": {"enum": ["subject", "file", "netflow"]},
@@ -231,7 +236,7 @@ def default_registry(limits=None):
             object_schema(
                 {
                     **query,
-                    "event_ids": STRINGS,
+                    "event_ids": {**STRINGS, "description": "Already supplied event IDs for exact raw reads. Submit alone, without time, filters or information_need; results bypass mini-agent selection."},
                     "relation_types": STRINGS,
                     "dst_addr": STRING,
                     "exclude_dst_ports": {
@@ -251,7 +256,7 @@ def default_registry(limits=None):
                 {
                     **query,
                     "operation": {"enum": ["entities", "events", "neighbors"]},
-                    "node_uuid": STRING,
+                    "node_uuid": {**STRING, "description": "An observed node UUID. For entities, reads its exact attributes; for events/neighbors, bounds candidate activity only and information_need is required when mini-agent routing is enabled."},
                     "direction": {"enum": ["outgoing", "incoming", "both"]},
                     "relation_types": STRINGS,
                 },
@@ -273,20 +278,21 @@ def default_registry(limits=None):
         ),
         "search_observed_entities": (
             "provenance",
-            object_schema({**query, "attribute_name": STRING, "attribute_value": STRING}, ("attribute_name", "attribute_value")),
+            object_schema({**query, "attribute_name": {**STRING, "description": "Exact visible attribute name from environment.schema; not a semantic search expression."}, "attribute_value": {**STRING, "description": "Exact attribute value to match before any relevance selection; not a substring, pattern or natural-language query."}}, ("attribute_name", "attribute_value")),
             "Purpose: locate a visible entity when an exact property value is known but its UUID is not. Input: attribute_name from environment.schema, exact attribute_value, and optional time (current by default). This is not substring or semantic search. Result: matching entity evidence and page coverage, not a maliciousness judgment. Use a returned node_uuid for targeted event queries; continue with page_token alone.",
         ),
         "read_records": (
             "memory_read",
-            object_schema({"record_ids": STRINGS, "page_token": STRING}, ("record_ids",)),
+            object_schema({"record_ids": {**STRINGS, "description": "Already supplied evidence/anomaly record IDs for raw member-page reads. Does not perform relevance selection and does not accept information_need."}, "page_token": STRING}, ("record_ids",)),
             "Purpose: retrieve already saved evidence or anomaly records by record_ids from actual results or memory locators. Input: record_ids; record type is inferred. Case, note, task and alert records are read through read_memory, not this tool. Result: record bodies and member-page coverage; a partial page is not the full saved record. Read the relevant members before citing them. Continue with page_token alone.",
         ),
         "read_memory": (
             "memory_read",
             {
                 "oneOf": [
-                    object_schema({"operation": {"enum": ["tasks", "cases"]}}, ("operation",)),
+                    object_schema({"operation": {"enum": ["tasks", "cases", "detector_queries"]}}, ("operation",)),
                     object_schema({"operation": {"const": "task"}, "task_id": STRING}, ("operation", "task_id")),
+                    object_schema({"operation": {"const": "materials"}, "case_id": STRING, "record_ids": {**STRINGS, "description": "Optional retained record IDs; reads their retained pages, not unexpanded original members."}}, ("operation",)),
                     object_schema({"operation": {"const": "case"}, "case_id": STRING, "page_token": STRING}, ("operation",)),
                     object_schema(
                         {"operation": {"const": "search"}, "query": STRING, "case_id": STRING, "time": TIME, "page_token": STRING},
@@ -294,7 +300,7 @@ def default_registry(limits=None):
                     ),
                 ]
             },
-            "Purpose: recover committed investigation state or locate prior work. Input: operation=cases lists open cases; operation=tasks lists unfinished tasks; operation=case reads case_id (or current focus); operation=task requires task_id and includes its investigation basis; operation=search requires query and supports case_id/time restrictions. Result: investigation records or search locators, with available pagination. Search does not itself create evidence. Read evidence/anomaly bodies through read_records and investigation records through a case read. Continue a paged query with page_token alone.",
+            "Purpose: recover committed investigation state or locate prior work. Input: operation=cases lists open case state and compact material locators without retained bodies; operation=materials explicitly reads retained pages for case_id (or current focus), optionally restricted by record_ids; operation=detector_queries pages historical detector query locators; operation=tasks lists unfinished tasks; operation=case reads case_id (or current focus); operation=task requires task_id and includes its investigation basis; operation=search requires query and supports case_id/time restrictions. Result: investigation records or search locators, with available pagination. Search does not itself create evidence. Read evidence/anomaly bodies through read_records and investigation records through a case read. Continue a paged query with page_token alone.",
         ),
         "advance_time": (
             "control",
@@ -322,7 +328,7 @@ def default_registry(limits=None):
             schema,
             {
                 "manage_case": "Purpose: manage an evidence-backed investigation question. Input: operation=open requires question and already supplied sources; operation=update changes question; operation=reopen explicitly reactivates an existing case; operation=close requires outcome, conclusion text and already read evidence sources; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
-                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note creates notes using content and sources only; operation=task creates a question with an optional initial ready/waiting state. Creation schemas omit note_id/task_id because the runtime generates them. operation=revise_note selects existing note_ids to change their content; operation=revise_task changes the current task without task_id, or selects a returned task_id for another task. Waiting needs reason and wake (future after time or an observed node_uuid), done needs conclusion and sources, and cancelled needs reason. hypothesis_ids refer only to previously returned notes; do not invent IDs or refer to a note created in the same submission. operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed changes and generated IDs in memory changes. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
+                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note creates notes using content and sources only; operation=task creates a question with an optional initial ready/waiting state. Creation schemas omit note_id/task_id because the runtime generates them. operation=revise_note selects existing note_ids to change their content; operation=revise_task changes the current task without task_id, or selects a returned task_id for another task. Waiting needs reason and wake (future after time or an observed node_uuid), done needs conclusion and sources, and cancelled needs reason. hypothesis_ids refer only to previously returned notes; do not invent IDs or refer to a note created in the same submission. operation=link relates existing cases using reason and sources. operation=retain_material requires already displayed record_ids and a reason, adding their latest displayed pages for current-task comparison without replacing other retained pages of the same record; operation=release_material removes all retained pages of each supplied record from the case workspace without deleting source evidence. Select case_id or current focus. Result: committed changes and generated IDs in memory changes. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
                 "manage_alert": "Purpose: submit or revise only nodes with evidence-supported malicious behavior. Input: operation=publish requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. operation=update also requires alert_id and replaces the complete node set, so first read any missing current alert members. operation=retract requires alert_id and reason. Select case_id or current focus. Result: committed alert changes and returned IDs. For each submitted process, file or flow, cite evidence of its specific malicious behavior or compromised use. Do not copy all nodes from evidence records or an interaction chain. Mere execution of an ordinary binary, normal file access, adjacency, victimhood or an unresolved network address is insufficient; retain such context in evidence and notes rather than the malicious-node set. An active alert is a retained conclusion, not proof of continuing activity.",
             }[name],
         )
@@ -335,7 +341,7 @@ def default_registry(limits=None):
         },
         "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
         "read_memory": object_schema(
-            {"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING, "conclusion": STRING, "conclusion_sources": SOURCES},
+            {"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING, "conclusion": STRING, "conclusion_sources": SOURCES, "retained_materials": {"type": "object"}},
             ("records",),
         ),
         "advance_time": object_schema(
