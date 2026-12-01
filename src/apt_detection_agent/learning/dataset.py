@@ -8,7 +8,7 @@ from datetime import datetime
 import yaml
 
 from apt_detection_agent.agent.trace import trace_steps
-from apt_detection_agent.agent.model_adapter import training_messages
+from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, training_messages
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root
@@ -35,7 +35,7 @@ def semantic_signature(calls):
             return {
                 k: normalize(v, k)
                 for k, v in sorted(value.items())
-                if k not in {"decision_summary", "summary", "text", "question", "reason", "decision_id"}
+                if k not in {"summary", "text", "question", "reason", "decision_id"}
             }
         if isinstance(value, list):
             return [normalize(v, key) for v in value]
@@ -114,9 +114,9 @@ def assess(records):
             seen_updates.add(sig)
             data = op["arguments"]["data"]
             if op["op"] == "update_investigation":
-                if data["operation"] == "task" and data.get("state") == "waiting":
+                if data["operation"] in {"task", "revise_task"} and data.get("state") == "waiting":
                     deferred_cases.add(op["arguments"]["case_id"])
-                if data["operation"] == "note":
+                if data["operation"] in {"note", "revise_note"}:
                     hypothesis_judgments.update(
                         n["judgment"]
                         for n in data["notes"]
@@ -236,6 +236,7 @@ def select_corpus(
     families = len({c["task_family_id"] for c in accepted})
     effective = sum(c["quality"]["effective_decisions"] for c in accepted)
     manifest = {
+        "investigation_protocol": INVESTIGATION_PROTOCOL,
         "schema_version": "2.0",
         "selection_parameters": _selection,
         "selection_parameters_hash": digest(_selection),
@@ -373,7 +374,8 @@ def verify_corpus_review(corpus):
     review = corpus.get("trajectory_review") or {}
     packet, receipt = review.get("packet", {}), review.get("receipt", {})
     if (
-        not packet
+        corpus.get("investigation_protocol") != INVESTIGATION_PROTOCOL
+        or not packet
         or not receipt
         or not isinstance(receipt.get("reviewer"), str)
         or not receipt["reviewer"].strip()
@@ -382,7 +384,7 @@ def verify_corpus_review(corpus):
         or packet.get("selection_hash") != digest(corpus.get("source_span_ids", []))
         or packet.get("quality_policy_hash") != corpus.get("quality_policy_hash")
     ):
-        raise ValueError("matching trajectory review packet and identified reviewer required")
+        raise ValueError("native tool-call corpus with matching trajectory review packet and identified reviewer required")
     reviewer_type = packet.get("reviewer_type")
     if reviewer_type not in {"human", "assistant"} or receipt.get("reviewer_type") != reviewer_type:
         raise ValueError("reviewer type differs from frozen review policy")
@@ -444,7 +446,12 @@ def trace_to_samples(trajectory):
                 {
                     "schema_version": "2.0",
                     "sample_id": span["span_id"],
-                    "messages": training_messages(prefix, responses[span["parent_span_id"]]["raw_response"]),
+                    "messages": training_messages(
+                        prefix,
+                        responses[span["parent_span_id"]]["raw_response"],
+                        response_prefix_ids=(responses[span["parent_span_id"]].get("token_trace") or {}).get("response_prefix_ids"),
+                    ),
+                    "tools": context["tools"],
                     "source_path": span["artifact_path"],
                     "window_index": span["window_index"],
                     "call_index": span["call_index"],

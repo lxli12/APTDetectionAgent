@@ -4,7 +4,12 @@ import json
 import re
 import time
 from collections import deque
+from copy import deepcopy
+from importlib import import_module
+from types import SimpleNamespace
 
+
+INVESTIGATION_PROTOCOL = "native_tool_call_v1"
 
 GENERATION_USAGE_FIELDS = (
     "input_tokens", "output_tokens", "cached_input_tokens", "thinking_tokens", "final_tokens",
@@ -71,8 +76,72 @@ def template_options(options, thinking=None):
     return {**options, **({"enable_thinking": thinking} if thinking is not None else {})}
 
 
+def tool_definitions(tools):
+    """仅包装注册表已有定义，供API、模型模板和训练共同使用。"""
+    return [{"type": "function", "function": {**tool, "parameters": tool_parameter_schema(tool["parameters"])}} for tool in tools]
+
+
+def tool_parameter_schema(schema, *, argument=False):
+    """为官方解析器暴露分支字段类型，原oneOf约束保持不变。"""
+    schema = deepcopy(schema)
+    branches = schema.get("oneOf")
+    if branches:
+        if argument and "type" not in schema:
+            schema["anyOf"] = branches
+        properties = {}
+        for branch in branches:
+            for name, value in branch.get("properties", {}).items():
+                properties.setdefault(name, []).append(value)
+        if properties:
+            schema["properties"] = {
+                name: values[0] if all(value == values[0] for value in values) else {"anyOf": values}
+                for name, values in properties.items()
+            }
+        else:
+            schema["anyOf"] = branches
+    for name, value in schema.get("properties", {}).items():
+        schema["properties"][name] = tool_parameter_schema(value, argument=True)
+    return schema
+
+
+def native_tool_parser(name, tokenizer):
+    """仅在本地RL装配时加载与HTTP服务相同的官方工具解析器。"""
+    manager = import_module("vllm.tool_parsers").ToolParserManager
+    return manager.get_tool_parser(name)(tokenizer)
+
+
+def native_reasoning_parser(name, tokenizer):
+    """在RL适配层复用服务端官方思考解析，避免执行思考中的工具示例。"""
+    manager = import_module("vllm.reasoning").ReasoningParserManager
+    return manager.get_reasoning_parser(name)(tokenizer)
+
+
+def native_tool_message(parser, message, tools, *, reasoning_parser=None):
+    """复用官方非流式解析与类型恢复，不采用Swift的全字符串参数结果。"""
+    request = SimpleNamespace(tools=[
+        SimpleNamespace(type=tool["type"], function=SimpleNamespace(**tool["function"])) for tool in tools
+    ])
+    content = message.get("content") or ""
+    if reasoning_parser is not None and message.get("reasoning_content") is None:
+        reasoning, content = reasoning_parser.extract_reasoning(content, request)
+        message = {**message, "reasoning_content": reasoning}
+    result = parser.extract_tool_calls(content or "", request)
+    return {**message, "content": result.content, "tool_calls": [call.model_dump() for call in result.tool_calls]}
+
+
+def tools_for_context(context):
+    """调查声明实际工具，摘要不传入任何调查工具。"""
+    return None if context.get("purpose") == "history_compaction" else context["tools"]
+
+
+def tool_request(context):
+    """普通服务使用同一工具声明与单调用策略。"""
+    tools = tools_for_context(context)
+    return {} if tools is None else {"tools": tools, "tool_choice": "auto", "parallel_tool_calls": False}
+
+
 def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_token_ids):
-    """把统一调查消息转换为vLLM请求，每次摘要沿用独立的思考及输出额度。"""
+    """把状态视图与实际工具交给vLLM，摘要沿用独立生成额度。"""
     return {
         "model": model,
         "messages": context["messages"],
@@ -84,12 +153,13 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
         "chat_template_kwargs": template_options(options, context.get("thinking")),
         "stream": True,
         "stream_options": {"include_usage": True},
+        **tool_request(context),
     }
 
 
 def receive_vllm_stream(response):
     """合并官方SSE响应并按片段到达时间记录思考耗时，不估算token数量。"""
-    content, reasoning = [], []
+    content, reasoning, calls = [], [], {}
     body = {"choices": [{"message": {"role": "assistant"}, "finish_reason": None}]}
     first = first_content = last_reasoning = None
     completed = False
@@ -110,7 +180,16 @@ def receive_vllm_stream(response):
             delta = choice.get("delta", {})
             thought = delta.get("reasoning") or delta.get("reasoning_content")
             text = delta.get("content")
-            if thought or text:
+            for fragment in delta.get("tool_calls") or []:
+                index = fragment["index"]
+                call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if fragment.get("id"):
+                    call["id"] = fragment["id"]
+                function = fragment.get("function") or {}
+                for key in ("name", "arguments"):
+                    if function.get(key):
+                        call["function"][key] += function[key]
+            if thought or text or delta.get("tool_calls"):
                 now = time.perf_counter()
                 first = now if first is None else first
                 if thought:
@@ -118,6 +197,7 @@ def receive_vllm_stream(response):
                     last_reasoning = now
                 if text:
                     content.append(text)
+                if text or delta.get("tool_calls"):
                     first_content = now if first_content is None else first_content
             if choice.get("finish_reason") is not None:
                 body["choices"][0]["finish_reason"] = choice["finish_reason"]
@@ -126,6 +206,8 @@ def receive_vllm_stream(response):
     if not completed:
         raise RuntimeError("GENERATION_ERROR: vLLM stream interrupted; no complete response was received.")
     body["choices"][0]["message"].update(content="".join(content))
+    if calls:
+        body["choices"][0]["message"]["tool_calls"] = [calls[index] for index in sorted(calls)]
     if reasoning:
         body["choices"][0]["message"]["reasoning_content"] = "".join(reasoning)
     return body, {
@@ -134,14 +216,38 @@ def receive_vllm_stream(response):
     }
 
 
-def render_chat(tokenizer, messages, options, *, tokenize):
-    """将统一消息交给模型官方模板，不自行复制模板正文。"""
-    return tokenizer.apply_chat_template(messages, tokenize=tokenize, add_generation_prompt=True, **options)
+def render_chat(tokenizer, messages, options, *, tokenize, tools=None):
+    """模型官方模板同时编码消息与工具，不复制工具标签实现。"""
+    return tokenizer.apply_chat_template(
+        messages,
+        tools=tools or [],
+        tokenize=tokenize,
+        add_generation_prompt=True,
+        **options,
+    )
 
 
-def training_messages(messages, raw_response):
-    """把真实响应转换为训练消息，保留思考和正式回答的边界。"""
-    return [*messages, {"role": "assistant", "content": assistant_text(raw_response)}]
+def training_messages(messages, raw_response, *, response_token_ids=None, response_prefix_ids=None):
+    """SFT保存真实原生调用，RL使用框架补齐前缀后的原始token。"""
+    if response_token_ids is None and response_prefix_ids is not None:
+        sampled = raw_response["choices"][0]["token_ids"]
+        assistant = {"role": "assistant", "content": {
+            "token_ids": [*response_prefix_ids, *sampled],
+            "loss_scale": [0] * len(response_prefix_ids) + [1] * len(sampled),
+        }}
+    elif response_token_ids is not None:
+        assistant = {"role": "assistant", "content": list(response_token_ids)}
+    else:
+        assistant = deepcopy(raw_response["choices"][0]["message"])
+        assistant["role"] = "assistant"
+        reasoning = assistant.pop("reasoning_content", None)
+        if reasoning is not None:
+            assistant["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + (assistant.get("content") or "")
+        for call in assistant.get("tool_calls") or []:
+            function = call["function"]
+            if isinstance(function["arguments"], str):
+                function["arguments"] = json.loads(function["arguments"])
+    return [*messages, assistant]
 
 
 def provider_generation(options, parameter, thinking):
@@ -152,7 +258,7 @@ def provider_generation(options, parameter, thinking):
     return generation
 
 
-def chat_payload(context, model, temperature, max_tokens, response_mode, generation, seed=None):
+def chat_payload(context, model, temperature, max_tokens, summary_response_mode, generation, seed=None):
     """把统一上下文转换为 Chat Completion 请求，供应商差异只在此处处理。"""
     generation = dict(generation)
     if context.get("purpose") == "history_compaction":
@@ -167,15 +273,18 @@ def chat_payload(context, model, temperature, max_tokens, response_mode, generat
         "messages": context["messages"],
         "temperature": temperature,
         "max_tokens": context.get("max_output_tokens", max_tokens),
-        "response_format": {"type": response_mode},
         **generation,
     }
     if seed is not None:
         payload["seed"] = seed
     if generation.get("thinking") == {"type": "enabled"}:
         payload.pop("temperature")
-    if response_mode == "json_schema":
-        payload["response_format"]["json_schema"] = {"name": "decision", "strict": True, "schema": context["decision_schema"]}
+    if context.get("purpose") == "history_compaction":
+        payload["response_format"] = {"type": summary_response_mode}
+        if summary_response_mode == "json_schema":
+            payload["response_format"]["json_schema"] = {"name": "summary", "strict": True, "schema": context["decision_schema"]}
+    else:
+        payload.update(tool_request(context))
     return payload
 
 
@@ -188,29 +297,48 @@ def ordered_message(message):
     }
 
 
-def assistant_text(raw_response):
-    """从真实 API 或本地响应恢复思考及回答，保留正文而不重写决策。"""
-    if "choices" in raw_response:
-        message = raw_response["choices"][0]["message"]
-        content = message.get("content") or ""
-        reasoning = message.get("reasoning_content")
-        if reasoning is not None:
-            return "<think>\n" + reasoning + "\n</think>\n\n" + content
-    else:
-        content = raw_response["text"]
-    if "</think>" in content and not content.lstrip().startswith("<think>"):
-        return "<think>\n" + content
-    return content
+def parse_model_message(message, finish_reason, *, summary=False):
+    """调查只读取原生调用，摘要独立解析JSON，不在协议之间回退。"""
+    if finish_reason not in ({"stop", "length"} if summary else {"stop", "length", "tool_calls"}):
+        return {"invalid_finish_reason": finish_reason}
+    if summary:
+        text = message.get("content") or ""
+        return parse_summary_generation(
+            text,
+            thinking=text.lstrip().startswith("<think>"),
+            limit_reached=finish_reason == "length",
+        )
+    calls = message.get("tool_calls") or []
+    if len(calls) != 1:
+        if finish_reason == "length" and not calls:
+            return {"invalid_generation_response": "tool_call_limit"}
+        return {"invalid_raw_response": message, "parse_error": f"expected one tool call, received {len(calls)}"}
+    function = calls[0].get("function") or {}
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        parsed = parse_json_object(arguments)
+        if "invalid_raw_response" in parsed:
+            if finish_reason == "length" and parsed.get("incomplete_json"):
+                return {"invalid_generation_response": "tool_call_limit"}
+            return parsed
+        arguments = parsed
+    if not isinstance(function.get("name"), str) or not function["name"] or not isinstance(arguments, dict):
+        return {"invalid_raw_response": message, "parse_error": "tool call requires a function name and JSON object arguments"}
+    return {"action": {"tool_name": function["name"], "arguments": arguments}}
 
 
-def parse_generation(text, *, thinking=False, limit_reached=False):
+def parse_summary_generation(text, *, thinking=False, limit_reached=False):
     """复用一次JSON解析，区分真实额度截断与普通格式错误。"""
     if thinking:
         _, closed, answer = text.partition("</think>")
         if not closed:
             return {"invalid_generation_response": "thinking_limit" if limit_reached else "thinking_unclosed"}
         text = answer.strip()
-    decision = parse_decision(text)
+    if isinstance(text, str):
+        fenced = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", text, flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced[1]
+    decision = parse_json_object(text)
     if "invalid_raw_response" in decision and limit_reached:
         if decision.get("incomplete_json"):
             return {"invalid_generation_response": "final_json_limit"}
@@ -219,13 +347,9 @@ def parse_generation(text, *, thinking=False, limit_reached=False):
     return decision
 
 
-def parse_decision(text):
+def parse_json_object(text):
     """解析完整JSON对象，保留解析器给出的具体位置和失败原因。"""
     original = text
-    if isinstance(text, str):
-        fenced = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", text, flags=re.DOTALL | re.IGNORECASE)
-        if fenced:
-            text = fenced[1]
     try:
         value = json.loads(text)
     except json.JSONDecodeError as exc:

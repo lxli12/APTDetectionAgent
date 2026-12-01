@@ -64,7 +64,7 @@ defaults:
   context:
     # 历史摘要使用独立输入与输出额度；最新工具结果仍保留在调查观察中。
     compaction:
-      keep_recent_decisions: 0
+      keep_recent_decisions: 5
       trigger_ratio: 0.8
       target_ratio: 0.5
       max_input_tokens: null

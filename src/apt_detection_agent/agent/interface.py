@@ -15,7 +15,6 @@ class InternalDecisionEnvelope(Contract):
 
     decision_id: str = ""
     focus_case_id: str | None = None
-    decision_summary: str
     memory_ops: list[MemoryOp] = Field(default_factory=list)
     action: ToolCall
 
@@ -50,9 +49,9 @@ class Agent(Protocol):
 
 
 class Formatter(Protocol):
-    """将调查视图和工具合同格式化为模型消息。"""
+    """将领域状态格式化为消息，工具声明由适配层独立处理。"""
 
-    def format(self, context: dict, tools: list[dict], system: str) -> list[dict]:
+    def format(self, context: dict, system: str) -> list[dict]:
         """生成可被计数和发送的模型消息。"""
         ...
 

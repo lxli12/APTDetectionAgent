@@ -10,7 +10,7 @@ from functools import cache
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apt_detection_agent.agent.interface import Formatter
-from apt_detection_agent.agent.model_adapter import chat_messages
+from apt_detection_agent.agent.model_adapter import chat_messages, tool_definitions
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task
 from apt_detection_agent.environment.tools.interface import model_schema
@@ -55,16 +55,16 @@ class ContextBudgetExceeded(ValueError):
 
 
 class JSONFormatter:
-    """将模型可见调查视图、工具目录和系统提示组织为聊天消息。"""
+    """将模型可见状态视图和系统提示组织为聊天消息。"""
 
     def __init__(self, deduplicate=True):
         """配置正文复用与记录去重；协议字段转换始终保留。"""
         self.deduplicate = deduplicate
 
-    def format(self, context: dict, tools: list[dict], system: str) -> list[dict]:
+    def format(self, context: dict, system: str) -> list[dict]:
         """投影模型字段，可消融正文去重而不改变消息协议。"""
         body = deduplicate_records(model_view(reuse_memory_hits(context))) if self.deduplicate else model_view(context)
-        body = decision_view(body, tools) if "investigation" in body else body
+        body = decision_view(body) if "investigation" in body else body
         if "investigation" in body:
             state = body["investigation"]
             body["investigation"] = {
@@ -76,7 +76,7 @@ class JSONFormatter:
         return chat_messages(system, body)
 
 
-def decision_view(body, tools):
+def decision_view(body):
     """按唯一分区顺序组织模型输入，最新结果正文只放 observation。"""
     state = body["investigation"]
     observed = state["observation"]
@@ -93,7 +93,6 @@ def decision_view(body, tools):
     if state.get("memory_pages"):
         investigation["pages"] = state["memory_pages"]
     return {
-        "tools": tools,
         "environment": body["environment"],
         "scope": {k: observed[k] for k in ("window", "visible_until_exclusive", "done", "loop_control") if k in observed},
         "investigation": investigation,
@@ -356,8 +355,9 @@ class ContextBuilder:
         system = load_prompt("system")
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
         pending_pages = page_coverage(body, persisted_memory.presented_pages)
-        messages = self.formatter.format(body, tools, system)
-        actual = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        messages = self.formatter.format(body, system)
+        declared_tools = tool_definitions(tools)
+        actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
         if actual > self.token_budget:
             if allow_paging and result_presenter and page_limit != 1:
                 current = page_limit or max(
@@ -412,6 +412,7 @@ class ContextBuilder:
             "included_record_ids": sorted(included),
             "body": body,
             "messages": messages,
+            "tools": declared_tools,
             "serialized_token_count": actual,
             "token_budget": self.token_budget,
         }
@@ -523,7 +524,7 @@ class ContextBuilder:
         system, _, _ = load_prompt("history_compaction").partition("--- RETRY ---")
         target = summary_target_tokens(self.compaction)
         system = system.replace("{{summary_target_words}}", str(int(target * 0.6))).replace("{{summary_target_tokens}}", str(target)).replace("{{summary_limit_tokens}}", str(self.compaction["max_summary_tokens"]))
-        messages = self.formatter.format(body, [], system.strip())
+        messages = self.formatter.format(body, system.strip())
         if feedback:
             messages.append({"role": "user", "content": feedback})
         actual = self.message_counter(messages, thinking=False) if self.message_counter else self.count(canonical(messages))
@@ -606,7 +607,6 @@ def history_view(memory, last, disabled):
             if query.get(k) is not None
         }
         item["decision_id"] = query["decision_id"]
-        item["decision_summary"] = (query.get("requested_decision") or {}).get("decision_summary")
         if index == len(memory.queries) - 1 and last:
             item["page"] = copy.deepcopy(last.get("page", {}))
         elif query.get("display_page"):

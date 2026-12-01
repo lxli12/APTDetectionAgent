@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 
-from apt_detection_agent.agent.model_adapter import chat_payload, ordered_message, parse_generation, provider_generation_usage
+from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, chat_payload, ordered_message, parse_model_message, provider_generation_usage
 from apt_detection_agent.utils.configuration import SEED, agent_defaults, context_budgets, context_settings
 
 logger = logging.getLogger("apt_detection_agent.policy")
@@ -94,7 +94,7 @@ class APIClient(StatelessPolicy):
         api_key_env,
         temperature=None,
         max_tokens=None,
-        response_mode="json_object",
+        summary_response_mode="json_object",
         wire_model=None,
         reported_model=None,
         supports_seed=False,
@@ -141,7 +141,7 @@ class APIClient(StatelessPolicy):
         self.version_evidence = dict(version_evidence or {})
         self.version_kind = version_kind
         self.request_timeout_seconds = request_timeout_seconds
-        if response_mode not in ("json_object", "json_schema"):
+        if summary_response_mode not in ("json_object", "json_schema"):
             raise ValueError("unsupported response serialization")
         self.base_url, self.model, self.model_snapshot, self.key_env = (base_url.rstrip("/"), model, snapshot, api_key_env)
         self.wire_model = wire_model or snapshot
@@ -163,8 +163,9 @@ class APIClient(StatelessPolicy):
             type(self.generation_options["thinking_budget"]) is not int or self.generation_options["thinking_budget"] <= 0
         ):
             raise ValueError("thinking_budget must be a positive integer")
-        self.temperature, self.max_tokens, self.response_mode = (temperature, max_tokens, response_mode)
+        self.temperature, self.max_tokens, self.summary_response_mode = (temperature, max_tokens, summary_response_mode)
         self.policy_ref = {
+            "investigation_protocol": INVESTIGATION_PROTOCOL,
             "model": model,
             "snapshot": snapshot,
             "version_kind": version_kind,
@@ -177,7 +178,7 @@ class APIClient(StatelessPolicy):
             "retry_backoff_factor": self.retry_backoff_factor,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "response_mode": response_mode,
+            "summary_response_mode": summary_response_mode,
             "wire_model": self.wire_model,
             "reported_model": self.reported_model,
             "supports_seed": supports_seed,
@@ -265,7 +266,7 @@ class APIClient(StatelessPolicy):
             self.wire_model,
             self.temperature,
             self.max_tokens,
-            self.response_mode,
+            self.summary_response_mode,
             self.generation_options,
             SEED if self.supports_seed else None,
         )
@@ -280,7 +281,6 @@ class APIClient(StatelessPolicy):
         """校验服务返回身份和结束原因，转换决策、用量和版本信息。"""
         usage = body.get("usage", {})
         body["choices"][0]["message"] = ordered_message(body["choices"][0]["message"])
-        text = body["choices"][0]["message"]["content"]
         self.last_response = {
             "request_started_at_utc": request_started_at_utc,
             "request_attempts": self.request_attempts,
@@ -296,15 +296,13 @@ class APIClient(StatelessPolicy):
             "finish_reason": body["choices"][0].get("finish_reason"),
             "stop_reason": body["choices"][0].get("stop_reason"),
         }
-        decision = parse_generation(
-            text,
-            thinking=isinstance(text, str) and text.lstrip().startswith("<think>"),
-            limit_reached=body["choices"][0].get("finish_reason") == "length",
+        decision = parse_model_message(
+            body["choices"][0]["message"],
+            body["choices"][0].get("finish_reason"),
+            summary=payload.get("tools") is None,
         )
         if body.get("model") != self.reported_model:
             decision = {"invalid_provider_model": body.get("model"), "expected_model": self.reported_model}
-        elif body["choices"][0].get("finish_reason") not in {"stop", "length"}:
-            decision = {"invalid_finish_reason": body["choices"][0].get("finish_reason")}
         return ModelResponse(
             decision=decision,
             provider_metadata=self.last_response,

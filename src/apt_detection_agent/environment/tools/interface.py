@@ -56,21 +56,18 @@ class ToolResult(Contract):
     error: str | None = None
 
 
-def model_schema(tools, *, prompt_view=False):
-    """模型只选择一个动作，读取与记忆写入共享实际注册合同。"""
+def model_schema(tools):
+    """定义内部单动作校验合同，工具参数直接引用实际注册合同。"""
     return {
         "type": "object",
         "properties": {
-            "decision_summary": {"type": "string", "minLength": 1},
             "action": {
                 "oneOf": [
                     {
                         "type": "object",
                         "properties": {
                             "tool_name": {"const": tool["name"]},
-                            "arguments": (
-                                {"type": "object", "description": "Use selected tool parameters."} if prompt_view else tool["parameters"]
-                            ),
+                            "arguments": tool["parameters"],
                         },
                         "required": ["tool_name", "arguments"],
                         "additionalProperties": False,
@@ -79,7 +76,7 @@ def model_schema(tools, *, prompt_view=False):
                 ]
             },
         },
-        "required": ["decision_summary", "action"],
+        "required": ["action"],
         "additionalProperties": False,
     }
 

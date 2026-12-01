@@ -1,6 +1,6 @@
 # Memory 与 Context
 
-更新日期：2026-11-30。本文规定当前统一设计及对应本地实现。总体流程见 [总体设计](architecture.md)，动作合同见 [工具设计](tools.md)。
+更新日期：2026-12-02。本文规定当前统一设计及对应本地实现。总体流程见 [总体设计](architecture.md)，动作合同见 [工具设计](tools.md)。
 
 ## 持久记忆与工作上下文
 
@@ -18,18 +18,18 @@ Memory 保存案件、笔记、任务、告警、证据引用、查询覆盖和�
 
 ## 正常决策输入：固定顺序与格式
 
-消息始终是 system 加 user。system 使用 `prompts/system.txt`，放任务目标、证据原则和唯一 JSON 动作协议。user 是一个按下表顺序序列化的对象；工具参数只在 tools 中定义一次，system 不重复完整工具 schema。首次线索入口、普通调查和必须提交的工具集合由现有运行控制过滤；展示的工具包含完整 schema，不存在额外的按需展开工具调用。稳定定义在前，变化频繁的工作状态在后。
+消息始终是 system 加 user。system 使用 `prompts/system.txt`，放任务目标、证据原则和单次原生工具调用协议。user 是一个按下表顺序序列化的对象；工具参数只在 tools 中定义一次，system 不重复完整工具 schema。首次线索入口、普通调查和必须提交的工具集合由现有运行控制过滤；展示的工具包含完整 schema，不存在额外的按需展开工具调用。稳定定义在前，变化频繁的工作状态在后。
 
-消息字段按 role、content 排列；格式转换唯一入口是 `agent/model_adapter.py`。Context 只组织调查内容，模型官方模板负责编码；API、本地生成及训练样本转换复用同一适配模块。供应商 reasoning_content 与正式 content 分别保存，decision_summary 是正式回答中的动作目的说明，不是完整思考或历史摘要。
+消息字段按 role、content 排列；格式转换唯一入口是 `agent/model_adapter.py`。Context 只组织调查内容，模型官方模板负责编码；API、本地生成及训练样本转换复用同一适配模块。供应商 reasoning_content 与正式 content 分别保存，调查不再生成独立动作摘要；思考、工具调用与历史摘要分别保存。
 
 | 顺序 / 字段 | 内容格式与用途 |
 |---|---|
-| 1. tools | 工具对象数组；每项为 name、description、parameters。由注册表提供本阶段可用合同，用于选择并填写动作 |
-| 2. environment | 对象；时间语义、可见数据的字段说明、OS、detector 能力目录。解释证据，不含数据集名称和标签 |
-| 3. scope | 对象；当前 window、visible_until_exclusive、窗口动作余量和提交要求。明确本次调查边界 |
-| 4. investigation | 对象；固定为 focus_case、current_task、notes、alerts、related_cases、open_questions，具体格式见下表 |
-| 5. history | 对象；依次为 summaries、recent_decisions。摘要按范围顺序排列；完整决策按执行顺序排列 |
-| 6. observation | 对象；本次最新反馈，包括动作、status、feedback、payload、page。原始记录正文统一放在 payload 中，供下一动作解释与纠错 |
+| 独立 tools | 工具对象数组；每项为 name、description、parameters。由注册表提供本阶段可用合同，用于选择并填写动作 |
+| 1. environment | 对象；时间语义、可见数据的字段说明、OS、detector 能力目录。解释证据，不含数据集名称和标签 |
+| 2. scope | 对象；当前 window、visible_until_exclusive、窗口动作余量和提交要求。明确本次调查边界 |
+| 3. investigation | 对象；固定为 focus_case、current_task、notes、alerts、related_cases、open_questions，具体格式见下表 |
+| 4. history | 对象；依次为 summaries、recent_decisions。摘要按范围顺序排列；完整决策按执行顺序排列 |
+| 5. observation | 对象；本次最新反馈，包括动作、status、feedback、payload、page。原始记录正文统一放在 payload 中，供下一动作解释与纠错 |
 
 固定位置不等于全量填充。无焦点或任务使用 null，无记录使用空数组；同一类内容不因调用工具不同而换位置。分页信息随所属内容保存，不另建重复的“补充上下文”。序列化器必须保留展示顺序，不能用按键名排序的序列化改变上述布局；存储身份计算与模型输入展示分别处理。
 
@@ -74,9 +74,9 @@ read_memory 搜索案件、笔记、任务、告警和已经进入 Memory 的证
 
 ## 完整历史保留数
 
-在 `configs/agent.yaml` 的 `defaults.context.compaction` 中唯一维护 `keep_recent_decisions: 0`。该配置允许非负整数；实验覆盖值写入最终配置，不在代码中维护第二份默认值。
+在 `configs/agent.yaml` 的 `defaults.context.compaction` 中唯一维护 `keep_recent_decisions`，默认 5。该配置允许非负整数；实验覆盖值写入最终配置，不在代码中维护第二份默认值。
 
-该值表示压缩时保护的最近完整决策数。默认 0 允许全部已完成决策成为摘要候选；设为 1 则保护最近一条动作及其实际反馈。它不是每轮强制摘要开关，也不是工作记忆保留数量。压缩尚未触发时，未摘要历史可以继续进入 recent_decisions。
+该值表示压缩时保护的最近完整决策数，默认保留最近五条动作及其实际反馈；设为 0 才允许全部已完成决策成为摘要候选。它不是每轮强制摘要开关，也不是工作记忆保留数量。压缩尚未触发时，未摘要历史可以继续进入 recent_decisions。恢复旧实验继续使用其冻结配置，不回写新默认值。
 
 observation 中供下一步处理的最新结果或错误反馈始终独立保留，即使 keep_recent_decisions 为 0 也不能删除。保留完整历史时，最新反馈正文仍只展示一次，历史条目指向 observation，不复制同一页。
 
@@ -126,7 +126,7 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 | trigger_ratio／target_ratio | 0.8／0.5；按调查实际输入预算触发，目标约117504 token |
 | summary_target_ratio／summary_limit_ratio | 0.8／0.9；正文目标略低于正文硬限制，显式缩小硬限制时同步缩小提示目标 |
 | retry_limit | 2；总共3次调用：首次＋纠正重试2次 |
-| keep_recent_decisions | 0；保护的完整最近决策数，最新观察与错误始终单独保留 |
+| keep_recent_decisions | 5；保护的完整最近决策数，最新观察与错误始终单独保留 |
 | batch_shrink_factor | 2；真实摘要输入装不下时按完整动作缩小批次，不截断证据页 |
 | retained_memory_ratio | 0.25；为当前案件状态的有界投影分配摘要输入空间 |
 
@@ -145,7 +145,7 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 ```
 
 ```json
-{"operation":"task","case_id":"CASE-...","task_id":"TASK-...","state":"done","conclusion":"The queried interval contains no executable writes.","sources":[{"record_id":"EV-..."}]}
+{"operation":"revise_task","case_id":"CASE-...","task_id":"TASK-...","state":"done","conclusion":"The queried interval contains no executable writes.","sources":[{"record_id":"EV-..."}]}
 ```
 
 来源必须存在且已经展示；恶意结案仍需原始证据与有效告警。未完成任务仍须先完成或明确取消。结论及引用进入案件／任务版本记录、检索结果与最终报告，不存成一条隐式笔记。此合同对普通实验及消融一致。

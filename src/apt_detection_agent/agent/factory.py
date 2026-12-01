@@ -182,9 +182,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             raise ValueError("local context template requires boolean enable_thinking")
         if getattr(tokenizer, "chat_template", None):
 
-            def counter(messages, thinking=None):
+            def counter(messages, thinking=None, tools=None):
                 """用实际聊天模板计数，本地摘要同步使用关闭思考的模板。"""
-                encoded = render_chat(tokenizer, messages, template_options(kwargs, thinking) if model is not None else kwargs, tokenize=True)
+                encoded = render_chat(tokenizer, messages, template_options(kwargs, thinking) if model is not None else kwargs, tokenize=True, tools=tools)
                 # 新版分词器可能返回 BatchEncoding；计数输入 token，不能计数字段数。
                 return len(encoded["input_ids"] if isinstance(encoded, Mapping) else encoded)
 
@@ -193,10 +193,12 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             if model is not None:
                 raise ValueError("local tokenizer has no chat template")
 
-            def counter(messages, thinking=None):
+            def counter(messages, thinking=None, tools=None):
                 """无聊天模板时按内容分词，并计入配置的消息包装估算。"""
                 return (
-                    sum(len(tokenizer.encode(m["content"], add_special_tokens=False)) + message_overhead for m in messages) + reply_overhead
+                    sum(len(tokenizer.encode(m["content"], add_special_tokens=False)) + message_overhead for m in messages)
+                    + (len(tokenizer.encode(json.dumps(tools), add_special_tokens=False)) if tools else 0)
+                    + reply_overhead
                 )
 
             method = "huggingface_content_estimate"
@@ -206,9 +208,13 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             raise ValueError("tiktoken requires an explicit encoding name")
         encoder = tiktoken.get_encoding(name)
 
-        def counter(messages, thinking=None):
+        def counter(messages, thinking=None, tools=None):
             """按指定tiktoken编码计数，并计入配置的消息包装估算。"""
-            return sum(len(encoder.encode(m["content"], disallowed_special=())) + message_overhead for m in messages) + reply_overhead
+            return (
+                sum(len(encoder.encode(m["content"], disallowed_special=())) + message_overhead for m in messages)
+                + (len(encoder.encode(json.dumps(tools), disallowed_special=())) if tools else 0)
+                + reply_overhead
+            )
 
         method = "tiktoken_content_estimate"
     else:

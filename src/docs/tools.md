@@ -1,20 +1,19 @@
 # 工具设计
 
-更新日期：2026-11-30。本文规定当前统一工具设计及对应本地实现。上下文排列与摘要规则统一见 [Memory 与 Context](memory.md)。
+更新日期：2026-12-02。本文规定当前统一工具设计及对应本地实现。上下文排列与摘要规则统一见 [Memory 与 Context](memory.md)。
 
 ## 唯一动作协议
 
-模型返回一个 JSON 对象，字段顺序为 decision_summary、action；action 包含 tool_name、arguments。decision_summary 简述本次动作依据或目的，action 选择一个可用工具。执行器负责参数解析、工具执行及结构化反馈。不增加 `<tool_call>` 标签，不同时支持另一种模型输出格式。
 
-工具由注册表唯一维护 name、description、parameters，按稳定顺序放在正常决策 user 消息的 tools 首位。system 维护固定调查目标、证据原则、跨工具选择标准和输出结构；具体工具用法、参数及结果语义由 tools 维护，不复制完整参数合同。摘要调用没有工具目录，只返回 summary。
+工具由注册表唯一维护 name、description、parameters，按稳定顺序通过请求独立的 tools 字段提供。system 维护固定调查目标、证据原则、跨工具选择标准和输出结构；具体工具用法、参数及结果语义由 tools 维护，不复制完整参数合同。摘要调用没有工具目录，只返回 summary。
 
 ## System prompt 的报告要求
 
 system prompt 要求 Agent 及时通过 manage_alert 提交有证据支持的节点 UUID、逐节点角色与来源，并维护事件范围、行为解释、关联案件和未决问题。只在 prose、笔记或摘要里提到实体不算检测提交；检测器异常分数也不直接构成恶意依据。首次告警不结束调查，后续在原案件内修订。
 
-最终报告按 `# Attack N` 显示案件，编号由案件的 report_number 派生；身份与评价口径以 architecture.md 为准。模型不猜数据集 campaign_id，不自行重排报告编号，不每步重写完整报告。每步仍输出唯一 JSON 动作，运行结束由报告渲染器读取已提交状态生成 Markdown，不新增 report 工具或第二种输出协议。提示词说明固定 context 分区及检索使用方式，不保留与新布局冲突的旧字段路径；示例只用格式占位，不使用数据集内容。
+最终报告按 `# Attack N` 显示案件，编号由案件的 report_number 派生；身份与评价口径以 architecture.md 为准。模型不猜数据集 campaign_id，不自行重排报告编号，不每步重写完整报告。每步仍输出唯一原生工具调用，运行结束由报告渲染器读取已提交状态生成 Markdown，不新增 report 工具或第二种输出协议。context 分区由输入结构和 memory.md 定义，system 不重复布局及完整参数合同；示例只用格式占位，不使用数据集内容。
 
-System 的组织参考 [System Prompt 应该怎么写](https://labuladong.online/zh/interview/agent/system-prompt/) 中稳定指令与动态上下文分离、说明决策标准与原因的思路；具体任务目标、工具边界和输出合同以本项目实现为准。固定 prompt 不写当前时间、进度或服务器路径，运行信息由 user 上下文提供。
+System 按身份、Gaol、Doing tasks、Using your tools、Style 组织。Gaol 说明攻击参与节点的预测目标、告警所需内容和实际计入口径；工具部分只指导选择，不重复工具定义和参数合同。固定 prompt 不写当前时间、进度或服务器路径，运行信息由 user 上下文提供。
 
 ## 展示、选择与执行
 
@@ -26,7 +25,7 @@ System 的组织参考 [System Prompt 应该怎么写](https://labuladong.online
 
 这属于基于运行控制的阶段性展示，不是先给简要目录再展开 schema。普通调查步骤直接注入可用工具的完整参数合同，没有 describe_tools 或 discover_tools 入口。按需发生在案件、证据、定向查询和结果页的选择上。System 提供可反复切换的线索筛选、取证、判断修订、告警与持续调查指引，不新增硬编码 phase，也不按调查叙述强制隐藏工具。
 
-每个工具说明统一交代用途、合法输入、结果含义及后续使用边界。完整工具名和参数由当前 tools 提供；通用输出仍是 decision_summary 加一个 action。时间、分页和来源的格式有明确说明：时间范围为 UTC [start,end)，entities 属性读取只接受 operation 和 node_uuid，精确 event_ids 查询只提交 event_ids，续页只提交 page_token。条件约束和错误纠正以实际反馈为准，不通过提示词新增运行检查。
+每个工具说明统一交代用途、合法输入、结果含义及后续使用边界。完整工具名和参数由当前 tools 提供；通用输出仍是 一次原生工具调用。时间、分页和来源的格式有明确说明：时间范围为 UTC [start,end)，entities 属性读取只接受 operation 和 node_uuid，精确 event_ids 查询只提交 event_ids，续页只提交 page_token。条件约束和错误纠正以实际反馈为准，不通过提示词新增运行检查。
 
 ## Detector 与定向取证
 
@@ -45,7 +44,9 @@ read_audit_events 在可见范围按事件与端点条件过滤后分页，不�
 
 ## 案件、任务与记忆工具
 
-结案（manage_case operation=close）直接要求outcome、conclusion和sources；完成任务（update_investigation operation=task,state=done）直接要求conclusion和sources，不再接受conclusion_note_id或completion_note_id。来源格式为[{"record_id":"EV-..."}]，需已实际读取；案件与任务保存相同结论正文及引用，最终报告实际消费这些字段。无笔记组也使用同一合同。
+结案（manage_case operation=close）直接要求outcome、conclusion和sources；完成任务（update_investigation operation=revise_task,state=done）直接要求conclusion和sources，不再接受conclusion_note_id或completion_note_id。来源格式为[{"record_id":"EV-..."}]，需已实际读取；案件与任务保存相同结论正文及引用，最终报告实际消费这些字段。无笔记组也使用同一合同。
+
+新建笔记用 operation=note，只填内容、判断与来源；新建任务用 operation=task，只填问题及必要的状态、等待条件和已有来源。新建 schema 不提供 note_id/task_id；程序生成编号并通过记忆变更返回。修改笔记用 revise_note 选择已有笔记；修改当前任务用 revise_task，程序从当前案件推导任务 ID，只有选择其他任务时才提供已有 task_id。新建案件同样不提供 case_id。case_id 仍可用于选择已有案件，hypothesis_ids、sources 等表示已有来源，不能从文本自动猜测；同批新建的笔记不能立刻被另一更新引用。
 
 manage_case 管案件生命周期；update_investigation 保存发现、假设、问题与关联；manage_alert 管节点级告警；read_memory 读取目录、案件、任务和搜索结果。当前状态持久化在 Memory，摘要仅用于历史交接。
 
@@ -61,7 +62,7 @@ advance_time.updates 只包含允许的记忆更新，不包含读取；与普�
 
 有效告警持续订阅其节点，等待任务按自身条件一次性唤醒。每窗聚合的告警活动与历史实体索引共同提供 related_cases 入口；提醒不会执行工具、自动重开旧案、合并案件或增加恶意节点。活动追踪与身份关联的存储规则统一见 memory.md。
 
-Agent 按以下顺序使用现有工具：
+在已释放数据和当前可用工具范围内，优先调查新线索和发生变化的观察，建立相关交互后，再按证据需要核对旧线索。新线索无需先归入当前案件才能调查。随后按以下关系选择现有工具：
 
 1. 从 related_cases 获取案件 ID、共享实体和新事件引用，用 read_memory 读取相关案件，用取证工具读取新事件及所需旧证据。先比较事实，不把共享实体视为同一攻击。
 2. 若原执行链或未完成行为继续发展，跟进原案并按实际新增证据更新告警；原案已关闭时，先显式调用 manage_case 的 reopen 操作。该操作只恢复调查状态，不撤回原结论，也不重新激活已完成任务。
@@ -97,3 +98,7 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 反馈统一为单行英文“错误类别: 具体原因，正确约束”，字段、操作与枚举值使用单引号。类别为`FORMAT_ERROR`、`LENGTH_LIMIT`、`INVALID_ARGUMENT`、`INVALID_REFERENCE`、`UNAVAILABLE`、`STATE_CONFLICT`、`RUNTIME_ERROR`；成功使用`OK`。字段位置单独保存在`feedback.field`，不从提示文字反推。
 
 未通过校验的决策记录为`decision_rejection`，不产生工具调用编号；无可识别工具时`tool_name`为空。它消耗模型决策预算，不消耗工具调用预算。通过校验并进入工具执行才扣工具预算，执行失败仍计入调用；`tool_executed`与`memory_committed`反映实际执行状态。拒绝反馈继续进入调查历史，轨迹读取与训练导出沿用同一结果视图。
+
+## 工具调用传输
+
+当前工具描述和参数schema保持唯一来源，适配层只添加OpenAI兼容接口的function包装。调查只接收一个原生工具调用并映射成内部action；不要求额外的动作摘要，也不新增工具参数。嵌套advance_time更新继续走原有子操作合同。校验、错误大类、单行反馈和执行计数保持现有规则，仅格式纠正文字从正文JSON改成原生调用要求。

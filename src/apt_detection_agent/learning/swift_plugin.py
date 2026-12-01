@@ -24,12 +24,12 @@ from transformers import Trainer as TransformersTrainer
 from apt_detection_agent.agent.factory import get_agent, get_context_builder, get_environment
 from apt_detection_agent.agent.policy import ModelResponse, StatelessPolicy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.model_adapter import GenerationMetrics, parse_generation, training_messages, template_options, generation_stops
+from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, GenerationMetrics, parse_model_message, training_messages, template_options, generation_stops, tools_for_context, native_tool_parser, native_reasoning_parser, native_tool_message
 from apt_detection_agent.agent.trace import investigation_completed, run_metadata_path
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.learning.commands import training_paths
 from apt_detection_agent.learning.reward import score_run, trace_credit
-from apt_detection_agent.utils.configuration import context_settings, context_budgets, load_yaml
+from apt_detection_agent.utils.configuration import context_settings, context_budgets, load_yaml, model_registry
 from apt_detection_agent.utils.storage import atomic_json
 
 
@@ -42,6 +42,9 @@ class SwiftInvestigationScheduler(MultiTurnScheduler):
         self.config = load_yaml(Path(os.environ["APT_SWIFT_CONFIG"]))
         self.model_config = AutoConfig.from_pretrained(self.config["model_path"], local_files_only=True)
         _, self.stop_words = generation_stops(self.tokenizer, self.model_config)
+        parsers = model_registry()["local"]["policy"]["vllm"]
+        self.tool_parser = native_tool_parser(parsers["tool_call_parser"], self.tokenizer)
+        self.reasoning_parser = native_reasoning_parser(parsers["reasoning_parser"], self.tokenizer)
 
     async def run(self, infer_request, request_config, **kwargs):
         """由工作线程执行同步 Agent，并在当前事件循环请求框架推理引擎。"""
@@ -94,42 +97,52 @@ class SwiftRolloutPolicy(StatelessPolicy):
         request = RolloutInferRequest(
             messages=deepcopy(context["messages"]),
             uuid=self.request.uuid,
+            tools=tools_for_context(context),
             chat_template_kwargs=template_options(self.runtime["context"]["tokenizer"]["chat_template_kwargs"], context.get("thinking")),
         )
         config = deepcopy(self.request_config)
         config.max_tokens = context.get("max_output_tokens", self.runtime["context"]["max_output_tokens"])
         config.stop = list(dict.fromkeys([*(config.stop or []), *self.scheduler.stop_words]))
+        config.return_details = True
         response = asyncio.run_coroutine_threadsafe(
             self.scheduler.infer_engine.infer_async(request, config, **self.infer_kwargs), self.loop
         ).result()
         choice = response.choices[0]
         provider_response_id = response.id
-        response.id = self.request.uuid
-        text = self.scheduler.tokenizer.decode(choice.token_ids, skip_special_tokens=True)
-        raw = {"text": text}
+        raw = asdict(response)
         self.last_raw_response = raw
+        message = raw["choices"][0]["message"]
+        if request.tools is not None:
+            message = native_tool_message(
+                self.scheduler.tool_parser,
+                message,
+                request.tools,
+                reasoning_parser=self.scheduler.reasoning_parser if request.chat_template_kwargs["enable_thinking"] else None,
+            )
+        response.id = self.request.uuid
+        ids = None
         if context.get("purpose") != "history_compaction":
             ids, mask = self.scheduler.get_response_token_data(request, choice)
             self.outputs.append(
                 RolloutOutput(
                     response=response,
-                    messages=training_messages(request.messages, raw),
+                    messages=training_messages(request.messages, raw, response_token_ids=ids),
                     response_token_ids=[ids],
                     response_loss_mask=[mask],
-                    rollout_infos={"num_turns": 1},
+                    rollout_infos={"num_turns": 1, "tools": request.tools, "chat_template_kwargs": request.chat_template_kwargs},
                 )
             )
         usage = asdict(response.usage)
         metrics = GenerationMetrics(request.chat_template_kwargs["enable_thinking"], self.thinking_end_ids)
         metrics.observe(choice.token_ids)
         return ModelResponse(
-            decision=parse_generation(
-                text, thinking=request.chat_template_kwargs["enable_thinking"], limit_reached=choice.finish_reason == "length"
+            decision=parse_model_message(
+                message,
+                choice.finish_reason,
+                summary=context.get("purpose") == "history_compaction",
             ),
             raw_response=raw,
-            token_trace={
-                "rollout_logprobs": ([item["logprob"] for item in choice.logprobs["content"]] if choice.logprobs is not None else None),
-            },
+            token_trace=({"response_prefix_ids": ids[:len(ids) - len(choice.token_ids)]} if ids is not None else None),
             usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": len(choice.token_ids), **metrics.usage()},
             provider_metadata={"finish_reason": choice.finish_reason, "provider_response_id": provider_response_id},
         )
@@ -157,10 +170,18 @@ class InvestigationGRPOTrainer(GRPOTrainer):
     def samples2requests(self, samples):
         """在原生请求上关联本次采样策略的训练配置路径和优化步数。"""
         requests = super().samples2requests(samples)
-        reference = {"training_config": str(Path(os.environ["APT_SWIFT_CONFIG"]).resolve()), "optimizer_step": self.state.global_step}
+        reference = {"investigation_protocol": INVESTIGATION_PROTOCOL, "training_config": str(Path(os.environ["APT_SWIFT_CONFIG"]).resolve()), "optimizer_step": self.state.global_step}
         for request in requests:
             request.data_dict["policy_ref"] = reference
         return requests
+
+    def _postprocess_rollout_outputs(self, samples, outputs):
+        """复用框架样本展开，再把逐步工具和模板选项交给原生训练编码。"""
+        samples = super()._postprocess_rollout_outputs(samples, outputs)
+        for sample in samples:
+            sample.tools = sample.rollout_infos.pop("tools")
+            sample.extra["chat_template_kwargs"] = sample.rollout_infos.pop("chat_template_kwargs")
+        return samples
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """逐微批调用官方前反向，梯度累积和参数更新仍由原生训练循环管理。"""

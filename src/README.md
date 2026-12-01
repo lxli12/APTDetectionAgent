@@ -62,6 +62,8 @@ bash scripts/run_agent.sh run \
   --exp_name glm_full --detector-gpu 5
 ```
 
+可在 prepare 后先运行 `bash scripts/run_agent.sh check-model --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_full`；本地模型另传 `--llm-gpu N`。预检使用真实工具调用与摘要协议，不执行工具或启动 detector。当前五个独立 tmux 的上传、预检与启动命令见[部署流程](docs/development.md#2026-12-02-五个独立-tmux)。
+
 GLM API密钥通过`ZHIPU_API_KEY`提供，tokenizer读取已上传的官方资源；不在YAML中保存密钥。正常调查默认使用该模型支持的最高强度，GLM-5.3为`max`；摘要使用`low`。本地Qwen3.5默认开启thinking，摘要关闭thinking。上一轮thinking原文不进入下一轮调查context，但保留于响应产物和训练导出。
 
 本地模型示例：

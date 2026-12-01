@@ -42,8 +42,6 @@ class RunState:
     initial_counters: dict
     observation: dict
     resumed: bool
-    window_summary: str = "No model assessment for this window yet."
-    printed_window: int | None = None
     compaction_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
     source_checkpoint: str | None = None
@@ -242,8 +240,6 @@ class APTDetectionAgent:
         if not resume:
             self._save_checkpoint(run, window_start=True)
         if env.pending_advance:
-            # 已提交窗口不在恢复时重复输出；新窗口重新收集模型判断。
-            run.printed_window = env.visible_until
             self._open_next_window(run)
         return run
 
@@ -575,7 +571,6 @@ class APTDetectionAgent:
         meter.decision(record["elapsed_seconds"], policy_meta)
         recorder.append("decision_end", record, parent)
         if decision:
-            run.window_summary = decision.decision_summary
             if result and result.status == "ok":
                 alerts = [op for op in decision.memory_ops if op.op == "manage_alert"]
                 for alert in alerts:
@@ -687,14 +682,12 @@ class APTDetectionAgent:
     def _open_next_window(self, run):
         """已提交调查之后开放新窗口；失败保留刚完成的 Agent 提交。"""
         env, memory = self.env, run.memory
-        self._print_window_summary(run)
         if self.task.window_count is not None and env.replay.sequence >= (self.task.start_window + self.task.window_count - 1):
             env.stop("window_range_complete")
             run.observation = env.observe()
             self._save_checkpoint(run)
             return
         run.observation = env.open_next_window()
-        run.window_summary = "No model assessment for this window yet."
         run.meter.close_window(env.previous_window_finished_monotonic)
         if not env.done:
             run.meter.window_started = env.window_started_monotonic
@@ -715,17 +708,6 @@ class APTDetectionAgent:
             datetime.fromtimestamp(window["window_start"] / 1e9, timezone.utc).isoformat(),
             datetime.fromtimestamp(window["window_end"] / 1e9, timezone.utc).isoformat(),
         )
-
-    def _print_window_summary(self, run):
-        """每个已完成窗口只输出一次模型调查摘要。"""
-        boundary = self.env.visible_until
-        if run.printed_window != boundary:
-            logger.info(
-                "窗口%s｜调查小结：%s",
-                self.env.replay.sequence,
-                run.window_summary,
-            )
-            run.printed_window = boundary
 
     def _build_reports(self, task, run, events):
         """从已提交事件与最终状态汇总调查输出和实际资源用量。"""
@@ -822,7 +804,6 @@ class APTDetectionAgent:
 
     def _finish_run(self, task, run):
         """记录结束状态并导出本次运行的最终报告。"""
-        self._print_window_summary(run)
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
         self.paths.predictions.mkdir(parents=True, exist_ok=True)

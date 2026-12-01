@@ -1,12 +1,14 @@
 # 轨迹、SFT 与 RL
 
-更新日期：2026-11-30。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
+更新日期：2026-12-02。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
 
 ## 统一配置与命名
 
 以下命令从 `src/` 执行；检测器、API/本地调查、SFT 和 RL 均使用外层 `.venv`，数据、语料和 outputs 也在外层。更新 src 不重建环境，路径由 configs/paths.yaml 统一解析。
 
 基础依赖及其版本在 `requirements.txt` 唯一维护；`requirements-learning.txt` 引用它，再追加 ms-swift 4.6.1、vLLM 0.19.1、FLA、FlashAttention 和 causal-conv1d。统一使用 Python 3.11、Torch 2.10.0/CUDA 12.8、对应 PyG 扩展和 NumPy 2.2.6。Gensim 改为支持 NumPy 2 的 4.4.0；旧检测器产物仍须经过实际加载和窗口推理验证，不能由包安装成功推断实验等价。
+
+2026-12-02 只读取项目 `.venv` 的安装元数据，已存在 ms-swift 4.6.1、vLLM 0.19.1、Torch 2.10.0+cu128 与 Transformers 5.20.2。本轮未修改服务器环境，也未据安装元数据宣称 CUDA 生成或训练通过；下段保留迁移前的历史记录，当前实验不需要重新执行安装流程。
 
 2026-11-30 对学校服务器的只读检查：容器 Ubuntu 20.04.5、glibc 2.31、Python 3.11.18，A800 80GB，宿主驱动 550.90.12，系统 nvcc 12.1；现有 `.venv` 为 Torch 2.8.0+cu126、NumPy 1.26.4，尚未安装 ms-swift/vLLM。glibc 满足 vLLM 0.19.1 默认 manylinux_2_31 wheel；不要选择需要更高 glibc 的 CUDA 13 变体。CUDA 12.x 小版本兼容的最低驱动要求与本机相符，但 PTX/JIT 和新驱动功能存在限制，不等于完整 RL 已验证。系统 nvcc 12.1 也不能作为本方案 CUDA 12.8 扩展构建环境。迁移只从预先上传的本地归档在项目目录解包所需 CUDA 编译组件，不改系统 CUDA、驱动或全局库。
 
@@ -36,6 +38,21 @@ thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokeni
 | policy_ref | 模型/适配器路径或 API 配置；训练采样关联原生 checkpoint 目录 |
 
 工具反馈的 `call_id` 是工具调用标识，模型调用通过 `call_index` 和文件路径定位。内容语义去重所需的摘要与独立实验资源身份不充当正文查找地址。历史实验使用对应归档源码，不提供旧字段兼容转发。
+
+## 长程 APT 的采集与训练边界
+
+截图中的工程建议按本项目实际机制采用，不能照搬其示例比例或把不同方法混为已实现功能：
+
+| 思路 | 当前实现与边界 |
+| --- | --- |
+| 一条长调查定位难段后重复采集 | 先完成源运行，再用第 n 窗开始前的检查点及 window_count 分支；教师或其他选定模型在新实验目录重新执行，恢复案件、记忆、待办、历史摘要及可见数据边界。不是把不同运行的文本任意拼接，也不支持跳到未保存的任意决策时刻。 |
+| SFT 与 RL 的角色分开 | SFT 采集使用命令选择的模型，筛选后监督其真实有效决策；RL 使用当前学生策略，从相同片段起点生成多个候选。旧候选可以派生 SFT，不能替代当前策略的 GRPO 同策略采样。 |
+| 不用一条 24h 文本塞进上下文 | 采集单位为连续窗口片段，监督单位为当步状态视图与真实 assistant 调用；每步输入已包含当时可见的历史、案件、任务、检索和工具反馈。此前上下文是条件，不要求模型重新生成 observation 或旧工具结果。 |
+| 按质量和能力覆盖筛选 | selection.yaml 的调查类型配额、有效步门槛、去重、每 episode 上限和人工／完整替代审阅实际参与 select_corpus；重复采集一个难段不会自然变成多个独立 episode。没有套用截图中的阶段、长短轨迹百分比或固定成功率区间。 |
+| 失败后修复 | 失败调用保留在真实轨迹和后续状态中；SFT 不把失败动作直接当正确目标，成功修复可以进入有效目标。终局成功也仍要经过有效步筛选与审阅。 |
+| Pivot 难度筛选 | 当前没有自动用学生 K 次试跑识别 Pivot、按成功率触发教师重跑或自动调整难段配额的入口。现有窗口分支可以人工构造难段任务，不能声称已实现截图中的 PivotRL 或 Rollback Curriculum。 |
+
+训练／验证以 task_family_id 整体隔离，来自同一源调查的重叠窗口和教师／学生分支不能因切片而跨集合。当前没有启用一个“先生成多步追加消息再截断”的训练分支；若要改变任务采样或权重，应另行明确实验方案，不能借工具协议迁移悄悄改算法。
 
 ## 优先使用窗口片段
 
@@ -80,7 +97,7 @@ python -m apt_detection_agent.learning.trajectories batch \
 | runtime/agent/checkpoints/win-000010.json | 第 10 窗开始调查前的环境、记忆和采样状态 |
 | runtime/environment/windows/ | 不可变 detector 窗口、索引及最近续算状态 |
 
-原始 messages 是唯一实际输入，每次完整保存，不把完整 body、决策 schema 和执行校验工作集另存一份。供应商原始响应与解析对象均保留：API 的 reasoning_content 是思考正文，content 是正式回答，其中 decision_summary 是动作目的说明。本地和 rollout 响应保留原始文本与实际输出 token；解析后的决策不冒充原始响应。
+原始 messages 与独立 tools 共同构成实际输入，每次完整保存，不把完整 body、决策 schema 和执行校验工作集另存一份。供应商原始响应与解析对象均保留：API 的 reasoning_content 是思考正文，content 是正式正文，工具调用保存在独立 tool_calls 字段，不再生成独立动作摘要。本地和 rollout 响应保留原始文本与实际输出 token；解析后的决策不冒充原始响应。
 
 工具结果在 tool_result 保存一次，读取事件时复用其关联 outcome；produced_records 保存原始卡片，与含实体展示和分页信息的工具视图职责不同，不为去重增加热路径重读。没有记忆操作时不产生 memory_transaction；轨迹读取从 outcome 的已解析执行决策识别有效纯读取动作。固定工具限额从运行配置读取，不再随空事务复制。失败状态与调用完成区分，模型无关词串也按原文保留供筛选。
 
@@ -128,7 +145,7 @@ bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 --train-gpu
 
 ## RL：同一 Agent、同一片段、框架原生优化
 
-`learning/swift_plugin.py` 注册窗口调查 scheduler、终局奖励和 GRPO trainer 扩展。scheduler 使用现有 Agent/环境，生成请求交给 ms-swift 原生 rollout 引擎；每步实际输入独立返回，采样 token 与框架生成前缀的 mask 使用官方接口。压缩请求可改变后续输入，但不进入动作概率或调查步骤优势。工具合同仍是当前 JSON action，不转换成原生 tool_calls。
+`learning/swift_plugin.py` 注册窗口调查 scheduler、终局奖励和 GRPO trainer 扩展。scheduler 使用现有 Agent/环境，生成请求交给 ms-swift 原生 rollout 引擎；每步实际输入独立返回，采样 token 与框架生成前缀的 mask 使用官方接口。压缩请求可改变后续输入，但不进入动作概率或调查步骤优势。模型输出使用原生 tool_calls；适配层还原内部 action 后交现有校验与执行，不再接收正文 JSON 决策包。
 
 默认 `algorithm: dec_grpo` 保留现有信用公式：按独立候选等权计算组内终局奖励均值和总体标准差，再加入 `lambda_dec × 本步归一化证据信用`。同一片段拆成多条训练记录，不因较长候选拥有更多步骤而改变组奖励统计。`algorithm: grpo` 调用框架原生优势估计。DEC 的策略损失按整个采样组的调查步骤等权归一化，避免动态拆样本后最后一个较小微批被过度加权；原生 GRPO 选项保留框架自身归一化。梯度按微批立即反向、在原定更新点累积提交，不在调查中途更新策略。调用官方 Transformers Trainer.training_step，保留框架的混合精度、裁剪、优化器和恢复；Qwen 的微批 collator 复用已编码输入。RL 用原生 disable_dropout 关闭继承 adapter 的随机失活，使 rollout 和优化比较同一确定性网络。未完成片段使用显式配置的 failure_reward，并保留失败原始产物。
 
@@ -145,7 +162,7 @@ bash scripts/train_rl.sh --train-gpus 6 \
 
 正式实验网格的策略变体包括 base、sft、dec_grpo、grpo；冻结输入以 policy_sft_checkpoint / policy_rl_checkpoint 指向实际原生目录，不再要求自研 final 目录。
 
-原生参数分别在 `results/rl/swift.yaml` 与 `results/rl/rollout.yaml`，来源清单在 `results/rl/training.json`。`runtime/rl/episodes/` 保存实际任务配置，`runtime/rl/rollouts/<run_id>/` 保存独立采样及奖励。原生 YAML 的 ENV 提供两卡默认布局；调用方显式设置的环境变量优先。多个训练作业并行时分别设置 MASTER_PORT。训练恢复后框架使用当前 checkpoint 重新采样，不把未提交采样当成新的同策略数据。
+原生参数分别在 `results/rl/swift.yaml` 与 `results/rl/rollout.yaml`，来源清单在 `results/rl/training.json`。`runtime/rl/episodes/` 保存实际任务配置，`runtime/rl/rollouts/<run_id>/` 保存独立采样及奖励。原生 YAML 的 ENV 由本次角色命令行参数派生并覆盖环境中残留的设备列表，不提供隐式默认卡。多个训练作业并行时分别设置 MASTER_PORT。训练恢复后框架使用当前 checkpoint 重新采样，不把未提交采样当成新的同策略数据。
 
 每次采样的 policy_ref 记录训练配置路径与 optimizer_step，和 run_id 分开。训练配置指向基础模型、SFT adapter 及恢复来源；中间更新步不等同于已保存 checkpoint。需要独立重放某个策略时须保存其原生 checkpoint，不能用采样 UUID 或一个并不存在的检查点路径代替策略版本。
 
@@ -180,3 +197,25 @@ bash scripts/train_rl.sh --train-gpus 6 \
 
 - [Qwen 官方环境建议](https://swift.readthedocs.io/en/v4.6/BestPractices/Qwen3_8-Best-Practice.html)
 - [vLLM 0.19.1 依赖声明](https://pypi.org/pypi/vllm/0.19.1/json)
+
+## 原生工具调用与训练对齐
+
+逐步样本同时保存messages与该步实际tools。SFT目标来自真实assistant工具调用，工具schema交给框架原生模板；程序补齐的时间、分页参数和内部路由字段不加入目标。旧正文JSON决策不作为新调查协议的回退或默认转换来源，历史产物保持独立。
+
+RL通过RolloutInferRequest.tools传入相同工具定义，业务解析复用官方vLLM解析器；原始采样token、logprob和框架loss mask不因业务解析而改写。用于训练的响应采用框架支持的token-backed消息，避免重渲染工具调用造成采样与训练不一致。摘要调用仍采用summary JSON且不进入调查训练目标。
+
+输入计数必须包含工具模板。验收覆盖状态视图、请求、模板、实际生成、内部action、工具执行和训练样本；模板/token/mask对齐在离线验证阶段完成，不新增逐事件或逐节点运行检查。
+
+固定版本兼容：ms-swift 4.6.1的Qwen XML参数解析保留字符串，因此RL业务解析统一调用与HTTP服务相同的vLLM官方工具解析器。工具声明仅做逻辑等价的schema展开：保留oneOf，暴露分支properties；字段oneOf补充其已蕴含的anyOf，供解析器恢复对象、数组及字符串联合类型。内部原始schema仍为校验依据。该转换不改变工具名称、字段、必填规则或允许值。每步tools和chat_template_kwargs经现有训练器扩展实际写入框架样本，随后由原生编码消费，不只停留在rollout_infos。
+
+vLLM 0.19.1选用官方qwen3_coder解析器处理Qwen3.5的相同XML调用格式：该版本qwen3_xml无法根据联合字段schema恢复time对象，而qwen3_coder支持anyOf对象参数。解析器名称只在models.yaml本地模型配置维护，HTTP服务与RL装配共同读取。此选择及schema等价转换需用真实工具合同、对象/数组参数和官方模板验证。
+
+SFT消息转换将供应商实际reasoning_content放入框架识别的思考正文后再保留原生tool_calls，避免OpenAI调用归一化丢失独立思考字段；不生成额外动作摘要。RL使用原始token-backed响应，不经过这次正文重建。
+
+RL的官方思考解析在项目适配层执行，不给Rollout传入框架明确禁止的vllm_reasoning_parser选项。开启thinking时先分离思考再解析工具，思考中的工具示例不能执行；关闭thinking时沿用纯调用正文。原始响应和采样token保持原样，解析结果仅用于业务决策。
+
+本轮另用真实 Swift 4.6.1 编码器及 Qwen tokenizer 核对全部 11 个工具，共 33 组空、非空及带首尾换行的思考样本：工具模板正文与官方模板一致，输入和 opening `<think>` 不监督，closing `</think>` 与工具调用监督；SFT 与使用原始 token 的 RL 编码及 mask 一致。这是本地编码验证，不是 GPU 训练效果。
+
+空思考有一个 token 细节：把完整渲染文本重新分词，可能把生成边界两侧的两个换行合成一个 token；实际推理是先编码 prompt，再采样续写。因此训练需要对齐真实 generation prefix 与续写边界，而不能为了让重分词结果相同，把模板前缀也纳入 loss。RL 始终保留实际采样 ID 和框架前缀 mask；本地模板核对分别验证正文、prompt token、续写 token 和 mask。
+
+RL 轨迹派生 SFT 时，response_prefix_ids 与原始 sampled token 一起组成 Swift 原生 token-backed content；loss_scale 明确把注入前缀置 0、真实 sampled token 置 1。不能只导出纯 token 列表后指望字符串规则识别 `<think>`；在线 RL 继续使用框架的 response_loss_mask，不改写采样或 logprob。

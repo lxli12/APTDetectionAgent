@@ -137,7 +137,7 @@ class EventRecorder:
             if kind in {"decision_start", "context_compaction"}:
                 saved["context"] = {
                     key: saved["context"][key]
-                    for key in ("messages", "serialized_token_count", "token_budget", "max_output_tokens", "purpose")
+                    for key in ("messages", "tools", "serialized_token_count", "token_budget", "max_output_tokens", "purpose")
                     if key in saved["context"]
                 }
             elif kind == "decision_end":

@@ -21,8 +21,8 @@ models:
       api_key_env: DEEPSEEK_API_KEY
       # 供应商是否接受 seed 参数；false 时不发送。
       supports_seed: false
-      # 模型响应格式模式，例如 json_object。
-      response_mode: json_object
+      # 历史摘要响应格式；调查使用原生工具调用。
+      summary_response_mode: json_object
       generation_options:
         # 供应商支持的推理强度档位。
         reasoning_effort: max
@@ -55,7 +55,7 @@ models:
       # 仅从环境变量读取密钥，不把密钥值写入配置。
       api_key_env: ZHIPU_API_KEY
       supports_seed: false
-      response_mode: json_object
+      summary_response_mode: json_object
       # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
       generation_options:
         reasoning_effort: max
@@ -92,7 +92,7 @@ models:
       version_kind: rolling_api
       api_key_env: DASHSCOPE_API_KEY
       temperature: 0.7
-      response_mode: json_object
+      summary_response_mode: json_object
       supports_seed: false
       generation_options:
         top_p: 0.8
@@ -131,6 +131,8 @@ models:
         # 默认允许官方CUDA Graph优化；设true可诊断图捕获问题。
         enforce_eager: false
         reasoning_parser: qwen3
+        # 同一XML调用格式；该固定版本解析器支持联合对象参数的类型恢复。
+        tool_call_parser: qwen3_coder
         startup_timeout_seconds: 1800
         progress_interval_seconds: 15
         # 流式请求的socket无数据等待上限，不是完整生成总耗时上限。

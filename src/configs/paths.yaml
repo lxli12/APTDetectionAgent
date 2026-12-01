@@ -1,10 +1,13 @@
 # root 相对于发布源码目录；数据、环境和产物均相对于运行根目录。
 # 绝对路径按原值使用；本地与服务器共用相同配置。
 root: ..
+# 模型根目录相对于运行根目录；容器中解析为 /workspace。
 model_root: ..
 models:
   # SFT、RL 与本地推理共用的学生模型路径。
   student: llm-models/Qwen3.5-9B
+  # 27B 调查通过 --set policy.base_model_path 引用，不改变训练学生模型。
+  qwen35_27b: llm-models/Qwen3.5-27B
 data:
   datasets: data/datasets
   metadata: data/metadata

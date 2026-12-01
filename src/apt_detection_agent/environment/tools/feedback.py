@@ -61,7 +61,6 @@ _REASONS = {
     'wake_must_be_future': ('INVALID_ARGUMENT', "'wake.after' is not in the future, choose a UTC time after the visible event-time boundary rather than wall-clock time."),
     'waiting_requires_wake_and_reason': ('INVALID_ARGUMENT', "'state' equal to 'waiting' requires 'reason' and 'wake', supply a future 'after' time or an observed 'node_uuid'."),
     'cancel_requires_reason': ('INVALID_ARGUMENT', "cancelling a task requires 'reason', explain why it should no longer be pursued."),
-    'window_end_reason_required': ('INVALID_ARGUMENT', "'decision_summary' is empty, explain why the window can end; unfinished tasks remain saved."),
     'new_case_id_is_generated': ('INVALID_ARGUMENT', "'case_id' is generated for 'operation' equal to 'open', omit it and use the ID returned after success."),
     'case_id_required': ('INVALID_ARGUMENT', "'case_id' is missing, choose an existing case or open one first."),
     'entities_parameters': ('INVALID_ARGUMENT', "entity lookup contains incompatible parameters, use only 'operation' equal to 'entities' and 'node_uuid'."),
@@ -113,6 +112,7 @@ def generation_error(response):
         "thinking_unclosed": "FORMAT_ERROR: thinking has no closing '</think>' and no final JSON, close thinking and return one JSON object; the output limit was not reached.",
         "final_json_limit": "LENGTH_LIMIT: generation reached the output allowance before completing JSON, shorten the response and complete the object.",
         "output_limit": "LENGTH_LIMIT: generation reached the output allowance without final JSON, shorten the response and return one complete object.",
+        "tool_call_limit": "LENGTH_LIMIT: generation reached the output allowance without a complete tool call, shorten thinking and arguments and issue one complete call.",
     }
     reason = response.get("invalid_generation_response")
     if isinstance(reason, str) and reason in messages:

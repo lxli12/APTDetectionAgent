@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from pydantic import BaseModel, ConfigDict, Field
 from transformers import AutoConfig, AutoTokenizer
 
-from apt_detection_agent.agent.model_adapter import receive_vllm_stream, vllm_payload, generation_stops
+from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, receive_vllm_stream, vllm_payload, generation_stops
 from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment
 from apt_detection_agent.utils.storage import local_policy_reference
@@ -38,6 +38,7 @@ class VLLMSettings(BaseModel):
     enable_chunked_prefill: bool
     enforce_eager: bool
     reasoning_parser: str
+    tool_call_parser: str
     startup_timeout_seconds: float = Field(gt=0)
     progress_interval_seconds: float = Field(gt=0)
     request_timeout_seconds: float = Field(gt=0)
@@ -93,6 +94,7 @@ class VLLMPolicy(APIClient):
             retry_limit=0,
         )
         self.policy_ref = {
+            "investigation_protocol": INVESTIGATION_PROTOCOL,
             **reference,
             "backend": "vllm",
             "backend_version": self.backend_version,
@@ -140,6 +142,7 @@ class VLLMPolicy(APIClient):
             "--max-num-seqs", str(settings.max_num_seqs),
             "--max-num-batched-tokens", str(settings.max_num_batched_tokens),
             "--reasoning-parser", settings.reasoning_parser,
+            "--enable-auto-tool-choice", "--tool-call-parser", settings.tool_call_parser,
             "--mamba-cache-mode", settings.mamba_cache_mode if settings.enable_prefix_caching else "none",
             "--generation-config", "vllm", "--seed", str(SEED),
             "--trust-remote-code", "--no-enable-log-requests", "--enable-prompt-tokens-details",

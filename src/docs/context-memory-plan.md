@@ -31,7 +31,7 @@
 | memory_retrieval | 调查记忆检索组件 | 已知ID读取、实体关联、全文查询、冻结分页候选 | 不搜索未来数据或真实标签；不是摘要生成 |
 | case_scheduler | 案件选择与唤醒组件 | 当前焦点、待办就绪、事件时间触发及索引匹配 | 不自行判断恶意性、合并攻击或提交告警 |
 | context_workspace | 每轮输入装配组件 | 按焦点加载必要状态、结果去重、分页展示、保留定位 | 不删除持久记忆，不生成新的事实与结论 |
-| action_history | 已发生决策与实际反馈的数据集合 | 动作、参数、结果定位、成功失败、记忆变更、decision_summary | 不是新建的业务模块；不含隐藏thinking |
+| action_history | 已发生决策与实际反馈的数据集合 | 动作、参数、结果定位、成功失败、记忆变更 | 不是新建的业务模块；不含隐藏thinking |
 | history_summary | LLM生成的数据集合 | action_history已覆盖范围的交接摘要、范围及原始证据定位 | 不是正式案件状态，不替代证据正文与实际告警 |
 | history_compaction | 历史摘要生成组件 | 触发、批次构造、调用、纠正、验收、覆盖范围提交 | 不直接修改调查结论；与history_summary不是同一概念 |
 | inference_cache | 模型后端运行时缓存 | 精确前缀的KV／混合模型状态 | 不是可供LLM读取的memory；不是检查点恢复的权威状态 |
@@ -284,7 +284,7 @@ KV缓存不能任意从正文中挑选片段并拼装。精确前缀一致才可
 
 服务参数默认值仅在`configs/models.yaml`维护。容量取同一ContextBuilder实际解析值，模型配置和分词器仅从本地路径读取；服务同样使用本地路径并设置Hub离线模式，不依赖学校服务器访问境外模型站。可选adapter以官方LoRA服务参数加载，不在协调进程加载基础权重；实际模型的LoRA内核支持仍需GPU验证。轨迹采集使用相同工厂，本地轨迹生成使用同一vLLM工厂；SFT参数训练仍由ms-swift执行，RL生成使用框架的vLLM引擎。
 
-请求继续传递固定messages，不另增function calling协议或JSON约束解码。模板选项由同一个适配模块维护，调查沿用冻结thinking，摘要单次off。服务generation_config使用vllm默认来源，项目显式发送temperature、输出额度、seed与模板选项；不同后端的默认采样细节不保证等价。流式reasoning／reasoning_content统一保存为响应reasoning_content；最终content进入原决策校验。只记录服务实际返回的token用量，思考时间按流式片段到达计，不声称是精确GPU内核耗时。
+请求传递固定messages与独立tools，调查使用原生工具调用且不强制正文JSON。模板选项由同一个适配模块维护，调查沿用冻结thinking，摘要单次off。服务generation_config使用vllm默认来源，项目显式发送temperature、输出额度、seed与模板选项；不同后端的默认采样细节不保证等价。流式reasoning／reasoning_content统一保存为响应reasoning_content；tool_calls经统一适配还原action并进入原决策校验。只记录服务实际返回的token用量，思考时间按流式片段到达计，不声称是精确GPU内核耗时。
 
 断流、服务错误不静默重采样。调查检查点保存下次请求序号，每个请求（包括摘要）以固定实验seed＋序号生成；服务KV缓存不保存，恢复后重新建立。该机制保持请求种子序列，不承诺跨后端、跨vLLM版本、不同kernel或重新建立缓存后的输出逐token一致。模型路径、后端版本、服务参数和生成参数进入policy_ref；端口、PID、日志位置和物理GPU不作为模型身份。旧Transformers采样状态不能由vLLM恢复。
 

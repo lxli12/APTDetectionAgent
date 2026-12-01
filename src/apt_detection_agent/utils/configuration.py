@@ -94,10 +94,10 @@ def cuda_device(device):
     return f"cuda:{visible.split(',').index(physical)}"
 
 
-def agent_cuda_roles(config, llm_gpu, detector_gpu):
-    """分别约束实际启动的本地模型和检测器，不允许角色间回退或忽略参数。"""
+def agent_cuda_roles(config, llm_gpu, detector_gpu, *, model_only=False):
+    """分别约束实际启动的角色，独立模型预检不启动检测器。"""
     local = config["policy"].get("kind", "api") == "local"
-    native = config["environment"]["execution"]["profile"] == "cold_integrated"
+    native = not model_only and config["environment"]["execution"]["profile"] == "cold_integrated"
     devices = []
     for name, active, gpu in (("llm", local, llm_gpu), ("detector", native, detector_gpu)):
         if active and (gpu is None or gpu < 0):
@@ -162,12 +162,12 @@ def bootstrap_cuda_environment():
         raise ValueError("GPU arguments must be nonnegative physical indices")
     process_devices, allowed_devices = [], requested.copy()
     help_only = any(value in {"-h", "--help"} for value in argv)
-    if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] == "run")):
+    if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] in {"run", "check-model"})):
         paths = args.config if action == "agent" else [MethodPaths(agent_root(args.datasets_name, args.exp_name), "agent").results / "config.yaml"]
         config = load_configuration(paths, args.overrides)
         if requested:
             raise ValueError("Agent roles require separate --llm-gpu and --detector-gpu, not --gpu")
-        process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu)
+        process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, model_only=action == "agent-jobs" and argv[0] == "check-model")
     elif not help_only and action == "detector" and argv and argv[0] == "train":
         if not requested:
             raise ValueError("Detector training requires --gpu")

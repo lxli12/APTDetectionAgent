@@ -12,7 +12,7 @@ def apply_public(memory, op, env):
     cid, operation = op.arguments.case_id, op.arguments.operation
     now = env.visible_until
     ablations = getattr(env, "ablations", {})
-    if op.op == "update_investigation" and ((operation == "note" and ablations.get("no_note_memory")) or (operation == "task" and ablations.get("no_task_memory"))):
+    if op.op == "update_investigation" and ((operation in {"note", "revise_note"} and ablations.get("no_note_memory")) or (operation in {"task", "revise_task"} and ablations.get("no_task_memory"))):
         raise PublicValidationError(f"UNAVAILABLE: '{operation}' memory is disabled for this experiment, choose a tool from the supplied registry.")
     # 开案从已展示来源推导种子实体；模型无需重复提交可唯一推导的节点列表。
     if op.op == "manage_case" and operation == "open":
@@ -65,10 +65,10 @@ def update_case(memory, case, operation, a, env):
 def update_investigation(memory, case, operation, a, env):
     """更新有来源依据的笔记、任务或双向案件关联。"""
     cid, now = case["case_id"], env.visible_until
-    if operation == "note":
+    if operation in {"note", "revise_note"}:
         seen = set()
         for item in a["notes"]:
-            nid = item.get("note_id") or f"NOTE-{env.decisions:06}-{len(memory.notes):06}"
+            nid = item["note_id"] if operation == "revise_note" else f"NOTE-{env.decisions:06}-{len(memory.notes):06}"
             if nid in seen:
                 raise PublicValidationError("duplicate_note_in_request")
             seen.add(nid)
@@ -84,18 +84,10 @@ def update_investigation(memory, case, operation, a, env):
                 evidence=note["kind"] == "finding" or (note["judgment"] == "malicious" and note["status"] == "supported"),
             )
             memory.notes[nid] = note
-    elif operation == "task":
-        tid = a.get("task_id")
-        current = memory.tasks.get(case.get("current_task_id"), {})
-        if (
-            not tid
-            and current
-            and current["state"] in {"ready", "waiting"}
-            and a.get("question", current["question"]) == current["question"]
-        ):
-            tid = current["task_id"]
+    elif operation in {"task", "revise_task"}:
+        tid = a.get("task_id", case.get("current_task_id")) if operation == "revise_task" else None
         old = memory.tasks.get(tid, {})
-        if tid and (not old or old["case_id"] != cid):
+        if operation == "revise_task" and (not old or old["case_id"] != cid):
             raise PublicValidationError("task_not_in_case")
         tid = tid or f"TASK-{env.decisions:06}-{len(memory.tasks):06}"
         task = {

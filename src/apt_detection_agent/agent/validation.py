@@ -20,7 +20,7 @@ class ActionValidator:
         if failure:
             raise PublicValidationError(failure)
         if isinstance(response, dict) and "invalid_raw_response" in response:
-            raise PublicValidationError("FORMAT_ERROR: " + response.get("parse_error", "response is not a JSON object") + ", return one complete JSON object matching the supplied decision schema.")
+            raise PublicValidationError("FORMAT_ERROR: " + response.get("parse_error", "response contains no usable tool call") + ", issue exactly one call using the supplied tool schema.")
         name = (
             (response.get("action") or {}).get("tool_name")
             if isinstance(response, dict) and isinstance(response.get("action"), dict)
@@ -41,15 +41,11 @@ class ActionValidator:
         action = proposed["action"]
         name, args = action["tool_name"], action["arguments"]
         if name == "advance_time":
-            if not proposed["decision_summary"].strip():
-                raise PublicValidationError(
-                    "window_end_reason_required: explain in decision_summary why this window can end; unfinished tasks remain saved"
-                )
             operations = []
             for index, update in enumerate(args.get("updates", [])):
                 try:
                     child = self.resolve(
-                        {"decision_summary": proposed["decision_summary"], "action": update},
+                        {"action": update},
                         {
                             **context,
                             "decision_schema": context["memory_decision_schema"],

@@ -47,15 +47,24 @@ def memory_schemas():
     case = {"case_id": STRING}
     note = object_schema(
         {
-            "note_id": STRING,
             "kind": {"enum": ["hypothesis", "finding"]},
             "text": STRING,
             "judgment": {"enum": ["unknown", "benign", "malicious"]},
             "status": {"enum": ["open", "supported", "refuted"]},
             "sources": SOURCES,
         },
-        ("text",),
+        ("kind", "text", "sources"),
     )
+    revised_note = object_schema({"note_id": {**STRING, "description": "Select an existing note ID returned by memory."}, **note["properties"]}, ("note_id", "text"))
+    task_fields = {
+        "question": STRING,
+        "hypothesis_ids": STRINGS,
+        "state": {"enum": ["ready", "waiting", "done", "cancelled"]},
+        "wake": {"oneOf": [object_schema({"after": STRING}, ("after",)), object_schema({"node_uuid": STRING}, ("node_uuid",))]},
+        "reason": STRING,
+        "conclusion": STRING,
+        "sources": SOURCES,
+    }
     node = object_schema(
         {
             "node_uuid": STRING,
@@ -68,8 +77,8 @@ def memory_schemas():
 
     def branch(operation, fields, required=()):
         """为指定记忆操作构建判别分支及必填字段。"""
-        schema = object_schema({**case, "operation": {"const": operation}, **fields}, ("operation", *required))
-        if operation == "task":
+        schema = object_schema({**({} if operation == "open" else case), "operation": {"const": operation}, **fields}, ("operation", *required))
+        if operation in {"task", "revise_task"}:
             schema["allOf"] = [{"if": {"properties": {"state": {"const": "done"}}, "required": ["state"]}, "then": {"required": ["conclusion", "sources"]}}]
         return schema
 
@@ -89,20 +98,11 @@ def memory_schemas():
         "update_investigation": {
             "oneOf": [
                 branch("note", {"notes": {"type": "array", "items": note, "minItems": 1}}, ("notes",)),
+                branch("revise_note", {"notes": {"type": "array", "items": revised_note, "minItems": 1}}, ("notes",)),
+                branch("task", {**task_fields, "state": {"enum": ["ready", "waiting"]}}, ("question",)),
                 branch(
-                    "task",
-                    {
-                        "task_id": STRING,
-                        "question": STRING,
-                        "hypothesis_ids": STRINGS,
-                        "state": {"enum": ["ready", "waiting", "done", "cancelled"]},
-                        "wake": {
-                            "oneOf": [object_schema({"after": STRING}, ("after",)), object_schema({"node_uuid": STRING}, ("node_uuid",))]
-                        },
-                        "reason": STRING,
-                        "conclusion": STRING,
-                        "sources": SOURCES,
-                    },
+                    "revise_task",
+                    {"task_id": {**STRING, "description": "Omit to revise the current task; select a returned existing task ID only for another task."}, **task_fields},
                 ),
                 branch("link", {"related_case_id": STRING, "reason": STRING, "sources": SOURCES}, ("related_case_id", "reason", "sources")),
             ]
@@ -146,6 +146,8 @@ class ToolRegistry:
             raise ContractError("unknown_tool")
 
         args = {k: v for k, v in call.arguments.items() if k not in {"time_range", *default_tool_limits().get(call.tool_name, {})}}
+        if call.tool_name == "manage_case" and args.get("operation") == "open":
+            args.pop("case_id", None)
         if "page_token" in args and len(args) > 1:
             args.pop("page_token")
         self.validators[call.tool_name].validate(args)
@@ -172,8 +174,8 @@ class ToolRegistry:
             schema = deepcopy(spec.input_schema)
             if name == "update_investigation":
                 schema["oneOf"] = [branch for branch in schema["oneOf"] if not (
-                    (ablations.get("no_note_memory") and branch["properties"]["operation"]["const"] == "note")
-                    or (ablations.get("no_task_memory") and branch["properties"]["operation"]["const"] == "task")
+                    (ablations.get("no_note_memory") and branch["properties"]["operation"]["const"] in {"note", "revise_note"})
+                    or (ablations.get("no_task_memory") and branch["properties"]["operation"]["const"] in {"task", "revise_task"})
                 )]
                 if ablations.get("no_note_memory"):
                     for branch in schema["oneOf"]:
@@ -311,7 +313,7 @@ def default_registry(limits=None):
                     }
                 }
             ),
-            "Purpose: commit the current window and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; {} is valid when no state changes are needed. Explain the submission reason in decision_summary. Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime commits and checkpoints before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
+            "Purpose: commit the current window and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; {} is valid when no state changes are needed. Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime commits and checkpoints before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
         ),
     }
     for name, schema in memory_schemas().items():
@@ -320,7 +322,7 @@ def default_registry(limits=None):
             schema,
             {
                 "manage_case": "Purpose: manage an evidence-backed investigation question. Input: operation=open requires question and already supplied sources; operation=update changes question; operation=reopen explicitly reactivates an existing case; operation=close requires outcome, conclusion text and already read evidence sources; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
-                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note saves findings or hypotheses with supplied sources and supported judgments; operation=task creates or changes an actionable question: a new task needs question, waiting needs reason and wake (future after time or an observed node_uuid), done needs a same-case conclusion and sources, and cancelled needs reason; operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed operation and memory changes with generated IDs. Use those returned IDs in subsequent actions. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
+                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note creates notes using content and sources only; operation=task creates a question with an optional initial ready/waiting state. Creation schemas omit note_id/task_id because the runtime generates them. operation=revise_note selects existing note_ids to change their content; operation=revise_task changes the current task without task_id, or selects a returned task_id for another task. Waiting needs reason and wake (future after time or an observed node_uuid), done needs conclusion and sources, and cancelled needs reason. hypothesis_ids refer only to previously returned notes; do not invent IDs or refer to a note created in the same submission. operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed changes and generated IDs in memory changes. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
                 "manage_alert": "Purpose: submit or revise only nodes with evidence-supported malicious behavior. Input: operation=publish requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. operation=update also requires alert_id and replaces the complete node set, so first read any missing current alert members. operation=retract requires alert_id and reason. Select case_id or current focus. Result: committed alert changes and returned IDs. For each submitted process, file or flow, cite evidence of its specific malicious behavior or compromised use. Do not copy all nodes from evidence records or an interaction chain. Mere execution of an ordinary binary, normal file access, adjacency, victimhood or an unresolved network address is insufficient; retain such context in evidence and notes rather than the malicious-node set. An active alert is a retained conclusion, not proof of continuing activity.",
             }[name],
         )
