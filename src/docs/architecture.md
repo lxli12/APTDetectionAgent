@@ -14,6 +14,8 @@
 
 `agent/model_adapter.py` 是模型和训练框架的统一格式适配边界。Context 生成固定的 system/user 消息；API 请求转换、供应商思考参数映射、官方 tokenizer 模板调用、回答解析和训练 assistant 消息转换由该模块维护。策略客户端负责传输或生成，学习模块负责样本与 rollout，不各自复制模板转换逻辑。
 
+普通本地Agent统一使用vLLM专属服务。`agent/vllm.py`只负责服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`model_adapter.py`维护，工具执行与调查流程不进入服务进程。vLLM模式下协调进程不暴露GPU，服务与检测器分别由命令行指定设备。后端与生成设置首次运行冻结，恢复不跨后端转换随机状态，KV缓存不属于调查检查点。具体参数和验证边界见[部署细节](context-memory-plan.md#14-普通agent的vllm后端)。
+
 ## Agent 核心与执行顺序
 
 System 固定说明身份与检测目标、证据边界、按进度选择工作的原则、工具反馈与记忆提交、窗口结束条件和唯一 JSON 输出。运行时工具 schema、可见窗口、案件与任务进度放在 user 上下文，不将动态值拼到稳定 system 前缀。工作方式可在取线索、取证、修订判断、告警和跟进之间反复切换，不另加固定攻击阶段或工具发现协议。
@@ -77,7 +79,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 发布目录为 `src/`，源码、配置和默认值一起同步；环境与产物位于外层运行目录。路径只由 `configs/paths.yaml` 定义，root 指向外层，metadata 指向 src/data/metadata；种子、窗口和研究分区在 experiment.yaml；数据、方法选择和原方法参数分别位于 preprocessing.yaml、detectors.yaml、detectors/。训练设备与 Agent 推理并发分别配置，不跨阶段混用。公共 CPU 和词向量线程由 execution.yaml 管理。
 
-`configs/models.yaml` 集中保存模型名、API 地址、密钥环境变量名、供应商参数映射、tokenizer 和容量元数据；prepare 与轨迹采集可通过 `--models-config` 选择注册表。所有策略模型使用 `configs/agent.yaml` 的统一 32K 主 context 预算，摘要子配置也只在此维护。模型实际容量仍约束请求，不能因模型声明容量更大而放大统一预算；教师与学生不因角色另设隐式预算。学习资源需同时考虑 detector、模型权重、KV 和输出预留，具体卡分配以当前学习配置为准，不以理论容量代替实测吞吐。
+`configs/models.yaml` 集中保存模型名、API 地址、密钥环境变量名、供应商参数映射、tokenizer 和容量元数据；prepare 与轨迹采集可通过 `--models-config` 选择注册表。所有策略模型使用 `configs/agent.yaml` 的统一 256K 主 context 预算，摘要子配置也只在此维护。模型实际容量仍约束请求，不能因模型声明容量更大而放大统一预算；教师与学生不因角色另设隐式预算。学习资源需同时考虑 detector、模型权重、KV 和输出预留，具体卡分配以当前学习配置为准，不以理论容量代替实测吞吐。
 
 ## 记录、恢复与身份隔离
 

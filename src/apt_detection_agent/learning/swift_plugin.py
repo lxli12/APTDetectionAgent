@@ -24,12 +24,12 @@ from transformers import Trainer as TransformersTrainer
 from apt_detection_agent.agent.factory import get_agent, get_context_builder, get_environment
 from apt_detection_agent.agent.policy import ModelResponse, StatelessPolicy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.model_adapter import parse_generation, training_messages
+from apt_detection_agent.agent.model_adapter import GenerationMetrics, parse_generation, training_messages, template_options, generation_stops
 from apt_detection_agent.agent.trace import investigation_completed, run_metadata_path
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.learning.commands import training_paths
 from apt_detection_agent.learning.reward import score_run, trace_credit
-from apt_detection_agent.utils.configuration import context_settings, load_yaml
+from apt_detection_agent.utils.configuration import context_settings, context_budgets, load_yaml
 from apt_detection_agent.utils.storage import atomic_json
 
 
@@ -41,16 +41,18 @@ class SwiftInvestigationScheduler(MultiTurnScheduler):
         super().__init__(*args, **kwargs)
         self.config = load_yaml(Path(os.environ["APT_SWIFT_CONFIG"]))
         self.model_config = AutoConfig.from_pretrained(self.config["model_path"], local_files_only=True)
+        _, self.stop_words = generation_stops(self.tokenizer, self.model_config)
 
     async def run(self, infer_request, request_config, **kwargs):
         """由工作线程执行同步 Agent，并在当前事件循环请求框架推理引擎。"""
         runtime = load_yaml(Path(infer_request.data_dict["episode_path"]))
-        runtime["context"] = context_settings(runtime.get("context"))
+        runtime["context"] = context_budgets(context_settings(runtime.get("context")))
         task = EpisodeTask.model_validate({**runtime["task"], "run_id": infer_request.uuid})
         runtime["task"] = task.model_dump()
         output = training_paths(self.config).runtime / "rollouts" / task.run_id
-        policy = SwiftRolloutPolicy(self, infer_request, request_config, asyncio.get_running_loop(), runtime, kwargs)
         builder = get_context_builder(runtime, self.tokenizer, self.model_config)
+        runtime["context"]["max_output_tokens"] = builder.model_context["max_output_tokens"]
+        policy = SwiftRolloutPolicy(self, infer_request, request_config, asyncio.get_running_loop(), runtime, kwargs)
         env = await asyncio.to_thread(get_environment, runtime["environment"], task)
         agent = get_agent(runtime, env=env, policy=policy, output=output, builder=builder)
         run = await asyncio.to_thread(AgentRunner(agent).run, task, source_checkpoint=runtime.get("source_checkpoint"))
@@ -84,16 +86,19 @@ class SwiftRolloutPolicy(StatelessPolicy):
         self.policy_ref = request.data_dict["policy_ref"]
         self.outputs = []
         self.last_raw_response = None
+        thinking = runtime["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"]
+        self.thinking_end_ids = scheduler.tokenizer.encode("</think>", add_special_tokens=False) if thinking else ()
 
     def act(self, context):
         """发送当步真实输入，训练目标仅记录调查响应，压缩调用仍保存原始产物。"""
         request = RolloutInferRequest(
             messages=deepcopy(context["messages"]),
             uuid=self.request.uuid,
-            chat_template_kwargs=dict(self.runtime["context"]["tokenizer"]["chat_template_kwargs"]),
+            chat_template_kwargs=template_options(self.runtime["context"]["tokenizer"]["chat_template_kwargs"], context.get("thinking")),
         )
         config = deepcopy(self.request_config)
         config.max_tokens = context.get("max_output_tokens", self.runtime["context"]["max_output_tokens"])
+        config.stop = list(dict.fromkeys([*(config.stop or []), *self.scheduler.stop_words]))
         response = asyncio.run_coroutine_threadsafe(
             self.scheduler.infer_engine.infer_async(request, config, **self.infer_kwargs), self.loop
         ).result()
@@ -115,17 +120,17 @@ class SwiftRolloutPolicy(StatelessPolicy):
                 )
             )
         usage = asdict(response.usage)
+        metrics = GenerationMetrics(request.chat_template_kwargs["enable_thinking"], self.thinking_end_ids)
+        metrics.observe(choice.token_ids)
         return ModelResponse(
             decision=parse_generation(
                 text, thinking=request.chat_template_kwargs["enable_thinking"], limit_reached=choice.finish_reason == "length"
             ),
             raw_response=raw,
             token_trace={
-                "input_ids": response.prompt_token_ids,
-                "output_ids": choice.token_ids,
                 "rollout_logprobs": ([item["logprob"] for item in choice.logprobs["content"]] if choice.logprobs is not None else None),
             },
-            usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)},
+            usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": len(choice.token_ids), **metrics.usage()},
             provider_metadata={"finish_reason": choice.finish_reason, "provider_response_id": provider_response_id},
         )
 

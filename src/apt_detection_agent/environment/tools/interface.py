@@ -38,11 +38,11 @@ class ToolFeedback(TypedDict):
 
 
 class ToolResult(Contract):
-    """承载工具反馈、可见边界、记录引用、分页及用量。"""
+    """承载动作反馈及用量，未执行的决策拒绝没有工具调用编号。"""
 
     feedback: ToolFeedback | None = None
-    call_id: str
-    tool_name: str
+    call_id: str | None
+    tool_name: str | None
     status: Literal["ok", "invalid", "budget_exceeded", "not_ready", "tool_error"]
     visible_until_exclusive: int
     state_version_before: int

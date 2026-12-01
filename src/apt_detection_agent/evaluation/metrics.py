@@ -21,6 +21,12 @@ from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.runtime import log_tqdm
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest
 
+EFFECTIVENESS_DETAILS = {
+    "positive_nodes": "true-positive-nodes.csv",
+    "false_positive_nodes": "false-positive-nodes.csv",
+    "false_negative_nodes": "false-negative-nodes.csv",
+}
+
 
 def maximum_weight_matching(weights):
     """用 SciPy 求矩形权重矩阵的最大权匹配；空输入返回空匹配。"""
@@ -470,11 +476,7 @@ def write_effectiveness(out, result):
     """指标与 TP、FP、FN 节点明细分开保存；positive 文件仅指 TP。"""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    details = {
-        "positive_nodes": "true-positive-nodes.csv",
-        "false_positive_nodes": "false-positive-nodes.csv",
-        "false_negative_nodes": "false-negative-nodes.csv",
-    }
+    details = EFFECTIVENESS_DETAILS
     summary = {k: v for k, v in result.items() if k != "curve" and k not in details}
     summary["details"] = details
     for key, filename in details.items():

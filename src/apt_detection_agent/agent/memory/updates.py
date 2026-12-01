@@ -11,6 +11,9 @@ def apply_public(memory, op, env):
     a = deepcopy(op.arguments.data)
     cid, operation = op.arguments.case_id, op.arguments.operation
     now = env.visible_until
+    ablations = getattr(env, "ablations", {})
+    if op.op == "update_investigation" and ((operation == "note" and ablations.get("no_note_memory")) or (operation == "task" and ablations.get("no_task_memory"))):
+        raise PublicValidationError(f"UNAVAILABLE: '{operation}' memory is disabled for this experiment, choose a tool from the supplied registry.")
     # 开案从已展示来源推导种子实体；模型无需重复提交可唯一推导的节点列表。
     if op.op == "manage_case" and operation == "open":
         refs = source_refs(memory, a["sources"])
@@ -49,20 +52,14 @@ def update_case(memory, case, operation, a, env):
             raise PublicValidationError("empty_case_update: supply the changed question; do not rewrite unchanged state")
         case.update(changes)
     else:
-        note = memory.notes.get(a["conclusion_note_id"])
-        if not note or note["case_id"] != cid:
-            raise PublicValidationError("conclusion_note_not_in_case: use a conclusion_note_id already saved in this case")
         if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
-            raise PublicValidationError("unfinished_tasks: finish or explicitly cancel unresolved questions")
-        if a["outcome"] != "inconclusive" and (note.get("judgment") != a["outcome"] or note["status"] != "supported"):
-            raise PublicValidationError(
-                "conclusion_not_supported: the conclusion note must be supported and its judgment must match outcome; otherwise keep the case open or use inconclusive"
-            )
+            raise PublicValidationError("STATE_CONFLICT: finish or explicitly cancel unresolved tasks before closing the case.")
+        source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
         if a["outcome"] == "malicious" and not any(x["case_id"] == cid and x["status"] == "active" for x in memory.alerts.values()):
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
             )
-        case.update(status="closed_" + a["outcome"], conclusion_note_id=note["note_id"])
+        case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
 
 
 def update_investigation(memory, case, operation, a, env):
@@ -135,11 +132,9 @@ def update_investigation(memory, case, operation, a, env):
         if task["state"] == "cancelled" and not task.get("reason"):
             raise PublicValidationError("cancel_requires_reason: explain why this task should no longer be pursued")
         if task["state"] == "done":
-            note = memory.notes.get(task.get("completion_note_id"))
-            if not note or note["case_id"] != cid:
-                raise PublicValidationError(
-                    "completion_note_missing: save a completion note in this case first, then supply its returned completion_note_id"
-                )
+            if not task.get("conclusion") or not task.get("sources"):
+                raise PublicValidationError("INVALID_ARGUMENT: 'state' equal to 'done' requires 'conclusion' and 'sources', supply both fields.")
+            source_refs(memory, task["sources"])
         memory.tasks[tid] = task
         case["current_task_id"] = tid
     else:

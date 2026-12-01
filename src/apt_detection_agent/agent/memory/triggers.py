@@ -99,7 +99,7 @@ class TriggerIndex:
                 if row["predicate"]["type"] == "entity_activity":
                     self.entities[row["predicate"]["node_uuid"]].discard(key)
             result[row["case_id"]].append(
-                {"trigger_id": key, "wake_reason": row["predicate"]["type"], "matched_observation_refs": sorted(refs)}
+                {"trigger_id": key, "wake_reason": row["predicate"]["type"], "matched_observation_refs": sorted(refs), "read_hint": "Read entity_activity event IDs with read_audit_events(event_ids=[...]); do not pass them as record_ids."}
             )
         return dict(result)
 

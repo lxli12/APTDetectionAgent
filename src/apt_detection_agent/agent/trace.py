@@ -1,15 +1,18 @@
-"""当前轨迹读取、检查点关联和已提交决策记录组装。"""
+"""管理调查产物复用、覆盖及检查点关联，读取已提交决策记录。"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 
 from apt_detection_agent.environment.event_store import read_events
 from apt_detection_agent.utils.storage import atomic_json
-from apt_detection_agent.utils.configuration import MethodPaths
+from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, load_yaml
+from apt_detection_agent.environment.windows import task_inputs
 
 CHECKPOINT_SCHEMA_VERSION = "2.0"
+EXECUTION_RECORD = "execution.json"
 
 
 def investigation_completed(metadata):
@@ -19,6 +22,78 @@ def investigation_completed(metadata):
         and metadata.get("termination_reason") in {"stream_exhausted", "window_range_complete"}
         and metadata.get("status") != "failed"
     )
+
+
+def same_run_configuration(previous, current):
+    """直接比较冻结配置原值，执行额度不改变调查输入。"""
+    return {**previous, "task": task_inputs(previous["task"])} == {**current, "task": task_inputs(current["task"])}
+
+
+def prepare_agent_run(config, output, resume=False, *, execution_devices):
+    """完成则复用，明确请求且有检查点则恢复，其余情况仅重置本次调查产物。"""
+    paths = MethodPaths(Path(output), "agent")
+    saved = paths.results / "config.yaml"
+    same = saved.is_file() and same_run_configuration(load_yaml(saved), config)
+    if same and completed_agent_output(paths, execution_devices):
+        return True, False
+    if resume and (paths.runtime / "checkpoint.json").is_file():
+        if not same:
+            raise ResumeStateMismatch("effective configuration changed; preserve the checkpoint and start a separate experiment")
+        return False, True
+    reset_agent_output(config, output)
+    return False, False
+
+
+def reset_agent_output(config, output):
+    """覆盖本次调查产物，保留配置和作为输入的外部检测器缓存。"""
+    paths = MethodPaths(Path(output), "agent")
+    directories = [paths.runtime, paths.traces, paths.predictions, paths.logs]
+    if not config["environment"]["execution"].get("cache_root"):
+        directories.append(Path(output) / "runtime/environment/windows")
+    for directory in directories:
+        if directory.is_dir():
+            shutil.rmtree(directory)
+    if paths.results.is_dir():
+        for path in paths.results.iterdir():
+            if path.name == "config.yaml":
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+
+def completed_agent_output(paths, execution_devices):
+    """启动时一次确认终止状态、最终报告和实际设备记录完整。"""
+    required = [
+        paths.runtime / "run.json",
+        paths.runtime / EXECUTION_RECORD,
+        paths.results / "resources.json",
+        paths.predictions / "investigation.json",
+        paths.predictions / "report.md",
+    ]
+    if not all(path.is_file() for path in required):
+        return False
+    try:
+        metadata = json.loads((paths.runtime / "run.json").read_text())
+        devices = json.loads((paths.runtime / EXECUTION_RECORD).read_text())
+        resources = json.loads((paths.results / "resources.json").read_text())
+        investigation = json.loads((paths.predictions / "investigation.json").read_text())
+        return (
+            investigation_completed(metadata)
+            and devices == execution_devices
+            and "runtime" in resources
+            and "tools" in resources
+            and "cases" in investigation
+            and "alerts" in investigation
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def record_execution_devices(output, execution_devices):
+    """在本次运行返回后记录实际选卡，供后续完成判定复用。"""
+    atomic_json(MethodPaths(Path(output), "agent").runtime / EXECUTION_RECORD, execution_devices)
 
 
 def trace_path(root):
@@ -124,7 +199,7 @@ def trace_steps(records):
                 current["valid"] = True
             elif kind in {"validation_error", "execution_error", "cards", "wake"}:
                 current[kind] = payload
-            elif kind == "tool":
+            elif kind in {"tool", "decision_rejection"}:
                 current["result"] = payload
             elif kind == "decision_end":
                 current["end"] = payload

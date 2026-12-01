@@ -1,108 +1,172 @@
-"""生成合同错误的公开反馈，只返回固定原因和字段约束，不传播底层敏感上下文。"""
+"""统一生成、决策校验与工具反馈，只公开单行原因和实际纠正约束。"""
 
 from datetime import datetime, timezone
-import json
 import re
 
 import jsonschema
 from pydantic import ValidationError
 
-# 仅公布固定的合同纠正提示；不把底层异常中的 SQL、地址或凭据送给策略。
-_CONTRACT_ERRORS = {
-    "event_not_observed": "Use event IDs already returned by detector leads or audit evidence in this run.",
-    "event_outside_visible_query_range": "The requested event is outside time_range or the visible prefix; choose its actual released event-time interval.",
-    "card_offset_exceeds_member_count": "The saved anomaly page offset exceeds its member count; use page.next_offset from that record.",
-    "anomaly_event_lies_outside_exclusive_visibility": "anomaly event lies outside exclusive visibility. Correct the referenced state or fields before retrying.",
-    "card_offset_exceeds_edge_count": "card offset exceeds edge count. Correct the referenced state or fields before retrying.",
-    "case_requires_source": "case requires source. Correct the referenced state or fields before retrying.",
-    "continuation_requires_all_public_initial_state_references": "continuation requires all public initial-state references. Correct the referenced state or fields before retrying.",
-    "continuation_visibility_must_be_an_aligned_episode_boundary": "continuation visibility must be an aligned episode boundary. Correct the referenced state or fields before retrying.",
-    "empty_event_bounds_must_both_be_null": "empty event bounds must both be null. Correct the referenced state or fields before retrying.",
-    "episode_bounds_must_align_to_utc_quarter_hour_windows": "episode bounds must align to UTC quarter-hour windows. Correct the referenced state or fields before retrying.",
-    "evidence_event_lies_outside_exclusive_visibility": "evidence event lies outside exclusive visibility. Correct the referenced state or fields before retrying.",
-    "invalid_alert_transition": "invalid alert transition. Correct the referenced state or fields before retrying.",
-    "invalid_card_page": "invalid card page. Correct the referenced state or fields before retrying.",
-    "invalid_case_seeds": "invalid case seeds. Correct the referenced state or fields before retrying.",
-    "invalid_episode_bounds": "invalid episode bounds. Correct the referenced state or fields before retrying.",
-    "observable_not_supported_by_environment_schema": "Choose an observable type supported by context.environment.schema. Correct the referenced state or fields before retrying.",
-    "raw_edge_evidence_requires_actual_event_bounds": "raw edge evidence requires actual event bounds. Correct the referenced state or fields before retrying.",
-    "node_not_observed": "Use node_uuid from an already observed entity.",
-    "stale_context": "stale context. Correct the referenced state or fields before retrying.",
-    "task_must_freeze_complete_positive_tool_limits": "task must freeze complete positive tool limits. Correct the referenced state or fields before retrying.",
-    "test_requires_frozen_experiment": "test requires frozen experiment. Correct the referenced state or fields before retrying.",
-    "decision_id_reused_with_different_memory_operations": "Use a new decision_id for a different memory transaction.",
-    "trigger_entity_must_already_be_observed": "Select node_uuid from entities already observed in this episode.",
-    "new_trigger_deadline_must_be_in_the_future": "Set review_at after the current released data time.",
-    "trigger_quota_exceeded_existing_subscriptions_are_retained": "The configured trigger quota is full. Keep existing subscriptions or cancel obsolete conditions before adding new ones.",
-    "unknown_tool": "Choose a tool_name from the supplied tool registry.",
-    "unknown_case": "Use an existing case_id from memory or open the case first.",
-    "invalid_visible_time_range": "Choose start < end within the released data prefix.",
-    "unobserved_evidence_or_anomaly": "Retrieve evidence or anomaly records before referencing them in memory.",
-    "comparison_incomplete": "record this comparison as unresolved; use complete observations for supporting or refuting claims.",
-    "invalid_page_token": "Use only page_token copied from next_page_token of the previous result.",
-    "duplicate_decision_id": "use a new decision_id; do not reuse a prior decision ID.",
+
+# 稳定原因码显式映射类别，不通过提示文字猜测错误种类。
+_REASONS = {
+    "malicious_close_requires_alert": ("STATE_CONFLICT", "case has no active evidence-supported alert, publish an alert before closing it as 'malicious'."),
+    "current_detector_query_required": ("UNAVAILABLE", "current detector query is required first, call 'query_detector' with 'time' equal to 'current' before other investigation actions."),
+    'event_not_observed': ('INVALID_REFERENCE', "'event_ids' contains an unobserved event, use IDs returned by detector leads or audit evidence."),
+    'event_outside_visible_query_range': ('INVALID_ARGUMENT', "requested event is outside 'time_range' or the visible prefix, choose its released event-time interval."),
+    'card_offset_exceeds_member_count': ('INVALID_ARGUMENT', "saved anomaly page offset exceeds its member count, use the returned 'next_page_token'."),
+    'anomaly_event_lies_outside_exclusive_visibility': ('INVALID_REFERENCE', 'anomaly event is outside exclusive visibility, cite records from the released data prefix.'),
+    'evidence_event_lies_outside_exclusive_visibility': ('INVALID_REFERENCE', 'evidence event is outside exclusive visibility, cite records from the released data prefix.'),
+    'case_requires_source': ('INVALID_ARGUMENT', "opening a case requires 'sources', cite observed evidence or anomaly records."),
+    'empty_event_bounds_must_both_be_null': ('INVALID_ARGUMENT', "empty event bounds must both be 'null', omit both event timestamps when there are no events."),
+    'episode_bounds_must_align_to_utc_quarter_hour_windows': ('INVALID_ARGUMENT', 'episode bounds are not aligned, use UTC quarter-hour boundaries.'),
+    'invalid_alert_transition': ('STATE_CONFLICT', 'alert cannot enter the requested state, modify or retract an active alert belonging to this case.'),
+    'invalid_card_page': ('INVALID_ARGUMENT', "record page is invalid, use the returned 'next_page_token' with its original query."),
+    'invalid_case_seeds': ('INVALID_REFERENCE', 'case seeds are invalid, use observed nodes supported by the supplied sources.'),
+    'invalid_episode_bounds': ('INVALID_ARGUMENT', 'episode bounds are invalid, use a nonempty aligned interval within the dataset episode.'),
+    'raw_edge_evidence_requires_actual_event_bounds': ('INVALID_ARGUMENT', 'raw edge evidence requires event bounds, supply the original event-time minimum and maximum.'),
+    'node_not_observed': ('INVALID_REFERENCE', "'node_uuid' has not been observed, use an entity already returned in this investigation."),
+    'stale_context': ('STATE_CONFLICT', 'decision uses stale context, submit a new decision using the latest state view.'),
+    'task_must_freeze_complete_positive_tool_limits': ('INVALID_ARGUMENT', 'task tool limits are incomplete or nonpositive, prepare the task with complete positive limits.'),
+    'decision_id_reused_with_different_memory_operations': ('STATE_CONFLICT', "'decision_id' was reused with different memory operations, use a new decision ID."),
+    'duplicate_decision_id': ('STATE_CONFLICT', "'decision_id' was already used, submit a new decision ID."),
+    'trigger_entity_must_already_be_observed': ('INVALID_REFERENCE', "trigger entity is unobserved, select 'node_uuid' from observed entities."),
+    'new_trigger_deadline_must_be_in_the_future': ('INVALID_ARGUMENT', "'review_at' is not in the future, choose a time after the released data boundary."),
+    'trigger_quota_exceeded_existing_subscriptions_are_retained': ('UNAVAILABLE', 'trigger quota is full, cancel obsolete conditions before adding subscriptions; existing subscriptions remain active.'),
+    'unknown_tool': ('UNAVAILABLE', "'tool_name' is unknown, choose a name from the supplied tool registry."),
+    'unknown_case': ('INVALID_REFERENCE', "'case_id' does not exist, use a case in the state view or open one first."),
+    'unknown_task': ('INVALID_REFERENCE', "'task_id' does not exist, choose an existing task from memory."),
+    'invalid_visible_time_range': ('INVALID_ARGUMENT', "'time_range' is invalid, require 'start' < 'end' within the released data prefix."),
+    'unobserved_evidence_or_anomaly': ('INVALID_REFERENCE', 'source record has not been observed, retrieve its contents before citing it.'),
+    'invalid_page_token': ('INVALID_ARGUMENT', "'page_token' is invalid, copy 'next_page_token' from the previous result and preserve the original query."),
+    'invalid_memory_page_token': ('INVALID_ARGUMENT', "memory 'page_token' is invalid, copy 'next_page_token' from the previous memory result."),
+    'memory_reader_unavailable': ('UNAVAILABLE', 'memory reader is unavailable, use existing record IDs and returned page tokens.'),
+    'reference_must_exist_before_submission': ('INVALID_REFERENCE', 'referenced item does not exist before submission, create it in an earlier decision before referencing it.'),
+    'hypothesis_must_exist_before_submission': ('INVALID_REFERENCE', "'hypothesis_ids' references a new or unknown hypothesis, create it before submission."),
+    'target_case_mismatch': ('INVALID_REFERENCE', "target item belongs to another case, use its owning 'case_id'."),
+    'notes_must_belong_to_one_case': ('INVALID_REFERENCE', "'notes' span different cases, submit notes belonging to one case."),
+    'duplicate_note_in_request': ('INVALID_ARGUMENT', "'notes' repeats a note, include each 'note_id' only once."),
+    'note_not_in_case': ('INVALID_REFERENCE', "'note_id' does not belong to this case, select a note owned by 'case_id'."),
+    'new_note_requires_kind_and_sources': ('INVALID_ARGUMENT', "new note is missing 'kind' or 'sources', supply both fields."),
+    'task_not_in_case': ('INVALID_REFERENCE', "'task_id' does not belong to this case, select a task owned by 'case_id'."),
+    'task_requires_question': ('INVALID_ARGUMENT', "task has no 'question', supply the investigation question."),
+    'hypothesis_not_in_case': ('INVALID_REFERENCE', "'hypothesis_ids' must identify hypothesis notes in this case, use existing notes with 'kind' equal to 'hypothesis'."),
+    'self_link': ('INVALID_ARGUMENT', "'related_case_id' is the current case, select a different case."),
+    'invalid_alert_nodes': ('INVALID_REFERENCE', "alert 'nodes' contains duplicate or unobserved entities, use unique observed 'node_uuid' values."),
+    'node_not_supported': ('INVALID_REFERENCE', "alert node lacks supporting evidence, cite presented original evidence containing that 'node_uuid'."),
+    'duplicate_source': ('INVALID_ARGUMENT', "'sources' repeats a record, include each 'record_id' only once."),
+    'source_not_found': ('INVALID_REFERENCE', "source record does not exist, use an evidence or anomaly 'record_id' from this investigation."),
+    'source_not_loaded': ('INVALID_REFERENCE', 'source contents have not been presented, read the record before citing it.'),
+    'source_type_insufficient': ('INVALID_REFERENCE', 'sources lack original evidence, cite event or entity evidence rather than anomaly records alone.'),
+    'wake_node_not_observed': ('INVALID_REFERENCE', "'wake.node_uuid' is unobserved, copy an entity ID already observed in this run."),
+    'wake_must_be_future': ('INVALID_ARGUMENT', "'wake.after' is not in the future, choose a UTC time after the visible event-time boundary rather than wall-clock time."),
+    'waiting_requires_wake_and_reason': ('INVALID_ARGUMENT', "'state' equal to 'waiting' requires 'reason' and 'wake', supply a future 'after' time or an observed 'node_uuid'."),
+    'cancel_requires_reason': ('INVALID_ARGUMENT', "cancelling a task requires 'reason', explain why it should no longer be pursued."),
+    'window_end_reason_required': ('INVALID_ARGUMENT', "'decision_summary' is empty, explain why the window can end; unfinished tasks remain saved."),
+    'new_case_id_is_generated': ('INVALID_ARGUMENT', "'case_id' is generated for 'operation' equal to 'open', omit it and use the ID returned after success."),
+    'case_id_required': ('INVALID_ARGUMENT', "'case_id' is missing, choose an existing case or open one first."),
+    'entities_parameters': ('INVALID_ARGUMENT', "entity lookup contains incompatible parameters, use only 'operation' equal to 'entities' and 'node_uuid'."),
+    'exact_event_lookup': ('INVALID_ARGUMENT', "exact event lookup contains incompatible filters, use 'event_ids' alone."),
+    'record_time_unavailable': ('INVALID_ARGUMENT', "record has no usable event-time bounds, supply explicit 'start' and 'end'."),
+    'empty_case_update': ('INVALID_ARGUMENT', "case update changes no question, supply the changed 'question' rather than rewriting unchanged state."),
+    'invalid_utc_time': ('INVALID_ARGUMENT', "UTC time is invalid, use 'YYYY-MM-DDTHH:MM:SS[.fraction][Z]' with a valid calendar date."),
 }
 
 
+class FeedbackText(str):
+    """携带字段位置的单行反馈，字符串正文供历史与模型直接消费。"""
+
+    def __new__(cls, code, detail, field=None):
+        """统一类别前缀与空白，字段位置独立于展示标点保存。"""
+        value = super().__new__(cls, f"{code}: {' '.join(detail.split())}")
+        value.code = code
+        value.field = field
+        return value
+
+    def __getnewargs__(self):
+        """让已有上下文副本保留反馈类别与字段位置。"""
+        return self.code, self.partition(":")[2].strip(), self.field
+
+
 class PublicValidationError(ValueError):
-    """表示可直接向策略展示的合同纠正提示。"""
+    """保留可公开原因及结构化字段位置的请求错误。"""
+
+    def __init__(self, message, *, field=None):
+        """复用原错误的字段信息，嵌套位置由调用方显式提供。"""
+        feedback = message.feedback if isinstance(message, PublicValidationError) else concise_feedback(message)
+        detail = feedback.partition(":")[2].strip()
+        location = field or feedback.field
+        if field and feedback.field:
+            location = field + "." + feedback.field.removeprefix("action.")
+            detail = detail.replace(f"field '{feedback.field}'", f"field '{location}'", 1)
+        elif field:
+            detail = f"field '{field}', {detail}"
+        self.feedback = FeedbackText(feedback.code, detail, location)
+        super().__init__(self.feedback)
 
 
-# 调查动作与历史摘要共用，避免把额度耗尽误报为缺少业务字段。
 def generation_error(response):
-    """区分生成额度耗尽、思考未闭合及服务返回异常。"""
+    """按真实结束原因区分长度耗尽、格式错误与服务异常。"""
     if not isinstance(response, dict):
         return None
-    reason = response.get("invalid_generation_response")
     messages = {
-        "thinking_limit": "generation_limit: Output budget exhausted before thinking closed; no final JSON was produced.",
-        "thinking_unclosed": "thinking_unclosed: Thinking did not close; no final JSON was produced. The output limit was not reached.",
-        "final_json_limit": "generation_limit: Final JSON was truncated at the output limit.",
-        "output_limit": "generation_limit: Output budget exhausted without a complete final JSON object.",
+        "thinking_limit": "LENGTH_LIMIT: thinking exhausted the output allowance, shorten thinking and produce complete final JSON within the allowance.",
+        "thinking_unclosed": "FORMAT_ERROR: thinking has no closing '</think>' and no final JSON, close thinking and return one JSON object; the output limit was not reached.",
+        "final_json_limit": "LENGTH_LIMIT: generation reached the output allowance before completing JSON, shorten the response and complete the object.",
+        "output_limit": "LENGTH_LIMIT: generation reached the output allowance without final JSON, shorten the response and return one complete object.",
     }
+    reason = response.get("invalid_generation_response")
     if isinstance(reason, str) and reason in messages:
         return messages[reason]
     if "invalid_provider_model" in response:
-        return "provider_model_error: The service returned a model different from the configured model."
+        return "RUNTIME_ERROR: service returned a different model, use the configured model endpoint."
     if "invalid_finish_reason" in response:
-        return "generation_failed: The service did not finish normally: " + json.dumps(response["invalid_finish_reason"])
+        return "RUNTIME_ERROR: generation did not finish normally, inspect the service failure before retrying."
     return None
 
 
-def rejection_feedback(error, requested, visible_until):
-    """保留拒绝的原请求和稳定规则，明确事务与工具均未执行。"""
-    head, _, detail = error.partition(":")
-    code = head if re.fullmatch(r"[a-z_]+", head) else "invalid_request"
-    location = re.search(r"Invalid (?:decision field |tool parameter at )([^:]*):", detail)
-    field = location.group(1) if location else None
+def concise_feedback(message):
+    """显式原因码决定类别，所有展示反馈统一为一行。"""
+    if isinstance(message, FeedbackText):
+        return message
+    head, separator, detail = str(message).partition(":")
+    categories = {"OK", "FORMAT_ERROR", "LENGTH_LIMIT", "INVALID_ARGUMENT", "INVALID_REFERENCE", "UNAVAILABLE", "STATE_CONFLICT", "RUNTIME_ERROR"}
+    if head in categories and separator:
+        return FeedbackText(head, detail.strip())
+    if head in _REASONS:
+        category, correction = _REASONS[head]
+        return FeedbackText(category, correction)
+    return FeedbackText("INVALID_ARGUMENT", detail.strip() if separator else str(message))
+
+
+def action_feedback(message, requested, visible_until, *, tool_executed=False, memory_committed=False):
+    """统一成功、拒绝与执行失败的反馈，保留真实执行状态和字段位置。"""
+    message = message.feedback if isinstance(message, PublicValidationError) else concise_feedback(message)
     return {
-        "code": code,
-        "field": field,
-        "message": error,
+        "code": message.code,
+        "field": message.field,
+        "message": str(message),
         "requested_action": requested,
         "visible_until_exclusive": visible_until,
-        "tool_executed": False,
-        "memory_committed": False,
+        "tool_executed": tool_executed,
+        "memory_committed": memory_committed,
     }
 
 
 class ContractError(PublicValidationError):
-    """稳定错误码决定反馈；提示文字不参与错误分类。"""
+    """固定合同原因码对应统一公开反馈。"""
 
     def __init__(self, code):
-        """用固定错误码构造统一的公开纠正提示。"""
-        self.code = code
-        super().__init__(f"{code}: {_CONTRACT_ERRORS[code]}")
+        """按固定原因码查找真实纠正约束。"""
+        super().__init__(code)
 
 
 def _field_path(parts):
-    # 路径只包含有限长度的字段字符，不附带输入值或异常上下文。
-    """限制字段路径字符及长度，不回显输入值。"""
+    """限制字段路径字符及长度，不附带原始输入值。"""
     return ".".join(re.sub(r"[^a-zA-Z0-9_\[\]-]", "?", str(p))[:80] for p in parts) or "arguments"
 
 
 def validate_references(refs, available, *, field, addressable=()):
-    """拒绝未展示的证据引用，区分可读取索引和未知身份。"""
+    """沿用现有引用校验，区分可读取索引和未知身份。"""
     missing = set(refs) - set(available)
     if not missing:
         return
@@ -110,23 +174,23 @@ def validate_references(refs, available, *, field, addressable=()):
     unknown = len(missing - set(addressable))
     details = []
     if retrievable:
-        details.append("index-only IDs " + json.dumps(retrievable[:8]))
+        details.append("index-only IDs " + ", ".join(repr(value) for value in retrievable[:8]))
     if unknown:
-        details.append(f"{unknown} ID(s) absent from the visible reference scope")
-    code = "memory_reference_outside_context" if field.startswith("memory_ops.") else "reference_not_presented"
+        details.append(f"{unknown} ID(s) absent from the visible scope")
     raise PublicValidationError(
-        f"{code}: {field}: {'; '.join(details)}. "
-        "Read these record_ids with read_records before citing them in sources. "
-        "Use only records whose content has actually been presented."
+        FeedbackText(
+            "INVALID_REFERENCE",
+            f"field '{field}' contains {'; '.join(details)}, read index-only records with 'read_records' before citing them; use only presented sources.",
+            field,
+        )
     )
 
 
 def public_validation_error(exc, prefix=("action", "arguments")):
-    """从 JSON Schema 或 Pydantic 错误提取相关操作分支与字段纠正提示。"""
+    """复用现有校验异常，提取字段及该分支真实约束，不重新校验请求。"""
     if isinstance(exc, PublicValidationError):
-        return str(exc)
+        return exc.feedback
     if isinstance(exc, jsonschema.ValidationError):
-        # 按公开判别字段选择实际操作分支，避免混入其他工具或记忆操作的错误。
         while exc.validator == "oneOf" and isinstance(exc.instance, dict):
             branches = exc.schema.get("oneOf", [])
             discriminator = exc.schema.get("discriminator", {})
@@ -137,11 +201,9 @@ def public_validation_error(exc, prefix=("action", "arguments")):
                     i
                     for i, branch in enumerate(branches)
                     if (reference is not None and branch.get("$ref") == reference)
-                    or (
-                        any(
-                            key in exc.instance and branch.get("properties", {}).get(key, {}).get("const") == exc.instance[key]
-                            for key in ("tool_name", "operation")
-                        )
+                    or any(
+                        key in exc.instance and branch.get("properties", {}).get(key, {}).get("const") == exc.instance[key]
+                        for key in ("tool_name", "operation")
                     )
                 ),
                 None,
@@ -151,76 +213,57 @@ def public_validation_error(exc, prefix=("action", "arguments")):
                 break
             exc = error
         path = _field_path([*prefix, *exc.absolute_path])
-        # anyOf 的各项是可选修正方案，保留路径与约束，不回显模型输入。
-        if exc.validator == "anyOf" and exc.context:
+        if exc.validator in {"anyOf", "oneOf"} and exc.context:
             alternatives = {}
             for error in exc.context:
-                branch = error.schema_path[0]
-                alternatives.setdefault(branch, []).append(public_validation_error(error, prefix=prefix))
-            return f"Invalid decision field {path}: satisfy one alternative: " + " OR ".join(
-                "[" + " ".join(dict.fromkeys(errors)) + "]" for errors in alternatives.values()
-            )
-        fixes = {
-            "required": "Supply the missing fields at this location.",
-            "additionalProperties": "Remove undeclared fields at this location.",
-            "type": "Use the declared JSON type.",
-            "enum": "Choose one of the declared values.",
-            "minimum": "Use a value at or above the declared minimum.",
-            "maximum": "Use a value at or below the declared maximum.",
-            "minItems": "Supply at least the declared number of items.",
-            "maxItems": "Split the request into pages within the declared item limit.",
-            "uniqueItems": "Remove duplicate IDs.",
-            "const": "Use the declared fixed value.",
-        }
-        detail = ""
+                alternatives.setdefault(error.schema_path[0], []).append(public_validation_error(error, prefix=prefix))
+            detail = " OR ".join("(" + "; ".join(dict.fromkeys(str(e).partition(":")[2].strip() for e in errors)) + ")" for errors in alternatives.values())
+            return FeedbackText("INVALID_ARGUMENT", f"field '{path}' must satisfy one alternative, {detail}", path)
+        value = exc.validator_value
         if exc.validator == "required" and isinstance(exc.instance, dict):
-            detail = " Missing fields: " + ", ".join(x for x in exc.validator_value if x not in exc.instance) + "."
+            missing = ", ".join(repr(key) for key in value if key not in exc.instance)
+            detail = f"field '{path}' is missing {missing}, supply these required fields"
         elif exc.validator == "additionalProperties" and isinstance(exc.instance, dict):
             extra = sorted(set(exc.instance) - set(exc.schema.get("properties", {})))
-            detail = " Undeclared fields: " + ", ".join(_field_path([key]) for key in extra) + "."
-        elif exc.validator in ("type", "enum", "const", "minimum", "maximum", "minItems", "maxItems"):
-            detail = " Expected: " + str(exc.validator_value) + "."
-        return (
-            (
-                f"Invalid decision field {path}: {exc.validator}."
-                if path.startswith("memory_ops")
-                else f"Invalid tool parameter at {path}: {exc.validator}."
-            )
-            + detail
-            + " "
-            + fixes.get(exc.validator, "Match the constraint in the tool's parameter contract.")
-        )
-    # Pydantic 包装的错误只提取字段与合同原因，不回传输入值。
+            allowed = ", ".join(repr(key) for key in exc.schema.get("properties", {})) or "no additional fields"
+            detail = f"field '{path}' contains undeclared fields {', '.join(repr(_field_path([key])) for key in extra)}, allowed fields are {allowed}"
+        elif exc.validator in {"enum", "const", "type"}:
+            expected = ", ".join(repr(item) for item in value) if isinstance(value, list) else repr(value)
+            detail = f"field '{path}' has an invalid {exc.validator}, expected {expected}"
+        else:
+            fixes = {
+                "minimum": f"use a value >= {value}", "maximum": f"use a value <= {value}",
+                "exclusiveMinimum": f"use a value > {value}", "exclusiveMaximum": f"use a value < {value}",
+                "minItems": f"supply at least {value} items", "maxItems": f"supply at most {value} items",
+                "minLength": f"supply at least {value} characters", "maxLength": f"supply at most {value} characters",
+                "uniqueItems": "remove duplicate items", "pattern": f"match pattern '{value}'",
+            }
+            detail = f"field '{path}' violates '{exc.validator}', " + fixes.get(exc.validator, "match the declared constraint " + repr(value))
+        return FeedbackText("INVALID_ARGUMENT", detail + ".", path)
     if isinstance(exc, ValidationError):
         messages = []
+        fields = []
+        category = "INVALID_ARGUMENT"
         for error in exc.errors(include_input=False, include_context=True, include_url=False):
+            path = _field_path(error["loc"])
+            fields.append(path)
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, PublicValidationError):
-                messages.append(f"{_field_path(error['loc'])}: {cause}")
+                category = cause.feedback.code
+                correction = str(cause.feedback).partition(":")[2].strip()
             else:
+                context = error.get("ctx", {})
                 correction = {
-                    "extra_forbidden": "Remove this undeclared field.",
-                    "missing": "Supply this required field.",
-                    "literal_error": "Choose a declared value for this field.",
-                    "int_parsing": "Supply an integer.",
-                    "int_type": "Supply an integer.",
-                    "string_type": "Supply a string.",
-                    "list_type": "Supply a JSON array.",
-                    "dict_type": "Supply a JSON object.",
-                    "union_tag_invalid": "Use a declared memory op with its arguments object; tool calls belong in action, not memory_ops.",
-                    "union_tag_not_found": "Supply op and arguments for each memory operation; put operation parameters inside arguments.",
-                }.get(error["type"], "Match the type and constraints in this field's decision schema.")
-                if error["type"] in {"union_tag_invalid", "union_tag_not_found"}:
-                    discriminator = error.get("ctx", {}).get("discriminator", "")
-                    if discriminator != "'op'":
-                        correction = (
-                            "Supply a declared value for discriminator "
-                            + _field_path([discriminator.strip("'\"")])
-                            + "; match that branch's fields."
-                        )
-                messages.append(f"Invalid decision field {_field_path(error['loc'])}. {correction}")
-        return " ".join(dict.fromkeys(messages)) or "invalid tool request"
-    return "invalid tool request"
+                    "extra_forbidden": "remove this undeclared field", "missing": "supply this required field",
+                    "literal_error": "use " + str(context.get("expected", "the declared value")),
+                    "int_parsing": "supply an integer", "int_type": "supply an integer",
+                    "string_type": "supply a string", "list_type": "supply a JSON array", "dict_type": "supply a JSON object",
+                    "union_tag_invalid": "use discriminator " + repr(context.get("discriminator")) + " with one of " + str(context.get("expected_tags", "the declared tags")),
+                    "union_tag_not_found": "supply discriminator " + repr(context.get("discriminator")) + " and that branch's fields",
+                }.get(error["type"], error["msg"])
+            messages.append(f"field '{path}' is invalid, {correction}")
+        return FeedbackText(category, "; ".join(dict.fromkeys(messages)), fields[0] if len(fields) == 1 else None)
+    return concise_feedback("INVALID_ARGUMENT: request does not match the tool contract, use the supplied decision and tool schemas.")
 
 
 def is_contract_error(exc):

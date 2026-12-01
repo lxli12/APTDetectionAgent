@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -13,17 +14,20 @@ import typer
 import yaml
 
 from apt_detection_agent.agent.configuration import freeze_runtime, load_runtime
-from apt_detection_agent.agent.experiments import AGENT_ABLATIONS, ExperimentConfig, plan, resolve_settings
+from apt_detection_agent.agent.experiments import ExperimentConfig, plan, resolve_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
 from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
+from apt_detection_agent.agent.model_adapter import configure_thinking, validate_resume_options
+from apt_detection_agent.agent.vllm import local_execution_policy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.trace import iter_artifact_records
+from apt_detection_agent.agent.trace import iter_artifact_records, prepare_agent_run, record_execution_devices
 from apt_detection_agent.environment.apt_env import prepare_agent_environment
 from apt_detection_agent.environment.event_store import export_readable
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.evaluation.eval_agent import evaluate_agent_output
-from apt_detection_agent.utils.configuration import MODELS_CONFIG, TRAIN_PARTITIONS, TEST_PARTITIONS, load_yaml, MethodPaths, agent_root, resolve_root_paths
+from apt_detection_agent.utils.configuration import MODELS_CONFIG, TRAIN_PARTITIONS, TEST_PARTITIONS, load_yaml, MethodPaths, agent_root, resolve_root_paths, agent_cuda_roles, ABLATION_FLAGS, select_ablations, ablation_settings
 from apt_detection_agent.utils.storage import canonical, readable_json
+from apt_detection_agent.utils.runtime import configure_cuda_devices
 
 app = typer.Typer(add_completion=False)
 export_app = typer.Typer(add_completion=False)
@@ -36,16 +40,27 @@ def run(
     exp_name: Annotated[str, typer.Option("--exp_name")],
     prepare_path: Annotated[str, typer.Option("--prepare_path")],
     resume: Annotated[bool, typer.Option("--resume")] = False,
+    llm_gpu: Annotated[int | None, typer.Option("--llm-gpu", min=0, help="本地 LLM 必填的物理 GPU 编号；API 不使用")] = None,
+    detector_gpu: Annotated[int | None, typer.Option("--detector-gpu", min=0, help="原生检测器运行时必填的物理 GPU 编号")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
+    thinking: Annotated[str | None, typer.Option("--thinking")] = None,
+    reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort")] = None,
+    ablation: Annotated[list[str] | None, typer.Option("--ablation")] = None,
 ):
     """解析运行配置并冻结参数，然后运行或恢复一次 Agent 调查。"""
     config = resolve_root_paths(config)
     output = agent_root(datasets_name, exp_name)
+    validate_resume_options(resume, thinking, reasoning_effort, overrides or ())
     resolved = load_runtime(config, overrides or ())
+    selected = select_ablations(resolved.model_dump(mode="python"), ablation or (), resume)
+    resolved = type(resolved).model_validate(selected)
+    if thinking is not None or reasoning_effort is not None:
+        settings = resolved.model_dump(mode="python")
+        configure_thinking(settings, thinking, reasoning_effort)
+        resolved = type(resolved).model_validate(settings)
     if (resolved.task.partition, resolved.exp_name, resolved.prepare_path) != (datasets_name, exp_name, prepare_path):
         raise ValueError("runtime configuration differs from selected experiment")
-    frozen = freeze_runtime(resolved, output, resume)
-    run_agent(frozen, output, resume)
+    execute_agent_run(resolved, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu)
 
 
 @export_app.command()
@@ -78,7 +93,7 @@ def agent_jobs_main(argv=None):
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--exp_name", required=True)
     parser.add_argument("--prepare_path", required=True)
-    parser.add_argument("--ablation", action="append", choices=sorted(AGENT_ABLATIONS))
+    parser.add_argument("--variant", action="append", help="选择预注册实验组合名；多个值表示选择多个实验")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--datasets_name", nargs="+", choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)), required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
@@ -87,7 +102,7 @@ def agent_jobs_main(argv=None):
     if args.datasets_name:
         raw = {**raw, "partitions": args.datasets_name, "tasks": {name: raw["tasks"][name] for name in args.datasets_name}}
     cfg = ExperimentConfig.model_validate({**raw, "exp_name": args.exp_name, "prepare_path": args.prepare_path})
-    result = plan(cfg, args.ablation)
+    result = plan(cfg, args.variant)
     if args.execute:
         dispatch_plan(result)
     else:
@@ -121,7 +136,6 @@ def agent_setup_main(argv=None):
             sub.add_argument("--model", required=True)
             sub.add_argument("--models-config", type=Path, default=MODELS_CONFIG)
             sub.add_argument("--detector-config", type=Path, default=Path("configs/detectors.yaml"))
-            sub.add_argument("--detector-gpu", type=int, help="本次所有原生检测器使用的服务器 GPU 原始编号；默认读取 execution.yaml")
             sub.add_argument("--detector-python", type=Path, help="本次原生检测器的 Python；默认沿用 execution.yaml 或部署产物")
             sub.add_argument("--data-root", type=Path)
             sub.add_argument("--source-run", type=Path, help="已有 Agent 实验目录，读取指定窗口开始前的检查点")
@@ -130,15 +144,22 @@ def agent_setup_main(argv=None):
             sub.add_argument("--window-count", type=int, help="连续调查 n 个实际回放窗口，不按自然日空档计数")
             sub.add_argument("--reuse-detectors-from", type=Path, help="复用已有实验的 detector 线索，从第 1 窗建立新调查")
         if command in {"prepare", "run"}:
+            sub.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS, help="关闭一个组件；重复该选项可同时关闭多个组件")
+            sub.add_argument("--thinking", choices=("on", "off"))
+            sub.add_argument("--reasoning-effort", choices=("low", "high", "max"))
             sub.add_argument("--set", dest="overrides", action="append", default=[])
+            sub.add_argument("--detector-gpu", type=int, help="本次所有原生检测器使用的物理 GPU 编号；run 中实际启动检测器时必填")
         if command == "run":
             sub.add_argument("--resume", action="store_true")
+            sub.add_argument("--llm-gpu", type=int, help="本地 LLM 必填的物理 GPU 编号；API 不接受此参数")
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     output = agent_root(args.datasets_name, args.exp_name)
     paths = MethodPaths(output, "agent")
     saved = paths.results / "config.yaml"
     if args.command == "prepare":
         settings = resolve_settings(load_yaml(args.config), args)
+        configure_thinking(settings, args.thinking, args.reasoning_effort)
+        select_ablations(settings, args.ablation)
         task = prepare_agent_environment(
             settings,
             output / "runtime/environment",
@@ -151,11 +172,17 @@ def agent_setup_main(argv=None):
         )
         print(json.dumps({"run_id": task.run_id, "config": str(saved)}))
     elif args.command == "run":
+        validate_resume_options(args.resume, args.thinking, args.reasoning_effort, args.overrides)
         resolved = load_runtime([saved], args.overrides)
+        settings = select_ablations(resolved.model_dump(mode="python"), args.ablation, args.resume)
+        resolved = type(resolved).model_validate(settings)
+        if args.thinking is not None or args.reasoning_effort is not None:
+            settings = resolved.model_dump(mode="python")
+            configure_thinking(settings, args.thinking, args.reasoning_effort)
+            resolved = type(resolved).model_validate(settings)
         if resolved.prepare_path != args.prepare_path:
             raise ValueError("prepare_path differs from the saved Agent configuration")
-        frozen = freeze_runtime(resolved, output, args.resume)
-        run_agent(frozen, output, args.resume)
+        execute_agent_run(resolved, output, args.resume, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu)
     else:
         settings = yaml.safe_load(saved.read_text())
         if settings["prepare_path"] != args.prepare_path:
@@ -163,22 +190,52 @@ def agent_setup_main(argv=None):
         print(json.dumps(evaluate_agent_output(settings, output)))
 
 
-def run_agent(config, output, resume=False):
-    """执行已验证的运行配置；入口负责保存最终配置。"""
+def execute_agent_run(resolved, output, resume=False, *, llm_gpu=None, detector_gpu=None):
+    """按完整产物判定复用、续跑或覆盖，然后保存并执行本次配置。"""
+    config = resolved.model_dump(mode="json")
+    agent_cuda_roles(config, llm_gpu, detector_gpu)
+    ablation_settings(config.get("ablations"))
+    devices = {"llm": llm_gpu, "detector": detector_gpu}
+    complete, resume = prepare_agent_run(config, output, resume, execution_devices=devices)
+    if complete:
+        print(json.dumps({"run_id": config["task"]["run_id"], "status": "complete", "output": str(output)}))
+        return
+    frozen = freeze_runtime(resolved, output, resume)
+    run_agent(frozen, output, resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu)
+    record_execution_devices(output, devices)
+
+
+def run_agent(config, output, resume=False, *, llm_gpu=None, detector_gpu=None):
+    """保留冻结实验配置，仅在本次模型和检测器装载时覆盖执行设备。"""
+    devices, _ = agent_cuda_roles(config, llm_gpu, detector_gpu)
+    local = config["policy"].get("kind", "api") == "local"
+    policy_options = local_execution_policy(config["policy"], llm_gpu) if local else config["policy"]
+    configure_cuda_devices(devices, restart=True)
     task = EpisodeTask.model_validate(config["task"])
     # 模型和上下文在环境初始化前解析，运行器仅接收已构造的 Agent。
-    policy, builder = get_model(config)
-    env = get_environment(config["environment"], task)
-    handler = attach_file_handler(MethodPaths(Path(output), "agent").logs / "debug.log")
+    logger = logging.getLogger("apt_detection_agent.agent")
+    logger.info("正在加载模型与分词器：%s", config.get("model_name", "local"))
+    policy, builder = get_model({**config, "policy": policy_options}, output=output)
+    logger.info("模型与分词器加载完成；正在装配检测器与调查环境")
+    handler = None
     try:
+        env = get_environment(config["environment"], task, detector_gpu=detector_gpu)
+        handler = attach_file_handler(MethodPaths(Path(output), "agent").logs / "debug.log")
+        logging.getLogger("apt_detection_agent.agent").info(
+            "执行设备（物理卡号）：模型=%s；检测器=%s",
+            policy_options["device"] if local else "API",
+            f"cuda:{detector_gpu}" if detector_gpu is not None else "沿用已保存配置",
+        )
         agent = get_agent(config, env=env, policy=policy, output=output, builder=builder)
         result = AgentRunner(agent=agent).run(task, resume=resume, source_checkpoint=None if resume else config.get("source_checkpoint"))
         reason = result["environment"]["counters"]["reason"]
         print(json.dumps({"run_id": task.run_id, "termination_reason": reason, "active_alerts": len(result["alerts"])}))
-        if reason in {"policy_error", "runtime_error", "tool_error"}:
+        if reason in {"policy_error", "runtime_error", "tool_error", "summary_error"}:
             raise SystemExit(1)
     finally:
-        detach_file_handler(handler)
+        policy.close()
+        if handler is not None:
+            detach_file_handler(handler)
 
 
 def dispatch_plan(plan_body):

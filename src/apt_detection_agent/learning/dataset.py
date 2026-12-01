@@ -14,7 +14,6 @@ from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root
 from apt_detection_agent.utils.storage import digest
 
-# 校验实际执行轨迹，并按质量、去重与配额规则选择训练语料。
 
 
 # 固定各调查类型在选定语料中的目标比例。
@@ -181,13 +180,9 @@ def read_candidate(candidate, label_metadata=None, universe_path=None):
 
 def select_corpus(
     candidates,
-    # 所选择的语料规模阶段。
     stage,
-    # 本批质量与审阅规则的身份。
     quality_policy_hash,
-    # 已有标签目录。
     label_metadata=None,
-    # 完整评价节点集合。
     universe_path=None,
 ):
     """按质量、具体片段上限、语义去重和类别配额选择语料。"""

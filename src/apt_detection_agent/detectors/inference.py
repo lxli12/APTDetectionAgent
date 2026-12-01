@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from apt_detection_agent.environment.tools.feedback import ContractError
+from apt_detection_agent.environment.tools.feedback import PublicValidationError
 from apt_detection_agent.utils.storage import digest, load_tensor_artifact
 
 
@@ -147,7 +147,7 @@ def current_features(edges, profile):
 def compare_reference(edges, reference, requested, coverage, *, measured=None):
     """报告指定活动特征与正常参考的差异及比较覆盖范围。"""
     if not requested or any(x not in BASELINE_FEATURES for x in requested):
-        raise ContractError("baseline_feature_unsupported")
+        raise PublicValidationError("INVALID_ARGUMENT: 'feature_set' must contain supported features, choose from " + ", ".join(repr(value) for value in BASELINE_FEATURES) + ".")
     valid = bool(reference)
     measured = (
         measured

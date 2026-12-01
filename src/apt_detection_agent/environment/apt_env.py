@@ -22,13 +22,13 @@ from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.inference import validate_reference
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends, load_public_registry
 from apt_detection_agent.environment.event_store import DetectorWindowStore
-from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, is_contract_error, public_validation_error, rejection_feedback
+from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, is_contract_error, public_validation_error, action_feedback
 from apt_detection_agent.environment.tools.interface import ToolCall, ToolResult, parse_page_token
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar, Visibility, task_inputs, verify_timing_evidence
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
 from apt_detection_agent.preprocessing.events import source_relations
-from apt_detection_agent.utils.configuration import TRAIN_PARTITIONS, MethodPaths, agent_root, WINDOW_NS, load_yaml, resource_root
+from apt_detection_agent.utils.configuration import TRAIN_PARTITIONS, MethodPaths, agent_root, WINDOW_NS, load_yaml, resource_root, ResumeStateMismatch
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest, read_json
 
 
@@ -36,7 +36,7 @@ class BudgetExceeded(ValueError):
     """声明的执行预算不足，当前工具结果不能提交。"""
 
 
-def build_environment(config, task=None):
+def build_environment(config, task=None, *, detector_gpu=None):
     """从分区公开配置装配 Parquet 回放、冻结检测器与调查工具。"""
 
     task = EpisodeTask.model_validate(config["task"]) if task is None else task
@@ -49,13 +49,15 @@ def build_environment(config, task=None):
             artifacts,
             templates,
             runtime_descriptors=descriptors,
+            registry_path=config["detector_registry"],
+            normal_profile_path=config.get("normal_profiles"),
             profile=execution["profile"],
             hardware_profile=execution["hardware_profile"],
             concurrency_profile=execution["concurrency_profile"],
             timing_evidence=execution["timing_evidence"],
             direct_inference=execution.get("direct_inference", False),
             cache_root=execution.get("cache_root"),
-            backends=(load_backends(descriptors, adapter) if execution["profile"] == "cold_integrated" else None),
+            backends=(load_backends(descriptors, adapter, gpu=detector_gpu) if execution["profile"] == "cold_integrated" else None),
         )
         profile_path = config.get("normal_profiles")
         profiles = read_json(profile_path) if profile_path else {}
@@ -160,11 +162,9 @@ def prepare_agent_environment(
     task.resource_hashes.update(
         detector_registry=digest(templates),
         tool_registry=default_registry(task.tool_limits).hash,
-        execution_profile=digest({**execution, "backend_descriptors": descriptors}),
     )
     if settings["normal_profiles"]:
-        normal = validate_reference(read_json(settings["normal_profiles"]), partition)
-        task.resource_hashes["normal_profiles"] = normal["profile_hash"]
+        validate_reference(read_json(settings["normal_profiles"]), partition)
     job.mkdir(parents=True, exist_ok=True)
     atomic_json(job / "detectors.json", {"templates": templates, "registry_hash": digest(templates)}, indent=2)
     env = {
@@ -301,9 +301,6 @@ def execution_resources(config, task):
         expected = set(SourceCalendar.for_partition(task.partition).windows(task.start_ns, task.end_ns))
         if not expected <= {tuple(w) for w in timing["expected_windows"]}:
             raise ValueError("cold measurement evidence does not cover every episode window")
-    identity = {**execution, "timing_evidence": digest(timing) if timing is not None else None, "backend_descriptors": descriptors}
-    if not cached and task.resource_hashes.get("execution_profile") != digest(identity):
-        raise ValueError("task must pin the actual execution profile and timing evidence")
     execution["timing_evidence"] = timing
     return execution, templates, artifacts, descriptors
 
@@ -457,7 +454,7 @@ class TimeGatedReplayEngine:
         sequence = state["sequence"]
         expected = self.windows[sequence - 1] if sequence else (self.windows[0][0], self.windows[0][0])
         if state["calendar_hash"] != self.calendar.identity or expected != (state["window_start"], state["window_end"]):
-            raise ValueError("invalid replay checkpoint frontier")
+            raise ResumeStateMismatch("invalid replay checkpoint frontier")
         self.sequence = sequence
         self.window_start, self.window_end = expected
         self.visible = Visibility(self.window_end)
@@ -506,7 +503,7 @@ class WindowPipeline:
     @staticmethod
     def identity(task, runtime):
         """组合任务范围和检测器配置，确定窗口存储身份。"""
-        return {"task": task_inputs(task.model_dump()), "registry": runtime.hash, "profile": runtime.profile_hash}
+        return {"task": task_inputs(task.model_dump()), "resource_paths": runtime.resource_paths, "execution_settings": runtime.execution_settings}
 
     def advance(self, sequence):
         """按序请求一个尚未提交的窗口，避免重复预计算。"""
@@ -619,8 +616,6 @@ class APTStreamEnv:
         if task.partition != self.adapter.partition or task.partition != self.detectors.partition:
             raise ValueError("partition mismatch")
         if self.adapter.production and self.profiles:
-            if task.resource_hashes.get("normal_profiles") != self.profiles["profile_hash"]:
-                raise ValueError("task must pin normal profile content hash")
             source = self.profiles["source"]
             if source["snapshot_id"] != self.adapter.snapshot_id:
                 raise ValueError("normal reference snapshot differs from runtime")
@@ -661,6 +656,7 @@ class APTStreamEnv:
     def observe(self):
         """返回当前公开窗口、处理状态和剩余预算。"""
         return {
+            "disabled_components": [name for name, disabled in self.ablations.items() if disabled],
             "available_tools": [name for name, spec in self.registry.specs.items()],
             "catalog": self.detectors.capabilities(),
             "schema": {
@@ -696,30 +692,27 @@ class APTStreamEnv:
             "last_result": self.last_result.model_dump() if self.last_result else None,
         }
 
-    def step(self, call, forced_error=None, *, memory_committed=False):
+    def step(self, call, *, memory_committed=False):
         """执行一次工具动作，提交结果与用量，失败时恢复事务状态。"""
         if self.done:
             raise ValueError("run has ended")
         raw = call.model_dump() if hasattr(call, "model_dump") else call
-        self.calls += 1
-        call_id = f"CALL-{self.calls:06}"
         try:
             call = ToolCall.model_validate(raw)
-        except Exception:
-            forced_error = forced_error or "invalid tool call schema"
-            call = ToolCall(tool_name=(raw.get("tool_name", "invalid") if isinstance(raw, dict) else "invalid"), arguments={})
+        except Exception as exc:
+            if is_contract_error(exc):
+                return self.reject(raw, public_validation_error(exc))
+            raise
+        call_id = None
         before = self.version
         started = time.perf_counter()
         name = call.tool_name
         category = self.registry.specs[name].category if name in self.registry.specs else "provenance"
-        self.categories[category] += 1
         # 先验证推进请求，窗口只由驱动器在 Agent 提交后开放。
         changes_window = False
         executed = False
         execution_phase = "request"
         try:
-            if forced_error:
-                raise PublicValidationError(forced_error)
             self.validate(call)
             execution_phase = "preparation"
             changes_window = name == "advance_time"
@@ -727,6 +720,9 @@ class APTStreamEnv:
             manifest_before = copy.deepcopy(self.manifest)
             done_before, reason_before = self.done, self.reason
             execution_phase = "execution"
+            self.calls += 1
+            call_id = f"CALL-{self.calls:06}"
+            self.categories[category] += 1
             executed = True
             payload, page, new_evidence, new_anomalies = self.registry.execute(self, call, call_id)
             execution_phase = "result"
@@ -774,24 +770,25 @@ class APTStreamEnv:
                 if not nodes and not edges:
                     self.empty_queries += 1
         except Exception as exc:
-            if execution_phase != "request" or not is_contract_error(exc):
-                logging.getLogger("apt_detection_agent.environment").exception("Tool %s failed during %s", name, execution_phase)
+            if execution_phase == "request" and is_contract_error(exc):
+                return self.reject(raw, public_validation_error(exc))
+            logging.getLogger("apt_detection_agent.environment").exception("Tool %s failed during %s", name, execution_phase)
             if changes_window and executed:
                 self.pending_advance = pending_before
                 self.manifest = manifest_before
                 self.done, self.reason = done_before, reason_before
             if isinstance(exc, BudgetExceeded):
-                status, error = "budget_exceeded", str(exc)
+                status, error = "budget_exceeded", "LENGTH_LIMIT: investigation budget '" + str(exc) + "' is exhausted, no further retrieval within this budget is available."
             elif execution_phase == "result":
-                status, error = "tool_error", "tool returned an invalid result"
+                status, error = "tool_error", "RUNTIME_ERROR: tool returned a result outside its output contract, inspect the tool implementation before retrying."
             elif isinstance(exc, FileNotFoundError):
-                status, error = "not_ready", "not_ready"
+                status, error = "not_ready", "UNAVAILABLE: required tool resource is not ready, use the currently available tools or wait for the resource."
             elif is_contract_error(exc):
                 status, error = "invalid", public_validation_error(exc)
-            elif name == "advance_time" and not forced_error:
-                status, error = "tool_error", "window processing failed"
+            elif name == "advance_time":
+                status, error = "tool_error", "RUNTIME_ERROR: window processing failed, inspect the runtime failure before continuing."
             else:
-                status, error = "tool_error", "tool execution failed"
+                status, error = "tool_error", "RUNTIME_ERROR: tool execution failed, this failure does not establish that the supplied arguments are invalid."
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
@@ -804,9 +801,14 @@ class APTStreamEnv:
             self.failed += 1
             self.invalid_streak += 1
             if status == "budget_exceeded":
-                self.stop(error, "evidence")
-        result.feedback = rejection_feedback(result.error or "ok", raw, result.visible_until_exclusive)
-        result.feedback.update(tool_executed=executed, memory_committed=memory_committed)
+                self.stop(str(exc), "evidence")
+        result.feedback = action_feedback(
+            error if result.status != "ok" else "OK: tool execution completed.",
+            raw,
+            result.visible_until_exclusive,
+            tool_executed=executed,
+            memory_committed=memory_committed,
+        )
         size = len(canonical(result.payload if result.status == "ok" else {"error": result.error}).encode())
         self.output_bytes += size
         result.usage["output_bytes"] = size
@@ -871,7 +873,7 @@ class APTStreamEnv:
         """恢复已提交的调查状态，按显式选项重试执行故障。"""
         self._stop_prefetch()
         if task_inputs(state["task"]) != task_inputs(self.task.model_dump()):
-            raise ValueError("resume task mismatch")
+            raise ResumeStateMismatch("resume task mismatch")
         self.detectors = self._detector_runtime
         self.replay = TimeGatedReplayEngine(self.adapter, self.task)
         source_root = Path(state["detector_store"])
@@ -949,6 +951,10 @@ class APTStreamEnv:
         """将新记录与当前调查触发条件匹配。"""
         index = TriggerIndex(records)
         matches = index.match(self.replay.batch, self.visible_until)
+        for hits in matches.values():
+            for hit in hits:
+                if hit["wake_reason"] == "entity_activity":
+                    self.observed_edges.update(hit["matched_observation_refs"])
         return {"records": index.records, "matches": matches}
 
     def remaining(self):
@@ -988,26 +994,22 @@ class APTStreamEnv:
         if kind:
             self.exhaustion[kind] = True
 
-    def reject(self, intended=None, error="invalid decision"):
-        """将非法决策转换为可回传的失败步骤。"""
-        if intended is not None:
-            if isinstance(intended, list):
-                self.calls += max(0, len(intended) - 1)
-            self.step(intended, forced_error=error)
-            self.last_result.feedback = rejection_feedback(error, intended, self.replay.visible.event_ns)
-            return self.observe()
+    def reject(self, intended=None, error="INVALID_ARGUMENT: invalid decision, follow the supplied decision schema."):
+        """记录未执行的决策拒绝，不扣工具预算或伪造调用编号。"""
         self.invalid_streak += 1
-        self._end_limits()
+        feedback = action_feedback(error, intended, self.replay.visible.event_ns)
+        name = intended.get("tool_name") if isinstance(intended, dict) else None
         self.last_result = ToolResult(
-            call_id=f"CALL-{self.calls:06}",
-            tool_name="unparsed",
+            call_id=None,
+            tool_name=name if isinstance(name, str) else None,
             status="invalid",
             visible_until_exclusive=self.replay.visible.event_ns,
             state_version_before=self.version,
             state_version_after=self.version,
-            error=error,
-            feedback=rejection_feedback(error, intended, self.replay.visible.event_ns),
+            error=feedback["message"],
+            feedback=feedback,
         )
+        self._end_limits()
         return self.observe()
 
     def validate(self, call):
@@ -1020,7 +1022,7 @@ class APTStreamEnv:
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
             raise ContractError("event_not_observed")
         if "record_ids" in a and not set(a["record_ids"]) <= (self.evidence.keys() | self.anomalies.keys()):
-            raise PublicValidationError("unknown_retrieval_record: use existing record IDs and the returned page token")
+            raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must contain 'ANOM' or 'EV' record IDs, use 'read_audit_events' with 'event_ids' for observed edges or 'next_page_token' to continue a record page.")
         tr = a.get("time_range")
         if tr and (tr["start"] >= tr["end"] or tr["end"] > now or tr["start"] < self.task.start_ns):
             raise ContractError("invalid_visible_time_range")

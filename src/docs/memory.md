@@ -117,23 +117,53 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 
 ## 预算、触发与失败处理
 
-主决策预算继续由 `configs/agent.yaml` 的 context 管理；摘要配置统一放入其 compaction 子项。以下为初始参数，不是实验最优结论。B 表示模型容量约束下主决策实际输入上限。
+新实验总容量默认262144 token，安全余量1024。设A为总容量减安全余量；普通调查输出占A的10%，摘要输出占A的5%，其余分别作为对应输入预算。实际模型容量仍是上限。thinking属于本轮输出，不作为上一轮历史加入下一轮输入。
 
-| 配置 / 规则 | 初始值及消费者 |
+| 配置／规则 | 当前值与实际消费者 |
 |---|---|
-| keep_recent_decisions | 0；历史批次选择器保护的完整决策数 |
-| trigger_ratio / target_ratio | 0.75 / 0.60；构建器判断历史压力与压缩目标，避免阈值附近反复调用 |
-| max_input_tokens / input_ratio | 8192 / 0.40；摘要请求总输入上限为 min(8192, floor(0.40 × B))，包含提示词和消息包装 |
-| max_output_tokens | 2048；生成后端的摘要总输出上限，含后端计入的 thinking |
-| max_summary_tokens | 1024；摘要正文接收上限 |
-| max_context_tokens / context_ratio | 2048 / 0.12；一次正常决策中摘要及其范围总额为 min(2048, floor(0.12 × B)) |
-| retry_limit / failure_cooldown_decisions | 1 / 4；同批格式修复最多一次，失败后至少经过四个正常决策再尝试 |
+| context.output_ratio | 0.10；调查输出26112，输入235008 |
+| compaction.output_ratio | 0.05；摘要输出13056，输入248064，包含摘要提示词和模板包装 |
+| trigger_ratio／target_ratio | 0.8／0.5；按调查实际输入预算触发，目标约117504 token |
+| summary_target_ratio／summary_limit_ratio | 0.8／0.9；正文目标略低于正文硬限制，显式缩小硬限制时同步缩小提示目标 |
+| retry_limit | 2；总共3次调用：首次＋纠正重试2次 |
+| keep_recent_decisions | 0；保护的完整最近决策数，最新观察与错误始终单独保留 |
+| batch_shrink_factor | 2；真实摘要输入装不下时按完整动作缩小批次，不截断证据页 |
+| retained_memory_ratio | 0.25；为当前案件状态的有界投影分配摘要输入空间 |
 
-流程先分配组件预算、选择工作集，再计数。输入达到触发比例且历史是主要压力来源时摘要，目标是释放实际 token；有未保存的重要调查信息即将被历史淘汰时，也须先摘要。不会因为每个窗口结束就强制调用。若已无可压缩历史，或压力来自笔记、任务、schema、工具页，应缩小对应工作集或分页，不能循环摘要无关历史。
+工作区每轮整理，不等待80%才消除重复展示。LLM摘要只在输入触发或硬超限时按需调用，不在每个窗口末强制执行。接受后重建输入并报告实际前后长度；没有未覆盖历史时不再调用。不为达到50%目标删除必需状态，也不反复处理已经覆盖的同一批动作。
 
-摘要达到目标并不保证整个输入一定可用；静态合同与必要反馈仍放不下时明确报告容量不足。摘要不绕过模型总上下文容量；支持时关闭摘要 thinking，否则限制总输出，截断不算成功。
+格式错误返回正确JSON结构；长度过大时把摘要prompt、最后一次摘要、明确长度要求交给同一模型再压缩。最后一次满足正文硬限制且JSON完整才提交；仍不可用则以summary_error停止，原始历史保留。API请求错误按请求错误处理，不把截断字符串当成可再压缩的合法摘要。摘要调用独立记录，thinking在Qwen中关闭，在GLM-5.3中使用low。
 
-格式失败最多修复一次；保留原有效摘要，失败不推进语义摘要覆盖位置。暂时使用已有结构化记忆、证据索引、覆盖与续页投影，明确这是降级输入，不能用“省略 N 个动作”冒充语义摘要。调用异常记录实际失败和成本；不可恢复的后端故障允许终止，不能声称任意故障均可继续。恢复复用已提交摘要和范围，不无条件重新生成。
+不再按额外摘要展示上限静默删除旧summary，也没有自动omit_history。必要输入仍超限时以context_budget停止并保留检查点；显式no_action_history实验组才不展示操作历史和其派生摘要。旧字段input_ratio、max_context_tokens、context_ratio和failure_cooldown_decisions不属于新配置。
+
+## 统一直接结论与独立消融
+
+结案与完成任务统一直接提交结论和来源，无需先创建一条笔记：
+
+```json
+{"operation":"close","case_id":"CASE-...","outcome":"benign","conclusion":"Observed activity is consistent with routine maintenance.","sources":[{"record_id":"EV-..."}]}
+```
+
+```json
+{"operation":"task","case_id":"CASE-...","task_id":"TASK-...","state":"done","conclusion":"The queried interval contains no executable writes.","sources":[{"record_id":"EV-..."}]}
+```
+
+来源必须存在且已经展示；恶意结案仍需原始证据与有效告警。未完成任务仍须先完成或明确取消。结论及引用进入案件／任务版本记录、检索结果与最终报告，不存成一条隐式笔记。此合同对普通实验及消融一致。
+
+| 独立开关 | 关闭什么 | 保留什么 |
+|---|---|---|
+| no_note_memory | 笔记写入与修改；新实验无笔记可回忆／检索 | 案件、任务、直接结论、证据与告警 |
+| no_task_memory | 任务写入、读取、自动context投影 | 笔记、案件与告警 |
+| no_memory_retrieval | 主动read_memory入口 | 有界自动视图、read_records和原始图查询 |
+| no_event_wakeup | 新事件与事件时间驱动的自动复查 | 手动查询和任务更新；不自动完成等待任务 |
+| no_case_context | 自动案件与相关案件context视图 | 案件身份、输出归属；主动检索独立控制 |
+| no_alert_context | 自动历史告警context视图 | 告警发布、更新、撤回与预测账本 |
+| no_context_deduplication | 正文去重及重复记忆命中复用 | 固定消息协议、字段转换与容量约束 |
+| no_action_history | 操作历史及其摘要进入输入；不再发起服务于该历史视图的摘要 | 最新观察及正式调查记忆 |
+| no_history_compaction | LLM历史摘要调用 | 原始操作历史，超限明确停止 |
+| no_detector | 检测器线索工具和对应模型视图 | 原始溯源查询与调查记忆；不代表删除训练产物 |
+
+重复传入--ablation按AND组合。没有no_case_links总开关，显式案件关联保持可用。组件集合在首次运行前冻结；resume及源检查点续跑不允许切换集合，防止把full组状态带入无笔记等组。原始实验账本始终保留。
 
 ## 独立记账、缓存与学习
 

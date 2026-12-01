@@ -6,6 +6,26 @@ from pathlib import Path
 from queue import Queue
 import re
 import traceback
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from apt_detection_agent.utils.configuration import agent_defaults
+
+
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+class ProgressFormatter(logging.Formatter):
+    """按配置时区显示本地进度时间，不改变调查事件的UTC边界。"""
+
+    def __init__(self, *args, **kwargs):
+        """在处理器装配时读取一次进度时区。"""
+        super().__init__(*args, **kwargs)
+        self.timezone = ZoneInfo(agent_defaults()["progress"]["timezone"])
+
+    def formatTime(self, record, datefmt=None):
+        """使用记录实际创建时间和进度时区格式化日期。"""
+        return datetime.fromtimestamp(record.created, self.timezone).strftime(datefmt or LOG_DATE_FORMAT)
 
 
 class SecretFilter(logging.Filter):
@@ -35,7 +55,7 @@ def configure_logging(*, console_level=logging.INFO):
         handler = logging.StreamHandler()
         handler._apt_console = True
         handler.addFilter(SecretFilter())
-        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        handler.setFormatter(ProgressFormatter("%(asctime)s %(message)s", datefmt=LOG_DATE_FORMAT))
         logger.addHandler(handler)
     handler.setLevel(console_level)
     return logger
@@ -52,7 +72,7 @@ def attach_file_handler(path, *, level=logging.DEBUG, max_bytes=10_000_000, back
     handler = RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
     handler.setLevel(level)
     handler.addFilter(SecretFilter())
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    handler.setFormatter(ProgressFormatter("%(asctime)s %(levelname)s %(name)s %(message)s", datefmt=LOG_DATE_FORMAT))
     queue = Queue()
     sink = handler
     handler = QueueHandler(queue)
@@ -72,3 +92,20 @@ def detach_file_handler(handler):
     handler._listener.stop()
     handler._sink.close()
     handler.close()
+
+
+def format_tool_name(name, arguments):
+    """按工具、操作或检测器、方向展示最多三级调用名称。"""
+    parts = [name or "未执行"]
+    parts.extend(str(arguments[key]) for key in ("operation", "detector_id", "direction") if arguments.get(key))
+    return "/".join(parts[:3])
+
+
+def format_generation_usage(usage):
+    """仅展示已测量的输入输出token和思考耗时，不为未知值填零。"""
+    parts = []
+    if all(isinstance(usage.get(key), (int, float)) for key in ("input_tokens", "output_tokens")):
+        parts.append(f"输入/输出token={usage['input_tokens']}/{usage['output_tokens']}")
+    if isinstance(usage.get("thinking_seconds"), (int, float)):
+        parts.append(f"thinking={usage['thinking_seconds']:.2f}秒")
+    return "｜".join(parts)

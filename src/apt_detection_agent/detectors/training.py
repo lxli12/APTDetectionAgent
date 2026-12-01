@@ -32,13 +32,15 @@ from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.featurization import featurize_velox, featurize_orthrus, featurize_nodlink, featurize_flash, featurize_magic, featurize_ocr, prepare_graph
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.artifacts import ResultStore, update_run
-from apt_detection_agent.utils.configuration import MethodPaths, SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, load_yaml, resource_root
-from apt_detection_agent.utils.runtime import measure_resources, append_metrics, finite_loss, log, log_tqdm
+from apt_detection_agent.utils.configuration import MethodPaths, SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, load_yaml, resource_root, cuda_device
+from apt_detection_agent.utils.runtime import measure_resources, append_metrics, finite_loss, log, log_tqdm, configure_cuda_devices
 from apt_detection_agent.utils.storage import ROOT, atomic_json, load_tensor_artifact, temporary_directory
 
 
 def train(config, datasets_name, detector_name, gpu) -> list[dict]:
     """单次调用只训练指定方法，直接使用服务器 GPU 编号，数据集依次执行。"""
+    configure_cuda_devices((f"cuda:{gpu}",))
+    torch.cuda.set_device(0)
     selected = list(jobs(config, datasets_name, detector_name))
     if not selected:
         raise ValueError("no enabled detector and partition combinations")
@@ -232,12 +234,13 @@ class GraphPreparation:
         root = config.paths(partition, spec.template_id).artifacts
         method = spec.template_id
         settings = {**load_yaml(resource_root() / f"configs/detectors/{method}.yaml")["training"], **execution}
+        settings["device"] = cuda_device(execution["device"])
         with measure_resources("cpu") as preprocessing_cost:
             index_path = prepare_source(params, partition, source, config, work)
             graph_store = prepare_graph(index_path, config, partition)
             prepared = {
                 "velox": lambda: featurize_velox(graph_store, root, settings, partition),
-                "orthrus": lambda: featurize_orthrus(graph_store, root, settings),
+                "orthrus": lambda: featurize_orthrus(graph_store, root, settings, partition),
                 "nodlink": lambda: featurize_nodlink(graph_store, root, settings, partition),
                 "flash": lambda: featurize_flash(graph_store, root, settings),
                 "magic": lambda: featurize_magic(graph_store, root, settings, partition),
@@ -257,7 +260,7 @@ class GraphPreparation:
         )
         runtime = load_yaml(resource_root() / "configs/execution.yaml")["detector_inference"]
         devices = runtime.pop("devices")
-        runtime["device"] = settings["device"] if method == "magic" else devices[method]
+        runtime["device"] = execution["device"] if method == "magic" else devices[method]
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
             runtime.update(load_yaml(MethodPaths.from_method_directory(root).results / "config.yaml")["algorithm"]["stream"])
@@ -301,7 +304,7 @@ class OCRPreparation:
 
     def prepare(self, spec, partition, source, config, work, execution):
         """准备固定窗口来源，再顺序构建 OCR 特征、训练和校准产物。"""
-        params = {**_parameters(spec, partition, source), "device": execution["device"], "cpu_threads": execution["cpu_threads"]}
+        params = {**_parameters(spec, partition, source), "device": cuda_device(execution["device"]), "cpu_threads": execution["cpu_threads"]}
         defaults = load_yaml(resource_root() / "configs/detectors/ocr_apt.yaml")["subgraphs"]
         params["subgraphs"] = {**defaults, **params.get("subgraphs", {})}
         allowed = {"source_index", "source_export", "graph_mode", "subgraphs", "cpu_threads", "device"}
@@ -330,7 +333,7 @@ class OCRPreparation:
 
 
 def train_velox(prepared, output, settings):
-    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    """训练VELOX重构网络，并以正常验证批次的最大分数校准阈值。"""
     cfg, directory, features, graphs = prepared
     output = Path(output)
     device = torch.device(settings["device"])
@@ -392,7 +395,7 @@ def train_velox(prepared, output, settings):
 
 
 def train_orthrus(prepared, output, settings):
-    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    """训练ORTHRUS时序模型，重载权重后用正常验证窗口校准阈值。"""
     cfg, feature_dir, text_path, ids, splits = prepared
     output = Path(output)
     device = torch.device(settings["device"])
@@ -629,7 +632,7 @@ def train_flash(prepared, output, settings):
 
 
 def train_nodlink(prepared, output, settings):
-    """使用已拟合的正常特征训练模型并确定部署阈值。"""
+    """训练NODLINK变分自编码器，并用正常训练进程分数校准加权Q80阈值。"""
     cfg, directory, vectors, names, stability = prepared
     device = torch.device(settings["device"])
     output = Path(output)

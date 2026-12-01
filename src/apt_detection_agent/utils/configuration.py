@@ -1,8 +1,12 @@
-"""读取实验协议、路径和组件配置，提供统一的配置数据类型。"""
+"""读取实验协议、路径和组件配置，并在 CUDA 依赖导入前确定进程设备范围。"""
 
 from __future__ import annotations
 
+import argparse
 import copy
+import json
+import os
+import sys
 from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass
@@ -17,6 +21,203 @@ SEED = EXPERIMENT["seed"]
 TRAIN_PARTITIONS = tuple(EXPERIMENT["train_partitions"])
 TEST_PARTITIONS = tuple(EXPERIMENT["test_partitions"])
 WINDOW_NS = EXPERIMENT["window_minutes"] * 60 * 1_000_000_000
+
+CUDA_ALLOWED_ENV = "APT_CUDA_ALLOWED_DEVICES"
+CUDA_RNG_ENV = "APT_CUDA_RNG_DEVICES"
+CUDA_BOUND_ENV = "APT_CUDA_BOUND"
+
+
+ABLATION_FLAGS = (
+    "no_note_memory", "no_task_memory", "no_memory_retrieval", "no_event_wakeup",
+    "no_case_context", "no_alert_context", "no_context_deduplication", "no_action_history", "no_history_compaction", "no_detector",
+)
+
+
+def ablation_settings(values=None):
+    """在装配时核对独立组件开关，默认均保留组件。"""
+    values = values or {}
+    if set(values) - set(ABLATION_FLAGS) or any(type(value) is not bool for value in values.values()):
+        raise ValueError("INVALID_ARGUMENT: unknown ablation component; choose " + ", ".join(ABLATION_FLAGS))
+    return {name: values.get(name, False) for name in ABLATION_FLAGS}
+
+
+def select_ablations(settings, selected, resume=False):
+    """组合多个独立no开关，并在新实验首次运行前冻结。"""
+    if resume and selected:
+        raise ValueError("UNAVAILABLE: --resume preserves frozen ablations; omit --ablation.")
+    if selected:
+        settings["ablations"] = ablation_settings({**settings.get("ablations", {}), **dict.fromkeys(selected, True)})
+    return settings
+
+
+class ResumeStateMismatch(ValueError):
+    """表示续跑状态与当前配置不匹配，停止恢复并保留原状态。"""
+
+
+def cuda_process_environment(devices, *, rng_devices=None):
+    """按物理卡号限制执行设备，更换卡时保留原随机状态的索引。"""
+    inherited = os.environ.get(CUDA_ALLOWED_ENV, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    allowed = None if inherited is None else [device.strip() for device in inherited.split(",")]
+    selected = []
+    for device in devices:
+        device = str(device)
+        if not device.startswith("cuda"):
+            continue
+        physical = device.partition(":")[2] or (allowed[0] if allowed and allowed[0] else "0")
+        if allowed is not None and physical not in allowed:
+            raise ValueError(f"GPU {physical} is outside CUDA_VISIBLE_DEVICES={inherited}")
+        if physical not in selected:
+            selected.append(physical)
+    rng_indices = selected
+    if rng_devices is not None:
+        rng_indices = list(dict.fromkeys(
+            str(device).partition(":")[2] or "0" for device in rng_devices if str(device).startswith("cuda")
+        ))
+        if len(rng_indices) != len(selected):
+            raise ValueError("GPU override must preserve the number of CUDA RNG streams")
+    return {
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "CUDA_VISIBLE_DEVICES": ",".join(selected),
+        CUDA_RNG_ENV: ",".join(rng_indices),
+        CUDA_BOUND_ENV: "1",
+    }
+
+def cuda_device(device):
+    """将物理设备配置转换为本进程可见范围内的 CUDA 编号。"""
+    device = str(device)
+    if not device.startswith("cuda"):
+        return device
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return device
+    physical = device.partition(":")[2] or visible.split(",")[0]
+    return f"cuda:{visible.split(',').index(physical)}"
+
+
+def agent_cuda_roles(config, llm_gpu, detector_gpu):
+    """分别约束实际启动的本地模型和检测器，不允许角色间回退或忽略参数。"""
+    local = config["policy"].get("kind", "api") == "local"
+    native = config["environment"]["execution"]["profile"] == "cold_integrated"
+    devices = []
+    for name, active, gpu in (("llm", local, llm_gpu), ("detector", native, detector_gpu)):
+        if active and (gpu is None or gpu < 0):
+            raise ValueError(f"--{name}-gpu is required for the active {name} role")
+        if not active and gpu is not None:
+            raise ValueError(f"no active {name} GPU role; omit --{name}-gpu")
+        if active:
+            devices.append(f"cuda:{gpu}")
+    return [], devices
+
+
+def learning_cuda_roles(method, mode, train_gpus, rollout_gpus):
+    """只接受本次训练或采样服务对应的必填设备列表。"""
+    rollout = method == "rl" and mode == "rollout"
+    selected = rollout_gpus if rollout else train_gpus
+    irrelevant = train_gpus if rollout else rollout_gpus
+    flag = "--rollout-gpus" if rollout else "--train-gpus"
+    if not selected or any(gpu < 0 for gpu in selected):
+        raise ValueError(f"{flag} requires nonnegative physical GPU indices")
+    if irrelevant is not None:
+        raise ValueError("specify only the GPU role launched by this command")
+    return [f"cuda:{gpu}" for gpu in selected]
+
+
+def bootstrap_cuda_environment():
+    """仅用轻量配置依赖解析入口，在导入 Torch、Swift 或 vLLM 前限制设备。"""
+    original = getattr(sys, "orig_argv", ())
+    module = original[original.index("-m") + 1] if "-m" in original else None
+    public_entries = {
+        "apt_detection_agent",
+        "apt_detection_agent.learning.sft",
+        "apt_detection_agent.learning.rl",
+        "apt_detection_agent.learning.trajectories",
+        "apt_detection_agent.evaluation.eval_det_base",
+    }
+    if os.environ.get(CUDA_BOUND_ENV) == "1" and module not in public_entries:
+        return
+    if module is None or not module.startswith("apt_detection_agent"):
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        os.environ.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": visible, CUDA_ALLOWED_ENV: visible, CUDA_RNG_ENV: visible, CUDA_BOUND_ENV: "1"})
+        return
+    argv = list(original[original.index("-m") + 2:])
+    action = argv.pop(0) if module == "apt_detection_agent" and argv else module.rsplit(".", 1)[-1]
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--gpu", "--gpus", nargs="+", type=int)
+    parser.add_argument("--llm-gpu", type=int)
+    parser.add_argument("--detector-gpu", type=int)
+    parser.add_argument("--train-gpus", nargs="+", type=int)
+    parser.add_argument("--rollout-gpus", nargs="+", type=int)
+    parser.add_argument("--config", action="append", default=[])
+    parser.add_argument("--set", dest="overrides", action="append", default=[])
+    parser.add_argument("--datasets_name")
+    parser.add_argument("--exp_name")
+    parser.add_argument("--mode", default="train")
+    parser.add_argument("--model", action="append", default=[])
+    parser.add_argument("--models-config", default=MODELS_CONFIG)
+    parser.add_argument("--episodes")
+    parser.add_argument("--execute", action="store_true")
+    args, _ = parser.parse_known_args(argv)
+    requested = [f"cuda:{gpu}" for gpu in args.gpu or ()]
+    if any(gpu < 0 for gpu in args.gpu or ()) or any(gpu is not None and gpu < 0 for gpu in (args.llm_gpu, args.detector_gpu)):
+        raise ValueError("GPU arguments must be nonnegative physical indices")
+    process_devices, allowed_devices = [], requested.copy()
+    help_only = any(value in {"-h", "--help"} for value in argv)
+    if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] == "run")):
+        paths = args.config if action == "agent" else [MethodPaths(agent_root(args.datasets_name, args.exp_name), "agent").results / "config.yaml"]
+        config = load_configuration(paths, args.overrides)
+        if requested:
+            raise ValueError("Agent roles require separate --llm-gpu and --detector-gpu, not --gpu")
+        process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu)
+    elif not help_only and action == "detector" and argv and argv[0] == "train":
+        if not requested:
+            raise ValueError("Detector training requires --gpu")
+        process_devices = requested[:1]
+    elif not help_only and action in {"sft", "rl"}:
+        if requested:
+            raise ValueError("training and rollout require separate --train-gpus or --rollout-gpus")
+        allowed_devices = learning_cuda_roles(action, args.mode, args.train_gpus, args.rollout_gpus)
+    elif not help_only and action == "trajectories" and argv and argv[0] in {"generate", "batch"}:
+        models = model_registry(args.models_config)
+        if argv[0] == "generate":
+            config = load_configuration(args.config)
+            config["policy"] = models[args.model[0]]["policy"]
+            process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu)
+        elif args.execute:
+            episodes = json.loads(Path(args.episodes).read_text())
+            local_policies = [models[name]["policy"] for name in args.model if models[name]["policy"].get("kind", "api") == "local"]
+            local = bool(local_policies)
+            native = any(
+                episode["task"]["partition"] == args.datasets_name
+                and episode["environment"]["execution"]["profile"] == "cold_integrated"
+                and not episode["environment"]["execution"].get("cache_root")
+                for episode in episodes
+            )
+            roles = {"policy": {"kind": "local" if local else "api"}, "environment": {"execution": {"profile": "cold_integrated" if native else "warm_cached"}}}
+            process_devices, allowed_devices = agent_cuda_roles(roles, args.llm_gpu, args.detector_gpu)
+    if help_only:
+        allowed_devices = []
+    scope = cuda_process_environment(allowed_devices)
+    process = cuda_process_environment(process_devices)
+    os.environ.update({**process, CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"]})
+
+
+def load_configuration(paths, overrides=()):
+    """合并配置和点路径覆盖，供轻量启动及正式运行共同消费。"""
+    combined = {}
+    for path in paths:
+        layer = load_yaml(Path(path))
+        if not isinstance(layer, dict):
+            raise ValueError("configuration file must contain a mapping")
+        combined = merge(combined, layer)
+    for item in overrides:
+        key, separator, value = item.partition("=")
+        if not separator or any(not part for part in key.split(".")):
+            raise ValueError("override must be dotted.path=value")
+        layer = yaml.safe_load(value)
+        for part in reversed(key.split(".")):
+            layer = {part: layer}
+        combined = merge(combined, layer)
+    return resolve_root_paths(combined)
 
 
 class Contract(BaseModel):
@@ -116,16 +317,36 @@ class MethodPaths:
 
 
 def context_settings(options=None):
-    """模型仅提供容量和分词信息，数值预算统一读取 agent.yaml 默认配置。"""
+    """合并统一默认与实验冻结值，恢复不覆盖已有容量及思考设置。"""
     defaults = agent_defaults()["context"]
     merged = {**defaults, **(options or {})}
     tokenizer = {**defaults["tokenizer"], **merged.get("tokenizer", {})}
     tokenizer["chat_template_kwargs"] = {**defaults["tokenizer"]["chat_template_kwargs"], **tokenizer.get("chat_template_kwargs", {})}
     merged["tokenizer"] = tokenizer
     merged["compaction"] = {**defaults["compaction"], **merged.get("compaction", {})}
-    for name in ("context_window_tokens", "max_input_tokens", "max_output_tokens", "safety_margin_tokens"):
-        merged[name] = defaults[name]
     return merged
+
+
+def context_budgets(options, capacity=None):
+    """在装配时按单一容量与用途比例派生预算，显式冻结值优先。"""
+    options = copy.deepcopy(options)
+    capacity = min(options["context_window_tokens"], capacity) if capacity is not None else options["context_window_tokens"]
+    available = capacity - options["safety_margin_tokens"]
+    for ratio in (options["output_ratio"], options["compaction"]["output_ratio"]):
+        if not 0 < ratio < 1:
+            raise ValueError("INVALID_ARGUMENT: output_ratio must be between 0 and 1.")
+    options["max_output_tokens"] = int(available * options["output_ratio"]) if options.get("max_output_tokens") is None else options["max_output_tokens"]
+    options["max_input_tokens"] = available - options["max_output_tokens"] if options.get("max_input_tokens") is None else options["max_input_tokens"]
+    compaction = options["compaction"]
+    compaction["max_output_tokens"] = int(available * compaction["output_ratio"]) if compaction.get("max_output_tokens") is None else compaction["max_output_tokens"]
+    compaction["max_input_tokens"] = available - compaction["max_output_tokens"] if compaction.get("max_input_tokens") is None else compaction["max_input_tokens"]
+    compaction["max_summary_tokens"] = int(compaction["max_output_tokens"] * compaction["summary_limit_ratio"]) if compaction.get("max_summary_tokens") is None else compaction["max_summary_tokens"]
+    return options
+
+
+def summary_target_tokens(compaction):
+    """按有效正文硬限制缩放软目标，避免显式下调上限后提示仍要求更长摘要。"""
+    return min(int(compaction["max_output_tokens"] * compaction["summary_target_ratio"]), int(compaction["max_summary_tokens"] * compaction["summary_target_ratio"] / compaction["summary_limit_ratio"]))
 
 
 def resource_root():

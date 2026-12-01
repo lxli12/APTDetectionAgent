@@ -16,7 +16,7 @@ from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task
 from apt_detection_agent.environment.tools.interface import model_schema
 from apt_detection_agent.environment.tools.feedback import utc_ns
 from apt_detection_agent.environment.tools.registry import model_tools
-from apt_detection_agent.utils.configuration import agent_defaults, resource_root
+from apt_detection_agent.utils.configuration import agent_defaults, resource_root, context_settings, context_budgets, ablation_settings, summary_target_tokens
 from apt_detection_agent.utils.storage import canonical, digest
 
 
@@ -27,21 +27,20 @@ class CompactionConfig(BaseModel):
     keep_recent_decisions: int = Field(ge=0)
     trigger_ratio: float = Field(gt=0, le=1)
     target_ratio: float = Field(gt=0, lt=1)
+    output_ratio: float = Field(gt=0, lt=1)
+    summary_target_ratio: float = Field(gt=0, lt=1)
+    summary_limit_ratio: float = Field(gt=0, lt=1)
     max_input_tokens: int = Field(gt=0)
-    input_ratio: float = Field(gt=0, le=1)
     max_output_tokens: int = Field(gt=0)
     max_summary_tokens: int = Field(gt=0)
-    max_context_tokens: int = Field(gt=0)
-    context_ratio: float = Field(gt=0, le=1)
     retry_limit: int = Field(ge=0)
-    failure_cooldown_decisions: int = Field(ge=0)
     batch_shrink_factor: int = Field(gt=1)
     retained_memory_ratio: float = Field(gt=0, le=1)
 
     @model_validator(mode="after")
     def budget_order(self):
         """触发与目标形成滞回，正文不超过输出额度。"""
-        if self.target_ratio >= self.trigger_ratio or self.max_summary_tokens > self.max_output_tokens:
+        if self.target_ratio >= self.trigger_ratio or self.max_summary_tokens > self.max_output_tokens or self.summary_target_ratio >= self.summary_limit_ratio:
             raise ValueError("invalid compaction budget order")
         return self
 
@@ -49,13 +48,22 @@ class CompactionConfig(BaseModel):
 class ContextBudgetExceeded(ValueError):
     """必需上下文超过预算；与实现错误分开处理。"""
 
+    def __init__(self, message, serialized_token_count):
+        """携带本次已计算的输入长度，供压缩前后统计复用。"""
+        super().__init__(message)
+        self.serialized_token_count = serialized_token_count
+
 
 class JSONFormatter:
     """将模型可见调查视图、工具目录和系统提示组织为聊天消息。"""
 
+    def __init__(self, deduplicate=True):
+        """配置正文复用与记录去重；协议字段转换始终保留。"""
+        self.deduplicate = deduplicate
+
     def format(self, context: dict, tools: list[dict], system: str) -> list[dict]:
-        """投影模型字段并消除重复正文，保留可回溯的记录身份。"""
-        body = deduplicate_records(model_view(reuse_memory_hits(context)))
+        """投影模型字段，可消融正文去重而不改变消息协议。"""
+        body = deduplicate_records(model_view(reuse_memory_hits(context))) if self.deduplicate else model_view(context)
         body = decision_view(body, tools) if "investigation" in body else body
         if "investigation" in body:
             state = body["investigation"]
@@ -105,25 +113,22 @@ class ContextBuilder:
         model_context=None,
         scheduler=None,
         formatter: Formatter | None = None,
-        disable_memory=False,
-        disable_detector=False,
-        disable_history=False,
-        disable_compaction=False,
+        ablations=None,
         compaction=None,
+        compaction_identity=None,
     ):
         """绑定调度、格式化和真实 token 计数接口，配置独立消融选项。"""
-        self.compaction = CompactionConfig.model_validate({**agent_defaults()["context"]["compaction"], **(compaction or {})}).model_dump()
-        self.disable_memory = disable_memory
-        self.disable_detector = disable_detector
-        self.disable_history = disable_history
-        self.disable_compaction = disable_compaction
+        limits = context_budgets(context_settings({"compaction": compaction or {}}))
+        self.compaction = CompactionConfig.model_validate(limits["compaction"]).model_dump()
+        self.compaction_identity = copy.deepcopy(compaction_identity if compaction_identity is not None else self.compaction)
+        self.ablations = ablation_settings(ablations)
         if token_budget is None:
-            limits = agent_defaults()["context"]
+            limits = context_budgets(context_settings())
             token_budget = limits["max_input_tokens"] or (
                 limits["context_window_tokens"] - limits["max_output_tokens"] - limits["safety_margin_tokens"]
             )
         self.scheduler = scheduler or Scheduler()
-        self.formatter = formatter or JSONFormatter()
+        self.formatter = formatter or JSONFormatter(deduplicate=not self.ablations["no_context_deduplication"])
         if type(token_budget) is not int or token_budget <= 0:
             raise ValueError("context token budget must be a positive integer")
         self.token_budget = token_budget
@@ -132,8 +137,8 @@ class ContextBuilder:
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
         self._recent_results = {}
 
-    def build(self, observation, memory, registry, *, result_presenter=None, allow_paging=False, page_limit=None, omit_history=False):
-        # 1. 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
+    def build(self, observation, memory, registry, *, result_presenter=None, allow_paging=False, page_limit=None):
+        # 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
         """依次选择工具、调查内容、历史及分页；只有完整输入满足预算才返回展示回执。"""
         persisted_memory = memory
         preview = memory.context_preview()
@@ -152,9 +157,6 @@ class ContextBuilder:
                     observation["last_result"] = result_presenter(observation["last_result"], action, page_limit)
         if observation.get("last_result"):
             environment_receipt = observation["last_result"].pop("_display_receipt", {})
-        if self.disable_memory:
-            start = (observation.get("window") or {}).get("window_start", observation["visible_until_exclusive"])
-            memory = memory.context_view(start)
         registry = registry.filtered(observation.get("available_tools", registry.specs))
         now = observation["visible_until_exclusive"]
         focus = self.scheduler.select(memory, now)
@@ -164,14 +166,14 @@ class ContextBuilder:
         window = observation.get("window") or {}
         needs_detector = (
             bool(control and observation.get("catalog"))
-            and not self.disable_detector
+            and not self.ablations["no_detector"]
             and not control.get("submission_required")
             and not has_window_detector_result(memory.queries, window, now)
         )
         if needs_detector:
             tools = [t for t in tools if t["name"] == "query_detector"]
 
-        # 2. 选择焦点案件与当前问题，接入最新工具返回的完整页。
+        # 选择焦点案件与当前问题，接入最新工具返回的完整页。
         case = memory.cases.get(focus)
         cards = {}
         record_rows = copy.deepcopy((observation.get("last_result") or {}).get("payload", {}).get("records", []))
@@ -185,7 +187,7 @@ class ContextBuilder:
         notes = [copy.deepcopy(n) for n in memory.notes.values() if n["case_id"] == focus]
         if task and task.get("hypothesis_ids"):
             wanted = set(task["hypothesis_ids"])
-            notes = [n for n in notes if n["kind"] == "finding" or n["note_id"] in wanted or n["note_id"] == task.get("completion_note_id")]
+            notes = [n for n in notes if n["kind"] == "finding" or n["note_id"] in wanted]
         observation_view = {
             k: copy.deepcopy(observation[k])
             for k in ("window", "visible_until_exclusive", "done", "last_result", "loop_control")
@@ -199,14 +201,15 @@ class ContextBuilder:
                 last["payload"] = {k: v for k, v in last.get("payload", {}).items() if k != "records"}
         if needs_detector:
             observation_view["loop_control"]["current_detector_query_required"] = True
-        # 3. 公开环境与本轮调查内容分开；执行校验不依赖展示路径。
+        # 公开环境与本轮调查内容分开；执行校验不依赖展示路径。
         body = {
             "environment": {
                 "time_standard": "UTC; ranges are [start,end), end excluded",
+                "disabled_components": observation.get("disabled_components", []),
                 "history_start_ns": observation.get("history_start_ns"),
                 "schema": observation.get("schema", {}),
-                "detector_catalog": ([] if self.disable_detector else observation.get("catalog", [])),
-                "detector_processing": ({} if self.disable_detector else observation.get("detector_processing", {})),
+                "detector_catalog": ([] if self.ablations["no_detector"] else observation.get("catalog", [])),
+                "detector_processing": ({} if self.ablations["no_detector"] else observation.get("detector_processing", {})),
             },
             "investigation": {
                 "observation": observation_view,
@@ -222,6 +225,8 @@ class ContextBuilder:
                             "source_refs",
                             "seed_entities",
                             "links",
+                            "conclusion",
+                            "conclusion_sources",
                             "wake_matches",
                         )
                         if k in case
@@ -265,16 +270,17 @@ class ContextBuilder:
         shared = [{"shared_ref": key, "record_ids": sorted(set(refs))} for key, refs in navigation.items() if len(set(refs)) > 1]
         if shared:
             body["investigation"]["related_leads"] = shared
-        if queries and not self.disable_detector:
+        if queries and not self.ablations["no_detector"]:
             body["investigation"]["detector_queries"] = queries
         # 已摘要历史按范围选取，最新结果不重复展示。
-        body["investigation"].update(history_view(memory, last, self.disable_history or omit_history))
+        body["investigation"].update(history_view(memory, last, self.ablations["no_action_history"]))
         protected = self.compaction["keep_recent_decisions"]
         recent = memory.queries[-protected:] if protected else []
-        selected = {q["decision_id"]: q for q in recent[:-1]}
+        selected = dict(enumerate(recent[:-1], len(memory.queries) - len(recent)))
         retained_paths = set()
-        for item in body["investigation"]["history"]:
-            query = selected.get(item["decision_id"])
+        history = body["investigation"]["history"]
+        for index, item in enumerate(history, len(memory.queries) - len(history)):
+            query = selected.get(index)
             if query and query.get("result_ref"):
                 item["result"] = saved_result(query, self._recent_results)
                 item["result_location"] = "result"
@@ -286,7 +292,7 @@ class ContextBuilder:
             if t["state"] not in {"done", "cancelled"} and (not task or t["task_id"] != task["task_id"])
         ]
         members = {n for c in cards.values() for n in c.get("node_uuids", [])}
-        related = memory.related_cases(members)
+        related = [] if self.ablations["no_case_context"] else memory.related_cases(members)
         body["investigation"]["related_cases"] = related
         associations = {row["case_id"] for row in related}
         body["investigation"]["alerts"] = [
@@ -335,17 +341,19 @@ class ContextBuilder:
                         **sliced["page"],
                         "next_page_token": sliced.get("next_page_token"),
                     }
+        if self.ablations["no_case_context"]:
+            body["investigation"]["focus_case"] = None
+            body["investigation"]["related_cases"] = []
+            body["investigation"].get("memory_pages", {}).pop("related_cases", None)
+        if self.ablations["no_alert_context"]:
+            body["investigation"]["alerts"] = []
+            body["investigation"].get("memory_pages", {}).pop("alerts", None)
         for alert in body["investigation"].get("alerts", []):
             nodes = alert.get("nodes", [])
             alert["nodes_complete"] = len(nodes) <= memory_limit
             alert["node_count"] = len(nodes)
             alert["nodes"] = nodes[:memory_limit]
         system = load_prompt("system")
-        summaries = body["investigation"].get("history_summary", [])
-        limit = min(self.compaction["max_context_tokens"], int(self.token_budget * self.compaction["context_ratio"]))
-        while summaries and self.count(json.dumps(summaries, ensure_ascii=False)) > limit:
-            summaries.pop(0)
-
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
         pending_pages = page_coverage(body, persisted_memory.presented_pages)
         messages = self.formatter.format(body, tools, system)
@@ -374,10 +382,10 @@ class ContextBuilder:
                     result_presenter=result_presenter,
                     allow_paging=True,
                     page_limit=max(1, current // 2),
-                    omit_history=omit_history,
                 )
             raise ContextBudgetExceeded(
-                "current investigation state and complete result page exceed input budget; reduce configured tool page size"
+                "current investigation state and complete result page exceed input budget; reduce configured tool page size",
+                actual,
             )
         included = set(cards)
         for card in cards.values():
@@ -386,8 +394,7 @@ class ContextBuilder:
                 included.update(card.get("edge_ids", []))
         if focus:
             included.add(focus)
-        # 展示覆盖累积保存，后续裁剪不使已读取记录失去引用资格。
-        # 6. 只有能放进本轮输入的卡片才登记展示覆盖，随后生成供执行层校验的引用集合。
+        # 只登记本轮实际展示的成员，并保留累计覆盖，避免后续分页使已有引用失效。
         displayed = {
             key: {field: card.get(field, []) for field in ("node_uuids", "edge_ids")}
             for key, card in cards.items()
@@ -437,11 +444,6 @@ class ContextBuilder:
         """按完整决策构造独立摘要批次，读取实际展示过的工具结果。"""
         original_covered = memory.summaries.get("history", {}).get("count", 0)
         covered = original_covered
-        if self.disable_memory:
-            start = (observation.get("window") or {}).get("window_start", observation["visible_until_exclusive"])
-            covered = max(
-                covered, next((i for i, q in enumerate(memory.queries) if q["visible_until_exclusive"] > start), len(memory.queries))
-            )
         end = len(memory.queries) - self.compaction["keep_recent_decisions"]
         if end <= covered:
             return None
@@ -506,22 +508,28 @@ class ContextBuilder:
     @property
     def compaction_input_limit(self):
         """返回包含提示词与消息包装的摘要输入上限。"""
-        return min(self.compaction["max_input_tokens"], int(self.token_budget * self.compaction["input_ratio"]))
+        return self.compaction["max_input_tokens"]
 
-    def compaction_retry(self, context, error):
-        """使用恢复模板的重试部分反馈单次摘要格式错误。"""
+    def compaction_retry(self, context, error, response=None):
+        """长度错误重压上次摘要，格式错误保留原批次并附上纠正提示。"""
         _, _, retry = load_prompt("history_compaction").partition("--- RETRY ---")
-        return self._compaction_input(context["body"], retry.replace("{{error}}", error).strip())
+        body = context["body"]
+        if error.startswith("LENGTH_LIMIT:") and isinstance(response, dict) and isinstance(response.get("summary"), str):
+            body = {"scope": body["scope"], "previous_summary": response["summary"]}
+        return self._compaction_input(body, retry.replace("{{error}}", error).strip())
 
     def _compaction_input(self, body, feedback=None):
         """使用同一分词计数器和生成预算格式化摘要请求。"""
         system, _, _ = load_prompt("history_compaction").partition("--- RETRY ---")
+        target = summary_target_tokens(self.compaction)
+        system = system.replace("{{summary_target_words}}", str(int(target * 0.6))).replace("{{summary_target_tokens}}", str(target)).replace("{{summary_limit_tokens}}", str(self.compaction["max_summary_tokens"]))
         messages = self.formatter.format(body, [], system.strip())
         if feedback:
             messages.append({"role": "user", "content": feedback})
-        actual = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        actual = self.message_counter(messages, thinking=False) if self.message_counter else self.count(canonical(messages))
         context = {
             "purpose": "history_compaction",
+            "thinking": False,
             "decision_schema": {
                 "type": "object",
                 "properties": {"summary": {"type": "string"}},
@@ -584,7 +592,6 @@ def history_view(memory, last, disabled):
         item = {
             k: copy.deepcopy(query.get(k))
             for k in (
-                "decision_id",
                 "case_id",
                 "tool",
                 "arguments",
@@ -598,6 +605,7 @@ def history_view(memory, last, disabled):
             )
             if query.get(k) is not None
         }
+        item["decision_id"] = query["decision_id"]
         item["decision_summary"] = (query.get("requested_decision") or {}).get("decision_summary")
         if index == len(memory.queries) - 1 and last:
             item["page"] = copy.deepcopy(last.get("page", {}))

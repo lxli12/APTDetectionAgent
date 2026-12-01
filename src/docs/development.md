@@ -1,6 +1,6 @@
 # 开发与实验流程
 
-更新日期：2026-11-29。以下命令对应当前实现；历史日志保留在本地 `archive/`，不作为当前操作流程或实验结论。
+更新日期：2026-12-01。当前 GPU 入口必须分别指定本地模型 `--llm-gpu`、检测器 `--detector-gpu`、训练 `--train-gpus` 或 rollout `--rollout-gpus`；独立检测器仍使用 `--gpu`。本页较早的模型预检和命令记录保留当时写法，当前启动与续跑以 README 和 docs/sft-rl.md 的角色参数为准；无设备声明的库导入默认隐藏全部 GPU。历史日志保留在本地 `archive/`，不作为当前实验结论。
 
 ## 准备输入与共享产物
 
@@ -19,7 +19,7 @@ bash scripts/run_detectors.sh \
   --datasets_name theia_e3 --detector_name velox --gpu 6 --exp_name 26112802
 ```
 
-数据集、方法、GPU 和实验名必填；方法为 `velox`、`orthrus`、`nodlink` 或 `ocr_apt`。同一次调用内部顺序处理指定数据集，不创建训练进程池。`--gpu 6` 使用服务器编号 6；脚本不把它映射为 0。CPU 和词向量线程分别由 `configs/execution.yaml` 配置。
+数据集、方法、GPU 和实验名必填；方法为 `velox`、`orthrus`、`nodlink` 或 `ocr_apt`。同一次调用内部顺序处理指定数据集，不创建训练进程池。`--gpu 6` 指定服务器物理卡 6；进程只暴露该卡，内部使用逻辑 cuda:0。CPU 和词向量线程分别由 `configs/execution.yaml` 配置。
 
 先完成共享准备，再在不同 tmux 中选择不同方法和可用 GPU。方法产物、日志和锁分开，共享输入复用。缺少共享输入时，训练提示先运行数据准备脚本。已完成方法直接复用；中断的方法可以重新指定后运行，但不提供训练 epoch 级恢复，不能把重启未完成方法说成续接其优化器。
 
@@ -42,15 +42,51 @@ bash scripts/run_detectors.sh status --datasets_name theia_e3 --detector_name ve
 ```bash
 bash scripts/eval_det_base.sh --datasets_name theia_e3 --exp_name 26112802 --detector_name velox --gpu 6
 bash scripts/run_agent.sh prepare --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802 --model glm-5.3
-bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802 --detector-gpu 6
 bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --exp_name 26112802
 ```
 
 共享图和 detector 继续保存在 `outputs/<datasets_name>/<prepare_path>/`；调查结果独立写入 `outputs/<datasets_name>/agent/<exp_name>/`。`prepare_path` 是必填准备目录名，不是绝对路径。
 
-学校服务器默认：`run_agent.sh` 清除 GPU 可见性映射，`configs/execution.yaml` 的 `detector_inference.devices` 使用原始编号 GPU 6。prepare 从该配置读取本次推理资源，不沿用旧部署中的设备设置。GLM 分词器默认从 `@model_root/llm-models/glm-5.3-tokenizer` 加载，需事先上传，API 密钥仍通过 `ZHIPU_API_KEY` 提供。这些默认值用于新 prepare；已保存调查配置不会随源码更新自动改写。新建实时推理实验可通过 `prepare --detector-gpu 5 --detector-python /workspace/APTDetectionAgent/.venv/bin/python` 覆盖本次全部原生检测器的设备和解释器，参数进入保存的后端描述及 execution_profile 哈希，不修改共享配置；四路并发数量仍由 execution.yaml 的 workers 控制。复用已缓存线索的分支不启动检测器，因此拒绝这两个参数。
+运行和续跑必须按角色显式指定物理卡号：本地模型使用 --llm-gpu，原生检测器使用 --detector-gpu；API 模型不接受 --llm-gpu。启动脚本保留已有可见设备限制，轻量入口在导入 CUDA 依赖前设置进程范围。每个检测器子进程只看见自己指定的卡，父进程不会因快照或清缓存访问检测器卡。prepare 中的设备只作为冻结来源身份，run 参数只覆盖本次执行设备，不改任务、模型、产物身份和检查点恢复校验。GLM 分词器仍从已上传的 @model_root/llm-models/glm-5.3-tokenizer 读取，API 密钥仍通过 ZHIPU_API_KEY 提供。
 
-先完成本次配置启用的 detector。`prepare` 只准备 Agent 任务，`run` 才启动调查；模型凭据由对应环境变量提供。Agent 的 detector 推理并发和设备独立读取 `detector_inference`，不会随某个训练命令的 GPU 参数改变。
+先完成本次配置启用的 detector。`prepare` 只准备 Agent 任务，`run` 才启动调查；模型凭据由对应环境变量提供。Agent 的 detector 并发仍读取 detector_inference.workers，实际运行设备由本次 --detector-gpu 指定，不从 LLM 或训练角色回退。
+
+## 按角色指定 GPU 并恢复现有调查
+
+以下为 theia_e3 的三个现有实验续跑命令。在各自容器 tmux 窗口先正常结束旧进程，上传新源码后执行；上传不会让旧进程自动切换设备或释放 CUDA 上下文。保留 outputs、数据和外层环境，不重新 prepare。
+
+```bash
+cd /workspace/APTDetectionAgent/src
+
+# GLM 通过 API 调用，仅检测器使用物理卡 5。
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name glm-5-3_test_26113003 \
+  --detector-gpu 5 --resume
+
+# Qwen3.5-9B 的 LLM 与检测器分别显式指定为物理卡 4。
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen3-5-9b_test_26113003 \
+  --llm-gpu 4 --detector-gpu 4 --resume
+
+# Qwen3.8-27B 的 LLM 与检测器分别显式指定为物理卡 6。
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen3-8-27b_test_26113003 \
+  --llm-gpu 6 --detector-gpu 6 --resume
+```
+
+LLM 与检测器可以使用不同卡，例如 --llm-gpu 4 --detector-gpu 6。两者互不回退；API 不接受 --llm-gpu，只读 detector 缓存的分支不接受 --detector-gpu。SFT/RL 训练必须传 --train-gpus，独立 rollout 服务必须传 --rollout-gpus；这些参数也不能互相替代。多卡列表使用空格分隔。用户无需设置 CUDA_VISIBLE_DEVICES，程序在导入 Torch、Swift、vLLM 前设置本进程范围，再将对应角色的设备范围交给子进程。
+
+本次执行设备覆盖不改冻结配置、模型路径、任务和后端资源身份。GPU 随机状态按冻结来源的槽位保存，并恢复到本次实际执行卡；不会为了恢复其他卡的状态创建上下文。恢复仍从最近提交的窗口检查点继续，未提交窗口内的调查需要重做，已提交的检测器窗口按现有机制复用。
+
+六种检测器（NodLink、Orthrus、Velox、OCR-APT、FLASH、MAGIC）的运行注册表和窗口状态统一按实际资源路径关联，执行设置直接比较原值，不再用资源内容或设备描述哈希阻断恢复。设备映射不改变冻结描述。现有快照没有 resource_paths 字段时沿用该实验冻结配置指定的资源，不将旧哈希解释成路径，也不改写旧快照。逻辑协议标识、异常记录 ID 和算法本身使用的摘要继续保留。
+
+独立检测评估启动时一次检查最终指标、窗口汇总、评分清单和实际资源记录。能确认完成且设备匹配时复用；其余情况覆盖该方法的评分和评估报告，从第一个测试窗口重新推理，不重新训练检测器。保留 resources.json 中真实训练记录，不补造缺失统计。状态模型的独立评估没有逐窗口续跑入口，不能跳过中断前的评分目录直接继续。
+
+Agent run 和轨迹采集采用相同规则：最终报告、终止状态、配置和实际执行设备记录完整时复用；普通 run 遇到不完整产物时覆盖本实验的调查输出后重做。--resume 优先恢复检查点；没有检查点或状态不兼容时清理本实验调查运行状态后重新执行一次。有效断点继续恢复。覆盖仅涉及本实验 runtime/agent、traces/agent、predictions/agent、logs/agent、调查结果及其自有的检测器窗口缓存，保留冻结配置、共享预处理、检测器训练权重和作为输入的外部缓存。模型加载、数据读取、显存不足等实际运行错误仍正常报告。执行前结束写入相同输出目录的旧进程。
 
 ## 分支调查与同一运行恢复
 
@@ -80,7 +116,7 @@ bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 -
 
 ## 模型配置、重试与统一消息
 
-`configs/agent.yaml` 只管理模型无关的调查配置，`configs/models.yaml` 管理模型接入和容量元数据。prepare 可用 `--models-config` 选择模型注册表；轨迹 generate、batch 使用同一注册表。运行统一预算仍是 Agent 配置中的 32768 总容量、23552 输入、8192 输出和 1024 余量，不被模型宣称容量放大。
+`configs/agent.yaml` 只管理模型无关的调查配置，`configs/models.yaml` 管理模型接入和容量元数据。prepare 可用 `--models-config` 选择模型注册表；轨迹 generate、batch 使用同一注册表。新实验预算统一为Agent配置中的262144总容量，先预留1024，再按调查10%／摘要5%分配输出，输入为对应剩余部分，不被模型宣称容量放大。
 
 API 每次请求等待 60 秒，首次失败后最多额外重试 10 次，退避从 5 秒按倍率 2 增长、最多 30 秒；参数只在 `defaults.api` 维护。重试属于同一次模型调用，不执行工具、不增加调查 step；成功响应保留原始结果和解析对象，失败尝试记录在响应元数据中。认证、权限、参数和额度耗尽不重试。终端打印错误正文、业务码、请求标识及重试进度；详情仍保存到轨迹。
 
@@ -429,6 +465,8 @@ PY
 
 ### 6. RL 后端短生成检查
 
+下方`max_model_len=32768`仅为短生成预检限定服务容量，不能证明完整context可运行。当前Agent新实验默认总容量为256K，预算以`configs/agent.yaml`为准；旧预检参数不作为Agent默认值。
+
 只在此测试进程及其子进程中把物理 GPU 4 映射为可见设备 0。vLLM 使用 spawn 时必须从可重新导入的真实文件启动，并将模型初始化放在 main 入口保护内；不能用 `python - <<'PY'` 直接运行，否则子进程会尝试读取不存在的 `<stdin>`。下面只在外层 `.cache` 生成临时预检文件，不增加公开源码。
 
 ```bash
@@ -534,6 +572,8 @@ unset CUDA_VISIBLE_DEVICES
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 cd src
 python - <<'PY'
+import os
+os.environ.update(CUDA_VISIBLE_DEVICES='', APT_CUDA_ALLOWED_DEVICES='4', APT_CUDA_BOUND='1')
 from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_model
 from apt_detection_agent.agent.model_adapter import chat_messages
@@ -541,11 +581,14 @@ from apt_detection_agent.utils.configuration import load_yaml
 
 config = model_settings(load_yaml('configs/agent.yaml'), 'local')
 config['policy'].update(base_model_path='/workspace/llm-models/Qwen3.5-9B', device='cuda:4')
-policy, builder = get_model(config)
-response = policy.act({'messages': chat_messages('只返回一个 JSON 对象。', {'request': '请返回 {"ok": true}'}), 'max_output_tokens': 1024})
-assert response.decision == {'ok': True}, response.decision
-print('Qwen 真实权重、官方模板与项目 LocalPolicy 生成通过：', policy.model.device)
-print('统一上下文预算：', builder.model_context['context_window'])
+policy, builder = get_model(config, output='../runtime/vllm-preflight')
+try:
+    response = policy.act({'messages': chat_messages('只返回一个 JSON 对象。', {'request': '请返回 {"ok": true}'}), 'max_output_tokens': 1024})
+    assert response.decision == {'ok': True}, response.decision
+    print('Qwen 真实权重与vLLM生成通过：', policy.options['device'])
+    print('统一上下文预算：', builder.model_context['context_window'])
+finally:
+    policy.close()
 PY
 bash scripts/run_agent.sh prepare \
   --datasets_name theia_e3 --prepare_path 26112802 \
@@ -560,7 +603,7 @@ bash scripts/run_agent.sh run \
 )
 ```
 
-两次实验均采用配置中的四个检测器及 workers=4。准备资源继续读取外层 `outputs/theia_e3/26112802`，新实验分别写入 `outputs/theia_e3/agent/<exp_name>`，不会覆盖旧实验。实验名已存在时使用新的名字，不在旧配置上强行重新 prepare。短生成只能验证短输入路径，完整 32K 调查和 SFT/RL 的显存与训练结果仍须由真实运行确认。
+两次实验均采用配置中的四个检测器及 workers=4。准备资源继续读取外层 `outputs/theia_e3/26112802`，新实验分别写入 `outputs/theia_e3/agent/<exp_name>`，不会覆盖旧实验。实验名已存在时使用新的名字，不在旧配置上强行重新 prepare。短生成只能验证短输入路径；当前新实验默认256K，完整容量下的调查与SFT/RL显存、生成及训练结果仍须通过真实运行确认。
 
 ```bash
 tmux ls
@@ -635,3 +678,21 @@ API 请求沿用统一等待和重试额度；包括历史摘要在内的模型�
 `manage_alert.nodes` 只提交有证据支持恶意行为的节点；每个 reason 解释该节点的具体恶意行为及引用依据，与合理的良性解释区分。证据图中的全部实体、受害对象和普通工具不能仅因发生交互就加入 `predicted_malicious_nodes`；完整关系仍保存在原始证据和调查记忆中。system prompt、告警工具合同和历史压缩提示词使用同一口径。现有来源检查只核对证据归属，不宣称自动验证语义上的恶意性。
 
 统一 `model_adapter.parse_decision` 接受完整 JSON 对象，或仅包裹该对象的单个完整 json／无语言代码块；不截取解释文字中的 JSON，不接受多个对象或未闭合代码块。API、本地推理和训练 rollout 继续复用该适配；原始响应保持不变。模型仍被要求直接输出 JSON，代码块兼容仅处理输出包装。
+
+## 当前工具合同与组合消融
+
+普通实验和消融统一直接提交结论与证据引用；结案／任务完成不再依赖笔记ID。新实验可在prepare或首次run重复传入--ablation，例如：
+
+```bash
+bash scripts/run_agent.sh prepare \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name glm_no_notes_tasks --model glm-5.3 \
+  --ablation no_note_memory --ablation no_task_memory
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name glm_no_notes_tasks --detector-gpu 5
+```
+
+同一命令中的关闭项按AND组合，不是多个实验；实验网格用--variant选择预注册组合，其YAML每个variant包含ablations列表。resume不改变冻结组件与思考设置。普通Agent、轨迹generate/batch和RL rollout消费同一套组件语义。
+
+本次结论参数与消融配置是新合同，不能把新源码直接覆盖旧实验历史源码后承诺原地恢复。旧实验按独立归档的精确历史源码读取／恢复；不新增旧commit白名单或兼容转发。服务器目前未部署这些改动，运行中的实验不受本地修改影响。

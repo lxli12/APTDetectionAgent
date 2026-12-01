@@ -1,0 +1,245 @@
+"""管理普通Agent专属的本机vLLM服务、流式生成和请求序号恢复。"""
+
+from dataclasses import replace
+from datetime import datetime, timezone
+from importlib.metadata import version
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from urllib.error import HTTPError, URLError
+
+from pydantic import BaseModel, ConfigDict, Field
+from transformers import AutoConfig, AutoTokenizer
+
+from apt_detection_agent.agent.model_adapter import receive_vllm_stream, vllm_payload, generation_stops
+from apt_detection_agent.agent.policy import APIClient
+from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment
+from apt_detection_agent.utils.storage import local_policy_reference
+
+logger = logging.getLogger("apt_detection_agent.agent")
+
+
+class VLLMSettings(BaseModel):
+    """约束专属单卡服务选项，默认值只在模型配置维护。"""
+
+    model_config = ConfigDict(extra="forbid")
+    gpu_memory_utilization: float = Field(gt=0, lt=1)
+    max_num_seqs: int = Field(gt=0)
+    max_num_batched_tokens: int = Field(gt=0)
+    enable_prefix_caching: bool
+    mamba_cache_mode: str = Field(pattern="^(align|all|none)$")
+    enable_chunked_prefill: bool
+    enforce_eager: bool
+    reasoning_parser: str
+    startup_timeout_seconds: float = Field(gt=0)
+    progress_interval_seconds: float = Field(gt=0)
+    request_timeout_seconds: float = Field(gt=0)
+    shutdown_timeout_seconds: float = Field(gt=0)
+
+
+def load_vllm_resources(options):
+    """只读取本地模型元数据和官方分词器，不在Agent进程加载权重。"""
+    base = Path(options["base_model_path"]).resolve()
+    tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=True)
+    model_config = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=True)
+    return tokenizer, model_config
+
+
+def local_execution_policy(config, gpu):
+    """仅为本次vLLM子服务指定物理卡，不改变冻结模型配置。"""
+    return {**config, "device": f"cuda:{gpu}"}
+
+
+class VLLMPolicy(APIClient):
+    """复用响应合同，通过专属单卡服务生成，不恢复服务内KV缓存。"""
+
+    def __init__(self, options, builder, output_limit, output, tokenizer, model_config):
+        """冻结模型与服务参数，在空CUDA可见范围的协调进程中启动子服务。"""
+        if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+            raise ValueError("UNAVAILABLE: the vLLM Agent coordinator must have no visible CUDA devices.")
+        self.settings = VLLMSettings.model_validate(options["vllm"])
+        self.process = None
+        self.log_file = None
+        self.terminate_handler = None
+        self.request_index = 0
+        self.options = options
+        self.template_kwargs = builder.model_context["chat_template_kwargs"]
+        self.capacity = builder.model_context["context_window"]
+        self.stop_token_ids, _ = generation_stops(tokenizer, model_config)
+        self.backend_version = version("vllm")
+        reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
+        if options.get("policy_ref") and options["policy_ref"] != reference:
+            raise ValueError("INVALID_ARGUMENT: inference model paths differ from the frozen policy.")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        self.served_model = "apt-local"
+        super().__init__(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model=self.served_model,
+            snapshot=self.served_model,
+            api_key_env="",
+            max_tokens=output_limit,
+            temperature=options.get("temperature", agent_defaults()["generation"]["temperature"]),
+            request_timeout_seconds=self.settings.request_timeout_seconds,
+            request_timeout_limit_seconds=self.settings.request_timeout_seconds,
+            retry_limit=0,
+        )
+        self.policy_ref = {
+            **reference,
+            "backend": "vllm",
+            "backend_version": self.backend_version,
+            "service": self.settings.model_dump(),
+            "dtype": options["dtype"],
+            "context_window": self.capacity,
+            "chat_template_kwargs": self.template_kwargs,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stop_token_ids": self.stop_token_ids,
+        }
+        self.request_attempts = []
+        log_path = Path(output) / "logs" / "vllm.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_path
+        try:
+            self.terminate_handler = signal.signal(signal.SIGTERM, self._terminate)
+            self.log_file = log_path.open("ab", buffering=0)
+            scope = cuda_process_environment([options["device"]])
+            environment = {
+                **os.environ,
+                **scope,
+                CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+            }
+            logger.info("正在启动vLLM服务：物理卡=%s；容量=%s；详细日志=%s", options["device"], self.capacity, log_path)
+            self.process = subprocess.Popen(self._command(port), env=environment, stdout=self.log_file, stderr=subprocess.STDOUT, start_new_session=True)
+            self._wait_ready()
+        except BaseException:
+            self.close()
+            raise
+
+    def _command(self, port):
+        """从冻结选项生成官方启动命令，单卡执行范围由子进程环境保证。"""
+        options, settings = self.options, self.settings
+        command = [
+            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            "--model", str(Path(options["base_model_path"]).resolve()),
+            "--served-model-name", self.served_model,
+            "--host", "127.0.0.1", "--port", str(port),
+            "--tensor-parallel-size", "1", "--dtype", options["dtype"],
+            "--max-model-len", str(self.capacity),
+            "--gpu-memory-utilization", str(settings.gpu_memory_utilization),
+            "--max-num-seqs", str(settings.max_num_seqs),
+            "--max-num-batched-tokens", str(settings.max_num_batched_tokens),
+            "--reasoning-parser", settings.reasoning_parser,
+            "--mamba-cache-mode", settings.mamba_cache_mode if settings.enable_prefix_caching else "none",
+            "--generation-config", "vllm", "--seed", str(SEED),
+            "--trust-remote-code", "--no-enable-log-requests", "--enable-prompt-tokens-details",
+            "--enable-prefix-caching" if settings.enable_prefix_caching else "--no-enable-prefix-caching",
+            "--enable-chunked-prefill" if settings.enable_chunked_prefill else "--no-enable-chunked-prefill",
+        ]
+        if settings.enforce_eager:
+            command.append("--enforce-eager")
+        if options.get("adapter_path"):
+            adapter = Path(options["adapter_path"]).resolve()
+            with (adapter / "adapter_config.json").open() as stream:
+                config = json.load(stream)
+            rank = max(config["r"], *config.get("rank_pattern", {}).values()) if config.get("rank_pattern") else config["r"]
+            command.extend(["--enable-lora", "--max-lora-rank", str(rank), "--lora-modules", f"apt-adapter={adapter}"])
+        return command
+
+    def _wait_ready(self):
+        """仅在启动阶段等待权重、缓存及编译完成，周期显示等待进度。"""
+        started = time.monotonic()
+        progress = started
+        while time.monotonic() - started < self.settings.startup_timeout_seconds:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"STARTUP_ERROR: vLLM exited with status {self.process.returncode}; inspect {self.log_path}.")
+            try:
+                with urllib.request.urlopen(self.base_url + "/models", timeout=1) as response:
+                    json.load(response)
+                if self.options.get("adapter_path"):
+                    self.wire_model = self.reported_model = "apt-adapter"
+                logger.info("vLLM服务就绪；正在装配调查环境")
+                return
+            except (URLError, TimeoutError):
+                pass
+            now = time.monotonic()
+            if now - progress >= self.settings.progress_interval_seconds:
+                logger.info("等待vLLM加载权重、建立缓存或编译：已耗时%.0f秒；详细日志=%s", now - started, self.log_path)
+                progress = now
+            time.sleep(0.2)
+        raise TimeoutError(f"STARTUP_ERROR: vLLM did not become ready within {self.settings.startup_timeout_seconds} seconds; inspect {self.log_path}.")
+
+    def reset(self, task):
+        """开始新调查时重置请求序号，恢复另由检查点设置。"""
+        super().reset(task)
+        self.request_index = 0
+
+    def snapshot(self):
+        """只保存下次请求种子序号，不将KV缓存当成调查状态。"""
+        return {"backend": "vllm", "request_index": self.request_index}
+
+    def restore(self, state, events):
+        """恢复vLLM请求序号，只接受同后端的请求序号。"""
+        if not isinstance(state, dict) or state.get("backend") != "vllm":
+            raise ValueError("UNAVAILABLE: checkpoint is not a vLLM policy snapshot.")
+        self.request_index = state["request_index"]
+
+    def act(self, context):
+        """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""
+        self.last_raw_response = None
+        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + self.request_index, self.stop_token_ids)
+        self.request_index += 1
+        request = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        started = datetime.now(timezone.utc).isoformat()
+        try:
+            with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
+                body, timing = receive_vllm_stream(response)
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            self.last_raw_response = {"http_status": exc.code, "body_text": detail}
+            exc.close()
+            raise RuntimeError(f"GENERATION_ERROR: vLLM HTTP {exc.code}: {detail}") from exc
+        self.last_raw_response = body
+        result = self._parse_response(body, payload, started)
+        return replace(result, usage={**result.usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
+
+    def close(self):
+        """终止本次服务的独立进程组并关闭日志，重复清理不影响其他实验。"""
+        if self.process is not None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.process.wait(timeout=self.settings.shutdown_timeout_seconds)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.process.wait()
+            self.process = None
+        if self.log_file is not None:
+            self.log_file.close()
+            self.log_file = None
+        if self.terminate_handler is not None:
+            signal.signal(signal.SIGTERM, self.terminate_handler)
+            self.terminate_handler = None
+
+    def _terminate(self, signum, frame):
+        """把协调进程的SIGTERM转成可清理退出，由现有finally关闭服务。"""
+        raise SystemExit(128 + signum)

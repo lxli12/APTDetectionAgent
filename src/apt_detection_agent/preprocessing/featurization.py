@@ -17,6 +17,7 @@ from apt_detection_agent.detectors.features.ocr_apt import fit_time_bounds, ocr_
 from apt_detection_agent.detectors.features.orthrus import OrthrusFeatures, extract_msg_from_data
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
 from apt_detection_agent.preprocessing.events import DARPA_RELATIONS, Edge, NODE_TYPES, OPTC_RELATIONS, prepare_source
+from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS, load_yaml
@@ -92,14 +93,15 @@ def featurize_velox(store, output, settings, partition):
     return cfg, directory, features, graphs
 
 
-def featurize_orthrus(store, output, settings):
+def featurize_orthrus(store, output, settings, partition):
     """拟合 ORTHRUS 正常词向量并保存训练及验证的时序消息特征。"""
 
     set_seed()
     torch.set_num_threads(settings["cpu_threads"])
     output = Path(output)
     cfg = CfgNode(load_yaml(ROOT / "configs/detectors/orthrus.yaml")["algorithm"])
-    cfg.dataset = CfgNode({"num_node_types": 3, "num_edge_types": 10})
+    cfg.dataset = CfgNode({"name": partition, "num_node_types": len(NODE_TYPES)})
+    cfg.dataset.num_edge_types = len(get_rel2id(cfg)) // 2
     cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = settings["embedding_workers"]
     feature_dir = output / "features"
     feature_dir.mkdir(parents=True, exist_ok=True)

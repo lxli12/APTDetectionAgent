@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -14,11 +15,11 @@ from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_b
 from apt_detection_agent.environment.apt_env import TimeGatedReplayEngine
 from apt_detection_agent.environment.windows import SourceCalendar, ToolExecution
 from apt_detection_agent.evaluation.labels import load_ground_truth
-from apt_detection_agent.evaluation.metrics import distribution, summarize_ranked_scores, write_effectiveness
+from apt_detection_agent.evaluation.metrics import distribution, summarize_ranked_scores, write_effectiveness, EFFECTIVENESS_DETAILS
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import WINDOW_NS, project_paths, resource_root
-from apt_detection_agent.utils.runtime import Progress, measure_resources
+from apt_detection_agent.utils.runtime import Progress, measure_resources, configure_cuda_devices
 from apt_detection_agent.utils.storage import atomic_json
 
 
@@ -29,10 +30,11 @@ def main(argv=None):
     parser.add_argument("--datasets_name", nargs="+", required=True)
     parser.add_argument("--exp_name", required=True)
     parser.add_argument("--detector_name", choices=list(CALIBRATION_SPLITS), required=True)
-    parser.add_argument("--gpu", type=int, required=True, help="服务器原始 GPU 编号，不做可见设备映射")
+    parser.add_argument("--gpu", type=int, required=True, help="服务器物理 GPU 编号，检测器进程内部自动映射")
     args = parser.parse_args(argv)
     if args.gpu < 0:
         parser.error("--gpu must be a nonnegative physical GPU index")
+    configure_cuda_devices((), restart=True)
     config = load_config(args.config, args.exp_name)
     if not set(args.datasets_name) <= config.partitions.keys():
         parser.error("unknown dataset")
@@ -55,10 +57,17 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
         artifact["runtime_backend"]["device"] = f"cuda:{gpu}"
     outputs = {name: path.results for name, path in paths.items()}
     predictions = {name: path.predictions for name, path in paths.items()}
-    for name, output in outputs.items():
-        if (output / "metrics.json").exists() or predictions[name].exists():
-            raise FileExistsError(f"Evaluation already exists: {output}")
     calendar = SourceCalendar.for_partition(dataset)
+    expected_windows = sum((end - start) // WINDOW_NS for start, end in calendar.intervals)
+    if evaluation_complete(paths[detector_name], dataset, detector_name, gpu, expected_windows):
+        return {
+            "dataset": dataset,
+            "detector": detector_name,
+            "status": "complete",
+            "reports": {detector_name: str(outputs[detector_name] / "metrics.json")},
+            "resources": str(outputs[detector_name] / "resources.json"),
+        }
+    reset_evaluation_output(paths[detector_name])
     task = SimpleNamespace(
         partition=dataset, start_ns=calendar.intervals[0][0], end_ns=calendar.intervals[-1][1], tool_execution=ToolExecution()
     )
@@ -97,7 +106,12 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
         }
         result["campaign_recall"] = len(result["campaign_hits"]) / len(attacks) if attacks else None
         resources_path = outputs[name] / "resources.json"
-        preparation = json.loads(resources_path.read_text())
+        try:
+            preparation = json.loads(resources_path.read_text()) if resources_path.is_file() else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            preparation = {}
+        if not isinstance(preparation, dict):
+            preparation = {}
         atomic_json(
             resources_path,
             {
@@ -123,6 +137,44 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
         write_effectiveness(outputs[name], result)
         reports[name] = str(outputs[name] / "metrics.json")
     return {"dataset": dataset, "detector": detector_name, "reports": reports, "resources": str(outputs[detector_name] / "resources.json")}
+
+
+def evaluation_complete(paths, dataset, detector_name, gpu, expected_windows):
+    """启动时一次核对最终报告与实际窗口总数，不把部分评分目录当作完成。"""
+    required = [
+        paths.results / "metrics.json",
+        paths.results / "windows.json",
+        paths.results / "resources.json",
+        paths.predictions / "scores.json",
+        *(paths.results / filename for filename in EFFECTIVENESS_DETAILS.values()),
+    ]
+    if not all(path.is_file() for path in required):
+        return False
+    try:
+        metrics = json.loads((paths.results / "metrics.json").read_text())
+        windows = json.loads((paths.results / "windows.json").read_text())
+        resources = json.loads((paths.results / "resources.json").read_text())
+        scores = json.loads((paths.predictions / "scores.json").read_text())
+        return (
+            metrics["metadata"]["dataset"] == dataset
+            and metrics["metadata"]["method"] == detector_name
+            and scores["partition"] == dataset
+            and scores["template_id"] == detector_name
+            and len(windows) == expected_windows
+            and resources["inference"]["window_count"] == expected_windows
+            and resources["evaluation_process"]["inference"]["window_count"] == expected_windows
+            and resources["evaluation_process"]["device"] == f"cuda:{gpu}"
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+        return False
+
+
+def reset_evaluation_output(paths):
+    """仅覆盖本方法评分及评估报告，保留训练模型、配置和训练资源记录。"""
+    if paths.predictions.is_dir():
+        shutil.rmtree(paths.predictions)
+    for filename in ("metrics.json", "windows.json", *EFFECTIVENESS_DETAILS.values()):
+        (paths.results / filename).unlink(missing_ok=True)
 
 
 def infer_windows(replay, manager, artifacts, outputs, predictions):

@@ -25,6 +25,7 @@ import numpy as np
 import torch
 from yacs.config import CfgNode
 
+from apt_detection_agent.detectors.artifacts import detector_resource_paths
 from apt_detection_agent.detectors.features import orthrus as features
 from apt_detection_agent.detectors.features.nodlink import project_event, project_node
 from apt_detection_agent.detectors.features.ocr_apt import ocr_features
@@ -43,11 +44,8 @@ from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.preprocessing.events import Edge, NODE_TYPES
 from apt_detection_agent.preprocessing.graphs import NativeGraphBuffer
 from apt_detection_agent.preprocessing.runtime import require_tokenizer_resources
-from apt_detection_agent.utils.configuration import MethodPaths, SEED, resource_root
-from apt_detection_agent.utils.runtime import measure_resources, log_tqdm, release_gpu_cache
-
-from apt_detection_agent.utils.storage import digest
-
+from apt_detection_agent.utils.configuration import MethodPaths, SEED, resource_root, cuda_process_environment, CUDA_ALLOWED_ENV, CUDA_RNG_ENV, ResumeStateMismatch
+from apt_detection_agent.utils.runtime import measure_resources, log_tqdm, release_gpu_cache, capture_cuda_rng, restore_cuda_rng
 
 def runtime_descriptor(method, root, store, options):
     """推理资源来自已训练目录，设备和等待预算由配置给出。"""
@@ -70,16 +68,21 @@ class DetectorWorker:
 
     uses_precomputed_scores = False
 
-    def __init__(self, descriptor, dataset):
-        """启动配置指定设备上的常驻进程，并等待冻结资源装载完成。"""
+    def __init__(self, descriptor, dataset, *, device=None):
+        """在本次指定设备启动常驻进程，保留冻结描述及随机状态的原始卡号。"""
         began = time.perf_counter()
         self.descriptor = deepcopy(descriptor)
+        self.resource_paths = detector_resource_paths(descriptor)
         self.dataset = dataset
+        runtime_device = descriptor["device"] if device is None else device
+        scope = cuda_process_environment((runtime_device,), rng_devices=(descriptor["device"],) if device is not None else None)
         parent, child = Pipe()
         self.connection = parent
         root = resource_root()
         environment = {
             **os.environ,
+            **scope,
+            CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
             "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH")))),
             "PYTHONHASHSEED": str(SEED),
         }
@@ -100,6 +103,7 @@ class DetectorWorker:
         try:
             self.loading = self._receive(descriptor["startup_timeout_seconds"])
             self.loading["startup_seconds"] = time.perf_counter() - began
+            self.loading["physical_device"] = f"cuda:{environment['CUDA_VISIBLE_DEVICES']}" if runtime_device.startswith("cuda") else runtime_device
         except BaseException:
             self.close()
             raise
@@ -149,13 +153,15 @@ class DetectorWorker:
             raise TimeoutError(f"Native detector {self.descriptor['method']} did not respond; pid={self.process.pid}")
         response = self.connection.recv()
         if "error" in response:
-            raise RuntimeError(response["error"])
+            error_type = ResumeStateMismatch if response.get("resume_mismatch") else RuntimeError
+            raise error_type(response["error"])
         return response["result"]
 
 
 def capture_rng():
-    """记录 Python、NumPy 和 PyTorch 的随机状态。"""
-    return (random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state_all())
+    """记录 CPU 和当前检测器设备的随机状态，不初始化其他显卡。"""
+    devices = (torch.cuda.current_device(),) if torch.cuda.is_initialized() else ()
+    return (random.getstate(), np.random.get_state(), torch.get_rng_state(), capture_cuda_rng(devices))
 
 
 def restore_rng(state):
@@ -163,7 +169,8 @@ def restore_rng(state):
     random.setstate(state[0])
     np.random.set_state(state[1])
     torch.set_rng_state(state[2].cpu())
-    torch.cuda.set_rng_state_all([value.cpu() for value in state[3]])
+    devices = (torch.cuda.current_device(),) if torch.cuda.is_initialized() else ()
+    restore_cuda_rng(state[3], devices)
 
 
 def _worker(connection, descriptor):
@@ -172,23 +179,26 @@ def _worker(connection, descriptor):
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", buffering=1) as stream, redirect_stdout(stream), redirect_stderr(stream):
         try:
+            device = "cuda:0" if descriptor["device"].startswith("cuda") else descriptor["device"]
+            execution_descriptor = {**descriptor, "device": device}
             if descriptor["method"] in {"velox", "orthrus"}:
                 require_tokenizer_resources()
             torch.set_num_threads(descriptor["cpu_threads"])
             random.seed(SEED)
             np.random.seed(SEED)
             torch.manual_seed(SEED)
-            if descriptor["device"].startswith("cuda"):
-                torch.cuda.set_device(torch.device(descriptor["device"]))
-            with measure_resources(descriptor["device"]) as loading:
-                model = {
+            if device.startswith("cuda"):
+                torch.cuda.set_device(torch.device(device))
+            with measure_resources(device) as loading:
+                constructor = {
                     "nodlink": NodlinkRuntime,
                     "orthrus": OrthrusRuntime,
                     "velox": VeloxRuntime,
                     "ocr_apt": OCRRuntime,
                     "flash": FlashRuntime,
                     "magic": MagicRuntime,
-                }[descriptor["method"]](descriptor)
+                }[descriptor["method"]]
+                model = constructor(descriptor, device=device) if descriptor["method"] == "ocr_apt" else constructor(execution_descriptor)
             connection.send({"result": {**loading, "worker_pid": os.getpid()}})
             while True:
                 operation, value = connection.recv()
@@ -196,7 +206,7 @@ def _worker(connection, descriptor):
                     break
                 try:
                     if operation == "window":
-                        with measure_resources(descriptor["device"]) as cost:
+                        with measure_resources(device) as cost:
                             rows = model.advance_window(*value)
                         result = {
                             "rows": rows,
@@ -217,10 +227,10 @@ def _worker(connection, descriptor):
                         raise ValueError("Unknown native inference operation")
                     release_gpu_cache(torch)
                     connection.send({"result": result})
-                except Exception:
-                    connection.send({"error": traceback.format_exc()})
-        except Exception:
-            connection.send({"error": traceback.format_exc()})
+                except Exception as error:
+                    connection.send({"error": traceback.format_exc(), "resume_mismatch": isinstance(error, ResumeStateMismatch)})
+        except Exception as error:
+            connection.send({"error": traceback.format_exc(), "resume_mismatch": isinstance(error, ResumeStateMismatch)})
         finally:
             connection.close()
 
@@ -231,10 +241,10 @@ class OCRRuntime(BatchedDetector):
     uses_precomputed_scores = False
     update_order = "score_before_update"
 
-    def __init__(self, descriptor):
-        """校验并装载冻结模型、校准及构图资源，建立独立随机状态。"""
+    def __init__(self, descriptor, *, device=None):
+        """按冻结资源路径装载模型，内部 CUDA 编号只用于本次计算。"""
         self.descriptor = deepcopy(descriptor)
-        self.identity = digest(descriptor)
+        self.resource_paths = detector_resource_paths(descriptor)
         self.nodes = {}
         self.interval = descriptor["window_ns"]
         calibration = json.loads(Path(descriptor["resources"]["calibration"]["path"]).read_text())
@@ -242,7 +252,8 @@ class OCRRuntime(BatchedDetector):
         self.threshold = calibration["threshold"]
         with torch.random.fork_rng():
             torch.manual_seed(SEED)
-            self.model = load_ocr_model(descriptor)
+            execution_descriptor = descriptor if device is None else {**descriptor, "device": device}
+            self.model = load_ocr_model(execution_descriptor)
         self.device = self.model.device
         self.graph_buffer = None
         if descriptor.get("graph_mode") == "pidsmaker":
@@ -263,7 +274,7 @@ class OCRRuntime(BatchedDetector):
         """保存当前窗口、图缓冲进度及独立随机状态。"""
         return _serialize(
             {
-                "identity": self.identity,
+                "resource_paths": self.resource_paths,
                 "end": self.end,
                 "completed_windows": (self.graph_buffer.completed if self.graph_buffer else 0),
                 "cpu_rng": self.cpu_rng.tolist(),
@@ -272,10 +283,10 @@ class OCRRuntime(BatchedDetector):
         )
 
     def restore(self, state):
-        """验证冻结资源身份并恢复窗口处理状态。"""
+        """按已记录的资源路径恢复；旧快照仅恢复状态，资源仍由冻结配置指定。"""
         state = _deserialize(state)
-        if state["identity"] != self.identity:
-            raise ValueError("OCR snapshot identity differs")
+        if "resource_paths" in state and state["resource_paths"] != self.resource_paths:
+            raise ResumeStateMismatch("OCR snapshot resource paths differ")
         self.end = state["end"]
         if self.graph_buffer is not None:
             self.graph_buffer.completed = state["completed_windows"]
@@ -565,6 +576,7 @@ class OrthrusRuntime:
         self.device = torch.device(descriptor["device"])
         cfg_values = descriptor["algorithm"]
         self.cfg = CfgNode(cfg_values)
+        self.cfg.dataset.name = descriptor["partition"]
         self.ids = _native_ids(descriptor["graph_store"])
         self.capacity = len(self.ids)
         self.checkpoint = Path(descriptor["resources"]["weights"]["path"])
@@ -763,7 +775,12 @@ class NodlinkRuntime:
         self.model.load_state_dict(torch.load(Path(descriptor["resources"]["weights"]["path"]), map_location=device, weights_only=True))
         self.model.eval()
         self.stability = json.loads((self.resources / "stability-embedding.json").read_text())
-        restore_rng(torch.load(Path(descriptor["resources"]["state"]["path"]) / "inference-rng.pt", weights_only=False, map_location="cpu"))
+        initial_rng = torch.load(Path(descriptor["resources"]["state"]["path"]) / "inference-rng.pt", weights_only=False, map_location="cpu")
+        streams = [state for state in initial_rng[3] if state is not None]
+        if device.type == "cuda" and len(streams) == 1:
+            slot = int(os.environ[CUDA_RNG_ENV].split(",")[0])
+            initial_rng = (*initial_rng[:3], [None] * slot + streams)
+        restore_rng(initial_rng)
         self.initial = None
         self.reset()
 

@@ -89,12 +89,13 @@ class MemoryController:
                     self._refs(op, context_ids)
                     affected_cases.update(apply_public(self, op, env))
                 except (ContractError, PublicValidationError) as exc:
-                    raise PublicValidationError(f"updates[{index}]: {exc}" if len(operations) > 1 else str(exc)) from exc
+                    raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]" if len(operations) > 1 else None) from exc
                 self.version += 1
                 self.history.append({"version": self.version, "decision_id": decision_id, "operation": op.model_dump()})
-            self._trigger_index.synchronize(
-                list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
-            )
+            if not getattr(env, "ablations", {}).get("no_event_wakeup"):
+                self._trigger_index.synchronize(
+                    list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
+                )
             self._publish_views(decision_id, env.visible_until, affected_cases)
             self.committed_decisions[decision_id] = operation_hash
             if operations:
@@ -184,30 +185,6 @@ class MemoryController:
         for row in self.summaries.get("history", {}).get("segments", []):
             self._search.put(row["summary_id"], "summaries", {"record_id": row["summary_id"], **row})
 
-    def context_view(self, start):
-        """生成仅含当前窗口调查的隔离视图，原有持久状态与版本不变。"""
-        memory = copy.deepcopy(self)
-        memory.cases = {k: c for k, c in memory.cases.items() if c["last_review"] > start}
-        memory.focus = memory.focus if memory.focus in memory.cases else None
-        memory.alerts = {k: a for k, a in memory.alerts.items() if a["case_id"] in memory.cases}
-        for field in ("notes", "tasks"):
-            setattr(memory, field, {k: v for k, v in getattr(memory, field).items() if v["case_id"] in memory.cases})
-        memory.summaries = {}
-        memory.queries = [q for q in memory.queries if q["visible_until_exclusive"] > start]
-        summary = self.summaries.get("history")
-        if summary:
-            offset = len(self.queries) - len(memory.queries)
-            memory.summaries["history"] = {
-                **summary,
-                "count": max(0, summary["count"] - offset),
-                "segments": [row for row in summary["segments"] if row["scope"]["visible_until_exclusive"] > start],
-            }
-        memory._search = MemoryIndex()
-        memory.review_matches = {c: hits for c, hits in memory.review_matches.items() if c in memory.cases}
-        for cid in memory.cases:
-            memory._search.update_case(memory, cid)
-        return memory
-
     def case_record(self, case_id):
         """读取已存在案件，缺失时返回统一合同错误。"""
         if case_id not in self.cases:
@@ -218,6 +195,7 @@ class MemoryController:
         """汇总案件及笔记实际引用的原始证据和异常记录。"""
         case = self.case_record(case_id)
         refs = set(case.get("source_refs", []))
+        refs.update(source["record_id"] for source in case.get("conclusion_sources", []))
         for item in [*case.get("links", []), *(n for n in self.notes.values() if n["case_id"] == case_id)]:
             refs.update(source["record_id"] for source in item.get("sources", []))
         return refs
@@ -231,9 +209,10 @@ class MemoryController:
             n
             for n in self.notes.values()
             if n["case_id"] == task["case_id"]
-            and (n["kind"] == "finding" or n["note_id"] in task.get("hypothesis_ids", []) or n["note_id"] == task.get("completion_note_id"))
+            and (n["kind"] == "finding" or n["note_id"] in task.get("hypothesis_ids", []))
         ]
         refs = {r["record_id"] for n in notes for r in n.get("sources", [])}
+        refs.update(source["record_id"] for source in task.get("sources", []))
         refs.update(self.cases[task["case_id"]].get("source_refs", []))
         return [
             copy.deepcopy(task),

@@ -12,14 +12,16 @@ import time
 from urllib.error import HTTPError
 
 from apt_detection_agent.agent.context import ContextBudgetExceeded
+from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
+from apt_detection_agent.agent.model_adapter import GENERATION_USAGE_FIELDS
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
 from apt_detection_agent.environment.event_store import EventRecorder
-from apt_detection_agent.utils.configuration import MethodPaths
-from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error
+from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, ablation_settings, summary_target_tokens
+from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error
 from apt_detection_agent.environment.tools.interface import ToolCall
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.runtime import ResourceMeter, timed
@@ -73,16 +75,8 @@ class APTDetectionAgent:
         self._recorder = None
         self.task = None
         self.builder = context_builder
-        self.ablations = {
-            name: getattr(self.builder, name, False)
-            for name in ("disable_memory", "disable_detector", "disable_history", "disable_compaction")
-        }
-        supplied = ablations or {}
-        if set(supplied) - self.ablations.keys() or any(type(v) is not bool for v in supplied.values()):
-            raise ValueError("unknown ablation settings")
-        self.ablations.update(supplied)
-        for name, enabled in self.ablations.items():
-            setattr(self.builder, name, enabled)
+        self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
+        self.builder.ablations = self.ablations
 
     def reset(self, task, *, resume=False, source_checkpoint=None):
         """初始化或恢复一次 Episode；不执行模型决策。"""
@@ -101,6 +95,8 @@ class APTDetectionAgent:
         )
         execution = self.env.detectors.concurrency_profile
         logger.info("检测器=%s；并行数=%s；输出=%s", ", ".join(execution["order"]), execution["workers"], self.output)
+        if not self.env.done:
+            self._print_window_start(self.state)
         return self.state.observation
 
     def step(self) -> StepResult:
@@ -142,15 +138,22 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_budget": self.builder.token_budget,
-            "compaction": self.builder.compaction,
+            "compaction": self.builder.compaction_identity,
             "model_context": self.builder.model_context,
             "memory": self.memory_config,
             "memory_contract": memory.capabilities(),
             "memory_implementation": type(memory).__module__ + "." + type(memory).__qualname__,
         }
-        state = json.loads(checkpoint.read_text()) if resume else None
+        try:
+            state = json.loads(checkpoint.read_text()) if resume else None
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ResumeStateMismatch("checkpoint is unreadable") from error
         if resume:
-            self._validate_resume(state, task, settings)
+            logger.info("检查点读取完成；正在核对冻结调查设置")
+            try:
+                self._validate_resume(state, task, settings)
+            except (KeyError, TypeError) as error:
+                raise ResumeStateMismatch("checkpoint fields are incomplete") from error
         meter = ResourceMeter()
         env = self.env
         env.configure_storage(Path(self.output) / "runtime/environment/windows")
@@ -169,16 +172,24 @@ class APTDetectionAgent:
         )
         self._recorder = recorder
         if resume:
-            env.restore(state["environment"])
-            memory.restore(state["memory"])
+            logger.info("正在恢复检测器与环境状态")
+            try:
+                env.restore(state["environment"])
+                logger.info("环境状态恢复完成；正在恢复调查记忆")
+                memory.restore(state["memory"])
+                logger.info("调查记忆恢复完成；正在恢复策略随机状态与调查进度")
+            except (ValueError, KeyError, TypeError, FileNotFoundError, EOFError) as error:
+                raise ResumeStateMismatch("saved environment or memory cannot be restored") from error
             observation = env.observe()
             if recorder.sequence != state["trace_sequence"]:
-                raise ValueError("uncommitted trace tail requires explicit recovery")
+                raise ResumeStateMismatch("uncommitted trace tail requires explicit recovery")
         elif recorder.sequence:
             raise ValueError("run output exists; use resume")
         initial_decisions = 0
         if source_checkpoint and not resume:
             state = load_checkpoint(source_checkpoint)
+            if state["ablations"] != self.ablations:
+                raise ResumeStateMismatch("STATE_CONFLICT: source checkpoint uses different ablations; start a new investigation or use a checkpoint with the same components.")
             if state["window_index"] != task.start_window:
                 raise ValueError("checkpoint must precede the requested start window")
             observation = env.start_from_snapshot(state["environment"], task)
@@ -216,7 +227,6 @@ class APTDetectionAgent:
         if resume:
             self.policy.restore(state["policy_state"], recorder.read())
             recorder.set_window(env.replay.sequence, env.manifest)
-        # 关键字装配防止新增展示字段把恢复的 LoopControl 错放进 window_summary。
         run = RunState(
             memory=memory,
             recorder=recorder,
@@ -240,15 +250,15 @@ class APTDetectionAgent:
     def _validate_resume(self, state, task, settings):
         """恢复时核对任务、模型和状态合同，不限制源码修复。"""
         if state["policy_ref"] != self.policy.policy_ref:
-            raise ValueError("policy changed: cannot resume rollout")
+            raise ResumeStateMismatch("policy changed: cannot resume rollout")
         previous_settings = state["runner_settings"]
         current_settings = settings
         if previous_settings != current_settings:
-            raise ValueError("resume changes context or memory settings")
+            raise ResumeStateMismatch("resume changes context or memory settings")
         if task_inputs(state["environment"]["task"]) != task_inputs(task.model_dump()):
-            raise ValueError("resume task mismatch")
+            raise ResumeStateMismatch("resume task mismatch")
         if state.get("ablations") != self.ablations:
-            raise ValueError("resume changes ablations")
+            raise ResumeStateMismatch("resume changes ablations")
 
     @staticmethod
     def _record_model_response(recorder, output, parent):
@@ -293,43 +303,42 @@ class APTDetectionAgent:
         compaction_before = run.compaction_seconds
         try:
             context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result)
-        except ContextBudgetExceeded:
+        except ContextBudgetExceeded as exceeded:
+            before_tokens = exceeded.serialized_token_count
             while self._summarize_context(run):
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result)
+                    self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
                     break
-                except ContextBudgetExceeded:
+                except ContextBudgetExceeded as exceeded:
+                    self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
+                    before_tokens = exceeded.serialized_token_count
                     continue
             else:
                 if env.done:
                     return
-                try:
-                    context = self.builder.build(
-                        observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True, omit_history=True
-                    )
-                    recorder.append("context_fallback", {"reason": "summary_unavailable", "semantic_summary": False})
-                except ContextBudgetExceeded:
-                    env.stop("context_budget", "token")
-                    return
+                logger.error("上下文超过输入预算，摘要不可用；保留断点并停止，不省略历史")
+                env.stop("context_budget", "token")
+                return
         if (
-            not self.builder.disable_compaction
+            not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
-            history_size = self.builder.count(json.dumps(context["body"]["investigation"].get("history", [])))
-            while history_size > context["serialized_token_count"] - self.builder.token_budget * self.builder.compaction["target_ratio"] and self._summarize_context(run):
+            while self._summarize_context(run):
                 before_tokens = context["serialized_token_count"]
-                context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
-                recorder.append(
-                    "context_compaction_effect",
-                    {
-                        "before_tokens": before_tokens,
-                        "after_tokens": context["serialized_token_count"],
-                        "released_tokens": before_tokens - context["serialized_token_count"],
-                    },
-                )
+                try:
+                    context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
+                except ContextBudgetExceeded as exceeded:
+                    self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
+                    logger.error("摘要已保存，但必要输入仍超过预算；保留原始产物并停止")
+                    env.stop("context_budget", "token")
+                    return
+                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
                 if context["serialized_token_count"] <= self.builder.token_budget * self.builder.compaction["target_ratio"]:
                     break
-                history_size = self.builder.count(json.dumps(context["body"]["investigation"].get("history", [])))
+                if context["serialized_token_count"] >= before_tokens:
+                    logger.info("本次摘要未缩短输入，不连续重复压缩；原始记录保留")
+                    break
         if env.done:
             return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
@@ -380,10 +389,7 @@ class APTDetectionAgent:
         except Exception as exc:
             if stage == "validation" and is_contract_error(exc):
                 intended = response.get("action") if isinstance(response, dict) else None
-                error = public_validation_error(exc) + (
-                    " No proposed memory updates were committed and the tool was not executed. "
-                    "Correct the indicated fields using the current context; after bounded correction, submit window progress with advance_time."
-                )
+                error = public_validation_error(exc)
                 observation = env.reject(intended, error)
                 run.loop_control.record_rejection()
                 result = env.last_result
@@ -418,19 +424,32 @@ class APTDetectionAgent:
             context,
             env.observe()["visible_until_exclusive"],
             requested=response,
-            result_ref=recorder.result_reference() if result else None,
+            result_ref=recorder.result_reference(result.status == "invalid" and not result.feedback["tool_executed"]) if result else None,
             memory_changes=memory_changes,
         )
-        self._complete_step(run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds)
+        self._complete_step(
+            run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
+            run.compaction_seconds - compaction_before,
+        )
+
+    def _record_compaction_effect(self, run, before_tokens, after_tokens):
+        """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""
+        released = before_tokens - after_tokens
+        run.recorder.append(
+            "context_compaction_effect",
+            {"before_tokens": before_tokens, "after_tokens": after_tokens, "released_tokens": released},
+        )
+        logger.info(
+            "窗口%s｜压缩后重建调查上下文｜输入 token=%s → %s｜减少=%s",
+            self.env.replay.sequence, before_tokens, after_tokens, released,
+        )
 
     def _summarize_context(self, run):
         """调用模型摘要连续历史，原动作、反馈和正式记忆均不覆盖。"""
-        if self.builder.disable_compaction or self.builder.disable_history:
+        if self.ablations["no_history_compaction"] or self.ablations["no_action_history"]:
             return False
         memory = run.memory
-        state = memory.summaries.setdefault("history", {"count": 0, "segments": [], "calls": 0, "retry_after": 0})
-        if self.env.decisions < state["retry_after"]:
-            return False
+        state = memory.summaries.setdefault("history", {"count": 0, "segments": [], "calls": 0})
         prepared = self.builder.build_compaction(
             {**run.observation, "loop_control": run.loop_control.observation(self.task.budgets)},
             memory,
@@ -446,11 +465,7 @@ class APTDetectionAgent:
             "first_decision_id": first,
             "last_decision_id": last,
             "start_index": first_index,
-            "window_start": (
-                (run.observation.get("window") or {}).get("window_start", run.observation["visible_until_exclusive"])
-                if self.builder.disable_memory
-                else None
-            ),
+            "window_start": None,
         }
         for attempt in range(self.builder.compaction["retry_limit"] + 1):
             state["calls"] += 1
@@ -459,7 +474,10 @@ class APTDetectionAgent:
             if context["serialized_token_count"] > context["token_budget"]:
                 return False
             started = time.perf_counter()
-            logger.info("窗口 %s｜正在压缩历史｜输入 token=%s", self.env.replay.sequence, context["serialized_token_count"])
+            logger.info(
+                "窗口%s｜正在压缩历史｜摘要=%s｜尝试=%s｜摘要请求输入 token=%s",
+                self.env.replay.sequence, provenance["summary_id"], attempt + 1, context["serialized_token_count"],
+            )
             try:
                 output = self.policy.act(context)
             except Exception as exc:
@@ -489,7 +507,13 @@ class APTDetectionAgent:
                 and isinstance(response["summary"], str)
                 and self.builder.count(response["summary"]) <= self.builder.compaction["max_summary_tokens"]
             )
-            error = None if accepted else 'Expected exactly {"summary": string}.'
+            if accepted:
+                error = None
+            elif isinstance(response, dict) and set(response) == {"summary"} and isinstance(response["summary"], str):
+                target = summary_target_tokens(self.builder.compaction)
+                error = f"LENGTH_LIMIT: summary contains {self.builder.count(response['summary'])} tokens, exceeding {self.builder.compaction['max_summary_tokens']}; shorten the supplied summary to about {target} tokens."
+            else:
+                error = generation_error(response) or 'FORMAT_ERROR: expected exactly {"summary":"..."}; return one complete JSON object.'
             run.recorder.append(
                 "context_compaction",
                 {
@@ -505,12 +529,22 @@ class APTDetectionAgent:
                     "policy_seconds": elapsed,
                 },
             )
+            usage = format_generation_usage(output.usage)
+            logger.info(
+                "窗口%s｜历史压缩%s｜摘要=%s｜耗时=%.2f秒%s",
+                self.env.replay.sequence,
+                "通过" if accepted else "未通过",
+                provenance["summary_id"],
+                elapsed,
+                "｜" + usage if usage else "",
+            )
             if accepted:
                 memory.save_summary({**provenance, "scope": context["body"]["scope"], "text": response["summary"]}, end)
                 return True
             if attempt < self.builder.compaction["retry_limit"]:
-                context = self.builder.compaction_retry(context, error)
-        state["retry_after"] = self.env.decisions + self.builder.compaction["failure_cooldown_decisions"]
+                context = self.builder.compaction_retry(context, error, response)
+        logger.error("历史压缩连续%d次未产生可用摘要；保留原始历史并停止", self.builder.compaction["retry_limit"] + 1)
+        self.env.stop("summary_error")
         return False
 
     def _error_observation(self, reason, original):
@@ -523,7 +557,7 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
-    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds):
+    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds):
         """记录本次决策统计、窗口耗时和持久检查点。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
@@ -536,6 +570,7 @@ class APTDetectionAgent:
             "elapsed_seconds": time.perf_counter() - started,
             "context_seconds": context_seconds,
             "policy_seconds": policy_seconds,
+            "compaction_seconds": compaction_seconds,
         }
         meter.decision(record["elapsed_seconds"], policy_meta)
         recorder.append("decision_end", record, parent)
@@ -548,17 +583,21 @@ class APTDetectionAgent:
         if result and result.status == "tool_error":
             logger.error("Tool execution failed: %s %s", result.tool_name, result.error)
 
+        usage = format_generation_usage(policy_meta)
         logger.info(
-            "窗口 %s/%s｜决策 %s｜工具=%s｜结果=%s｜耗时=%.2f 秒｜输入/输出 token=%s/%s",
+            "窗口%s/%s｜决策%s｜工具=%s｜结果=%s｜耗时=%.2f秒%s",
             env.replay.sequence,
             len(env.replay.windows),
             env.decisions - run.initial_decisions,
-            result.tool_name if result else "未执行",
+            format_tool_name(result.tool_name if result else "未执行", decision.action.arguments if decision else {}),
             result.status if result else env.reason,
             record["elapsed_seconds"],
-            policy_meta.get("input_tokens", "未知"),
-            policy_meta.get("output_tokens", "未知"),
+            "｜" + usage if usage else "",
         )
+        if decision and result and result.status == "ok" and decision.focus_case_id:
+            case = run.memory.cases.get(decision.focus_case_id)
+            if case and (decision.memory_ops or result.tool_name in {"manage_case", "update_investigation", "manage_alert"}):
+                logger.info("案件%s｜状态=%s｜问题=%s", case["case_id"], case["status"], case["question"])
         if result and result.status == "invalid":
             logger.warning("动作被拒绝：%s", result.error)
         if result and result.tool_name == "advance_time" and result.status == "ok":
@@ -598,9 +637,12 @@ class APTDetectionAgent:
         ]
 
     def _ingest_result(self, run, result, parent):
-        """将实际工具结果持久化并接入记忆，返回结果引用。"""
+        """单独记录决策拒绝，或持久化真实工具结果并接入记忆。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         if result:
+            if result.status == "invalid" and not result.feedback["tool_executed"]:
+                recorder.append("decision_rejection", result.model_dump(), parent)
+                return
             recorder.append("tool", result.model_dump(), parent)
             memory.ingest(env)
             recorder.append(
@@ -657,19 +699,30 @@ class APTDetectionAgent:
         if not env.done:
             run.meter.window_started = env.window_started_monotonic
             memory.ingest(env)
-            wake = {} if self.ablations["disable_memory"] else memory.wake(env)
+            wake = {} if self.ablations["no_event_wakeup"] else memory.wake(env)
             run.recorder.set_window(env.replay.sequence, env.manifest)
             run.recorder.append("window_opened", {"window": run.observation.get("window"), "wake": wake})
             self._save_checkpoint(run, window_start=True)
+            self._print_window_start(run)
+
+    def _print_window_start(self, run):
+        """在调查开始时展示当前数据窗口的事件时间范围，区别于日志实际时间。"""
+        window = run.observation["window"]
+        logger.info(
+            "窗口%s/%s｜开始调查｜事件时间范围 [%s, %s)",
+            self.env.replay.sequence,
+            len(self.env.replay.windows),
+            datetime.fromtimestamp(window["window_start"] / 1e9, timezone.utc).isoformat(),
+            datetime.fromtimestamp(window["window_end"] / 1e9, timezone.utc).isoformat(),
+        )
 
     def _print_window_summary(self, run):
         """每个已完成窗口只输出一次模型调查摘要。"""
         boundary = self.env.visible_until
         if run.printed_window != boundary:
             logger.info(
-                "窗口 %s｜事件时间截止 %s｜调查说明：%s",
+                "窗口%s｜调查小结：%s",
                 self.env.replay.sequence,
-                datetime.fromtimestamp(boundary / 1e9, timezone.utc).isoformat(),
                 run.window_summary,
             )
             run.printed_window = boundary
@@ -690,7 +743,7 @@ class APTDetectionAgent:
             "done": env.done,
             "status": (
                 "failed"
-                if env.reason in {"policy_error", "runtime_error", "tool_error"}
+                if env.reason in {"policy_error", "runtime_error", "tool_error", "summary_error"}
                 else ("completed" if env.reason in {"stream_exhausted", "window_range_complete"} else "stopped")
             ),
             "termination_reason": env.reason,
@@ -787,8 +840,8 @@ class APTDetectionAgent:
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
         totals = {
-            "usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
-            "summary_usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
+            "usage": dict.fromkeys(GENERATION_USAGE_FIELDS, 0),
+            "summary_usage": dict.fromkeys(GENERATION_USAGE_FIELDS, 0),
             "summary_calls": 0,
             "summary_failures": 0,
             "compaction_effects": [],
@@ -837,6 +890,8 @@ def render_report(memory):
         lines = [f"# {title}", "", f"Case: {cid} — {case['status']}", "", case["question"]]
         if case.get("event_time_start") is not None:
             lines += ["", f"Investigation starts: {utc_time(case['event_time_start'])}"]
+        if case.get("conclusion"):
+            lines += ["", "Conclusion: " + case["conclusion"], "Sources: " + ", ".join(ref["record_id"] for ref in case["conclusion_sources"])]
         for note in memory.notes.values():
             if note["case_id"] == cid:
                 lines += [
@@ -860,7 +915,11 @@ def render_report(memory):
         for link in case.get("links", []):
             lines += ["", f"Related case {link['related_case_id']}: {link['reason']}"]
         for task in memory.tasks.values():
-            if task["case_id"] == cid and task["state"] in {"ready", "waiting"}:
+            if task["case_id"] != cid:
+                continue
+            if task["state"] in {"ready", "waiting"}:
                 lines += ["", f"Open question ({task['state']}): {task['question']}"]
+            elif task["state"] == "done":
+                lines += ["", f"Completed task: {task['question']}", task["conclusion"], "Sources: " + ", ".join(ref["record_id"] for ref in task["sources"])]
         sections.append("\n".join(lines))
     return "\n\n".join(sections) + "\n"

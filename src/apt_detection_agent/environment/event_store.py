@@ -14,6 +14,7 @@ from threading import Lock
 import uuid
 
 from apt_detection_agent.environment.windows import task_inputs
+from apt_detection_agent.utils.configuration import ResumeStateMismatch
 from apt_detection_agent.utils.storage import atomic_json, durable_json, sync_directory, utc_time
 
 TRACE_SCHEMA_VERSION = "2.0"
@@ -38,6 +39,7 @@ class EventRecorder:
         "llm": "model_response",
         "memory_transaction": "memory_transaction",
         "tool": "tool_result",
+        "decision_rejection": "decision_rejection",
         "cards": "produced_records",
         "wake": "wake",
         "validation_error": "validation_error",
@@ -74,7 +76,7 @@ class EventRecorder:
             }
             if metadata.exists():
                 if json.loads(metadata.read_text()) != identity:
-                    raise ValueError("trace belongs to another run")
+                    raise ResumeStateMismatch("trace belongs to another run")
             else:
                 durable_json(metadata, identity)
             if recover_sequence is not None:
@@ -170,9 +172,9 @@ class EventRecorder:
             durable_json(path, body)
         return row["span_id"]
 
-    def result_reference(self):
-        """返回当前决策文件中工具结果的普通路径与字段名。"""
-        return {"path": str(self.active_path.resolve()), "field": "tool_result"}
+    def result_reference(self, rejected=False):
+        """返回当前决策文件中的真实工具结果或决策拒绝位置。"""
+        return {"path": str(self.active_path.resolve()), "field": "decision_rejection" if rejected else "tool_result"}
 
     def read(self):
         """还原新格式决策文件与窗口事件，不读取旧 JSONL。"""
@@ -223,8 +225,11 @@ class DetectorWindowStore:
             expected = dict(identity)
             if "task" in expected:
                 expected["task"] = task_inputs(expected["task"])
+            if "resource_paths" in expected and "resource_paths" not in saved:
+                saved = {"task": saved["task"]}
+                expected = {"task": expected["task"]}
             if saved != expected:
-                raise ValueError("detector window store identity differs")
+                raise ResumeStateMismatch("detector window store identity differs")
         else:
             durable_json(manifest, identity)
         path = self.root / "latest.json"
@@ -388,7 +393,7 @@ def read_events(path):
                     row["payload"] = {
                         **row["payload"],
                         "requested_decision": model_response.get("response"),
-                        "result": document.get("tool_result"),
+                        "result": document.get("decision_rejection") or document.get("tool_result"),
                         "usage": model_response.get("usage", {}),
                     }
                 elif row["kind"] == "memory_transaction":

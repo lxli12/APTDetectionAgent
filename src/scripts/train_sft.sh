@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 使用 ms-swift 训练；数据集与实验名必填，YAML 提供 GPU 和进程数默认值，启动环境可覆盖。
-# 配置一次后可直接 bash scripts/train_sft.sh；末尾显式 --config 覆盖默认配置。
+# 使用 ms-swift 训练；数据集、实验名和训练物理卡 --train-gpus 由命令行指定。
+# 脚本提供默认配置路径；--config 可覆盖配置，训练设备仍须显式传入。
 # 超参数只维护在 YAML，不在脚本中复制；PYTHON 可指定所需环境的解释器。
 set -euo pipefail
 DEFAULT_ARGS=(--config "configs/learning/sft.yaml")

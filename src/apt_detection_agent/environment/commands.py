@@ -20,6 +20,7 @@ def control_main(argv=None):
     command = sub.add_parser("preflight")
     command.add_argument("--datasets_name", required=True)
     command.add_argument("--exp_name", required=True)
+    command.add_argument("--gpu", type=int, required=True, help="本次预检的检测器使用的物理 GPU 编号")
     command.add_argument("--universe-output", type=Path, help="private preparation-only complete graph UUID inventory")
     inputs = sub.add_parser("prepare-inputs", help="record actual test inputs, without stage dependencies")
     inputs.add_argument("--resources", type=Path, required=True, help="JSON name -> absolute path")
@@ -37,7 +38,7 @@ def control_main(argv=None):
     if args.command == "preflight":
         root = agent_root(args.datasets_name, args.exp_name)
         config = load_yaml(MethodPaths(root, "agent").results / "config.yaml")
-        env, task = build_environment(config["environment"])
+        env, task = build_environment(config["environment"], detector_gpu=args.gpu)
         try:
             result = data_preflight(env, task, args.universe_output)
             atomic_json(root / "runtime/environment/preflight.json", result)

@@ -12,6 +12,17 @@ from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS
 from apt_detection_agent.utils.storage import atomic_json, canonical
 
 
+def detector_resource_paths(descriptor):
+    """提取冻结后端已有资源路径，不读取文件内容，不包含执行设备和日志位置。"""
+    paths = {
+        "training_root": str(descriptor["training_root"]),
+        **{name: str(resource["path"]) for name, resource in descriptor["resources"].items()},
+    }
+    if descriptor.get("graph_store") is not None:
+        paths["graph_store"] = str(descriptor["graph_store"])
+    return paths
+
+
 def score_release_end(row):
     """计算全部输入可用后的首个完整 Agent 窗口结束时刻。"""
 

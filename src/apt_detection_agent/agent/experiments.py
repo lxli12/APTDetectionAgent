@@ -10,29 +10,26 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import yaml
 
-from apt_detection_agent.utils.configuration import SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, agent_defaults, context_settings, load_yaml, merge, project_paths, experiment_root, agent_root, resolve_root_paths, MODELS_CONFIG, model_registry
+from apt_detection_agent.utils.configuration import SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, agent_defaults, context_settings, load_yaml, merge, project_paths, experiment_root, agent_root, resolve_root_paths, MODELS_CONFIG, model_registry, context_budgets, ablation_settings
 from apt_detection_agent.utils.storage import digest, file_hash, path_component, local_policy_reference
-
-AGENT_ABLATIONS = {
-    "full": {},
-    "no_memory": {"disable_memory": True},
-    "no_detector": {"disable_detector": True},
-    "no_history": {"disable_history": True},
-    "no_compaction": {"disable_compaction": True},
-}
-
 
 class Variant(BaseModel):
     """描述策略与消融组合及其固定资源。"""
 
     model_config = ConfigDict(extra="forbid")
     policy: Literal["base", "sft", "dec_grpo", "grpo"]
-    ablation: Literal["full", "no_memory", "no_detector", "no_history", "no_compaction"] = "full"
+    ablations: list[str] = Field(default_factory=list)
 
     frozen_inventory: Path
     freeze_hash: str
     agent_template: Path
     launch_template: Path
+
+    @property
+    def ablation(self):
+        """从组件组合派生唯一可读实验名，不维护第二份开关状态。"""
+        ablation_settings(dict.fromkeys(self.ablations, True))
+        return "__".join(sorted(set(self.ablations))) or "full"
 
 
 class ExperimentConfig(BaseModel):
@@ -86,11 +83,12 @@ def model_settings(config, model_name, models_config=None):
     local = settings["policy"]["kind"] == "local"
     if not local:
         settings["policy"] = merge(settings["api"], settings["policy"])
-    generation_fields = {"temperature": "temperature", **({"prefill_chunk_size": "prefill_chunk_size"} if local else {})}
+    generation_fields = {"temperature": "temperature"}
     for source, target in generation_fields.items():
         settings["policy"].setdefault(target, settings["generation"][source])
-    settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings["context"]["max_output_tokens"]
+    settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
     settings.pop("api")
+    settings["ablations"] = ablation_settings(settings.get("ablations"))
     settings["model_name"] = model_name
     return settings
 
@@ -98,8 +96,7 @@ def model_settings(config, model_name, models_config=None):
 def resolve_settings(config, args):
     """选择模型和本次实验，数值 context 预算始终由统一配置控制。"""
     settings = model_settings(config, args.model, args.models_config)
-    local = settings["policy"]["kind"] == "local"
-    generation_fields = {"temperature": "temperature", **({"prefill_chunk_size": "prefill_chunk_size"} if local else {})}
+    generation_fields = {"temperature": "temperature"}
     for assignment in args.overrides:
         key, separator, value = assignment.partition("=")
         if not separator:
@@ -119,7 +116,7 @@ def resolve_settings(config, args):
             settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
     settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
-    settings["policy"]["max_new_tokens" if local else "max_tokens"] = settings["context"]["max_output_tokens"]
+    settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
     settings = resolve_root_paths(settings)
     root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
     settings.update(
@@ -170,8 +167,7 @@ def plan(config, selected=None):
             agent["task"] = task
             agent["exp_name"] = root.name
             agent["prepare_path"] = config.prepare_path
-            agent["ablations"] = {k: False for k in ("disable_memory", "disable_detector", "disable_history", "disable_compaction")}
-            agent["ablations"].update(AGENT_ABLATIONS[variant.ablation])
+            agent["ablations"] = ablation_settings(dict.fromkeys(variant.ablations, True))
             launch = deepcopy(launch_template)
             launch.update(
                 split_role=task_template["split_role"],

@@ -68,7 +68,10 @@ def memory_schemas():
 
     def branch(operation, fields, required=()):
         """为指定记忆操作构建判别分支及必填字段。"""
-        return object_schema({**case, "operation": {"const": operation}, **fields}, ("operation", *required))
+        schema = object_schema({**case, "operation": {"const": operation}, **fields}, ("operation", *required))
+        if operation == "task":
+            schema["allOf"] = [{"if": {"properties": {"state": {"const": "done"}}, "required": ["state"]}, "then": {"required": ["conclusion", "sources"]}}]
+        return schema
 
     return {
         "manage_case": {
@@ -78,8 +81,8 @@ def memory_schemas():
                 branch("reopen", {}),
                 branch(
                     "close",
-                    {"outcome": {"enum": ["benign", "malicious", "inconclusive"]}, "conclusion_note_id": STRING},
-                    ("outcome", "conclusion_note_id"),
+                    {"outcome": {"enum": ["benign", "malicious", "inconclusive"]}, "conclusion": STRING, "sources": SOURCES},
+                    ("outcome", "conclusion", "sources"),
                 ),
             ]
         },
@@ -97,7 +100,8 @@ def memory_schemas():
                             "oneOf": [object_schema({"after": STRING}, ("after",)), object_schema({"node_uuid": STRING}, ("node_uuid",))]
                         },
                         "reason": STRING,
-                        "completion_note_id": STRING,
+                        "conclusion": STRING,
+                        "sources": SOURCES,
                     },
                 ),
                 branch("link", {"related_case_id": STRING, "reason": STRING, "sources": SOURCES}, ("related_case_id", "reason", "sources")),
@@ -161,14 +165,40 @@ class ToolRegistry:
 
     def for_investigation(self, ablations):
         """根据消融配置确定当前调查可见的工具集合。"""
-        return self.filtered(
-            n
-            for n, s in self.specs.items()
-            if not (
-                (ablations.get("disable_detector") and s.category == "detector")
-                or (ablations.get("disable_memory") and n in {"read_memory"})
-            )
-        )
+        specs = []
+        for name, spec in self.specs.items():
+            if (ablations.get("no_detector") and spec.category == "detector") or (ablations.get("no_memory_retrieval") and name == "read_memory"):
+                continue
+            schema = deepcopy(spec.input_schema)
+            if name == "update_investigation":
+                schema["oneOf"] = [branch for branch in schema["oneOf"] if not (
+                    (ablations.get("no_note_memory") and branch["properties"]["operation"]["const"] == "note")
+                    or (ablations.get("no_task_memory") and branch["properties"]["operation"]["const"] == "task")
+                )]
+                if ablations.get("no_note_memory"):
+                    for branch in schema["oneOf"]:
+                        branch["properties"].pop("hypothesis_ids", None)
+            if name == "read_memory" and ablations.get("no_task_memory"):
+                schema["oneOf"] = [branch for branch in schema["oneOf"] if branch.get("properties", {}).get("operation", {}).get("const") != "task"]
+                for branch in schema["oneOf"]:
+                    operation = branch.get("properties", {}).get("operation", {})
+                    if "enum" in operation:
+                        operation["enum"] = [value for value in operation["enum"] if value != "tasks"]
+            description = spec.description
+            if name == "update_investigation" and (ablations.get("no_note_memory") or ablations.get("no_task_memory")):
+                operations = ", ".join(branch["properties"]["operation"]["const"] for branch in schema["oneOf"])
+                description = "Purpose: update committed investigation state. Available operations: " + operations + ". Follow the selected operation schema; completing a task requires conclusion text and already read sources. Case links remain available."
+            if name == "read_memory" and ablations.get("no_task_memory"):
+                description = description.replace("operation=tasks lists unfinished tasks; ", "").replace("operation=task requires task_id and includes its investigation basis; ", "")
+            specs.append(spec.model_copy(update={"input_schema": schema, "description": description}))
+        schemas = {spec.name: spec.input_schema for spec in specs}
+        for spec in specs:
+            if spec.name == "advance_time":
+                spec.input_schema["properties"]["updates"]["items"]["oneOf"] = [
+                    object_schema({"tool_name": {"const": name}, "arguments": schemas[name]}, ("tool_name", "arguments"))
+                    for name in ("update_investigation", "manage_alert") if name in schemas
+                ]
+        return ToolRegistry(specs, {name: executor for name, executor in self.executors.items() if name in schemas})
 
 
 def default_registry(limits=None):
@@ -289,8 +319,8 @@ def default_registry(limits=None):
             "control",
             schema,
             {
-                "manage_case": "Purpose: manage an evidence-backed investigation question. Input: operation=open requires question and already supplied sources; operation=update changes question; operation=reopen explicitly reactivates an existing case; operation=close requires outcome and a conclusion_note_id from the same case; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
-                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note saves findings or hypotheses with supplied sources and supported judgments; operation=task creates or changes an actionable question: a new task needs question, waiting needs reason and wake (future after time or an observed node_uuid), done needs a same-case completion_note_id, and cancelled needs reason; operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed operation and memory changes with generated IDs. Use those returned IDs in subsequent actions. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
+                "manage_case": "Purpose: manage an evidence-backed investigation question. Input: operation=open requires question and already supplied sources; operation=update changes question; operation=reopen explicitly reactivates an existing case; operation=close requires outcome, conclusion text and already read evidence sources; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
+                "update_investigation": "Purpose: preserve changed investigation knowledge. Input: operation=note saves findings or hypotheses with supplied sources and supported judgments; operation=task creates or changes an actionable question: a new task needs question, waiting needs reason and wake (future after time or an observed node_uuid), done needs a same-case conclusion and sources, and cancelled needs reason; operation=link relates existing cases using reason and sources. Select case_id or current focus. Result: committed operation and memory changes with generated IDs. Use those returned IDs in subsequent actions. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
                 "manage_alert": "Purpose: submit or revise only nodes with evidence-supported malicious behavior. Input: operation=publish requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. operation=update also requires alert_id and replaces the complete node set, so first read any missing current alert members. operation=retract requires alert_id and reason. Select case_id or current focus. Result: committed alert changes and returned IDs. For each submitted process, file or flow, cite evidence of its specific malicious behavior or compromised use. Do not copy all nodes from evidence records or an interaction chain. Mere execution of an ordinary binary, normal file access, adjacency, victimhood or an unresolved network address is insufficient; retain such context in evidence and notes rather than the malicious-node set. An active alert is a retained conclusion, not proof of continuing activity.",
             }[name],
         )
@@ -399,7 +429,7 @@ def read_records(env, call, call_id):
     for key in a["record_ids"]:
         card = env.evidence.get(key) or env.anomalies.get(key)
         if card is None:
-            raise PublicValidationError("unknown_retrieval_record: use existing record IDs and the returned page token")
+            raise PublicValidationError("INVALID_REFERENCE: expected 'ANOM' or 'EV' record IDs, read observed edge IDs using 'read_audit_events' with 'event_ids'.")
         raw = card.model_dump()
         if raw["kind"] == "evidence" and offset:
             observation = raw["observation"]

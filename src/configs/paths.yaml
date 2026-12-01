@@ -7,7 +7,7 @@ models:
   student: llm-models/Qwen3.5-9B
 data:
   datasets: data/datasets
-  metadata: src/data/metadata
+  metadata: data/metadata
   sft_dataset: data/sft/v1/samples.jsonl
   sft_corpus_manifest: data/sft/v1/corpus_manifest.json
   rl_episodes: data/rl/v1/train.json

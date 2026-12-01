@@ -7,8 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
-from apt_detection_agent.environment.windows import EpisodeTask, task_inputs
-from apt_detection_agent.utils.configuration import context_settings, MethodPaths, load_yaml, merge, resolve_root_paths
+from apt_detection_agent.environment.windows import EpisodeTask
+from apt_detection_agent.agent.trace import same_run_configuration
+from apt_detection_agent.utils.configuration import context_settings, MethodPaths, load_configuration
 
 
 class RuntimeConfig(BaseModel):
@@ -32,22 +33,7 @@ class RuntimeConfig(BaseModel):
 
 def load_runtime(paths, overrides=()):
     """文件按给定顺序递归覆盖，--set 最后覆盖；叶值使用 YAML 类型。"""
-    combined = {}
-    for path in paths:
-        layer = load_yaml(Path(path))
-        if not isinstance(layer, dict):
-            raise ValueError("configuration file must contain a mapping")
-        combined = merge(combined, layer)
-    for item in overrides:
-        key, separator, value = item.partition("=")
-        if not separator or any(not part for part in key.split(".")):
-            raise ValueError("override must be dotted.path=value")
-        layer = yaml.safe_load(value)
-        for part in reversed(key.split(".")):
-            layer = {part: layer}
-        combined = merge(combined, layer)
-    resolved = RuntimeConfig.model_validate(resolve_root_paths(combined))
-    resolved.context = context_settings(resolved.context)
+    resolved = RuntimeConfig.model_validate(load_configuration(paths, overrides))
     return resolved
 
 
@@ -58,9 +44,7 @@ def freeze_runtime(config, output, resume=False):
     value = config.model_dump(mode="json")
     if resume:
         saved = yaml.safe_load(path.read_text())
-        previous = {**saved, "task": task_inputs(saved["task"])}
-        current = {**value, "task": task_inputs(value["task"])}
-        if not resume or previous != current:
+        if not same_run_configuration(saved, value):
             raise ValueError("effective configuration changed; start a separate episode")
         if saved["task"]["budgets"] != value["task"]["budgets"]:
             logging.getLogger("apt_detection_agent.configuration").info(

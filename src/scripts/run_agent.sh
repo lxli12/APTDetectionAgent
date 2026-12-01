@@ -2,8 +2,7 @@
 # 按必填数据集、准备目录名与调查实验名准备、执行或评价 Agent；参数来自统一配置。
 set -euo pipefail
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-# 沿用训练入口的原始 GPU 编号，保持旧模型全部设备随机状态可恢复。
-unset CUDA_VISIBLE_DEVICES
+# 保留命令行可见设备限制，物理卡号在各进程初始化时统一映射。
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 cd "$SOURCE_ROOT"
 if [[ $# -eq 0 || "$1" == -* ]]; then

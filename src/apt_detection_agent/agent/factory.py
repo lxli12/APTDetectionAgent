@@ -16,11 +16,12 @@ from apt_detection_agent.agent.context import ContextBuilder, JSONFormatter
 from apt_detection_agent.agent.memory.memory import MemoryController, RetrievalConfig
 from apt_detection_agent.agent.memory.retrieval import Scheduler
 from apt_detection_agent.agent.memory.triggers import TriggerLimits
-from apt_detection_agent.agent.policy import APIClient, LocalPolicy, load_local_policy
-from apt_detection_agent.agent.model_adapter import provider_generation, render_chat
+from apt_detection_agent.agent.policy import APIClient
+from apt_detection_agent.agent.model_adapter import provider_generation, render_chat, template_options
 from apt_detection_agent.agent.validation import ActionValidator
+from apt_detection_agent.agent.vllm import VLLMPolicy, load_vllm_resources
 from apt_detection_agent.environment.apt_env import build_environment
-from apt_detection_agent.utils.configuration import agent_defaults, context_settings
+from apt_detection_agent.utils.configuration import agent_defaults, context_settings, context_budgets, ablation_settings
 
 
 class MemorySettings(BaseModel):
@@ -31,18 +32,24 @@ class MemorySettings(BaseModel):
     retrieval: RetrievalConfig = Field(default_factory=lambda: RetrievalConfig.model_validate(agent_defaults()["memory"]["retrieval"]))
 
 
-def get_model(config, *, resources=None):
-    """策略通过同一 Model 接口提供生成，Context 配置独立控制消融。"""
+def get_model(config, *, output=None):
+    """API使用远程客户端，本地模型统一由专属vLLM服务生成。"""
     kind = config["policy"].get("kind", "api")
-    constructors = {"api": _api_model, "local": _local_model}
-    if kind not in constructors:
-        raise ValueError("unknown model kind: " + kind)
-    return constructors[kind](config, _context_components(config), resources=resources)
+    components = _context_components(config)
+    if kind == "local":
+        if config["policy"]["backend"] != "vllm":
+            raise ValueError("UNAVAILABLE: local inference requires 'vllm', prepare a new vLLM experiment.")
+        if output is None:
+            raise ValueError("INVALID_ARGUMENT: local inference requires an output directory for its vLLM service.")
+        return _vllm_model(config, components, output)
+    if kind == "api":
+        return _api_model(config, components)
+    raise ValueError("unknown model kind: " + kind)
 
 
-def get_environment(config, task):
+def get_environment(config, task, *, detector_gpu=None):
     """加载冻结 detector 并构建窗口环境。"""
-    return build_environment(config, task)[0]
+    return build_environment(config, task, detector_gpu=detector_gpu)[0]
 
 
 def get_context_builder(config, tokenizer, model_config):
@@ -53,10 +60,7 @@ def get_context_builder(config, tokenizer, model_config):
 
 def get_agent(config, *, env, policy, output, builder, memory_factory=None):
     """保留 MemoryFactory 接口便于消融替换，不暴露没有备选实现的 kind。"""
-    for name, value in config.get("ablations", {}).items():
-        if name not in {"disable_memory", "disable_detector", "disable_history", "disable_compaction"} or type(value) is not bool:
-            raise ValueError("unknown ablation settings")
-        setattr(builder, name, value)
+    builder.ablations = ablation_settings(config.get("ablations"))
     with ExitStack() as cleanup:
         cleanup.callback(env.close)
         cleanup.callback(policy.close)
@@ -94,6 +98,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     defaults = agent_defaults()["context"]
     allowed = {
         "context_window_tokens",
+        "output_ratio",
         "max_input_tokens",
         "max_output_tokens",
         "model_info",
@@ -130,9 +135,12 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             info = next((row for row in records if row["id"] == name), {})
             source = url
     capacity = info.get("context_window")
+    if type(capacity) is not int or capacity <= 0:
+        raise ValueError("model context window unavailable; configure context.model_info.context_window")
+    options = context_budgets(options, capacity)
     output = options.get("max_output_tokens")
     if output is None:
-        output = policy_config.get("max_tokens", policy_config.get("max_new_tokens"))
+        output = policy_config.get("max_tokens")
     if output is None:
         output = info.get("max_output_tokens")
     margin = options.get("safety_margin_tokens", defaults["safety_margin_tokens"])
@@ -174,9 +182,9 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             raise ValueError("local context template requires boolean enable_thinking")
         if getattr(tokenizer, "chat_template", None):
 
-            def counter(messages):
-                """按实际分词方式统计完整消息输入长度。"""
-                encoded = render_chat(tokenizer, messages, kwargs, tokenize=True)
+            def counter(messages, thinking=None):
+                """用实际聊天模板计数，本地摘要同步使用关闭思考的模板。"""
+                encoded = render_chat(tokenizer, messages, template_options(kwargs, thinking) if model is not None else kwargs, tokenize=True)
                 # 新版分词器可能返回 BatchEncoding；计数输入 token，不能计数字段数。
                 return len(encoded["input_ids"] if isinstance(encoded, Mapping) else encoded)
 
@@ -185,8 +193,8 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             if model is not None:
                 raise ValueError("local tokenizer has no chat template")
 
-            def counter(messages):
-                """按实际分词方式统计完整消息输入长度。"""
+            def counter(messages, thinking=None):
+                """无聊天模板时按内容分词，并计入配置的消息包装估算。"""
                 return (
                     sum(len(tokenizer.encode(m["content"], add_special_tokens=False)) + message_overhead for m in messages) + reply_overhead
                 )
@@ -198,8 +206,8 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             raise ValueError("tiktoken requires an explicit encoding name")
         encoder = tiktoken.get_encoding(name)
 
-        def counter(messages):
-            """按实际分词方式统计完整消息输入长度。"""
+        def counter(messages, thinking=None):
+            """按指定tiktoken编码计数，并计入配置的消息包装估算。"""
             return sum(len(encoder.encode(m["content"], disallowed_special=())) + message_overhead for m in messages) + reply_overhead
 
         method = "tiktoken_content_estimate"
@@ -235,6 +243,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             token_counter=count_text,
             model_context=resolved,
             compaction=options["compaction"],
+            compaction_identity=(config.get("context") or {}).get("compaction"),
             **components,
         ),
         output,
@@ -243,54 +252,23 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
 def _context_components(config):
     """装配上下文调度、格式化及消融开关。"""
+    ablations = ablation_settings(config.get("ablations"))
     return {
         "scheduler": Scheduler(),
-        "formatter": JSONFormatter(),
-        **{
-            name: config.get("ablations", {}).get(name, False)
-            for name in ("disable_memory", "disable_detector", "disable_history", "disable_compaction")
-        },
+        "formatter": JSONFormatter(deduplicate=not ablations["no_context_deduplication"]),
+        "ablations": ablations,
     }
 
 
-def _local_model(config, context_components, resources=None):
-    """装配本地策略及与实际分词器一致的上下文预算。"""
-    options = dict(config["policy"])
-    options.pop("kind", None)
-    if resources is not None:
-        model, tokenizer, policy_ref = resources
-        builder, output_limit = resolve_context(config, options, tokenizer, model, **context_components)
-        return (
-            LocalPolicy(
-                model,
-                tokenizer,
-                policy_ref,
-                temperature=options.get("temperature", agent_defaults()["generation"]["temperature"]),
-                max_new_tokens=output_limit,
-                enable_thinking=builder.model_context["chat_template_kwargs"]["enable_thinking"],
-                chat_template_kwargs=builder.model_context["chat_template_kwargs"],
-            ),
-            builder,
-        )
-    policy, tokenizer = load_local_policy(options)
-    builder, output_limit = resolve_context(
-        config, {"max_new_tokens": policy.max_new_tokens, **options}, tokenizer, policy.model, **context_components
-    )
-    return (
-        LocalPolicy(
-            policy.model,
-            tokenizer,
-            policy.policy_ref,
-            temperature=policy.temperature,
-            max_new_tokens=output_limit,
-            enable_thinking=builder.model_context["chat_template_kwargs"]["enable_thinking"],
-            chat_template_kwargs=builder.model_context["chat_template_kwargs"],
-        ),
-        builder,
-    )
+def _vllm_model(config, context_components, output):
+    """仅加载元数据与分词器，按相同预算启动项目管理的vLLM服务。"""
+    options = config["policy"]
+    tokenizer, model_config = load_vllm_resources(options)
+    builder, output_limit = resolve_context(config, options, tokenizer, SimpleNamespace(config=model_config), **context_components)
+    return VLLMPolicy(options, builder, output_limit, output, tokenizer, model_config), builder
 
 
-def _api_model(config, context_components, resources=None):
+def _api_model(config, context_components):
     """装配 API 策略并统一输入输出额度。"""
     options = dict(config["policy"])
     options.pop("kind", None)

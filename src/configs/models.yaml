@@ -2,7 +2,7 @@
 models:
   deepseek-v4-pro:
     policy:
-      # 模型推理后端，只可选择 api 或 local。
+      # 模型来源类型：api调用服务接口，local读取本地权重。
       kind: api
       thinking_parameter: thinking
       # 服务 API 基础地址。
@@ -25,7 +25,7 @@ models:
       response_mode: json_object
       generation_options:
         # 供应商支持的推理强度档位。
-        reasoning_effort: high
+        reasoning_effort: max
       version_evidence:
         # 模型或来源配置的官方依据地址。
         source_url: https://api-docs.deepseek.com/api/create-chat-completion/
@@ -58,13 +58,13 @@ models:
       response_mode: json_object
       # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
       generation_options:
-        reasoning_effort: high
+        reasoning_effort: max
       version_evidence:
         source_url: https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
         verified_on: '2026-11-29'
         limitation: Rolling API alias; provider usage is authoritative for token counts.
     context:
-      # 官方模型容量上限；本项目仍使用 defaults.context 中的 32K 预算。
+      # 官方模型容量上限；实际预算由agent.yaml的context配置派生。
       model_info:
         context_window: 1048576
         max_output_tokens: 131072
@@ -105,22 +105,36 @@ models:
         revision: main
   local:
     policy:
-      # 模型推理后端，只可选择 api 或 local。
+      # 模型来源类型；本地模型统一使用vLLM。
       kind: local
+      # 普通Agent生成后端；vllm由run管理本机独立服务，恢复时保持冻结值。
+      backend: vllm
       # 本地基础模型路径；运行前必须指定真实路径。
       base_model_path: '@models.student'
-      model_type: qwen3_5
       # 可选 SFT/RL 适配器路径；null 使用基础模型。
       adapter_path: null
-      # 执行设备，例如 cuda、cuda:0 或 cpu。
+      # 保存模型放置配置；公开运行入口必须用--llm-gpu指定本次物理卡。
       device: cuda
       # 模型权重及计算使用的数据类型。
       dtype: bfloat16
-      # 本地模型注意力实现；null 使用模型默认实现。
-      attn_implementation: null
-      # 模型分片设备映射；null 使用指定 device。
-      device_map: null
-      # 设备映射时各设备的内存上限；null 不额外指定。
-      max_memory: null
+      vllm:
+        # 本次LLM卡的显存比例；检测器同卡时需给其留出实际余量。
+        gpu_memory_utilization: 0.8
+        # 首版每个实验串行调用调查和摘要，不并发生成。
+        max_num_seqs: 1
+        # 分块预填充每步调度token额度，不是总context容量。
+        max_num_batched_tokens: 8192
+        enable_prefix_caching: true
+        # Qwen3.5混合状态缓存采用官方recipe说明的align模式。
+        mamba_cache_mode: align
+        enable_chunked_prefill: true
+        # 默认允许官方CUDA Graph优化；设true可诊断图捕获问题。
+        enforce_eager: false
+        reasoning_parser: qwen3
+        startup_timeout_seconds: 1800
+        progress_interval_seconds: 15
+        # 流式请求的socket无数据等待上限，不是完整生成总耗时上限。
+        request_timeout_seconds: 1800
+        shutdown_timeout_seconds: 15
     context:
       tokenizer: {}

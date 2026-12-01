@@ -1,30 +1,30 @@
 #!/bin/bash
-# 一键串联执行: 数据预处理 -> 依次运行指定检测器的 run && eval
-#
-# 用法(在项目根目录下执行):
-#   bash scripts/pre_pipeline.sh                                       # 默认 clearscope_e3 / 26112802, nodlink+velox+ocr_apt
-#   bash scripts/pre_pipeline.sh --datasets_name 5c_v3 --exp_name 26112901
+# 先准备共享数据，再按指定物理卡顺序训练和评价检测器。
+# 用法（在src源码目录下执行）：
+#   bash scripts/pre_pipeline.sh --gpu 6
+#   bash scripts/pre_pipeline.sh --datasets_name theia_e3 --exp_name 26112901 --gpu 6
 #   bash scripts/pre_pipeline.sh --detector_name nodlink --gpu 6
 #   bash scripts/pre_pipeline.sh --detector_name velox ocr_apt --gpu 6 5
 #   bash scripts/pre_pipeline.sh --detector_name nodlink velox ocr_apt --gpu 6   # 只给 1 个 gpu, 所有检测器共用
-#
-# --detector_name 与 --gpu 按顺序一一对应, 数量必须一致(或只给 1 个 gpu)。
+# --detector_name与--gpu按顺序对应；只给一张卡时所有方法共用。
 
 set -u
 
 DATASETS_NAME="clearscope_e3"
 EXP_NAME="detector_prepared"
 DETECTORS=(nodlink ocr_apt velox orthrus)
-GPUS=(6 6 6 6)
+GPUS=()
 
+# 显示必填设备与可选方法参数。
 usage() {
-  echo "用法: bash scripts/pre_pipeline.sh [--datasets_name <name>] [--exp_name <name>]"
-  echo "                         [--detector_name <d1> [d2 ...]] [--gpu <g1> [g2 ...]]"
+  echo "用法: bash scripts/pre_pipeline.sh --gpu <g1> [g2 ...] [--datasets_name <name>] [--exp_name <name>]"
+  echo "                         [--detector_name <d1> [d2 ...]]"
   echo "说明: --gpu 与 --detector_name 按顺序一一对应; 只给 1 个 gpu 时所有检测器共用。"
   echo "默认: datasets_name=$DATASETS_NAME  exp_name=$EXP_NAME"
   echo "      detectors=(${DETECTORS[*]})  gpus=(${GPUS[*]})"
 }
 
+# 报告参数错误并退出。
 die() { echo "错误: $1" >&2; usage >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
@@ -52,7 +52,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# gpu 数量校验: 与检测器一一对应; 只给 1 个 gpu 时广播到所有检测器
+# 一张卡可供所有方法顺序使用，多卡列表须与方法列表逐项对应。
+[[ "${#GPUS[@]}" -gt 0 ]] || die "必须显式指定 --gpu，不使用默认显卡"
 if [[ "${#GPUS[@]}" -eq 1 && "${#DETECTORS[@]}" -gt 1 ]]; then
   _only_gpu="${GPUS[0]}"
   GPUS=()
@@ -62,12 +63,13 @@ if [[ "${#GPUS[@]}" -ne "${#DETECTORS[@]}" ]]; then
   die "--gpu 数量(${#GPUS[@]})须与 --detector_name 数量(${#DETECTORS[@]})一致, 或只给 1 个 gpu"
 fi
 
-# 命令里用的是相对路径 scripts/..., 必须在项目根目录运行
+# 子脚本使用相对路径，当前目录须为包含scripts的src源码目录。
 if [[ ! -f scripts/data_process.sh ]]; then
   echo "错误: 找不到 scripts/data_process.sh, 请在项目根目录下运行本脚本" >&2
   exit 1
 fi
 
+# 在明确指定的物理卡上顺序训练和测试一种检测器。
 run_one() {
   local detector="$1" gpu="$2"
   echo "===================================================================="
@@ -87,7 +89,7 @@ run_one() {
 
 FAILED=0
 
-# 1. 数据预处理
+# 先发布共享窗口和图，供后续方法复用。
 echo "===================================================================="
 echo ">> [$DATASETS_NAME / $EXP_NAME] data_process"
 echo "===================================================================="
@@ -95,7 +97,7 @@ bash scripts/data_process.sh \
   --datasets_name "$DATASETS_NAME" \
   --exp_name "$EXP_NAME" || FAILED=1
 
-# 2. 按传入顺序依次 run && eval (与手工逐条执行等价)
+# 每个方法训练成功后才执行对应评价，失败状态累积到最终退出码。
 for _i in "${!DETECTORS[@]}"; do
   run_one "${DETECTORS[$_i]}" "${GPUS[$_i]}" || FAILED=1
 done

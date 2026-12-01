@@ -10,13 +10,15 @@ import yaml
 
 from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
+from apt_detection_agent.agent.vllm import local_execution_policy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.trace import checkpoint_document, export_checkpoint, run_metadata_path
+from apt_detection_agent.agent.trace import checkpoint_document, export_checkpoint, prepare_agent_run, record_execution_devices
 from apt_detection_agent.environment.apt_env import cached_environment
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.dataset import REVIEW_COUNT, MINIMUM, QUOTAS, assess, pending_receipt, review_packet, select_corpus, trace_to_samples, verify_corpus_review, version_inventory
-from apt_detection_agent.utils.configuration import MODELS_CONFIG, TRAIN_PARTITIONS, MethodPaths, context_settings, agent_root, load_yaml, resource_root, resolve_root_paths
+from apt_detection_agent.utils.configuration import MODELS_CONFIG, TRAIN_PARTITIONS, MethodPaths, context_settings, agent_root, load_yaml, resource_root, resolve_root_paths, agent_cuda_roles, ABLATION_FLAGS, select_ablations, ablation_settings
+from apt_detection_agent.utils.runtime import configure_cuda_devices
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest, path_component
 
 
@@ -67,7 +69,7 @@ def plan_batch(registry, episodes, output, models, models_config=None):
     return {"models": list(models), "jobs": jobs}
 
 
-def execute_batch(plan, output, resume=False, max_attempts=None):
+def execute_batch(plan, output, resume=False, max_attempts=None, *, llm_gpu=None, detector_gpu=None):
     """顺序执行模型任务并记录结果，不复制既有线索或轨迹正文。"""
     paths = MethodPaths(Path(output), "trajectories")
     states, candidates = [], []
@@ -75,7 +77,7 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
         if max_attempts is not None and len(states) >= max_attempts:
             break
         try:
-            result = run_attempt(job["config"], job["root"], resume=resume)
+            result = run_attempt(job["config"], job["root"], resume=resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu)
             candidates.append(str(MethodPaths(Path(job["root"]), "agent").results / "candidate.json"))
             states.append({"run_id": job["run_id"], "status": "completed", "candidate": result["run_path"]})
         except Exception as exc:
@@ -87,13 +89,13 @@ def execute_batch(plan, output, resume=False, max_attempts=None):
     return report
 
 
-def run_attempt(config, output, resume=False):
+def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None):
     """运行指定模型并保存候选索引，完整正文只保留在窗口决策目录。"""
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])
     if task.partition not in TRAIN_PARTITIONS or task.split_role != "agent_train":
         raise ValueError("SFT collection requires Agent-Train")
-    config["context"] = context_settings(config.get("context"))
+    config["context"] = config.get("context") or context_settings()
     root = Path(output)
     config["task_family_id"] = family_for(config, root)
     task = task.model_copy(
@@ -103,7 +105,6 @@ def run_attempt(config, output, resume=False):
     paths = MethodPaths(root, "agent")
     model = model_record(config["model_name"], config["policy"])
     identity = {"model": model, "task_family_id": config["task_family_id"], "task": task.model_dump()}
-    atomic_json(paths.runtime / "attempt.json", identity)
     runtime = {
         key: config[key]
         for key in (
@@ -123,13 +124,27 @@ def run_attempt(config, output, resume=False):
         )
         if key in config
     }
+    local = runtime["policy"].get("kind", "api") == "local"
+    native = runtime["environment"]["execution"]["profile"] == "cold_integrated"
+    devices, _ = agent_cuda_roles(runtime, llm_gpu if local else None, detector_gpu if native else None)
+    ablation_settings(runtime.get("ablations"))
+    execution_devices = {"llm": llm_gpu if local else None, "detector": detector_gpu if native else None}
+    complete, resume = prepare_agent_run(runtime, root, resume, execution_devices=execution_devices)
     paths.results.mkdir(parents=True, exist_ok=True)
     (paths.results / "config.yaml").write_text(yaml.safe_dump(runtime, allow_unicode=True, sort_keys=False))
-    if not run_metadata_path(root).exists() or resume:
-        policy, builder = get_model(runtime)
-        env = get_environment(config["environment"], task)
-        agent = get_agent(runtime, env=env, policy=policy, output=root, builder=builder)
-        generate(task, agent, source_checkpoint=config.get("source_checkpoint"), resume=resume)
+    atomic_json(paths.runtime / "attempt.json", identity)
+    if not complete:
+        policy_options = local_execution_policy(runtime["policy"], llm_gpu) if local else runtime["policy"]
+        if local:
+            configure_cuda_devices(devices)
+        policy, builder = get_model({**runtime, "policy": policy_options}, output=root)
+        try:
+            env = get_environment(config["environment"], task, detector_gpu=detector_gpu if native else None)
+            agent = get_agent(runtime, env=env, policy=policy, output=root, builder=builder)
+            generate(task, agent, source_checkpoint=config.get("source_checkpoint"), resume=resume)
+        finally:
+            policy.close()
+        record_execution_devices(root, execution_devices)
     run = read_completed_run(root)
     try:
         quality = assess(run["spans"])
@@ -189,7 +204,10 @@ def main():
     generate_parser.add_argument("--models-config", default=str(MODELS_CONFIG))
     generate_parser.add_argument("--datasets_name", required=True)
     generate_parser.add_argument("--exp_name", required=True)
+    generate_parser.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
     generate_parser.add_argument("--resume", action="store_true")
+    generate_parser.add_argument("--llm-gpu", type=int, help="本地 LLM 必填的物理 GPU 编号")
+    generate_parser.add_argument("--detector-gpu", type=int, help="原生检测器必填的物理 GPU 编号")
     batch = sub.add_parser("batch")
     batch.add_argument("--config", default=str(resource_root() / "configs/agent.yaml"))
     batch.add_argument("--models-config", default=str(MODELS_CONFIG))
@@ -198,8 +216,11 @@ def main():
     batch.add_argument("--datasets_name", required=True)
     batch.add_argument("--exp_name", required=True)
     batch.add_argument("--execute", action="store_true")
+    batch.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
     batch.add_argument("--resume", action="store_true")
     batch.add_argument("--max-attempts", type=int)
+    batch.add_argument("--llm-gpu", type=int, help="本批本地 LLM 使用的物理 GPU 编号")
+    batch.add_argument("--detector-gpu", type=int, help="本批原生检测器使用的物理 GPU 编号")
     select = sub.add_parser("select")
     select.add_argument("--candidates", required=True)
     select.add_argument("--stage", choices=["pilot-500", "scale-1000", "full-1500"], required=True)
@@ -229,9 +250,11 @@ def main():
         episodes = [row for row in json.loads(Path(args.episodes).read_text()) if row["task"]["partition"] == args.datasets_name]
         output = agent_root(args.datasets_name, args.exp_name)
         plan = plan_batch(load_yaml(args.config), episodes, output, args.model, args.models_config)
+        for job in plan["jobs"]:
+            select_ablations(job["config"], args.ablation, args.resume)
         print(
             json.dumps(
-                (execute_batch(plan, output, args.resume, args.max_attempts) if args.execute else plan), ensure_ascii=False, indent=2
+                (execute_batch(plan, output, args.resume, args.max_attempts, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu) if args.execute else plan), ensure_ascii=False, indent=2
             )
         )
         return
@@ -239,10 +262,12 @@ def main():
         config = load_yaml(args.config)
         settings = model_settings(load_yaml(resource_root() / "configs/agent.yaml"), args.model, args.models_config)
         config.update({key: settings[key] for key in ("policy", "context", "memory", "ablations")})
+        select_ablations(config, args.ablation, args.resume)
         config.update(model_name=args.model, exp_name=args.exp_name)
         config["task"]["run_id"] = f"{args.exp_name}-{args.datasets_name}"
         config["environment"]["task"] = config["task"]
-        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), args.resume), ensure_ascii=False, indent=2))
+        agent_cuda_roles(config, args.llm_gpu, args.detector_gpu)
+        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), args.resume, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu), ensure_ascii=False, indent=2))
         return
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)

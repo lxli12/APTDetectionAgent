@@ -27,8 +27,6 @@ defaults:
   generation:
     # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.7
-    # 本地模型预填充的输入分块 token 数；null 表示整段处理。
-    prefill_chunk_size: 2048
   # 各分页数量是上限；完整输入超预算时缩小实际展示页，并明确未展示区间及可靠续页。
   tool_limits:
     query_detector:
@@ -64,19 +62,19 @@ defaults:
     retry_max_delay_seconds: 30
     retry_backoff_factor: 2
   context:
-    # 历史摘要独立于调查决策预算；保留数不影响最新工具反馈。
+    # 历史摘要使用独立输入与输出额度；最新工具结果仍保留在调查观察中。
     compaction:
       keep_recent_decisions: 0
-      trigger_ratio: 0.75
-      target_ratio: 0.60
-      max_input_tokens: 8192
-      input_ratio: 0.40
-      max_output_tokens: 2048
-      max_summary_tokens: 1024
-      max_context_tokens: 2048
-      context_ratio: 0.12
-      retry_limit: 1
-      failure_cooldown_decisions: 4
+      trigger_ratio: 0.8
+      target_ratio: 0.5
+      max_input_tokens: null
+      max_output_tokens: null
+      output_ratio: 0.05
+      max_summary_tokens: null
+      summary_target_ratio: 0.8
+      summary_limit_ratio: 0.9
+      # 总共3次调用：首次1次，加长度或格式纠正重试2次。
+      retry_limit: 2
       batch_shrink_factor: 2
       retained_memory_ratio: 0.25
     tokenizer:
@@ -89,12 +87,13 @@ defaults:
     estimated_message_overhead_tokens: 4
     # 无法使用完整聊天模板时，整段输入额外估计的回复前缀 token 数；非负整数。
     estimated_reply_overhead_tokens: 3
-    # 运行总容量上限；所有接入模型共用 32K，分配为输入 23552、输出 8192、安全余量 1024；仍校验实际模型容量。
-    context_window_tokens: 32768
+    # 运行总容量上限；新实验默认总容量256K；扣除安全余量后按用途输出比例派生输入与输出上限。
+    context_window_tokens: 262144
     # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
-    max_input_tokens: 23552
-    # 单次生成输出 token 上限（含 thinking）；同时用于生成请求与输入容量预留，唯一默认配置。
-    max_output_tokens: 8192
+    max_input_tokens: null
+    # 显式输出上限（含thinking）；null时按output_ratio派生，恢复时保留旧实验显式值。
+    max_output_tokens: null
+    output_ratio: 0.10
     # 显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
     # 上下文容量预留 token 数，用于吸收模板及估算误差。
@@ -110,15 +109,8 @@ defaults:
     retrieval:
       # 全文检索片段最多保留的词数。
       snippet_tokens: 32
-  ablations:
-    # 关闭跨窗口调查记忆输入和唤醒，保留原始审计及本窗记忆操作。
-    disable_memory: false
-    # 移除检测器查询入口及相关输入，并跳过检测器获取前置条件。
-    disable_detector: false
-    # 不向模型提供历史动作/摘要；保留最新反馈与正式记忆。
-    disable_history: false
-    # 关闭历史摘要；仍允许按页展示，必要输入仍超限时明确停止。
-    disable_compaction: false
+  # 独立消融通过重复--ablation组合；有效组件集合在首次运行前冻结。
+  ablations: {}
   budgets:
     # 整次运行最多的策略决策次数，含失败决策。
     policy_decision_limit: 10000

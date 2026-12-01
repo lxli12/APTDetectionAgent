@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_settings, experiment_root, load_yaml, resource_root
+from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_settings, experiment_root, load_yaml, resource_root, CUDA_ALLOWED_ENV, cuda_process_environment, learning_cuda_roles, context_budgets
 from apt_detection_agent.utils.storage import atomic_json
 
 TRAINING_SCHEMA_VERSION = "2.0"
@@ -23,9 +23,20 @@ def run_training_cli(train, method):
     parser.add_argument("--exp_name", required=True)
     parser.add_argument("--mode", choices=(("prepare", "train", "rollout") if method == "rl" else ("prepare", "train")), default="train")
     parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--train-gpus", nargs="+", type=int, help="SFT/RL 训练必填的物理 GPU 列表")
+    parser.add_argument("--rollout-gpus", nargs="+", type=int, help="RL rollout 服务必填的物理 GPU 列表")
     args = parser.parse_args()
     config = load_yaml(args.config)
     config.update(datasets_name=args.datasets_name, exp_name=args.exp_name, method=method, mode=args.mode)
+    scope = cuda_process_environment(learning_cuda_roles(method, args.mode, args.train_gpus, args.rollout_gpus))
+    if args.mode == "rollout":
+        config["rollout"]["env"] = {**config["rollout"].get("env", {}), "CUDA_VISIBLE_DEVICES": scope["CUDA_VISIBLE_DEVICES"]}
+    else:
+        config["swift"]["ENV"] = {
+            **config["swift"].get("ENV", {}),
+            "CUDA_VISIBLE_DEVICES": scope["CUDA_VISIBLE_DEVICES"],
+            "NPROC_PER_NODE": len(scope["CUDA_VISIBLE_DEVICES"].split(",")),
+        }
     if args.resume_from:
         config["resume_from"] = str(args.resume_from.resolve())
     train(config)
@@ -39,7 +50,7 @@ def training_paths(config):
 def swift_arguments(config):
     """将框架无关的共同设置与项目统一的 thinking、容量配置合并。"""
     paths = training_paths(config)
-    context = context_settings(config.get("context"))
+    context = context_budgets(context_settings(config.get("context")))
     template_kwargs = context["tokenizer"]["chat_template_kwargs"]
     args = {
         **config["swift"],
@@ -98,5 +109,13 @@ def launch_swift(config, native_config, command):
     if config.get("mode") == "prepare":
         print(str(native_config))
         return
-    env = {**os.environ, "APT_SWIFT_CONFIG": str((training_paths(config).results / "config.yaml").resolve())}
+    configured = config["rollout"]["env"] if command == "rollout" else config["swift"]["ENV"]
+    scope = cuda_process_environment([f"cuda:{gpu}" for gpu in str(configured["CUDA_VISIBLE_DEVICES"]).split(",")])
+    env = {
+        **os.environ,
+        **{key: str(value) for key, value in configured.items()},
+        **scope,
+        CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
+        "APT_SWIFT_CONFIG": str((training_paths(config).results / "config.yaml").resolve()),
+    }
     subprocess.run([sys.executable, "-m", "swift.cli.main", command, str(native_config)], env=env, check=True)

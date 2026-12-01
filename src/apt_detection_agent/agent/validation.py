@@ -1,7 +1,6 @@
 """单动作校验：仅补机械参数；证据、时间与事务分别校验。"""
 
 from copy import deepcopy
-import json
 from types import SimpleNamespace
 
 import jsonschema
@@ -19,28 +18,9 @@ class ActionValidator:
         """保留原始提议，在内部副本上补齐机械参数。"""
         failure = generation_error(response)
         if failure:
-            raise PublicValidationError(
-                failure
-                + ' Required final shape: {"decision_summary":"purpose","action":{"tool_name":"available name","arguments":{}}}. Keep reasoning brief and fill arguments from the tool schema.'
-            )
+            raise PublicValidationError(failure)
         if isinstance(response, dict) and "invalid_raw_response" in response:
-            raw = response["invalid_raw_response"]
-            example = None
-            if isinstance(raw, str):
-                try:
-                    candidate, end = json.JSONDecoder().raw_decode(raw[raw.index("{") :])
-                    jsonschema.validate(candidate, context["decision_schema"])
-                    example = candidate
-                except (ValueError, jsonschema.ValidationError):
-                    pass
-            detail = (
-                (" Corrected format (not executed): " + json.dumps(example, ensure_ascii=False))
-                if example
-                else (
-                    ' Required shape: {"decision_summary":"purpose","action":{"tool_name":"available name","arguments":{}}}. Fill arguments from that tool schema.'
-                )
-            )
-            raise PublicValidationError("format_error: return exactly one JSON object; no leading prose, fences or tool tags." + detail)
+            raise PublicValidationError("FORMAT_ERROR: " + response.get("parse_error", "response is not a JSON object") + ", return one complete JSON object matching the supplied decision schema.")
         name = (
             (response.get("action") or {}).get("tool_name")
             if isinstance(response, dict) and isinstance(response.get("action"), dict)
@@ -48,16 +28,12 @@ class ActionValidator:
         )
         if isinstance(name, str) and name not in context.get("available_tool_names", env.registry.specs):
             raise PublicValidationError(
-                "tool_not_available: choose one of " + ", ".join(context.get("available_tool_names", env.registry.specs))
+                "UNAVAILABLE: tool cannot run now, choose 'tool_name' from " + ", ".join(repr(name) for name in context.get("available_tool_names", env.registry.specs))
             )
         try:
             jsonschema.validate(response, context["decision_schema"])
         except jsonschema.ValidationError as exc:
-            raise PublicValidationError(
-                public_validation_error(exc, prefix=())
-                + ' Required shape: {"decision_summary":"purpose","action":{"tool_name":"one available tool","arguments":{...}}}. '
-                "Output one JSON object, no prose, fences or tool tags. Use the named tool schema; do not output memory_ops."
-            ) from exc
+            raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         if memory is None and "resolution_state" in context:
             memory = SimpleNamespace(**context["resolution_state"])
         # 公共提议保持原样用于审计，下面只在副本上补内部字段。
@@ -84,18 +60,18 @@ class ActionValidator:
                     )
                     for op in child.memory_ops:
                         data = op.arguments.data
-                        for field, store in (("task_id", memory.tasks), ("alert_id", memory.alerts), ("completion_note_id", memory.notes)):
+                        for field, store in (("task_id", memory.tasks), ("alert_id", memory.alerts)):
                             if field in data and data[field] not in store:
-                                raise PublicValidationError("reference_must_exist_before_submission: " + field)
+                                raise PublicValidationError("reference_must_exist_before_submission", field="action.arguments." + field)
                         for note in data.get("notes", []):
                             for field, store in (("note_id", memory.notes),):
                                 if field in note and note[field] not in store:
-                                    raise PublicValidationError("reference_must_exist_before_submission: " + field)
+                                    raise PublicValidationError("reference_must_exist_before_submission", field="action.arguments." + field)
                         if any(k not in memory.notes for k in data.get("hypothesis_ids", [])):
                             raise PublicValidationError("hypothesis_must_exist_before_submission")
                     operations.extend(child.memory_ops)
                 except (PublicValidationError, ValueError) as exc:
-                    raise PublicValidationError(f"updates[{index}]: {exc}") from exc
+                    raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]") from exc
             return InternalDecisionEnvelope.model_validate(
                 {
                     **proposed,
@@ -119,9 +95,6 @@ class ActionValidator:
                     focus = owner
         if memory is not None:
             owners = {memory.notes[n["note_id"]]["case_id"] for n in args.get("notes", []) if n.get("note_id") in memory.notes}
-            conclusion = args.get("conclusion_note_id")
-            if conclusion in memory.notes:
-                owners.add(memory.notes[conclusion]["case_id"])
             if len(owners) > 1 or (owners and args.get("case_id", next(iter(owners))) not in owners):
                 raise PublicValidationError("notes_must_belong_to_one_case")
             if owners:

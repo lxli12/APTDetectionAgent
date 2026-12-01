@@ -16,12 +16,12 @@ from pydantic import BaseModel, ConfigDict
 import torch
 
 from apt_detection_agent.agent.memory.records import AnomalyCard
-from apt_detection_agent.detectors.artifacts import iter_visible_rows
+from apt_detection_agent.detectors.artifacts import iter_visible_rows, detector_resource_paths
 from apt_detection_agent.detectors.inference import score_is_anomalous
 from apt_detection_agent.detectors.interface import Detector
 from apt_detection_agent.environment.windows import verify_timing_evidence
-from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, WINDOW_NS
-from apt_detection_agent.utils.runtime import measured, profile_identity, release_gpu_cache
+from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, WINDOW_NS, ResumeStateMismatch
+from apt_detection_agent.utils.runtime import measured, validate_profile, release_gpu_cache
 from apt_detection_agent.utils.storage import digest
 
 
@@ -54,6 +54,8 @@ class FrozenDetectorRegistry:
         measurement_mode=False,
         direct_inference=False,
         cache_root=None,
+        registry_path=None,
+        normal_profile_path=None,
     ):
         """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
         if profile not in {"warm_cached", "cold_integrated"}:
@@ -66,11 +68,18 @@ class FrozenDetectorRegistry:
         self.profile = profile
         self.hardware_profile = deepcopy(hardware_profile or {"fixture": True})
         self.concurrency_profile = deepcopy(concurrency_profile or {"workers": max(1, len(artifacts)), "order": sorted(artifacts)})
-        self.profile_hash = profile_identity(self.hardware_profile, self.concurrency_profile)
+        validate_profile(self.hardware_profile, self.concurrency_profile)
         if set(self.concurrency_profile["order"]) != set(artifacts):
             raise ValueError("fixed concurrency must include every deployed detector")
         self.backends = dict(backends or {})
         self.runtime_descriptors = runtime_descriptors or {k: a.get("runtime_backend") for k, a in artifacts.items()}
+        self.resource_paths = {
+            "registry": str(registry_path) if registry_path is not None else None,
+            "normal_profile": str(normal_profile_path) if normal_profile_path is not None else None,
+            "deployments": {key: str(artifact["deployment_manifest"]) for key, artifact in artifacts.items() if artifact.get("deployment_manifest")},
+            "detectors": {key: detector_resource_paths(descriptor) for key, descriptor in self.runtime_descriptors.items() if descriptor is not None},
+        }
+        self.execution_settings = {"hardware": self.hardware_profile, "concurrency": self.concurrency_profile}
         self.measurement_mode = measurement_mode
         self.direct_inference = direct_inference
         if direct_inference:
@@ -97,10 +106,8 @@ class FrozenDetectorRegistry:
         if profile == "cold_integrated" and set(self.backends) != set(artifacts):
             raise ValueError("cold-integrated requires every frozen native backend")
         for key, backend in self.backends.items():
-            if self.artifacts[key].get("production_data") is True and getattr(backend, "descriptor_hash", None) != digest(
-                self.runtime_descriptors[key]
-            ):
-                raise ValueError("backend differs from frozen deployment descriptor")
+            if self.artifacts[key].get("production_data") is True and backend.resource_paths != self.resource_paths["detectors"][key]:
+                raise ValueError("backend resource paths differ from frozen deployment")
         self.reset()
 
     def reset(self):
@@ -122,16 +129,18 @@ class FrozenDetectorRegistry:
         if self.failed:
             raise RuntimeError("cannot checkpoint an uncommitted detector window")
         return {
-            "registry_hash": self.hash,
-            "profile_hash": self.profile_hash,
+            "resource_paths": self.resource_paths,
+            "execution_settings": self.execution_settings,
             "end": self.end,
             "backends": {key: value.snapshot() for key, value in self.backends.items()},
         }
 
     def restore(self, state):
-        """校验资源及执行配置后恢复同一窗口进度。"""
-        if state["registry_hash"] != self.hash or state["profile_hash"] != self.profile_hash:
-            raise ValueError("detector checkpoint identity differs")
+        """按资源路径和执行原值恢复，旧快照沿用冻结配置而不比较旧哈希。"""
+        if "resource_paths" in state and state["resource_paths"] != self.resource_paths:
+            raise ResumeStateMismatch("detector checkpoint resource paths differ")
+        if "execution_settings" in state and state["execution_settings"] != self.execution_settings:
+            raise ResumeStateMismatch("detector checkpoint execution settings differ")
         self.reset()
         self.end = state["end"]
         for key, backend in self.backends.items():
@@ -353,15 +362,14 @@ def load_public_registry(path, expected_hash):
     return templates
 
 
-def load_backends(descriptors, dataset):
-    """只装载当前支持的冻结后端，不调用训练入口。"""
+def load_backends(descriptors, dataset, *, gpu=None):
+    """装载冻结后端，执行设备覆盖不改产物及恢复身份。"""
 
     worker_type = import_module("apt_detection_agent.detectors.native").DetectorWorker
     result = {}
     try:
         for detector_id, descriptor in descriptors.items():
-            backend = worker_type(descriptor, dataset)
-            backend.descriptor_hash = digest(descriptor)
+            backend = worker_type(descriptor, dataset, device=f"cuda:{gpu}") if gpu is not None else worker_type(descriptor, dataset)
             result[detector_id] = backend
     except BaseException:
         for backend in result.values():

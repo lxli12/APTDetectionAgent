@@ -13,32 +13,11 @@ from torch_geometric.data import TemporalData
 from torch_geometric.loader import TemporalDataLoader
 
 from apt_detection_agent.detectors.features import cal_word_weight, tokenize_netflow, tokenize_path
+from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.graphs import fuse_window
 from apt_detection_agent.utils.configuration import SEED
 from apt_detection_agent.utils.runtime import log, log_tqdm
 
-rel2id = {
-    1: "EVENT_CONNECT",
-    "EVENT_CONNECT": 1,
-    2: "EVENT_EXECUTE",
-    "EVENT_EXECUTE": 2,
-    3: "EVENT_OPEN",
-    "EVENT_OPEN": 3,
-    4: "EVENT_READ",
-    "EVENT_READ": 4,
-    5: "EVENT_RECVFROM",
-    "EVENT_RECVFROM": 5,
-    6: "EVENT_RECVMSG",
-    "EVENT_RECVMSG": 6,
-    7: "EVENT_SENDMSG",
-    "EVENT_SENDMSG": 7,
-    8: "EVENT_SENDTO",
-    "EVENT_SENDTO": 8,
-    9: "EVENT_WRITE",
-    "EVENT_WRITE": 9,
-    10: "EVENT_CLONE",
-    "EVENT_CLONE": 10,
-}
 ntype2id = {1: "subject", "subject": 1, 2: "file", "file": 2, 3: "netflow", "netflow": 3}
 
 
@@ -46,8 +25,9 @@ class OrthrusFeatures:
     """使用正常训练词表编码窗口内可见节点和交互。"""
 
     def __init__(self, cfg, ids, text=None, fuse=True):
-        """绑定方法配置、公开节点索引和可选冻结词向量。"""
+        """绑定分区关系映射、公开节点索引和可选冻结词向量。"""
         self.cfg, self.ids, self.text, self.fuse = cfg, ids, text, fuse
+        self.rel2id = get_rel2id(cfg)
         self.options = cfg.edge_featurization.embed_nodes.feature_word2vec
         self.vectors = {}
 
@@ -131,7 +111,7 @@ class OrthrusFeatures:
                     (
                         torch.nn.functional.one_hot(torch.tensor(ntype2id[sk] - 1), 3),
                         torch.from_numpy(sv),
-                        torch.nn.functional.one_hot(torch.tensor(rel2id[edge.relation] - 1), 10),
+                        torch.nn.functional.one_hot(torch.tensor(self.rel2id[edge.relation] - 1), self.cfg.dataset.num_edge_types),
                         torch.nn.functional.one_hot(torch.tensor(ntype2id[tk] - 1), 3),
                         torch.from_numpy(tv),
                     )

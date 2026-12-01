@@ -1,4 +1,4 @@
-"""采集损失、计时和资源原记录；不训练模型、不计算检测效果。"""
+"""管理进程设备、随机状态、缓存及运行资源记录。"""
 
 from __future__ import annotations
 
@@ -22,12 +22,44 @@ import psutil
 import torch
 from tqdm import tqdm
 
-from apt_detection_agent.utils.configuration import agent_defaults
-from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.utils.configuration import agent_defaults, CUDA_ALLOWED_ENV, CUDA_RNG_ENV, cuda_process_environment
 
 PHASES = ("feature_update_ms", "inference_ms", "state_update_ms", "materialization_ms")
 _timing_lock = Lock()
 _progress_stack = []
+
+
+def configure_cuda_devices(devices, *, restart=False, rng_devices=None):
+    """限制本进程设备；命令入口重启解释器，确保依赖导入前已设置可见范围。"""
+    environment = cuda_process_environment(devices, rng_devices=rng_devices)
+    current_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if current_devices != environment["CUDA_VISIBLE_DEVICES"] and (torch.cuda.is_initialized() or not restart):
+        raise RuntimeError("select role GPUs through the project CLI before importing CUDA dependencies")
+    if rng_devices is None and os.environ.get("CUDA_VISIBLE_DEVICES") == environment["CUDA_VISIBLE_DEVICES"]:
+        environment[CUDA_RNG_ENV] = os.environ.get(CUDA_RNG_ENV, environment[CUDA_RNG_ENV])
+    if restart and os.environ.get("CUDA_VISIBLE_DEVICES") != environment["CUDA_VISIBLE_DEVICES"]:
+        environment = {**os.environ, **environment, CUDA_ALLOWED_ENV: os.environ.get(CUDA_ALLOWED_ENV, os.environ.get("CUDA_VISIBLE_DEVICES", environment["CUDA_VISIBLE_DEVICES"]))}
+        arguments = getattr(sys, "orig_argv", [sys.executable, *sys.argv])
+        os.execve(sys.executable, [sys.executable, *arguments[1:]], environment)
+    os.environ.update(environment)
+
+
+def capture_cuda_rng(devices):
+    """只读取实际使用设备，按冻结卡号组织随机状态。"""
+    visible = os.environ.get(CUDA_RNG_ENV, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    indices = [(device, int(visible.split(",")[device] if visible is not None else device)) for device in devices]
+    states = [None] * (max((physical for _, physical in indices), default=-1) + 1)
+    for device, physical in indices:
+        states[physical] = torch.cuda.get_rng_state(device)
+    return states
+
+
+def restore_cuda_rng(states, devices):
+    """将冻结卡号对应的随机状态恢复到本次设备，不访问源显卡。"""
+    visible = os.environ.get(CUDA_RNG_ENV, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    for device in devices:
+        physical = int(visible.split(",")[device] if visible is not None else device)
+        torch.cuda.set_rng_state(states[physical].cpu(), device)
 
 
 class Progress(tqdm):
@@ -250,21 +282,20 @@ def finite_loss(loss):
     return float(loss.detach())
 
 
-def profile_identity(hardware, concurrency):
-    """核对硬件及检测器并发配置并计算其稳定身份。"""
+def validate_profile(hardware, concurrency):
+    """核对硬件及并发配置的原始字段，不为恢复生成哈希。"""
     if not isinstance(hardware, dict) or not hardware or not isinstance(concurrency, dict):
         raise ValueError("explicit hardware and concurrency profiles required")
     if set(concurrency) != {"workers", "order"} or type(concurrency["workers"]) is not int or concurrency["workers"] < 1:
         raise ValueError("frozen workers and ordered detector IDs required")
     if len(set(concurrency["order"])) != len(concurrency["order"]):
         raise ValueError("detector concurrency order must be unique")
-    return digest({"hardware": hardware, "concurrency": concurrency})
 
 
-def release_gpu_cache(torch_module):
-    """归还各可见GPU的空闲缓存；保留活动张量、模型状态和RNG。"""
+def release_gpu_cache(torch_module, devices=None):
+    """只归还实际使用设备的空闲缓存，不切换到其他可见显卡。"""
     if torch_module.cuda.is_initialized():
-        for device in range(torch_module.cuda.device_count()):
+        for device in devices if devices is not None else (torch_module.cuda.current_device(),):
             with torch_module.cuda.device(device):
                 torch_module.cuda.empty_cache()
 

@@ -4,8 +4,7 @@
 set -euo pipefail
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
-# 使用服务器原始 GPU 编号，清除继承的可见设备映射；不修改 Agent 推理配置。
-unset CUDA_VISIBLE_DEVICES
+# 保留命令行可见设备限制，训练只向指定物理卡分配 CUDA 上下文。
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 cd "$SOURCE_ROOT"
 if [[ $# -eq 0 || "$1" == -* ]]; then

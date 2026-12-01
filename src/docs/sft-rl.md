@@ -20,7 +20,7 @@
 
 thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 
-模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；统一 32K 预算仍由 Agent 配置维护。`agent/model_adapter.py` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
+模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；统一 256K 预算仍由 Agent 配置维护。`agent/model_adapter.py` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
 
 | 名称 | 含义与范围 |
 | --- | --- |
@@ -107,7 +107,7 @@ python -m apt_detection_agent.learning.trajectories batch \
 | 数据并行 | 8 个预处理进程、4 个加载 worker、长度分组 | 8 个预处理进程、4 个加载 worker |
 | rollout | — | 异步引擎、prefix cache、显存比例 0.85、最多 8 条序列、RPC timeout 7200 秒 |
 
-`all-linear` 覆盖 Qwen3.5 GatedDeltaNet 的 in_proj_qkv/z/a/b 等投影；冻结视觉塔和对齐层使用框架默认值。32K 上下文下先保留微批 1，避免在未测显存时承诺更大 batch。packing/padding_free 保持关闭；它们依赖 Qwen 混合注意力内核，不能直接照搬纯 Transformer 配置。CPU 和主存充足可支持所选数据加载并行度；GPU batch 的上调须以后续峰值显存和有效 token/s 实测为依据。
+`all-linear` 覆盖 Qwen3.5 GatedDeltaNet 的 in_proj_qkv/z/a/b 等投影；冻结视觉塔和对齐层使用框架默认值。新实验默认256K容量上限，微批仍从1起步；256K训练显存尚未验证，不把容量声明当作可运行证明。先保留微批1，避免在未测显存时承诺更大 batch。packing/padding_free 保持关闭；它们依赖 Qwen 混合注意力内核，不能直接照搬纯 Transformer 配置。CPU 和主存充足可支持所选数据加载并行度；GPU batch 的上调须以后续峰值显存和有效 token/s 实测为依据。
 
 ## SFT：按决策步监督真实输出
 
@@ -117,10 +117,10 @@ python -m apt_detection_agent.learning.trajectories batch \
 
 ```bash
 # dataset 与 corpus_manifest 在 configs/learning/sft.yaml 指定。
-bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 --mode prepare
-bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1
+bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 --train-gpus 6 --mode prepare
+bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 --train-gpus 6
 # 恢复使用原生目录，框架恢复模型、优化器、调度器及训练状态。
-bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 \
+bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 --train-gpus 6 \
   --resume-from ../outputs/theia_e3/sft_v1/artifacts/sft/checkpoints/checkpoint-100
 ```
 
@@ -134,12 +134,12 @@ bash scripts/train_sft.sh --datasets_name theia_e3 --exp_name sft_v1 \
 
 奖励只评价片段中首次出现的节点：复用已保存窗口的 `new_node_ids`，投影标签、预测和势能快照。源运行继承节点、其他历史节点和未来节点都不参与该片段计分。标签只由训练奖励端读取，不进入模型消息、工具和记忆；Agent-Test 不可作为训练任务。最终独立评估仍使用其自身评价协议。
 
-先在独立终端启动 rollout，再启动训练；两者读取同一 RL 配置。以下 GPU 分配只是命令示例，应按设备实际可用情况设置。
+先在独立终端启动 rollout，再启动训练；两者读取同一 RL 配置。训练必须显式传 --train-gpus，rollout 必须显式传 --rollout-gpus；两者互不回退，不从 YAML 或其他角色补设备。多卡用空格分隔，例如 --train-gpus 4 6。设备限制在导入 CUDA 依赖之前生效，原生框架子进程启动前即收到对应设备列表。
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 bash scripts/train_rl.sh \
+bash scripts/train_rl.sh --rollout-gpus 5 \
   --datasets_name theia_e3 --exp_name rl_v1 --mode rollout
-CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 bash scripts/train_rl.sh \
+bash scripts/train_rl.sh --train-gpus 6 \
   --datasets_name theia_e3 --exp_name rl_v1
 ```
 
@@ -166,7 +166,7 @@ CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 bash scripts/train_rl.sh \
 
 已核对 ms-swift 4.6.1 的官方源码：RolloutScheduler.get_response_token_data、RolloutOutput、逐步动态样本分支、GRPOTrainer._compute_advantages 与 TrainerFactory。该版本允许每次任务返回多条独立训练记录；上游已提示将来可能移除此分支，因此升级必须同时迁移本适配，不能无条件升级。
 
-本地已用真实 Qwen tokenizer 和 ms-swift 4.6.1 完成合成回归，包括精确 token/mask 对齐、框架读取、片段恢复、任务族与配额、短令牌和 scheduler→Agent→奖励链路。另以随机初始化的微型 Qwen3.5（包含线性注意力与完整注意力层）执行原生 SFT 优化及 checkpoint 恢复，覆盖单进程和双 CPU/Gloo 进程；RL 执行真实模型采样、参考策略 KL、优化及 checkpoint 恢复，奖励与不同轨迹长度由测试信号提供。DEC-GRPO 和原生 GRPO 均完成双进程整组目标与逐微批累积的梯度对照，各 30 个 LoRA 参数张量的最大绝对差为 1.862645149230957e-09。训练所得 SFT adapter 已回到 LocalPolicy，验证分块与非分块、前缀缓存复用及采样状态恢复的输出一致性。
+本地已用真实 Qwen tokenizer 和 ms-swift 4.6.1 完成合成回归，包括精确 token/mask 对齐、框架读取、片段恢复、任务族与配额、短令牌和 scheduler→Agent→奖励链路。另以随机初始化的微型 Qwen3.5（包含线性注意力与完整注意力层）执行原生 SFT 优化及 checkpoint 恢复，覆盖单进程和双 CPU/Gloo 进程；RL 执行真实模型采样、参考策略 KL、优化及 checkpoint 恢复，奖励与不同轨迹长度由测试信号提供。DEC-GRPO 和原生 GRPO 均完成双进程整组目标与逐微批累积的梯度对照，各 30 个 LoRA 参数张量的最大绝对差为 1.862645149230957e-09。上述历史验证曾覆盖当时的独立Transformers推理后端；该实现现已删除，不能作为当前vLLM生成链路的运行证明。
 
 上述执行环境是本地 CPU/Torch 2.11，不是目标 Linux/Torch 2.10/A800 环境；随机微型模型与固定奖励不能证明调查效果。尚未执行 Qwen3.5-9B 的双卡 GPU 训练、CUDA 扩展构建或真实 vLLM 分布式 rollout。服务器仅做只读核对，未安装依赖或修改环境。学习环境的基础依赖完成过 Linux/Python 3.12 解析；这不替代 CUDA 内核与目标驱动的实测。
 

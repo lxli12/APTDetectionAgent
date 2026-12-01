@@ -9,7 +9,7 @@ from pydantic import ConfigDict, Field, model_validator
 from apt_detection_agent.environment.tools.feedback import ContractError
 from apt_detection_agent.preprocessing import dataset
 from apt_detection_agent.utils.configuration import Contract, WINDOW_NS, agent_defaults
-from apt_detection_agent.utils.runtime import PHASES, profile_identity
+from apt_detection_agent.utils.runtime import PHASES, validate_profile
 from apt_detection_agent.utils.storage import digest
 
 
@@ -165,7 +165,7 @@ def task_inputs(task: dict) -> dict:
 
 def verify_timing_evidence(report, partition, artifact_hashes, hardware, concurrency, *, require_production=False):
     """核对完整窗口的冷推理计时、资源绑定及实时处理能力。"""
-    profile_identity(hardware, concurrency)
+    validate_profile(hardware, concurrency)
     if (
         not isinstance(report, dict)
         or report.get("profile") != "cold_integrated"

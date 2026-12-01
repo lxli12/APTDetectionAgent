@@ -179,7 +179,7 @@ def read_memory(self, arguments, size=None):
             for row in self.summaries.get("history", {}).get("segments", [])
             if cid in row["scope"]["case_ids"]
         )
-        result = {"case_id": cid, "question": case["question"], "state": case["status"]}
+        result = {"case_id": cid, "question": case["question"], "state": case["status"], **{key: copy.deepcopy(case[key]) for key in ("conclusion", "conclusion_sources") if key in case}}
     else:
         refs = self.case_record_ids(arguments["case_id"]) if arguments.get("case_id") else ()
         refs = set(refs)

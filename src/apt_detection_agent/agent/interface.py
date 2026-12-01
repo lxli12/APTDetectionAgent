@@ -20,9 +20,6 @@ class InternalDecisionEnvelope(Contract):
     action: ToolCall
 
 
-# 约定输入输出，真正行为由具体实现承担。
-
-
 @dataclass(frozen=True)
 class StepResult:
     """返回一次 Agent 决策后的观察和结束状态。"""
@@ -78,9 +75,6 @@ class Memory(Protocol):
     alert_history: list
     provisional_snapshots: list
 
-    def context_view(self, start: int) -> "Memory":
-        """生成指定时间之后的隔离调查视图，用于记忆消融。"""
-        ...
 
     def context_preview(self):
         """创建不提交分页状态的上下文候选。"""

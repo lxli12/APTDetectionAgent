@@ -45,6 +45,8 @@ read_audit_events 在可见范围按事件与端点条件过滤后分页，不�
 
 ## 案件、任务与记忆工具
 
+结案（manage_case operation=close）直接要求outcome、conclusion和sources；完成任务（update_investigation operation=task,state=done）直接要求conclusion和sources，不再接受conclusion_note_id或completion_note_id。来源格式为[{"record_id":"EV-..."}]，需已实际读取；案件与任务保存相同结论正文及引用，最终报告实际消费这些字段。无笔记组也使用同一合同。
+
 manage_case 管案件生命周期；update_investigation 保存发现、假设、问题与关联；manage_alert 管节点级告警；read_memory 读取目录、案件、任务和搜索结果。当前状态持久化在 Memory，摘要仅用于历史交接。
 
 read_memory 保留目录、按案/任务读取与 search；search 接收 query，可按 case_id 和 time 缩小范围。精确 ID/UUID 定位优先于全文相关性，不要求模型把目标藏在长自然语言中；索引实现统一见 memory.md。read_records 取回证据/异常正文，read_memory 按案读取笔记和告警；新发布但未进入 Memory 的线索使用 query_detector，不误导模型用记忆搜索替代评分查询。返回命中已足以定位时直接读取，不机械遍历所有页。
@@ -81,3 +83,17 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 `environment/apt_env.py` 管执行与可见性；`environment/tools/interface.py` 管调用和反馈类型；`registry.py` 管合同、阶段可用性与分派；detector、graph、reference 实现对应工具，Memory 模块实现记忆操作。直接调用本地环境，不增加 RPC 工具服务器。
 
 独立 detector 测试复用相同冻结窗口推理，不调用 LLM 或重新训练；评价位于 `evaluation/eval_det_base.py`。Agent 评价位于 `evaluation/eval_agent.py`，不重复生成 detector 专属产物。真实动作、拒绝及修复反馈保留供训练筛选与成本分析，非法动作不直接作为正确监督目标。数据集名称和测试标签不属于工具目录或摘要输入。
+
+## 组件消融与反馈
+
+直接调用与advance_time.updates嵌套更新使用同一有效schema。关闭笔记或任务后移除相应操作分支，执行层仍拒绝绕过schema的写入。关闭任务后read_memory不再提供tasks/task操作。重复--ablation组合多个关闭项，具体边界见[memory.md](memory.md)。
+
+模型反馈统一为CATEGORY: 具体问题; 正确选项、范围、格式或下一步。格式、缺参数、非法参数、长度、输出限额、引用、不可用、时间和状态冲突分开分类；执行是否发生和记忆是否提交保留在结构化feedback中，不重复拼接长套话。空结果或部分覆盖属于数据反馈，不等同于错误。
+
+触发器返回的edge/event编号用read_audit_events的event_ids读取，不传给read_records.record_ids。触发事件会登记为已观察，精确读取返回实体属性和事件正文；没有新增原始事件扫描。ANOM是检测器异常卡，EV是查询证据卡，CASE/NOTE/TASK/ALERT是调查状态记录；UUID和分页token都不是这类record_id。
+
+## 决策拒绝与工具反馈
+
+反馈统一为单行英文“错误类别: 具体原因，正确约束”，字段、操作与枚举值使用单引号。类别为`FORMAT_ERROR`、`LENGTH_LIMIT`、`INVALID_ARGUMENT`、`INVALID_REFERENCE`、`UNAVAILABLE`、`STATE_CONFLICT`、`RUNTIME_ERROR`；成功使用`OK`。字段位置单独保存在`feedback.field`，不从提示文字反推。
+
+未通过校验的决策记录为`decision_rejection`，不产生工具调用编号；无可识别工具时`tool_name`为空。它消耗模型决策预算，不消耗工具调用预算。通过校验并进入工具执行才扣工具预算，执行失败仍计入调用；`tool_executed`与`memory_committed`反映实际执行状态。拒绝反馈继续进入调查历史，轨迹读取与训练导出沿用同一结果视图。
