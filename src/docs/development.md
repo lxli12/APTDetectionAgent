@@ -598,7 +598,7 @@ sudo /usr/bin/docker exec -it --user 0 --workdir /workspace lexin_docker /bin/ba
 
 依次创建下面的会话并粘贴会话内命令。启动后用 Ctrl+b，再按 d 脱离，然后创建下一个；不要在旧 tmux 内嵌套创建。会话内用子 shell 的 set -e 保证 prepare 或模型预检失败就停止，检查失败不会启动 Agent。
 
-check-model 从本实验保存的配置加载真实 tokenizer、模型、预算和全部工具声明，要求一次包含数组参数的原生 read_audit_events 调用，并验证原 summary JSON。它不执行工具、不启动 detector、不写入调查历史；本地服务在 finally 中关闭。结果保存于 results/agent/model-check.json，vLLM 预检日志位于 runtime/agent/model-check/logs/vllm.log。短生成成功只证明该预检链路，不等于完整调查或训练成功。
+check-model 从本实验保存的配置加载真实 tokenizer、模型、预算和全部工具声明，要求一次包含数组参数的原生 read_audit_events 调用，并验证原 summary JSON。它不执行工具、不启动 detector、不写入调查历史；本地服务在 finally 中关闭。预检阶段结果保存于 results/agent/model-check.json，vLLM 日志位于 runtime/agent/model-check/logs/vllm.log；正式 run 初始化会重置这部分 Agent 临时产物，因此失败时在启动 run 前查看，成功以控制台 model_check_passed 为准。正式服务日志为实验根目录的 logs/vllm.log。短生成成功只证明该预检链路，不等于完整调查或训练成功。
 
 各会话先设置仅包含指定物理卡的外层白名单，CLI 再按角色缩小范围；Agent 协调进程无可见 CUDA 卡，vLLM 与每个 detector 子进程只见该角色的一张卡，内部编号为 cuda:0。prepare 的 nvidia-smi 硬件记录是一次只读查询，不创建 GPU 计算上下文；它列出卡信息不等于占用全部卡。
 
