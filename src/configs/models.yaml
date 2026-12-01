@@ -55,6 +55,8 @@ models:
       # 仅从环境变量读取密钥，不把密钥值写入配置。
       api_key_env: ZHIPU_API_KEY
       supports_seed: false
+      # 单次逻辑请求最多尝试30次：首次请求加最多29次网络重试。
+      retry_limit: 29
       summary_response_mode: json_object
       # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
       generation_options:

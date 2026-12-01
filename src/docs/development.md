@@ -575,19 +575,19 @@ API、本地 vLLM、tokenizer 计数、SFT 导出和 Swift RL 复用 model_adapt
 
 ## 2026-12-02 五个独立 tmux
 
-本节用于新原生工具调用实验。先执行本页“每次从本地上传完整 src”，只同步 src，保持外层环境、凭据、数据、detector 准备产物和历史实验不变；上传前停止自己仍使用当前 src 的旧作业，历史实验继续使用归档源码。
+本节用于工具输出合同修复后的全新重跑，实验名统一改为 26120202，tmux 名增加 _v2；保留旧 26120201 的失败轨迹、检查点和日志，不迁移旧哈希，不对旧实验执行 prepare 或无 --resume 的 run。先执行本页“每次从本地上传完整 src”，只同步 src，保持外层环境、凭据、数据、detector 准备产物和历史实验不变；上传前停止自己仍使用当前 src 的旧作业，历史实验继续使用归档源码。
 
 服务器项目内只读核对确认：theia_e3 和 clearscope_e3 的 outputs/<数据集>/26112802/artifacts 均含现有 detector 产物。本次不重做 detector 训练或共享数据准备，Agent prepare 只是为新实验引用这些部署。用户确认新增 27B 宿主路径为 /data1/lexinLi/llm-models/Qwen3.5-27B，与旧 Qwen3.8-27B 不同；现有容器模型目录为 /workspace/llm-models。paths.yaml 的 model_root 相对于运行根目录解析，在容器中为 /workspace；9B 使用 models.student，27B 使用 models.qwen35_27b，GLM tokenizer 沿用该根目录的已上传资源。
 
 | tmux | 数据集 | 模型 | LLM GPU | detector GPU |
 | --- | --- | --- | --- | --- |
-| apt_theia_glm53 | theia_e3 | GLM-5.3 API | 无 | 6 |
-| apt_theia_qwen9 | theia_e3 | Qwen3.5-9B | 6 | 6 |
-| apt_theia_qwen27 | theia_e3 | Qwen3.5-27B | 5 | 5 |
-| apt_clear_glm53 | clearscope_e3 | GLM-5.3 API | 无 | 4 |
-| apt_clear_qwen9 | clearscope_e3 | Qwen3.5-9B | 4 | 4 |
+| apt_theia_glm53_v2 | theia_e3 | GLM-5.3 API | 无 | 6 |
+| apt_theia_qwen9_v2 | theia_e3 | Qwen3.5-9B | 6 | 6 |
+| apt_theia_qwen27_v2 | theia_e3 | Qwen3.5-27B | 5 | 5 |
+| apt_clear_glm53_v2 | clearscope_e3 | GLM-5.3 API | 无 | 4 |
+| apt_clear_qwen9_v2 | clearscope_e3 | Qwen3.5-9B | 4 | 4 |
 
-五个会话可并发。GLM 本身不使用 GPU；同卡 GLM 和 Qwen 调查各自的 detector 仍分别占用该卡。这里不承诺未实测的并发峰值显存或吞吐。
+五个会话分开监控。GLM 本身不使用 GPU；同卡 GLM 和 Qwen 调查各自的 detector 仍分别占用该卡。这里不承诺未实测的并发峰值显存或吞吐。
 
 上传后从服务器进入现有容器，不安装或重建环境：
 
@@ -602,10 +602,10 @@ check-model 从本实验保存的配置加载真实 tokenizer、模型、预算�
 
 各会话先设置仅包含指定物理卡的外层白名单，CLI 再按角色缩小范围；Agent 协调进程无可见 CUDA 卡，vLLM 与每个 detector 子进程只见该角色的一张卡，内部编号为 cuda:0。prepare 的 nvidia-smi 硬件记录是一次只读查询，不创建 GPU 计算上下文；它列出卡信息不等于占用全部卡。
 
-### apt_theia_glm53
+### apt_theia_glm53_v2
 
 ```bash
-tmux new-session -s apt_theia_glm53
+tmux new-session -s apt_theia_glm53_v2
 ```
 
 在新会话内执行：
@@ -621,25 +621,27 @@ cd src
 if [[ -z "${ZHIPU_API_KEY:-}" ]]; then
   read -rsp "ZHIPU_API_KEY: " ZHIPU_API_KEY
   echo
-  export ZHIPU_API_KEY
 fi
-bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201 --model glm-5.3 \
-  --detector-gpu 6 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+export ZHIPU_API_KEY
+if [[ ! -f ../outputs/theia_e3/agent/glm53_tc_26120202/results/agent/config.yaml ]]; then
+  bash scripts/run_agent.sh prepare \
+    --datasets_name theia_e3 --prepare_path 26112802 \
+    --exp_name glm53_tc_26120202 --model glm-5.3 \
+    --detector-gpu 6 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+fi
 bash scripts/run_agent.sh check-model \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201
+  --exp_name glm53_tc_26120202
 bash scripts/run_agent.sh run \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201 --detector-gpu 6
+  --exp_name glm53_tc_26120202 --detector-gpu 6
 )
 ```
 
-### apt_theia_qwen9
+### apt_theia_qwen9_v2
 
 ```bash
-tmux new-session -s apt_theia_qwen9
+tmux new-session -s apt_theia_qwen9_v2
 ```
 
 在新会话内执行：
@@ -652,26 +654,28 @@ source .venv/bin/activate
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=6 APT_CUDA_ALLOWED_DEVICES=6
 unset APT_CUDA_BOUND APT_CUDA_RNG_DEVICES
 cd src
-bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --model local \
-  --detector-gpu 6 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+if [[ ! -f ../outputs/theia_e3/agent/qwen35_9b_tc_26120202/results/agent/config.yaml ]]; then
+  bash scripts/run_agent.sh prepare \
+    --datasets_name theia_e3 --prepare_path 26112802 \
+    --exp_name qwen35_9b_tc_26120202 --model local \
+    --detector-gpu 6 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+fi
 bash scripts/run_agent.sh check-model \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --llm-gpu 6
+  --exp_name qwen35_9b_tc_26120202 --llm-gpu 6
 bash scripts/run_agent.sh run \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --llm-gpu 6 --detector-gpu 6
+  --exp_name qwen35_9b_tc_26120202 --llm-gpu 6 --detector-gpu 6
 )
 ```
 
-### apt_theia_qwen27
+### apt_theia_qwen27_v2
 
 ```bash
-tmux new-session -s apt_theia_qwen27
+tmux new-session -s apt_theia_qwen27_v2
 ```
 
-在新会话内执行：
+先执行初始化与短生成预检；此块不启动 Agent 或 detector：
 
 ```bash
 (
@@ -681,24 +685,39 @@ source .venv/bin/activate
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=5 APT_CUDA_ALLOWED_DEVICES=5
 unset APT_CUDA_BOUND APT_CUDA_RNG_DEVICES
 cd src
-bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_tc_26120201 --model local \
-  --detector-gpu 5 --detector-python /workspace/APTDetectionAgent/.venv/bin/python \
-  --set 'policy.base_model_path="@models.qwen35_27b"'
+if [[ ! -f ../outputs/theia_e3/agent/qwen35_27b_tc_26120202/results/agent/config.yaml ]]; then
+  bash scripts/run_agent.sh prepare \
+    --datasets_name theia_e3 --prepare_path 26112802 \
+    --exp_name qwen35_27b_tc_26120202 --model local \
+    --detector-gpu 5 --detector-python /workspace/APTDetectionAgent/.venv/bin/python \
+    --set 'policy.base_model_path="@models.qwen35_27b"'
+fi
 bash scripts/run_agent.sh check-model \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_tc_26120201 --llm-gpu 5
-bash scripts/run_agent.sh run \
-  --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_tc_26120201 --llm-gpu 5 --detector-gpu 5
+  --exp_name qwen35_27b_tc_26120202 --llm-gpu 5
 )
 ```
 
-### apt_clear_glm53
+预检通过后，27B 的正式调查命令单独执行。短生成不能证明满长输入或与 detector 同卡的显存峰值；若仍在逐步验证阶段，先保留上一步结果。
 
 ```bash
-tmux new-session -s apt_clear_glm53
+(
+set -euo pipefail
+cd /workspace/APTDetectionAgent
+source .venv/bin/activate
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=5 APT_CUDA_ALLOWED_DEVICES=5
+unset APT_CUDA_BOUND APT_CUDA_RNG_DEVICES
+cd src
+bash scripts/run_agent.sh run \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --exp_name qwen35_27b_tc_26120202 --llm-gpu 5 --detector-gpu 5
+)
+```
+
+### apt_clear_glm53_v2
+
+```bash
+tmux new-session -s apt_clear_glm53_v2
 ```
 
 在新会话内执行：
@@ -714,25 +733,27 @@ cd src
 if [[ -z "${ZHIPU_API_KEY:-}" ]]; then
   read -rsp "ZHIPU_API_KEY: " ZHIPU_API_KEY
   echo
-  export ZHIPU_API_KEY
 fi
-bash scripts/run_agent.sh prepare \
-  --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201 --model glm-5.3 \
-  --detector-gpu 4 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+export ZHIPU_API_KEY
+if [[ ! -f ../outputs/clearscope_e3/agent/glm53_tc_26120202/results/agent/config.yaml ]]; then
+  bash scripts/run_agent.sh prepare \
+    --datasets_name clearscope_e3 --prepare_path 26112802 \
+    --exp_name glm53_tc_26120202 --model glm-5.3 \
+    --detector-gpu 4 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+fi
 bash scripts/run_agent.sh check-model \
   --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201
+  --exp_name glm53_tc_26120202
 bash scripts/run_agent.sh run \
   --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name glm53_tc_26120201 --detector-gpu 4
+  --exp_name glm53_tc_26120202 --detector-gpu 4
 )
 ```
 
-### apt_clear_qwen9
+### apt_clear_qwen9_v2
 
 ```bash
-tmux new-session -s apt_clear_qwen9
+tmux new-session -s apt_clear_qwen9_v2
 ```
 
 在新会话内执行：
@@ -745,16 +766,18 @@ source .venv/bin/activate
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4 APT_CUDA_ALLOWED_DEVICES=4
 unset APT_CUDA_BOUND APT_CUDA_RNG_DEVICES
 cd src
-bash scripts/run_agent.sh prepare \
-  --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --model local \
-  --detector-gpu 4 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+if [[ ! -f ../outputs/clearscope_e3/agent/qwen35_9b_tc_26120202/results/agent/config.yaml ]]; then
+  bash scripts/run_agent.sh prepare \
+    --datasets_name clearscope_e3 --prepare_path 26112802 \
+    --exp_name qwen35_9b_tc_26120202 --model local \
+    --detector-gpu 4 --detector-python /workspace/APTDetectionAgent/.venv/bin/python
+fi
 bash scripts/run_agent.sh check-model \
   --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --llm-gpu 4
+  --exp_name qwen35_9b_tc_26120202 --llm-gpu 4
 bash scripts/run_agent.sh run \
   --datasets_name clearscope_e3 --prepare_path 26112802 \
-  --exp_name qwen35_9b_tc_26120201 --llm-gpu 4 --detector-gpu 4
+  --exp_name qwen35_9b_tc_26120202 --llm-gpu 4 --detector-gpu 4
 )
 ```
 
@@ -762,7 +785,11 @@ bash scripts/run_agent.sh run \
 
 ```bash
 tmux ls
-tmux attach-session -t apt_theia_qwen27
+tmux attach-session -t apt_theia_qwen27_v2
 ```
 
 正式调查日志在 outputs/<数据集>/agent/<实验名>/logs/agent/debug.log，原生本地服务日志在同一实验根目录的 logs/vllm.log；原始调用保存在 traces/agent/calls/。中断后复用相同实验名及本次 run 的 GPU 参数，末尾增加 --resume；不重新 prepare，不把旧 JSON 实验当作本次实验续跑。预检失败时先检查 model-check.json 或预检 vLLM.log，修复后重跑 check-model，再执行 run。
+
+GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limit=29 表示首次请求加最多 29 次重试。调查和摘要共用该策略；其他 API 保留默认 10 次重试，本地 vLLM 不增加重试。鉴权、参数等不可重试错误仍立即停止；失败尝试保留实际错误与 request_attempts，不伪装成多个调查决策。
+
+此次离线检查从现有实验的 147 条工具调用提取 18 种成功返回／分页变体，并执行工具分支回归，覆盖正常画像有／无参考、空结果、定向 detector 分数、实体搜索、成员分页、案件结案／重开和记忆续页。修复仅补齐 read_memory 已实际返回的 conclusion 与 conclusion_sources，不放宽其他字段，也不向运行热路径新增校验。该检查不等于真实全天调查效果验证。

@@ -48,7 +48,7 @@ read_audit_events 在可见范围按事件与端点条件过滤后分页，不�
 
 新建笔记用 operation=note，只填内容、判断与来源；新建任务用 operation=task，只填问题及必要的状态、等待条件和已有来源。新建 schema 不提供 note_id/task_id；程序生成编号并通过记忆变更返回。修改笔记用 revise_note 选择已有笔记；修改当前任务用 revise_task，程序从当前案件推导任务 ID，只有选择其他任务时才提供已有 task_id。新建案件同样不提供 case_id。case_id 仍可用于选择已有案件，hypothesis_ids、sources 等表示已有来源，不能从文本自动猜测；同批新建的笔记不能立刻被另一更新引用。
 
-manage_case 管案件生命周期；update_investigation 保存发现、假设、问题与关联；manage_alert 管节点级告警；read_memory 读取目录、案件、任务和搜索结果。当前状态持久化在 Memory，摘要仅用于历史交接。
+manage_case 管案件生命周期；update_investigation 保存发现、假设、问题与关联；manage_alert 管节点级告警；read_memory 读取目录、案件、任务和搜索结果。当前状态持久化在 Memory，摘要仅用于历史交接。 read_memory 的案件读取与续页在已有结论时返回 conclusion 和 conclusion_sources；案件重开不删除原结论，因此 investigating 案件也可能带这两个字段。输出合同声明这些可选字段，不将它们误判为额外属性。
 
 read_memory 保留目录、按案/任务读取与 search；search 接收 query，可按 case_id 和 time 缩小范围。精确 ID/UUID 定位优先于全文相关性，不要求模型把目标藏在长自然语言中；索引实现统一见 memory.md。read_records 取回证据/异常正文，read_memory 按案读取笔记和告警；新发布但未进入 Memory 的线索使用 query_detector，不误导模型用记忆搜索替代评分查询。返回命中已足以定位时直接读取，不机械遍历所有页。
 
@@ -102,3 +102,5 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 ## 工具调用传输
 
 当前工具描述和参数schema保持唯一来源，适配层只添加OpenAI兼容接口的function包装。调查只接收一个原生工具调用并映射成内部action；不要求额外的动作摘要，也不新增工具参数。嵌套advance_time更新继续走原有子操作合同。校验、错误大类、单行反馈和执行计数保持现有规则，仅格式纠正文字从正文JSON改成原生调用要求。
+
+GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调用或新调查决策；单次逻辑请求最多尝试 30 次，成功取得响应后的格式或参数拒绝仍按原工具反馈与预算处理，不混入网络重试。

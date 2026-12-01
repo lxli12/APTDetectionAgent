@@ -334,7 +334,10 @@ def default_registry(limits=None):
             ]
         },
         "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
-        "read_memory": object_schema({"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING}, ("records",)),
+        "read_memory": object_schema(
+            {"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING, "conclusion": STRING, "conclusion_sources": SOURCES},
+            ("records",),
+        ),
         "advance_time": object_schema(
             {"advance_pending": {"type": "boolean"}, "window": {"type": ["object", "null"]}, "detector_processing": {"type": "object"}},
             ("advance_pending", "window", "detector_processing"),
