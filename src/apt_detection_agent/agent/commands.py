@@ -17,7 +17,7 @@ from apt_detection_agent.agent.configuration import freeze_runtime, load_runtime
 from apt_detection_agent.agent.context import load_prompt
 from apt_detection_agent.agent.experiments import ExperimentConfig, plan, resolve_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model, get_tool_route, get_context_builder
-from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
+from apt_detection_agent.agent.logging import attach_file_handler, configure_logging, detach_file_handler
 from apt_detection_agent.agent.model_adapter import chat_messages, configure_thinking, tool_definitions, validate_resume_options
 from apt_detection_agent.agent.vllm import local_execution_policy, VLLMPolicy, load_vllm_resources
 from apt_detection_agent.agent.runner import AgentRunner
@@ -128,6 +128,7 @@ def print_call_messages(value):
 
 def agent_setup_main(argv=None):
     """按必填数据集和实验名准备、执行或评价同一调查。"""
+    configure_logging()
     parser = argparse.ArgumentParser(description="Prepare, run or evaluate an Agent experiment")
     subcommands = parser.add_subparsers(dest="command", required=True)
     for command in ("prepare", "check-model", "run", "evaluate", "serve-model"):
