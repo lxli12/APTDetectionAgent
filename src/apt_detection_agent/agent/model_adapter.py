@@ -142,6 +142,15 @@ def tool_request(context):
 
 def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_token_ids):
     """把状态视图与实际工具交给vLLM，摘要沿用独立生成额度。"""
+    response_format = {}
+    if context.get("purpose") == "material_selection":
+        # vLLM 0.19.1 的语法编译器拒绝 uniqueItems，筛选器仍在接收响应时检查索引唯一性。
+        schema = deepcopy(context["decision_schema"])
+        for branch in schema["oneOf"]:
+            indices = branch["properties"].get("selected_indices")
+            if indices is not None:
+                indices.pop("uniqueItems", None)
+        response_format = {"response_format": {"type": "json_schema", "json_schema": {"name": "material_selection", "schema": schema}}}
     return {
         "model": model,
         "messages": context["messages"],
@@ -153,7 +162,7 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
         "chat_template_kwargs": template_options(options, context.get("thinking")),
         "stream": True,
         "stream_options": {"include_usage": True},
-        **({"response_format": {"type": "json_schema", "json_schema": {"name": "material_selection", "schema": context["decision_schema"]}}} if context.get("purpose") == "material_selection" else {}),
+        **response_format,
         **tool_request(context),
     }
 
