@@ -46,6 +46,7 @@ class EventRecorder:
         "execution_error": "execution_error",
         "model_response_error": "model_response_error",
         "decision_end": "outcome",
+        "decision_interrupted": "interruption",
         "context_compaction": "compaction",
     }
 
@@ -157,8 +158,10 @@ class EventRecorder:
                         else "completed"
                     )
                 )
+            if kind == "decision_interrupted":
+                self.active_document["status"] = "interrupted"
             durable_json(self.active_path, self.active_document)
-            if kind in {"decision_end", "context_compaction"}:
+            if kind in {"decision_end", "context_compaction", "decision_interrupted"}:
                 self.active_path = self.active_document = None
         else:
             path = folder / "window.json"

@@ -355,7 +355,12 @@ class APTDetectionAgent:
         policy_started = time.perf_counter()
         policy_seconds = None
         try:
-            output = self.policy.act(context)
+            logger.info("窗口%s｜决策%s｜等待模型输出", env.replay.sequence, env.decisions - run.initial_decisions)
+            try:
+                output = self.policy.act(context)
+            except KeyboardInterrupt as exc:
+                recorder.append("decision_interrupted", {"stage": "policy", "partial_response": getattr(exc, "partial_response", None)}, parent)
+                raise
             memory.record_display({**context["display_receipt"], "context_path": str(recorder.active_path.resolve())})
             env.record_display(context["display_receipt"]["environment"])
             policy_seconds = time.perf_counter() - policy_started

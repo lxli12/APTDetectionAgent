@@ -82,7 +82,8 @@ def route_specs(specs):
             schema["oneOf"] = [routed, *([direct] if direct else []), *branches[1:]]
         if spec.name == "read_records":
             schema["oneOf"][0]["oneOf"][1]["properties"]["information_need"] = INFORMATION_NEED
-            schema["oneOf"].insert(1, {
+            schema["oneOf"] = [*schema["oneOf"][0]["oneOf"], *schema["oneOf"][1:]]
+            schema["oneOf"].append({
                 "type": "object",
                 "properties": {"result_ref": {"type": "string", "minLength": 1, "description": "Copy the original-result locator returned by a tool. Reads the unfiltered candidate page without mini-agent selection."}},
                 "required": ["result_ref"],
@@ -99,7 +100,7 @@ def route_specs(specs):
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
             description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. These are distinct actions; do not treat partial or empty delivery as complete coverage."
         if spec.name == "read_records":
-            description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. Alternatively, result_ref reads an original unfiltered candidate result; copy raw_read arguments from a prior tool result."
+            description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. To read an original result page, pass only result_ref from raw_read. To continue it, pass only page_token from next_page_token. To select one known card, pass record_ids with its complete ID."
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
     return result
 
@@ -367,6 +368,8 @@ class ToolRoute:
     def source(self, ref):
         """只读取本运行已登记的来源文件，不接受任意路径。"""
         if ref not in self.sources:
+            if isinstance(ref, str) and ref.startswith("Q") and ":" in ref:
+                raise PublicValidationError("INVALID_REFERENCE: to continue a returned page use 'read_records' with " + json.dumps({"page_token": ref}) + ".")
             raise PublicValidationError("INVALID_REFERENCE: 'result_ref' is unknown, copy a source_ref returned in this experiment.")
         return json.loads(Path(self.sources[ref]).read_text())
 
@@ -378,6 +381,7 @@ class ToolRoute:
         limit = env.task.tool_limits["read_records"]["record_members_per_page"]
         end = min(offset + limit, len(items))
         page = {"start": offset + 1 if end > offset else 0, "end": end, "total": len(items), "unit": "source_members", "next_page_token": env._page_token(arguments, end) if end < len(items) else None, "truncated": end < len(items)}
+        page["query_id"] = "raw:" + arguments["result_ref"]
         shown = project(source["payload"], items[offset:end], selection_view="selection" in source["payload"])
         if "selection" not in shown:
             shown["selection"] = {"view": "raw", "source_ref": arguments["result_ref"], "source_page": source["page"], "source_scope": source["action"]["arguments"]}

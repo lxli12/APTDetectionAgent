@@ -5,6 +5,7 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from queue import Queue
 import re
+import sys
 import traceback
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -111,3 +112,20 @@ def format_generation_usage(usage):
     if isinstance(usage.get("thinking_seconds"), (int, float)):
         parts.append(f"thinking={usage['thinking_seconds']:.2f}秒")
     return "｜".join(parts)
+
+
+def relay_vllm_output(path):
+    """完整追加服务日志，终端略过周期性吞吐统计。"""
+    console = sys.stdout.buffer
+    with open(path, "ab", buffering=0) as log:
+        for line in sys.stdin.buffer:
+            log.write(line)
+            if console is not None and not (b"Avg prompt throughput:" in line and b"Avg generation throughput:" in line):
+                try:
+                    console.write(line)
+                except OSError:
+                    console = None
+
+
+if __name__ == "__main__":
+    relay_vllm_output(sys.argv[1])

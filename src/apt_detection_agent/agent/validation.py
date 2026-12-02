@@ -1,5 +1,6 @@
 """单动作校验：仅补机械参数；证据、时间与事务分别校验。"""
 
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -30,9 +31,23 @@ class ActionValidator:
             raise PublicValidationError(
                 "UNAVAILABLE: tool cannot run now, choose 'tool_name' from " + ", ".join(repr(name) for name in context.get("available_tool_names", env.registry.specs))
             )
+        if name == "read_records":
+            args = response["action"].get("arguments")
+            if isinstance(args, dict):
+                field = "path" if "fragment_ref" in args else "record_ids"
+                if isinstance(args.get(field), str):
+                    try:
+                        array = json.loads(args[field])
+                    except ValueError:
+                        array = None
+                    if isinstance(array, list):
+                        response = {**response, "action": {**response["action"], "arguments": {**args, field: array}}}
         try:
             jsonschema.validate(response, context["decision_schema"])
         except jsonschema.ValidationError as exc:
+            args = (response.get("action") or {}).get("arguments") if name == "read_records" else None
+            if isinstance(args, dict) and "result_ref" in args and "path" in args:
+                raise PublicValidationError("INVALID_ARGUMENT: 'path' selects a field only with 'fragment_ref'. To read a single card use 'read_records' with " + '{"record_ids":["<complete record_id from the result>"]}.') from exc
             raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         if memory is None and "resolution_state" in context:
             memory = SimpleNamespace(**context["resolution_state"])

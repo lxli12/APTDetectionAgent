@@ -73,6 +73,25 @@ class JSONFormatter:
         return chat_messages(system, body)
 
 
+def compact_read_history(history):
+    """模型视图合并同案件、同冻结来源和同一页的成功读取，保留最后发生位置。"""
+    seen = {}
+    result = []
+    for item in reversed(history):
+        args = item.get("arguments") or {}
+        page = item.get("page") or {}
+        if item.get("tool") == "read_records" and item.get("status") == "ok" and args.get("result_ref") and page.get("unit") == "source_members":
+            key = (item.get("case_id"), args["result_ref"], page.get("start"), page.get("end"), page.get("total"))
+            if key in seen:
+                latest = seen[key]
+                latest["read_count"] = latest.get("read_count", 1) + 1
+                continue
+            item = dict(item)
+            seen[key] = item
+        result.append(item)
+    return result[::-1]
+
+
 def decision_view(body):
     """按唯一分区顺序组织模型输入，最新结果正文只放 observation。"""
     state = body["investigation"]
@@ -87,13 +106,19 @@ def decision_view(body):
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
         for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials")
     }
+    page = result.get("page") or {}
+    if page.get("newly_displayed_members") == 0 and page.get("start"):
+        sources = (investigation["focus_case"] or {}).get("source_refs", [])
+        ids = [row["record_id"] for row in state.get("records", []) if row.get("record_id") in sources]
+        if ids:
+            page["read_focus_records"] = {"tool_name": "read_records", "arguments": {"record_ids": ids}}
     if state.get("memory_pages"):
         investigation["pages"] = state["memory_pages"]
     return {
         "environment": body["environment"],
         "scope": {k: observed[k] for k in ("window", "visible_until_exclusive", "done", "loop_control") if k in observed},
         "investigation": investigation,
-        "history": {"summaries": state.get("history_summary", []), "recent_decisions": state.get("history", [])},
+        "history": {"summaries": state.get("history_summary", []), "recent_decisions": compact_read_history(state.get("history", []))},
         "observation": result,
     }
 
@@ -419,6 +444,8 @@ class ContextBuilder:
                     original_page = (last or {}).get("page", {})
                     if original_page.get("query_id") and isinstance(observed.get("page"), dict):
                         page = observed["page"]
+                        page.pop("read_focus_records", None)
+                        page.pop("newly_displayed_members", None)
                         page.pop("displayed_ranges", None)
                         page.pop("undisplayed_ranges", None)
                         page["records_deferred"] = True
@@ -747,6 +774,9 @@ def page_coverage(body, presented_pages):
             if "query_id" in value and "total" in value and "start" in value and "end" in value:
                 identity = value["query_id"]
                 intervals = copy.deepcopy(presented_pages.get(identity, []))
+                if value.get("unit") == "source_members":
+                    overlap = sum(max(0, min(end, value["end"]) - max(start, value["start"]) + 1) for start, end in intervals)
+                    value["newly_displayed_members"] = (value["end"] - value["start"] + 1 if value["start"] else 0) - overlap
                 if value["start"] and value["end"] >= value["start"]:
                     intervals.append([value["start"], value["end"]])
                 merged = []

@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 import time
 from collections import deque
 from copy import deepcopy
@@ -167,52 +168,66 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
     }
 
 
-def receive_vllm_stream(response):
+def receive_vllm_stream(response, progress_interval=None):
     """合并官方SSE响应并按片段到达时间记录思考耗时，不估算token数量。"""
     content, reasoning, calls = [], [], {}
     body = {"choices": [{"message": {"role": "assistant"}, "finish_reason": None}]}
     first = first_content = last_reasoning = None
     completed = False
-    for line in response:
-        if not line.startswith(b"data: "):
-            continue
-        data = line[6:].strip()
-        if data == b"[DONE]":
-            completed = True
-            break
-        event = json.loads(data)
-        if "error" in event:
-            raise RuntimeError("GENERATION_ERROR: " + json.dumps(event["error"], ensure_ascii=False))
-        for key in ("id", "model", "created", "system_fingerprint", "usage"):
-            if event.get(key) is not None:
-                body[key] = event[key]
-        for choice in event.get("choices", []):
-            delta = choice.get("delta", {})
-            thought = delta.get("reasoning") or delta.get("reasoning_content")
-            text = delta.get("content")
-            for fragment in delta.get("tool_calls") or []:
-                index = fragment["index"]
-                call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                if fragment.get("id"):
-                    call["id"] = fragment["id"]
-                function = fragment.get("function") or {}
-                for key in ("name", "arguments"):
-                    if function.get(key):
-                        call["function"][key] += function[key]
-            if thought or text or delta.get("tool_calls"):
-                now = time.perf_counter()
-                first = now if first is None else first
-                if thought:
-                    reasoning.append(thought)
-                    last_reasoning = now
-                if text:
-                    content.append(text)
-                if text or delta.get("tool_calls"):
-                    first_content = now if first_content is None else first_content
-            if choice.get("finish_reason") is not None:
-                body["choices"][0]["finish_reason"] = choice["finish_reason"]
-            if choice.get("stop_reason") is not None:
-                body["choices"][0]["stop_reason"] = choice["stop_reason"]
+    started = last_report = time.perf_counter()
+    reported = False
+    try:
+        for line in response:
+            if not line.startswith(b"data: "):
+                continue
+            data = line[6:].strip()
+            if data == b"[DONE]":
+                completed = True
+                break
+            event = json.loads(data)
+            if "error" in event:
+                raise RuntimeError("GENERATION_ERROR: " + json.dumps(event["error"], ensure_ascii=False))
+            for key in ("id", "model", "created", "system_fingerprint", "usage"):
+                if event.get(key) is not None:
+                    body[key] = event[key]
+            for choice in event.get("choices", []):
+                delta = choice.get("delta", {})
+                thought = delta.get("reasoning") or delta.get("reasoning_content")
+                text = delta.get("content")
+                for fragment in delta.get("tool_calls") or []:
+                    index = fragment["index"]
+                    call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if fragment.get("id"):
+                        call["id"] = fragment["id"]
+                    function = fragment.get("function") or {}
+                    for key in ("name", "arguments"):
+                        if function.get(key):
+                            call["function"][key] += function[key]
+                if thought or text or delta.get("tool_calls"):
+                    now = time.perf_counter()
+                    if progress_interval and sys.stderr.isatty() and now - last_report >= progress_interval:
+                        phase = "思考" if thought else "工具参数" if delta.get("tool_calls") else "正文"
+                        print(f"\r模型正在生成{phase}｜已用 {now - started:.0f} 秒", end="", file=sys.stderr, flush=True)
+                        last_report = now
+                        reported = True
+                    first = now if first is None else first
+                    if thought:
+                        reasoning.append(thought)
+                        last_reasoning = now
+                    if text:
+                        content.append(text)
+                    if text or delta.get("tool_calls"):
+                        first_content = now if first_content is None else first_content
+                if choice.get("finish_reason") is not None:
+                    body["choices"][0]["finish_reason"] = choice["finish_reason"]
+                if choice.get("stop_reason") is not None:
+                    body["choices"][0]["stop_reason"] = choice["stop_reason"]
+    except KeyboardInterrupt as exc:
+        exc.partial_response = {"reasoning_content": "".join(reasoning), "content": "".join(content), "tool_calls": list(calls.values())}
+        raise
+    finally:
+        if reported:
+            print(file=sys.stderr, flush=True)
     if not completed:
         raise RuntimeError("GENERATION_ERROR: vLLM stream interrupted; no complete response was received.")
     body["choices"][0]["message"].update(content="".join(content))

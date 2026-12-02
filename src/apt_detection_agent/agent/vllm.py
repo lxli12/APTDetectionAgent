@@ -146,8 +146,8 @@ class VLLMPolicy(APIClient):
             }
             logger.info("正在启动vLLM服务：物理卡=%s；TP=%s；容量=%s；详细日志=%s", options["devices"], self.settings.tensor_parallel_size, self.capacity, log_path)
             # 独立进程组保证在 tmux 中按 Ctrl+C 时，转发器仍能交付服务退出前的输出。
-            tee = ["tee", *(["-p"] if sys.platform.startswith("linux") else []), "-a", str(log_path)]
-            self.output_relay = subprocess.Popen(tee, stdin=subprocess.PIPE, start_new_session=True)
+            relay = [sys.executable, "-u", "-m", "apt_detection_agent.agent.logging", str(log_path)]
+            self.output_relay = subprocess.Popen(relay, stdin=subprocess.PIPE, start_new_session=True)
             try:
                 self.process = subprocess.Popen(self._command(port), env=environment, stdout=self.output_relay.stdin, stderr=subprocess.STDOUT, start_new_session=True)
             finally:
@@ -242,7 +242,7 @@ class VLLMPolicy(APIClient):
         started = datetime.now(timezone.utc).isoformat()
         try:
             with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
-                body, timing = receive_vllm_stream(response)
+                body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds)
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             self.last_raw_response = {"http_status": exc.code, "body_text": detail}
