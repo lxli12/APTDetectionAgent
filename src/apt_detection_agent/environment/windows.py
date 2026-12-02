@@ -87,16 +87,11 @@ class SourceCalendar:
 
 
 class Budgets(Contract):
-    """定义策略、工具、取证范围及窗口动作的执行额度。"""
+    """配置调查纠错提醒间隔，不限制累计调查用量。"""
 
-    policy_decision_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["policy_decision_limit"], gt=0)
-    tool_call_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["tool_call_limit"], gt=0)
-    total_input_token_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["total_input_token_limit"], gt=0)
-    tool_output_byte_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["tool_output_byte_limit"], gt=0)
-    retrieved_node_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["retrieved_node_limit"], gt=0)
-    retrieved_edge_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["retrieved_edge_limit"], gt=0)
-    consecutive_rejection_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["consecutive_rejection_limit"], gt=0)
-    window_action_limit: int = Field(default_factory=lambda: agent_defaults()["budgets"]["window_action_limit"], gt=0)
+    consecutive_rejection_reminder_interval: int = Field(
+        default_factory=lambda: agent_defaults()["budgets"]["consecutive_rejection_reminder_interval"], gt=0
+    )
 
 
 class ToolExecution(Contract):
@@ -159,7 +154,7 @@ class EpisodeTask(Contract):
 
 
 def task_inputs(task: dict) -> dict:
-    """执行额度可在续跑时调整，不改变数据、模型或窗口输入。"""
+    """纠错提醒设置可在续跑时调整，不改变数据、模型或窗口输入。"""
     return {key: value for key, value in task.items() if key != "budgets"}
 
 

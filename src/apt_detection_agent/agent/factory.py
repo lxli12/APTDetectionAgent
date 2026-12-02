@@ -11,7 +11,6 @@ from pathlib import Path
 import yaml
 
 from pydantic import BaseModel, ConfigDict, Field
-import tiktoken
 from transformers import AutoTokenizer
 
 from apt_detection_agent.agent.agent import APTDetectionAgent
@@ -100,6 +99,8 @@ def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
     mini = config.get("mini_agent")
     if not mini:
         return None
+    if mini["policy"].get("wire_model", "").lower().startswith("glm-5.3"):
+        raise ValueError("Mini-agent selection requires a model that supports disabling thinking.")
     local = mini["policy"]["kind"] == "local"
     options = local_execution_policy(mini["policy"], mini_agent_gpu) if local else mini["policy"]
     base = {k: v for k, v in getattr(policy, "options", config["policy"]).items() if k != "max_tokens"}
@@ -121,6 +122,7 @@ def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
             max_tokens=child_builder.model_context["max_output_tokens"],
             request_timeout_seconds=options["vllm"]["request_timeout_seconds"],
             supports_seed=True,
+            summary_response_mode="json_schema",
             generation_options={"chat_template_kwargs": child_builder.model_context["chat_template_kwargs"], "stop_token_ids": service["stop_token_ids"], "ignore_eos": False},
         )
         shared = False
@@ -157,6 +159,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     allowed = {
         "context_window_tokens",
         "output_ratio",
+        "input_fill_ratio",
         "max_input_tokens",
         "max_output_tokens",
         "model_info",
@@ -261,6 +264,8 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
             method = "huggingface_content_estimate"
     elif backend == "tiktoken":
+        import tiktoken
+
         name = token_options.get("name")
         if not name:
             raise ValueError("tiktoken requires an explicit encoding name")
@@ -288,6 +293,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
     resolved = {
         "context_window": capacity,
+        "input_fill_ratio": options["input_fill_ratio"],
         "max_input_tokens": input_limit,
         "max_output_tokens": output,
         "safety_margin_tokens": margin,

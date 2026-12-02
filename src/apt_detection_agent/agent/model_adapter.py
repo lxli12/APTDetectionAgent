@@ -153,6 +153,7 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
         "chat_template_kwargs": template_options(options, context.get("thinking")),
         "stream": True,
         "stream_options": {"include_usage": True},
+        **({"response_format": {"type": "json_schema", "json_schema": {"name": "material_selection", "schema": context["decision_schema"]}}} if context.get("purpose") == "material_selection" else {}),
         **tool_request(context),
     }
 
@@ -264,6 +265,8 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
     if "chat_template_kwargs" in generation:
         generation["chat_template_kwargs"] = template_options(generation["chat_template_kwargs"], context.get("thinking"))
     if context.get("purpose") in {"history_compaction", "material_selection"}:
+        if model.lower().startswith("glm-5.3") and context.get("purpose") == "material_selection":
+            raise ValueError("Mini-agent selection requires a model that supports disabling thinking.")
         if model.lower().startswith("glm-5.3"):
             generation["thinking"] = {"type": "enabled"}
             if context.get("purpose") == "history_compaction":
@@ -288,7 +291,7 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
     if context.get("purpose") in {"history_compaction", "material_selection"}:
         payload["response_format"] = {"type": summary_response_mode}
         if summary_response_mode == "json_schema":
-            payload["response_format"]["json_schema"] = {"name": "summary", "strict": True, "schema": context["decision_schema"]}
+            payload["response_format"]["json_schema"] = {"name": context["purpose"], "strict": True, "schema": context["decision_schema"]}
     else:
         payload.update(tool_request(context))
     return payload

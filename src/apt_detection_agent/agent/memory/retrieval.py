@@ -176,7 +176,7 @@ def read_memory(self, arguments, size=None):
         for key in keys:
             if key not in retained:
                 raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify materials retained in this case, read the case material directory first.")
-            rows.extend({**copy.deepcopy(page["record"]), "retention": {k: page[k] for k in ("task_id", "reason")}} for page in retained[key].values())
+            rows.extend({**copy.deepcopy(page["record"]), "retention": {k: page[k] for k in ("task_id", "reason", "member") if k in page}} for page in retained[key].values())
         result = {"case_id": case["case_id"]}
     elif arguments["operation"] == "tasks":
         rows = [copy.deepcopy(t) for t in self.tasks.values() if t["state"] not in {"done", "cancelled"}]

@@ -43,7 +43,7 @@ class ToolResult(Contract):
     feedback: ToolFeedback | None = None
     call_id: str | None
     tool_name: str | None
-    status: Literal["ok", "invalid", "budget_exceeded", "not_ready", "tool_error"]
+    status: Literal["ok", "invalid", "not_ready", "tool_error"]
     visible_until_exclusive: int
     state_version_before: int
     state_version_after: int

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
 from functools import cache
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -132,13 +131,46 @@ class ContextBuilder:
             raise ValueError("context token budget must be a positive integer")
         self.token_budget = token_budget
         self.model_context = model_context or {"count_method": "utf8_bytes_fixture_only"}
+        self.input_fill_ratio = self.model_context.get("input_fill_ratio", limits["input_fill_ratio"])
+        if not 0 < self.input_fill_ratio <= 1:
+            raise ValueError("context.input_fill_ratio must be in (0, 1]")
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
-        self._recent_results = {}
 
     def build(self, observation, memory, registry, *, result_presenter=None, allow_paging=False, page_limit=None):
         # 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
         """依次选择工具、调查内容、历史及分页；只有完整输入满足预算才返回展示回执。"""
+        if allow_paging and page_limit is None:
+            # Probe isolated previews. Only the chosen complete request contributes a display receipt.
+            payload = (observation.get("last_result") or {}).get("payload", {})
+            sizes = [len(payload.get("records", [])), len(payload.get("scores", [])),
+                     len(memory.cases), len(memory.notes), len(memory.tasks), len(memory.queries), len(memory.alerts)]
+            sizes.extend(len(a.get("nodes", [])) for a in memory.alerts.values())
+            sizes.extend(sum(len(group) for group in c.get("retained_materials", {}).values()) for c in memory.cases.values())
+            for row in payload.get("records", []):
+                content = row.get("observation", {})
+                if isinstance(content, dict):
+                    sizes.extend(len(content.get(k, [])) for k in ("neighbors", "events", "entities"))
+            high = max(1, *sizes, payload.get("selection", {}).get("selected_count", 0))
+            low, limit, best = 1, high, None
+            target = int(self.token_budget * self.input_fill_ratio)
+            while low <= high:
+                try:
+                    candidate = self.build(observation, memory, registry, result_presenter=result_presenter, page_limit=limit)
+                except ContextBudgetExceeded:
+                    if limit == 1:
+                        raise
+                    high = limit - 1
+                else:
+                    if candidate["serialized_token_count"] <= target:
+                        best = candidate
+                        low = limit + 1
+                    else:
+                        if limit == 1:
+                            return candidate
+                        high = limit - 1
+                limit = (low + high) // 2
+            return best
         persisted_memory = memory
         preview = memory.context_preview()
         environment_receipt = {}
@@ -161,12 +193,11 @@ class ContextBuilder:
         focus = self.scheduler.select(memory, now)
         all_tools = model_tools(registry)
         control = observation.get("loop_control", {})
-        tools = model_tools(registry, bool(control.get("submission_required")))
+        tools = all_tools
         window = observation.get("window") or {}
         needs_detector = (
             bool(control and observation.get("catalog"))
             and not self.ablations["no_detector"]
-            and not control.get("submission_required")
             and not has_window_detector_result(memory.queries, window, now)
         )
         if needs_detector:
@@ -176,6 +207,14 @@ class ContextBuilder:
         case = memory.cases.get(focus)
         cards = {}
         record_rows = copy.deepcopy((observation.get("last_result") or {}).get("payload", {}).get("records", []))
+        if latest_query and latest_query.get("tool") == "read_records":
+            for card in record_rows:
+                if card.get("kind") == "evidence":
+                    seen = memory.presented_members.get(card["record_id"], {})
+                    card["previously_displayed"] = {
+                        field: sorted(set(card.get(field, [])) & set(seen.get(field, [])))
+                        for field in ("edge_ids", "node_uuids")
+                    }
         for field in ("records",):
             for card in (observation.get("last_result") or {}).get("payload", {}).get(field, []):
                 key = next((card[k] for k in ("record_id", "note_id", "task_id", "alert_id", "case_id") if k in card), None)
@@ -250,18 +289,6 @@ class ContextBuilder:
             body["investigation"]["detector_queries"] = memory.detector_queries(now, cards)
         # 已摘要历史按范围选取，最新结果不重复展示。
         body["investigation"].update(history_view(memory, last, self.ablations["no_action_history"]))
-        protected = self.compaction["keep_recent_decisions"]
-        recent = memory.queries[-protected:] if protected else []
-        selected = dict(enumerate(recent[:-1], len(memory.queries) - len(recent)))
-        retained_paths = set()
-        history = body["investigation"]["history"]
-        for index, item in enumerate(history, len(memory.queries) - len(history)):
-            query = selected.get(index)
-            if query and query.get("result_ref"):
-                item["result"] = saved_result(query, self._recent_results)
-                item["result_location"] = "result"
-                retained_paths.add(query.get("context_path", query["result_ref"]["path"]))
-        self._recent_results = {path: value for path, value in self._recent_results.items() if path in retained_paths}
         body["investigation"]["open_questions"] = [
             {k: copy.deepcopy(t[k]) for k in ("task_id", "case_id", "question", "state", "wake", "wake_matches") if k in t}
             for t in memory.tasks.values()
@@ -276,20 +303,11 @@ class ContextBuilder:
             for a in memory.alerts.values()
             if a["case_id"] in {focus, *associations}
         ]
-        if control.get("submission_required"):
-            involved = {q.get("case_id") for q in memory.queries if q["visible_until_exclusive"] == now}
-            body["investigation"]["notes"] = [
-                copy.deepcopy(n) for n in memory.notes.values() if n["case_id"] in involved or n["case_id"] == focus
-            ]
-            body["investigation"]["alerts"] = [
-                copy.deepcopy(a)
-                for a in memory.alerts.values()
-                if a["status"] == "active" and (a["case_id"] in involved or a["case_id"] == focus)
-            ]
         memory_limit = page_limit or agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"]
         if memory_limit:
             # 当前工作集分页仍由 read_memory 续接；不能把未展示目录静默裁掉。
             for field, arguments in (
+                ("materials", {"operation": "materials", "case_id": focus}),
                 ("open_questions", {"operation": "tasks"}),
                 ("related_cases", {"operation": "cases"}),
                 ("detector_queries", {"operation": "detector_queries"}),
@@ -312,7 +330,12 @@ class ContextBuilder:
                         body["investigation"][field] = visible_rows
                         body["investigation"].setdefault("memory_pages", {})[field] = pages
                         continue
-                    sliced = preview.page_records(arguments, rows, memory_limit)
+                    if field == "materials":
+                        members = [{"retention": {k: row[k] for k in ("reason", "task_id", "member") if k in row}, **row["record"]} for row in rows]
+                        sliced = preview.page_records(arguments, members, memory_limit)
+                        sliced["records"] = rows[:memory_limit]
+                    else:
+                        sliced = preview.page_records(arguments, rows, memory_limit)
                     body["investigation"][field] = sliced["records"]
                     body["investigation"].setdefault("memory_pages", {})[field] = {
                         **sliced["page"],
@@ -336,35 +359,28 @@ class ContextBuilder:
         messages = self.formatter.format(body, system)
         declared_tools = tool_definitions(tools)
         actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
+        if actual > self.token_budget and page_limit == 1 and record_rows and latest_query:
+            # The first member itself can be too large. Preserve its original read instruction
+            # and do not issue a display receipt for a body that was not delivered.
+            result = body["investigation"]["observation"]["last_result"]
+            selection = (result.get("payload") or {}).get("selection", {})
+            source_ids = list(dict.fromkeys(c["record_id"] for c in record_rows if c.get("kind") in {"anomaly", "evidence"}))
+            read = selection.get("raw_read")
+            if read is None and source_ids:
+                read = {"tool_name": "read_records", "arguments": {"record_ids": source_ids}}
+            if read is None:
+                read = {"tool_name": latest_query["tool"], "arguments": latest_query["arguments"]}
+            result["deferred_material"] = {"reason": "input_capacity", "read": read, "source_page": result.pop("page", {})}
+            body["investigation"]["records"] = []
+            record_rows, cards = [], {}
+            pending_pages = {}
+            messages = self.formatter.format(body, system)
+            actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
         if actual > self.token_budget:
-            if allow_paging and result_presenter and page_limit != 1:
-                current = page_limit or max(
-                    [
-                        len(cards),
-                        len(notes),
-                        len(body["investigation"]["open_questions"]),
-                        len(body["investigation"].get("cases", [])),
-                        len(body["investigation"].get("alerts", [])),
-                        *[
-                            len(c.get("observation", {}).get("events", []))
-                            for c in cards.values()
-                            if isinstance(c.get("observation"), dict)
-                        ],
-                        2,
-                    ]
-                )
-                return self.build(
-                    original_observation,
-                    persisted_memory,
-                    registry,
-                    result_presenter=result_presenter,
-                    allow_paging=True,
-                    page_limit=max(1, current // 2),
-                )
-            raise ContextBudgetExceeded(
-                "current investigation state and complete result page exceed input budget; reduce configured tool page size",
-                actual,
-            )
+            sections = json.loads(messages[-1]["content"])
+            counts = {k: self.count(canonical(v)) for k, v in sections.items()}
+            counts.update(system=self.count(system), tools=self.count(canonical(declared_tools)))
+            raise ContextBudgetExceeded(f"Required input {actual} exceeds {self.token_budget}; section token counts excluding template overhead: {counts}", actual)
         included = set(cards)
         for card in cards.values():
             if card:
@@ -373,11 +389,17 @@ class ContextBuilder:
         if focus:
             included.add(focus)
         # 只登记本轮实际展示的成员，并保留累计覆盖，避免后续分页使已有引用失效。
-        displayed = {
-            key: {field: card.get(field, []) for field in ("node_uuids", "edge_ids")}
-            for key, card in cards.items()
-            if card.get("kind") in {"evidence", "anomaly"} and "snippet" not in card
-        }
+        displayed = {}
+        material_views = {}
+        for card in record_rows:
+            if card.get("kind") not in {"evidence", "anomaly"} or "snippet" in card:
+                continue
+            key = card["record_id"]
+            material_views.setdefault(key, []).append(card)
+            entry = displayed.setdefault(key, {"edge_ids": [], "node_uuids": []})
+            for field in entry:
+                entry[field].extend(card.get(field, []))
+                included.update(card.get(field, []))
         context = {
             "available_tool_names": sorted(t["name"] for t in tools),
             "current_detector_query_required": needs_detector,
@@ -400,7 +422,7 @@ class ContextBuilder:
             "environment": environment_receipt,
             "pages": pending_pages,
             "records": displayed,
-            "material_views": {card["record_id"]: card for card in record_rows if card.get("kind") in {"evidence", "anomaly"}},
+            "material_views": material_views,
             "limit": page_limit,
             "page": (last or {}).get("page", {}),
         }
@@ -421,7 +443,7 @@ class ContextBuilder:
         return context
 
     def build_compaction(self, observation, memory, registry, *, result_presenter=None):
-        """合并累计摘要与完整决策批次，读取实际展示过的工具结果。"""
+        """合并累计摘要与完整决策批次，只读取操作元数据和已保存调查状态。"""
         original_covered = memory.summaries.get("history", {}).get("count", 0)
         covered = original_covered
         summaries = memory.summaries.get("history", {}).get("segments", [])
@@ -431,15 +453,10 @@ class ContextBuilder:
         end = max(covered, end)
         actions = history_view(memory, None, False)["history"][covered - original_covered : end - original_covered]
         count = len(actions)
-        loaded_results = {}
         while count or summaries:
             batch = copy.deepcopy(actions[:count])
             ids = {q.get("case_id") for q in batch} - {None}
             ids.update(cid for row in summaries for cid in row["scope"]["case_ids"])
-            for item, query in zip(batch, memory.queries[covered : covered + count]):
-                ref = query.get("result_ref")
-                if ref:
-                    item["result"] = saved_result(query, loaded_results)
             retained = {
                 "cases": [
                     {k: memory.cases[c][k] for k in ("case_id", "question", "status") if k in memory.cases[c]}
@@ -551,24 +568,6 @@ def has_window_detector_result(queries: list[dict], window: dict, visible_until:
     return False
 
 
-def saved_result(query, cache):
-    """读取实际工具反馈并复用文件内容，只还原当次已展示的结果页。"""
-    ref = query["result_ref"]
-    path = query.get("context_path", ref["path"])
-    if path not in cache:
-        cache[path] = json.loads(Path(path).read_text())
-    if query.get("context_path"):
-        messages = cache[path]["input"]["context"]["messages"]
-        return json.loads(messages[1]["content"])["observation"]
-    result = copy.deepcopy(cache[path].get(ref["field"]))
-    if result and query.get("display_limit") is not None:
-        payload = result.get("payload", {})
-        for field in ("records", "scores"):
-            if field in payload:
-                payload[field] = payload[field][: query["display_limit"]]
-    return result
-
-
 def history_view(memory, last, disabled):
     """按已覆盖动作序号保留未压缩历史，最新结果不重复放入正文。"""
     summary = None if disabled else memory.summaries.get("history")
@@ -586,6 +585,7 @@ def history_view(memory, last, disabled):
                 "feedback",
                 "card_refs",
                 "raw_read",
+                "selection_progress",
                 "page",
                 "visible_until_exclusive",
                 "memory_changes",

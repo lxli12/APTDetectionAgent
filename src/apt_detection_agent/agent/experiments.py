@@ -102,13 +102,15 @@ def resolve_settings(config, args):
     if mini_name:
         mini = model_settings(config, mini_name, args.models_config)
         settings["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
+        configure_mini_context(settings["mini_agent"], getattr(args, "mini_agent_context_window_tokens", None),
+                              defaults=merge(agent_defaults()["mini_agent_defaults"], config.get("defaults", {}).get("mini_agent_defaults", {})))
     apply_setting_overrides(settings, args.overrides)
     settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
     if settings["mini_agent"]:
-        capacity = getattr(args, "mini_agent_context_window_tokens", None)
-        configure_mini_context(settings["mini_agent"], settings["context"], capacity)
+        mini = settings["mini_agent"]
+        mini["policy"]["max_tokens"] = context_budgets(mini["context"])["max_output_tokens"]
     elif getattr(args, "mini_agent_context_window_tokens", None) is not None:
         raise ValueError("INVALID_ARGUMENT: '--mini-agent-context-window-tokens' requires '--mini-agent-model'.")
     settings = resolve_root_paths(settings)
@@ -140,8 +142,6 @@ def apply_setting_overrides(settings, assignments):
             raise ValueError("--set requires dotted.key=value")
         if key == "mini_agent_gpu":
             raise ValueError("INVALID_ARGUMENT: use '--mini-agent-gpu' to select the physical execution device.")
-        if key.startswith("mini_agent.context.") and key.split(".")[2] not in {"model_info", "tokenizer"}:
-            raise ValueError("INVALID_ARGUMENT: use '--mini-agent-context-window-tokens' for capacity and parent 'context' for shared ratios; mini-agent absolute limits are derived.")
         if key in {"policy.max_tokens", "mini_agent.policy.max_tokens"}:
             raise ValueError("INVALID_ARGUMENT: output limits are derived from 'context', do not override 'policy.max_tokens'.")
         target = settings
@@ -159,13 +159,13 @@ def apply_setting_overrides(settings, assignments):
             settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
 
 
-def configure_mini_context(mini, parent, capacity=None):
-    """复用主策略比例，按mini-agent自身总容量重新派生绝对额度。"""
-    for key in ("output_ratio", "safety_margin_tokens", "compaction"):
-        mini["context"][key] = deepcopy(parent[key])
-    mini["context"].update(context_window_tokens=agent_defaults()["mini_agent_defaults"]["context_window_tokens"] if capacity is None else capacity, max_input_tokens=None, max_output_tokens=None)
-    for key in ("max_input_tokens", "max_output_tokens", "max_summary_tokens"):
-        mini["context"]["compaction"][key] = None
+def configure_mini_context(mini, capacity=None, *, defaults=None):
+    """初始化筛选角色的独立额度；命令行覆盖在初始化之后应用。"""
+    defaults = defaults or agent_defaults()["mini_agent_defaults"]
+    mini["context"].update(context_window_tokens=defaults["context_window_tokens"] if capacity is None else capacity,
+                           output_ratio=defaults["output_ratio"], max_input_tokens=None, max_output_tokens=None)
+    mini["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = False
+    mini["format_retry_limit"] = defaults["format_retry_limit"]
     mini["policy"]["max_tokens"] = context_budgets(mini["context"])["max_output_tokens"]
 
 

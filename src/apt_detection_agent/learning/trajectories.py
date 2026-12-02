@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import yaml
 
-from apt_detection_agent.agent.experiments import model_settings, configure_mini_context
+from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
 from apt_detection_agent.agent.vllm import local_execution_policy
 from apt_detection_agent.agent.runner import AgentRunner
@@ -60,8 +60,6 @@ def plan_batch(registry, episodes, output, models, models_config=None):
                 "task_family_id": task_family,
                 "task": {**episode["task"], "run_id": run_id},
             }
-            if config.get("mini_agent"):
-                configure_mini_context(config["mini_agent"], config["context"], config["mini_agent"]["context"]["context_window_tokens"])
             if source_cache:
                 config["environment"] = cached_environment(config["environment"], config["task"], source_cache)
             else:
@@ -267,8 +265,6 @@ def main():
         config = load_yaml(args.config)
         settings = model_settings(load_yaml(resource_root() / "configs/agent.yaml"), args.model, args.models_config)
         config.update({key: settings[key] for key in ("policy", "context", "memory", "ablations")})
-        if config.get("mini_agent"):
-            configure_mini_context(config["mini_agent"], config["context"], config["mini_agent"]["context"]["context_window_tokens"])
         select_ablations(config, args.ablation, args.resume)
         config.update(model_name=args.model, exp_name=args.exp_name)
         config["task"]["run_id"] = f"{args.exp_name}-{args.datasets_name}"

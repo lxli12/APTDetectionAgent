@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 import copy
 import heapq
+from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -13,11 +14,11 @@ from apt_detection_agent.utils.storage import digest
 
 
 class TriggerLimits(BaseModel):
-    """限制单案件和单运行的前瞻订阅数量。"""
+    """管理前瞻订阅容量；空值表示不设数量上限。"""
 
     model_config = ConfigDict(extra="forbid")
-    per_case: int = Field(default_factory=lambda: agent_defaults()["memory"]["trigger_limits"]["per_case"], gt=0)
-    per_run: int = Field(default_factory=lambda: agent_defaults()["memory"]["trigger_limits"]["per_run"], gt=0)
+    per_case: Optional[int] = Field(default_factory=lambda: agent_defaults()["memory"]["trigger_limits"]["per_case"], gt=0)
+    per_run: Optional[int] = Field(default_factory=lambda: agent_defaults()["memory"]["trigger_limits"]["per_run"], gt=0)
     deadline_heap_rebuild_factor: float = Field(
         default_factory=lambda: agent_defaults()["memory"]["trigger_limits"]["deadline_heap_rebuild_factor"], gt=1
     )
@@ -51,9 +52,12 @@ class TriggerIndex:
             if (not old or old["status"] == "cancelled") and p["type"] == "time_deadline" and p["review_at"] <= now:
                 raise ContractError("new_trigger_deadline_must_be_in_the_future")
             validated[key] = {"trigger_id": key, "case_id": case_id, "owner": owner, "predicate": p}
-        counts = Counter(row["case_id"] for k, row in validated.items() if self.records.get(k, {}).get("status") != "matched")
-        if sum(counts.values()) > limits.per_run or any(n > limits.per_case for n in counts.values()):
-            raise ContractError("trigger_quota_exceeded_existing_subscriptions_are_retained")
+        if limits.per_case is not None or limits.per_run is not None:
+            counts = Counter(row["case_id"] for k, row in validated.items() if self.records.get(k, {}).get("status") != "matched")
+            if (limits.per_run is not None and sum(counts.values()) > limits.per_run) or (
+                limits.per_case is not None and any(n > limits.per_case for n in counts.values())
+            ):
+                raise ContractError("trigger_quota_exceeded_existing_subscriptions_are_retained")
         for key, row in self.records.items():
             if row["status"] == "active" and key not in validated:
                 self._transition(row, "cancelled", now)

@@ -99,13 +99,18 @@ class ActionValidator:
         if name == "manage_case" and args["operation"] == "open":
             if "case_id" in args:
                 raise PublicValidationError(
-                    "new_case_id_is_generated: omit case_id for operation=open and use the generated case_id returned after success"
+                    "new_case_id_is_generated: omit case_id for {\"operation\": \"open\"} and use the generated case_id returned after success"
                 )
             focus = f"CASE-{env.decisions:06}"
         if name in MEMORY_TOOLS or (name == "read_memory" and args["operation"] in {"case", "materials"}):
             if not focus:
                 raise PublicValidationError("case_id_required: choose an existing case or open one")
             args["case_id"] = focus
+        if name == "read_memory" and args["operation"] == "task" and "task_id" not in args:
+            task_id = (context.get("body", {}).get("investigation", {}).get("current_task") or {}).get("task_id")
+            if not task_id:
+                raise PublicValidationError("INVALID_ARGUMENT: no focused ready task; use 'read_memory' with {\"operation\":\"tasks\"} to select a task_id.")
+            args["task_id"] = task_id
         operations = []
         if name in MEMORY_TOOLS:
             operations = [{"op": name, "arguments": {"case_id": focus, "operation": args["operation"], "data": args}}]
@@ -128,8 +133,8 @@ class ActionValidator:
             operations[0]["anomaly_refs"] = sorted(refs & memory.anomalies.keys()) if memory else []
         if name == "query_entity_events" and args["operation"] == "entities":
             if any(k in args for k in ("time", "direction", "relation_types", "page_token")):
-                raise PublicValidationError("entities_parameters: use only operation=entities and node_uuid")
-        elif (name == "read_memory" and "time" in args) or name in {
+                raise PublicValidationError("entities_parameters: use only {\"operation\": \"entities\"} and node_uuid")
+        elif (name in {"read_records", "read_memory"} and "time" in args) or name in {
             "query_detector",
             "read_audit_events",
             "query_entity_events",
@@ -153,7 +158,7 @@ class ActionValidator:
                     start, end = utc_ns(spec["start"]), utc_ns(spec["end"])
             if not continuation:
                 args["time_range"] = {"start": start, "end": end}
-            if name in env.task.tool_limits:
+            if name in env.task.tool_limits and not continuation:
                 args.update(env.task.tool_limits[name])
             if name == "compare_normal_profile":
                 args.setdefault("feature_set", list(BASELINE_FEATURES))
@@ -182,5 +187,7 @@ class ActionValidator:
         env.validate(decision.action)
         # 工具合同通过后，再在隔离记忆副本预演；任何失败均发生在真实副作用之前。
         if decision.memory_ops:
-            memory.preview(decision.memory_ops, env, set(context["included_record_ids"]), decision.decision_id)
+            checked = memory.preview(decision.memory_ops, env, set(context["included_record_ids"]), decision.decision_id)
+            if checked is not None:
+                checked.close()
         return decision

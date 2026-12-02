@@ -32,10 +32,6 @@ from apt_detection_agent.utils.configuration import TRAIN_PARTITIONS, MethodPath
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest, read_json
 
 
-class BudgetExceeded(ValueError):
-    """声明的执行预算不足，当前工具结果不能提交。"""
-
-
 def build_environment(config, task=None, *, detector_gpu=None):
     """从分区公开配置装配 Parquet 回放、冻结检测器与调查工具。"""
 
@@ -642,9 +638,8 @@ class APTStreamEnv:
         self.done = False
         self.reason = None
         self.last_result = None
-        self.exhaustion = {k: False for k in ["decision", "tool", "token", "evidence"]}
+        self.exhaustion = {"token": False}
         self.pending_advance = False
-        self.budget_baseline = {}
         self.manifest = None
         self.window_started_monotonic = time.perf_counter()
         self.previous_window_finished_monotonic = self.window_started_monotonic
@@ -686,7 +681,6 @@ class APTStreamEnv:
             "visible_until_exclusive": self.replay.visible.event_ns,
             "window": self.manifest,
             "detector_processing": (self.detector_window_timings[-1].get("processing", {}) if self.detector_window_timings else {}),
-            "remaining_budget": self.remaining(),
             "done": self.done,
             "termination_reason": self.reason,
             "last_result": self.last_result.model_dump() if self.last_result else None,
@@ -736,10 +730,6 @@ class APTStreamEnv:
             for c in new_evidence + new_anomalies:
                 nodes.update(c.node_uuids)
                 edges.update(c.edge_ids)
-            if len(self.observed_nodes | nodes) - self.budget_baseline.get("nodes", 0) > self.task.budgets.retrieved_node_limit:
-                raise BudgetExceeded("retrieved_node_limit")
-            if len(self.observed_edges | edges) - self.budget_baseline.get("edges", 0) > self.task.budgets.retrieved_edge_limit:
-                raise BudgetExceeded("retrieved_edge_limit")
             result = ToolResult(
                 call_id=call_id,
                 tool_name=name,
@@ -753,9 +743,6 @@ class APTStreamEnv:
                 anomaly_card_ids=[c.record_id for c in new_anomalies],
                 usage={"nodes": len(nodes), "edges": len(edges)},
             )
-            size = len(canonical(result.payload).encode())
-            if size > self.remaining()["tool_output_bytes"]:
-                raise BudgetExceeded("tool_output_byte_limit")
             self.observed_nodes |= nodes
             self.observed_edges |= edges
             for c in new_evidence:
@@ -777,9 +764,7 @@ class APTStreamEnv:
                 self.pending_advance = pending_before
                 self.manifest = manifest_before
                 self.done, self.reason = done_before, reason_before
-            if isinstance(exc, BudgetExceeded):
-                status, error = "budget_exceeded", "LENGTH_LIMIT: investigation budget '" + str(exc) + "' is exhausted, no further retrieval within this budget is available."
-            elif execution_phase == "result":
+            if execution_phase == "result":
                 status, error = "tool_error", "RUNTIME_ERROR: tool returned a result outside its output contract, inspect the tool implementation before retrying."
             elif isinstance(exc, FileNotFoundError):
                 status, error = "not_ready", "UNAVAILABLE: required tool resource is not ready, use the currently available tools or wait for the resource."
@@ -800,8 +785,6 @@ class APTStreamEnv:
             )
             self.failed += 1
             self.invalid_streak += 1
-            if status == "budget_exceeded":
-                self.stop(str(exc), "evidence")
         result.feedback = action_feedback(
             error if result.status != "ok" else "OK: tool execution completed.",
             raw,
@@ -814,7 +797,6 @@ class APTStreamEnv:
         result.usage["output_bytes"] = size
         result.usage["latency_ms"] = (time.perf_counter() - started) * 1000
         self.last_result = result
-        self._end_limits()
         return self.observe()
 
     def open_next_window(self):
@@ -836,7 +818,6 @@ class APTStreamEnv:
             "page_keys": dict(self.page_keys),
             "page_queries": copy.deepcopy(self.page_queries),
             "task": self.task.model_dump(),
-            "budget_baseline": self.budget_baseline,
             "detector_window_timings": self.detector_window_timings,
             "observed_nodes": sorted(self.observed_nodes),
             "observed_edges": sorted(self.observed_edges),
@@ -884,7 +865,6 @@ class APTStreamEnv:
         if prepared is not None:
             self.manifest, self.replay, self.detectors, restored_timing = prepared
         self.pending_advance = state["pending_advance"]
-        self.budget_baseline = state["budget_baseline"]
         if self.prefetch and not state["counters"]["done"]:
             self._window_pipeline.advance(sequence + 1)
         self.detector_window_timings = copy.deepcopy(state["detector_window_timings"])
@@ -913,8 +893,6 @@ class APTStreamEnv:
         self.restore(state)
         # 分支只统计本次缓存读取，不能继承源运行的真实推理耗时。
         self.detector_window_timings = [self.restored_window_timing]
-        self.budget_baseline = {name: getattr(self, name) for name in ("calls", "decisions", "input_tokens", "output_bytes")}
-        self.budget_baseline.update(nodes=len(self.observed_nodes), edges=len(self.observed_edges))
         self.exhaustion = {name: False for name in self.exhaustion}
         self.invalid_streak = 0
         return self.observe()
@@ -957,35 +935,16 @@ class APTStreamEnv:
                     self.observed_edges.update(hit["matched_observation_refs"])
         return {"records": index.records, "matches": matches}
 
-    def remaining(self):
-        """计算各项调用与调查预算的剩余额度。"""
-        b = self.task.budgets
-        return {
-            "policy_decisions": b.policy_decision_limit - (self.decisions - self.budget_baseline.get("decisions", 0)),
-            "total_tool_calls": b.tool_call_limit - (self.calls - self.budget_baseline.get("calls", 0)),
-            "input_tokens": b.total_input_token_limit - (self.input_tokens - self.budget_baseline.get("input_tokens", 0)),
-            "tool_output_bytes": b.tool_output_byte_limit - (self.output_bytes - self.budget_baseline.get("output_bytes", 0)),
-            "unique_nodes": b.retrieved_node_limit - (len(self.observed_nodes) - self.budget_baseline.get("nodes", 0)),
-            "unique_edges": b.retrieved_edge_limit - (len(self.observed_edges) - self.budget_baseline.get("edges", 0)),
-        }
-
     def record_input_tokens(self, count):
-        """将策略输入用量计入环境总预算。"""
+        """累计记录模型输入用量，不以累计用量停止调查。"""
         self.input_tokens += count
-        if self.remaining()["input_tokens"] <= 0:
-            self.stop("total_input_token_limit", "token")
-            return False
-        return True
 
     def invocation(self, input_tokens=0):
-        """扣减一次策略决策及对应输入用量。"""
+        """登记一次策略决策及输入用量，不限制累计调用次数。"""
         if self.done:
             raise ValueError("run has ended")
-        if self.remaining()["policy_decisions"] <= 0:
-            self.stop("policy_decision_limit", "decision")
-            return False
         self.decisions += 1
-        return self.record_input_tokens(input_tokens)
+        self.record_input_tokens(input_tokens)
 
     def stop(self, reason, kind=None):
         """保存环境终止原因与终止类型。"""
@@ -1009,7 +968,6 @@ class APTStreamEnv:
             error=feedback["message"],
             feedback=feedback,
         )
-        self._end_limits()
         return self.observe()
 
     def validate(self, call):
@@ -1050,8 +1008,6 @@ class APTStreamEnv:
         if type(limit) is not int or limit < 1:
             raise ValueError("presentation limit must be a positive integer")
         self.validate(ToolCall(**action))
-        if getattr(self, "tool_route", None) and result.get("payload", {}).get("selection", {}).get("selected_ref"):
-            return self.tool_route.present(self, result, limit, action)
         shown = copy.deepcopy(result)
         result_field = "scores" if "scores" in shown.get("payload", {}) else "records"
         records = shown.get("payload", {}).get(result_field, [])
@@ -1063,7 +1019,14 @@ class APTStreamEnv:
 
         def project(env, call, call_id):
             """裁剪当前展示页并为剩余证据生成继续读取游标。"""
-            if name == "query_detector" and len(records) > limit:
+            if getattr(env, "tool_route", None) and shown.get("payload", {}).get("selection"):
+                return env.tool_route.present(env, shown, limit, action)
+            if name == "read_records" and "node_uuid" in arguments:
+                if len(records) > limit:
+                    offset = env._page_token(arguments)
+                    shown["payload"]["records"] = records[:limit]
+                    page.update(end=offset + limit, next_page_token=env._page_token(arguments, offset + limit), truncated=True)
+            elif name == "query_detector" and len(records) > limit:
                 offset = env._page_token(arguments)
                 shown["payload"][result_field] = records[:limit]
                 page.update(end=offset + limit, next_page_token=env._page_token(arguments, offset + limit), truncated=True)
@@ -1074,9 +1037,9 @@ class APTStreamEnv:
                     # observation 是已返回的当前页，不从数据源补读，统计画像保持原统计覆盖。
                     offset = env._page_token(arguments) if name == "read_records" else 0
                     original = env.evidence[record["record_id"]].model_dump() if name == "read_records" else record
-                    observation = original["observation"]
-                    members = observation.get("neighbors", observation.get("events") or observation.get("entities", []))
-                    if len(members[offset:]) <= limit:
+                    displayed = record["observation"]
+                    displayed_members = displayed.get("neighbors", displayed.get("events") or displayed.get("entities", []))
+                    if len(displayed_members) <= limit:
                         continue
                     view = evidence_view(original, offset, limit)
                     member_page = view["page"]
@@ -1131,19 +1094,6 @@ class APTStreamEnv:
             else:
                 self._window_pipeline = None
 
-    def _end_limits(self):
-        """检查预算终止条件并记录达到的限制。"""
-        if self.remaining()["policy_decisions"] <= 0:
-            self.stop("policy_decision_limit", "decision")
-        if self.remaining()["total_tool_calls"] <= 0:
-            self.stop("tool_call_limit", "tool")
-        if self.remaining()["tool_output_bytes"] <= 0:
-            self.stop("tool_output_byte_limit", "evidence")
-        if len(self.observed_nodes) >= self.task.budgets.retrieved_node_limit:
-            self.stop("retrieved_node_limit", "evidence")
-        if len(self.observed_edges) >= self.task.budgets.retrieved_edge_limit:
-            self.stop("retrieved_edge_limit", "evidence")
-
     def _page_token(self, args, offset=None, tool_name=None):
         """使用短查询编号复用冻结参数，保留工具与已发放偏移约束。"""
         query = {k: v for k, v in args.items() if k != "page_token"}
@@ -1171,6 +1121,8 @@ class APTStreamEnv:
                 "visible_until": self.query_visible.event_ns,
                 "sequence": self.query_sequence,
             }
+            if descriptor["tool_name"] == "read_records" and "node_uuid" in query:
+                descriptor["evidence_count"] = len(self.evidence)
             key = canonical(descriptor)
             identity = self.page_keys.get(key)
             if identity is None:

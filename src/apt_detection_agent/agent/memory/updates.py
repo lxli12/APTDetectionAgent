@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from apt_detection_agent.agent.memory.records import IncidentAlert
+from apt_detection_agent.agent.memory.records import IncidentAlert, material_member
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
 from apt_detection_agent.utils.storage import digest
 
@@ -68,18 +68,24 @@ def update_investigation(memory, case, operation, a, env):
     cid, now = case["case_id"], env.visible_until
     if operation in {"retain_material", "release_material"}:
         retained = case.setdefault("retained_materials", {})
-        for key in a["record_ids"]:
+        task_id = case.get("current_task_id")
+        for member in a["members"]:
+            key = member["record_id"]
+            selector = {k: v for k, v in member.items() if k != "record_id"}
+            identity = digest([task_id, selector])
             if operation == "retain_material":
-                if key not in memory.material_views:
-                    raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify already displayed material pages, read the required page first.")
-                record = memory.material_views[key]
-                task_id = case.get("current_task_id")
-                page_key = digest([task_id, record.get("node_uuids"), record.get("edge_ids"), record.get("observation", record.get("entities"))])
-                retained.setdefault(key, {})[page_key] = {"reason": a["reason"], "task_id": task_id, "record": deepcopy(record)}
+                view = memory.material_views.get(key)
+                views = view if isinstance(view, list) else [view] if view else []
+                selected = next((selected for item in views if (selected := material_member(item, selector)) is not None), None)
+                if selected is None:
+                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is absent from the latest display of this record. Use 'read_records' to display the member first.")
+                retained.setdefault(key, {})[identity] = {"reason": a["reason"], "task_id": task_id, "member": member, "record": selected}
             else:
-                if key not in retained:
-                    raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify material retained in this case.")
-                del retained[key]
+                if identity not in retained.get(key, {}):
+                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is not retained for this task. Inspect 'read_memory' with {{\"operation\": \"materials\"}}.")
+                del retained[key][identity]
+                if not retained[key]:
+                    del retained[key]
     elif operation in {"note", "revise_note"}:
         seen = set()
         for item in a["notes"]:
@@ -96,7 +102,7 @@ def update_investigation(memory, case, operation, a, env):
             source_refs(
                 memory,
                 note["sources"],
-                evidence=note["kind"] == "finding" or (note["judgment"] == "malicious" and note["status"] == "supported"),
+                evidence=(note["judgment"] == "malicious" and note["status"] == "supported"),
             )
             memory.notes[nid] = note
     elif operation in {"task", "revise_task"}:
@@ -174,7 +180,7 @@ def update_alert(memory, case, operation, a, env):
         for node in a["nodes"]:
             nr = source_refs(memory, node["sources"], evidence=True)
             if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
-                raise PublicValidationError("node_not_supported")
+                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}. Use 'read_records' with node_uuid to find its saved evidence. If still unverified, save a hypothesis.")
             refs.update(set(nr) & memory.evidence.keys())
         edges = sorted({e for k in refs for e in memory.presented_members[k]["edge_ids"]})
         alert = IncidentAlert(

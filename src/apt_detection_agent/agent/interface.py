@@ -111,6 +111,10 @@ class Memory(Protocol):
         """按预算生成记忆结果展示页。"""
         ...
 
+    def close(self) -> None:
+        """释放调查存储资源。"""
+        ...
+
     def capabilities(self) -> dict:
         """返回支持的记忆操作合同。"""
         ...
@@ -189,8 +193,8 @@ class Environment(Protocol):
         """绑定工具消融选项和记忆读取接口。"""
         ...
 
-    def record_input_tokens(self, count: int) -> bool:
-        """登记策略输入用量，返回是否仍有预算。"""
+    def record_input_tokens(self, count: int) -> None:
+        """记录策略输入用量，不以累计用量停止调查。"""
         ...
 
     def configure_storage(self, root) -> None:
@@ -255,7 +259,7 @@ class Environment(Protocol):
         """记录模型请求拒绝及预算用量。"""
         ...
 
-    def invocation(self, input_tokens: int = 0) -> bool:
+    def invocation(self, input_tokens: int = 0) -> None:
         """登记一次策略决策。"""
         ...
 

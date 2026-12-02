@@ -11,7 +11,7 @@ from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, load_yaml
 from apt_detection_agent.environment.windows import task_inputs
 
-CHECKPOINT_SCHEMA_VERSION = "4.0"
+CHECKPOINT_SCHEMA_VERSION = "6.0"
 EXECUTION_RECORD = "execution.json"
 
 

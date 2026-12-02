@@ -117,6 +117,8 @@ class APTDetectionAgent:
     def close(self):
         """依次关闭事件记录、策略和环境资源。"""
         try:
+            if self.state is not None:
+                self.state.memory.close()
             if self._recorder is not None:
                 self._recorder.close()
         finally:
@@ -289,30 +291,14 @@ class APTDetectionAgent:
         """路由窗口控制，依次构建上下文、生成、校验、提交记忆并执行工具。"""
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
-        recovery = run.loop_control.route(env.visible_until, task.budgets)
-        if recovery:
-            parent = recorder.append("local_recovery", recovery)
-            try:
-                env.step(ToolCall(tool_name="advance_time", arguments={}))
-                recorder.append(
-                    "recovery_result", {"result": env.last_result.model_dump(), "memory_updates": "none; window submission failed"}, parent
-                )
-                if env.last_result.status == "ok":
-                    self._save_checkpoint(run)
-                    self._open_next_window(run)
-                else:
-                    env.stop("recovery_error")
-            except Exception as exc:
-                self._error_observation("runtime_error", exc)
-                raise
-            run.observation = env.observe()
-            return
+        run.loop_control.route(env.visible_until)
         observation = {**observation, "loop_control": run.loop_control.observation(task.budgets)}
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
         try:
             context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
         except ContextBudgetExceeded as exceeded:
+            failure = str(exceeded)
             before_tokens = exceeded.serialized_token_count
             while self._summarize_context(run):
                 try:
@@ -322,11 +308,14 @@ class APTDetectionAgent:
                 except ContextBudgetExceeded as exceeded:
                     self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
                     before_tokens = exceeded.serialized_token_count
+                    failure = str(exceeded)
                     continue
             else:
                 if env.done:
                     return
-                logger.error("上下文超过输入预算，摘要不可用；保留断点并停止，不省略历史")
+                logger.error("%s", failure)
+                recorder.append("context_budget_exceeded", {"detail": failure})
+                self._save_checkpoint(run)
                 env.stop("context_budget", "token")
                 return
         if (
@@ -339,7 +328,9 @@ class APTDetectionAgent:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
                 except ContextBudgetExceeded as exceeded:
                     self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
-                    logger.error("摘要已保存，但必要输入仍超过预算；保留原始产物并停止")
+                    logger.error("%s", exceeded)
+                    recorder.append("context_budget_exceeded", {"detail": str(exceeded)})
+                    self._save_checkpoint(run)
                     env.stop("context_budget", "token")
                     return
                 self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
@@ -351,8 +342,7 @@ class APTDetectionAgent:
         if env.done:
             return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
-        if not env.invocation():
-            return
+        env.invocation()
         parent = recorder.append(
             "decision_start", {"context": context, "step_index": env.decisions - run.initial_decisions, "memory_version": memory.version}
         )
@@ -373,12 +363,9 @@ class APTDetectionAgent:
             policy_meta = output.usage
             self._record_model_response(recorder, output, parent)
             charged_input = policy_meta.get("input_tokens")
-            if not env.record_input_tokens(context["serialized_token_count"] if charged_input is None else charged_input):
-                raise ValueError("input token budget exceeded")
+            env.record_input_tokens(context["serialized_token_count"] if charged_input is None else charged_input)
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
-            if decision.action.tool_name == "advance_time":
-                run.loop_control.begin_submission()
             # 校验和事务预演均成功后，先提交记忆，再执行同名工具或其他读取动作。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
@@ -386,7 +373,11 @@ class APTDetectionAgent:
             observation = env.step(decision.action, memory_committed=bool(decision.memory_ops))
             result = env.last_result
             if result.status == "ok":
-                run.loop_control.record_success(decision)
+                selection = result.payload.get("selection", {})
+                if selection.get("selection_complete") is False and selection.get("feedback"):
+                    run.loop_control.record_rejection()
+                else:
+                    run.loop_control.record_success()
             elif result.status in {"invalid", "not_ready"}:
                 run.loop_control.record_rejection()
             if result.status == "tool_error":
@@ -504,8 +495,7 @@ class APTDetectionAgent:
                         "policy_seconds": elapsed,
                     },
                 )
-                logger.error("历史压缩模型请求失败，实验停止：%s", exc)
-                run.observation = self._error_observation("policy_error", exc)
+                logger.warning("历史摘要请求失败，保留已验证状态：%s", exc)
                 return False
             elapsed = time.perf_counter() - started
             run.compaction_seconds += elapsed
@@ -556,8 +546,7 @@ class APTDetectionAgent:
                 return True
             if attempt < self.builder.compaction["retry_limit"]:
                 context = self.builder.compaction_retry(context, error, response)
-        logger.error("历史压缩连续%d次未产生可用摘要；保留原始历史并停止", self.builder.compaction["retry_limit"] + 1)
-        self.env.stop("summary_error")
+        logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史，由实际输入容量决定能否继续", self.builder.compaction["retry_limit"] + 1)
         return False
 
     def _error_observation(self, reason, original):
@@ -797,6 +786,8 @@ class APTDetectionAgent:
             measurement_scope="current_process_segment" if run.resumed else "full_run",
         )
         telemetry.update(token_usage)
+        if getattr(env, "tool_route", None):
+            telemetry["mini_agent_usage"] = dict(env.tool_route.resources)
         telemetry["summary_calls"] = totals["summary_calls"]
         telemetry["summary_failures"] = totals["summary_failures"]
         telemetry["summary_usage"] = totals["summary_usage"]

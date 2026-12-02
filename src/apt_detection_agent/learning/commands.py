@@ -43,11 +43,12 @@ def run_training_cli(train, method):
             raise ValueError("UNAVAILABLE: mini-agent is a rollout reader, not an SFT training model.")
         mini = model_settings({}, args.mini_agent_model)
         config["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
+        configure_mini_context(config["mini_agent"], args.mini_agent_context_window_tokens)
     elif args.mini_agent_gpu is not None or args.mini_agent_context_window_tokens is not None:
         raise ValueError("INVALID_ARGUMENT: mini-agent options require '--mini-agent-model'.")
     apply_setting_overrides(config, args.overrides)
     if config["mini_agent"]:
-        configure_mini_context(config["mini_agent"], context_settings(config.get("context")), args.mini_agent_context_window_tokens)
+        config["mini_agent"]["policy"]["max_tokens"] = context_budgets(config["mini_agent"]["context"])["max_output_tokens"]
         local = config["mini_agent"]["policy"]["kind"] == "local"
         if not local and args.mini_agent_gpu is not None:
             raise ValueError("INVALID_ARGUMENT: API mini-agent does not use '--mini-agent-gpu'.")

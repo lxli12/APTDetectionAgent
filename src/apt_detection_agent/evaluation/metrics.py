@@ -194,7 +194,6 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
     active = _alerts(final_alerts)
     universe = set(universe)
     truth, scope = evaluation_scope(universe, attacks)
-    truth = set().union(*attacks.values()) if attacks else set()
     predictions = [set(a["predicted_malicious_nodes"]) for a in active]
     prediction = set().union(*predictions) if predictions else set()
     node = node_metrics(universe, truth, prediction)
@@ -541,7 +540,7 @@ def summarize_usage(usage):
         raise ValueError("cached tokens are a subset of total input tokens")
     cost["api_cost_usd"] = usage.get("api_cost_usd")
     cost["gpu_seconds"] = usage.get("gpu_seconds")
-    cost["budget_exhaustion"] = {key: usage.get("budget_exhaustion", {}).get(key) for key in ("decision", "tool", "token", "evidence")}
+    cost["budget_exhaustion"] = {key: usage.get("budget_exhaustion", {}).get(key) for key in ("token",)}
     profile = usage.get("execution_profile")
     if profile is not None and profile not in {"cold_integrated", "warm_cached"}:
         raise ValueError("unknown streaming execution profile")

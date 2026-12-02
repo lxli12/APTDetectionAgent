@@ -3,6 +3,8 @@ defaults:
   mini_agent_defaults:
     # 临时筛选模型默认容量独立于主Agent；显式命令行容量覆盖此值。
     context_window_tokens: 131072
+    output_ratio: 0.10
+    format_retry_limit: 4
   progress:
     # 进度日志显示时区；不改变数据的 UTC 时间边界。
     timezone: Asia/Shanghai
@@ -30,7 +32,7 @@ defaults:
   generation:
     # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.7
-  # 各分页数量是上限；完整输入超预算时缩小实际展示页，并明确未展示区间及可靠续页。
+  # 精确读取与回读使用各自分页大小；mini-agent语义筛选把这些条数用作底层读取块，按token容量合并候选页。
   tool_limits:
     query_detector:
       # 按检测器评分顺序返回的异常卡数上限；不会再按另一套卡片数静默筛选。
@@ -96,17 +98,19 @@ defaults:
     max_input_tokens: null
     # 显式输出上限（含thinking）；null时按output_ratio派生，恢复时保留旧实验显式值。
     max_output_tokens: null
-    output_ratio: 0.10
+    output_ratio: 0.20
+    # 主调查按完整输入装入材料的软目标，独立于摘要触发比例。
+    input_fill_ratio: 0.80
     # 显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
     # 上下文容量预留 token 数，用于吸收模板及估算误差。
     safety_margin_tokens: 1024
   memory:
     trigger_limits:
-      # 单个案件最多允许的活动任务触发订阅数。
-      per_case: 32
-      # 整次运行最多允许的活动任务触发订阅数。
-      per_run: 4096
+      # 单案件活动订阅数量上限；null 表示不限制，包含告警和等待任务。
+      per_case: null
+      # 整次运行活动订阅数量上限；null 表示不限制。
+      per_run: null
       deadline_heap_rebuild_factor: 2
       deadline_heap_rebuild_slack: 64
     retrieval:
@@ -115,19 +119,5 @@ defaults:
   # 独立消融通过重复--ablation组合；有效组件集合在首次运行前冻结。
   ablations: {}
   budgets:
-    # 整次运行最多的策略决策次数，含失败决策。
-    policy_decision_limit: 10000
-    # 整次运行最多的工具调用次数。
-    tool_call_limit: 10000
-    # 整次运行累计模型输入 token 上限。
-    total_input_token_limit: 50000000
-    # 整次运行累计工具输出字节上限。
-    tool_output_byte_limit: 500000000
-    # 整次运行累计检索实体数量上限。
-    retrieved_node_limit: 200000
-    # 整次运行累计检索事件边数量上限。
-    retrieved_edge_limit: 1000000
-    # 同一纠错周期内连续失败上限，包含格式/参数/工具拒绝；成功才清零，提交有独立同额周期。
-    consecutive_rejection_limit: 5
-    # 每个窗口的成功普通动作上限；失败不扣，结束提交不计入；切换案件不重置。
-    window_action_limit: 20
+    # 连续失败达到该次数后提醒核对完整工具合同或更换动作；不强制提交或停止。
+    consecutive_rejection_reminder_interval: 5

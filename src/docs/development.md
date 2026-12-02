@@ -4,7 +4,7 @@
 
 ## mini-agent新增配置与验证
 
-参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，比例复用主配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
+参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，输出比例独立配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
 
 ## 准备输入与共享产物
 
@@ -88,7 +88,7 @@ bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 -
 
 ## 模型配置、重试与统一消息
 
-`configs/agent.yaml` 只管理模型无关的调查配置，`configs/models.yaml` 管理模型接入和容量元数据。prepare 可用 `--models-config` 选择模型注册表；轨迹 generate、batch 使用同一注册表。新实验预算统一为Agent配置中的262144总容量，先预留1024，再按调查10%／摘要5%分配输出，输入为对应剩余部分，不被模型宣称容量放大。
+`configs/agent.yaml` 只管理模型无关的调查配置，`configs/models.yaml` 管理模型接入和容量元数据。prepare 可用 `--models-config` 选择模型注册表；轨迹 generate、batch 使用同一注册表。新实验预算统一为Agent配置中的262144总容量，先预留1024，再按调查20%／摘要5%分配输出，输入为对应剩余部分，不被模型宣称容量放大。
 
 API 每次请求等待 60 秒，首次失败后最多额外重试 10 次，退避从 5 秒按倍率 2 增长、最多 30 秒；参数只在 `defaults.api` 维护。重试属于同一次模型调用，不执行工具、不增加调查 step；成功响应保留原始结果和解析对象，失败尝试记录在响应元数据中。认证、权限、参数和额度耗尽不重试。终端打印错误正文、业务码、请求标识及重试进度；详情仍保存到轨迹。
 
@@ -802,7 +802,7 @@ GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limi
 
 新实验主Agent默认256K、mini-agent独立默认128K；统一比例仍在configs/agent.yaml维护，容量可独立覆盖。历史命令中显式指定的128K属于对应实验冻结值，不随默认值变化。
 
-检查点合同4.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存mini-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
+检查点合同6.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存mini-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
 
 本地实际调用及中断恢复回归已通过；模型响应和外部检测器数据源为本地替身，未修改服务器或运行真实GPU/完整RL实验。
 

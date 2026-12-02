@@ -105,7 +105,7 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 
 反馈统一为单行英文“错误类别: 具体原因，正确约束”，字段、操作与枚举值使用单引号。类别为`FORMAT_ERROR`、`LENGTH_LIMIT`、`INVALID_ARGUMENT`、`INVALID_REFERENCE`、`UNAVAILABLE`、`STATE_CONFLICT`、`RUNTIME_ERROR`；成功使用`OK`。字段位置单独保存在`feedback.field`，不从提示文字反推。
 
-未通过校验的决策记录为`decision_rejection`，不产生工具调用编号；无可识别工具时`tool_name`为空。它消耗模型决策预算，不消耗工具调用预算。通过校验并进入工具执行才扣工具预算，执行失败仍计入调用；`tool_executed`与`memory_committed`反映实际执行状态。拒绝反馈继续进入调查历史，轨迹读取与训练导出沿用同一结果视图。
+未通过校验的决策记录为`decision_rejection`，不产生工具调用编号；无可识别工具时`tool_name`为空。它计入模型决策统计，不计入工具调用统计。通过校验并进入工具执行才计一次调用，执行失败仍计入调用；`tool_executed`与`memory_committed`反映实际执行状态。拒绝反馈继续进入调查历史，轨迹读取与训练导出沿用同一结果视图。
 
 ## 工具调用传输
 
@@ -113,4 +113,35 @@ reopen 是同一案件工具的操作，不新增另一套接口；读取关闭�
 
 GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调用或新调查决策；单次逻辑请求最多尝试 30 次，成功取得响应后的格式或参数拒绝仍按原工具反馈与预算处理，不混入网络重试。
 
-案件目录不返回retained_materials正文；read_memory新增materials显式分页读取保留页（可选record_ids），detector_queries分页读取检测器查询定位。两者复用read_memory续页合同，均不调用mini-agent。retain_material在同一记录下加入多个已读页；release_material释放所选记录全部保留页。
+工作集按当前任务关联。调用 'update_investigation'，提交 {"operation":"retain_material","members":[{"record_id":"EV-…","event_id":"…"}],"reason":"跨页核对时间"}。成员也可选 node_uuid 或 neighbor_uuid。用 {"operation":"release_material","members":[…]} 释放同一成员；来源仍可回读。
+
+## 调查用量与连续失败提醒
+
+新实验不设置整次运行的决策次数、工具调用次数、累计输入token、累计工具输出字节、累计检索实体或事件数量上限，也不设置每窗口普通动作上限；用量继续统计。单次context容量及分页大小保持原职责，不作为累计停止条件。
+
+`defaults.budgets.consecutive_rejection_reminder_interval` 默认为5。连续失败达到该次数后，模型输入的 `scope.loop_control.correction_reminder` 要求重新阅读所选工具的完整描述、JSON参数schema及最新feedback，修正请求或改用其他可用工具/动作。成功执行清零；新窗口清零。提醒持续到成功或窗口切换，不限制工具目录、不强制调用 'advance_time'，不自动推进窗口或因失败次数停止。
+
+这次任务和循环控制合同更新使用检查点5.0；历史检查点及冻结配置不修改，旧实验使用其精确历史源码恢复。
+
+## mini-agent候选页与部分筛选
+
+启用mini-agent的语义筛选查询按mini-agent完整请求的实际输入token容量合并底层读取块，不设置候选页的固定条数上限。tool_limits对应的条数用于每次底层读取；只要合并后完整请求仍能容纳就继续读取。若下一整块无法容纳，保留当前候选页，下一块通过查询续页取得；首块过大时按完整候选拆批。按事件ID或节点ID精确读取、'read_records'回读沿用各自tool_limits；主Agent的交付页仍按自身context缩小。异常卡内部的成员分页和邻居示例事件数量不因此自动扩大。
+
+查询续页token绑定原工具、原information_need、查询条件、时间范围及可见边界；续页不重新套用当前窗口或默认页大小。mini-agent每批接收明确的当前页范围和批内编号，无需凭对话记忆推断位置。
+
+筛选中断时返回此前成功选择的原文，`selection_complete=false`，`reading_progress.processed`只计成功完成的候选；失败批次不计为已处理，空交付不表示没有相关信息。保存选择及进度到父检查点。`resume_selection`继续当前查询页且跳过成功批次，普通结果页的next_page_token也指向该恢复入口；`source_continuation`独立指向下一查询页，`raw_read`用于无筛选回读当前原始页。原查询失败仍是查询失败，不伪装成部分成功。
+
+内部子模型请求失败、格式纠正耗尽或单个候选装不进context，都作为本次筛选中断反馈交回主Agent；不丢弃此前结果，也不因此结束实验。该反馈通过action_feedback生成，实验轨迹记录origin=tool_feedback，主Agent输入不增加origin字段。部分筛选带失败反馈时仍计入主循环连续失败提醒，避免因已交付部分材料而清空失败计数；模型语义澄清报告的合同另按确认方案实施。
+
+### 从调查问题选择读取方式
+
+| 已知信息 | 调用与交付 |
+|---|---|
+| 节点及待调查行为 | 'query_entity_events' 的 {"operation":"events"} 读取时间线，{"operation":"neighbors"} 读取按邻居汇总的关系、时间及示例事件 |
+| 只知道节点，想查运行中已保存的原始证据 | 'read_records' 的 {"node_uuid":"A"} 搜索可见 EV 卡，包括未展开成员。加入 relation_types 或 time 后逐事件精确过滤。仅在显式提供 information_need 且启用 mini 时进行语义筛选。结果携带所属 EV，previously_displayed 列出此前已交付的成员 |
+| 正在处理的任务 | 'read_memory' 的 {"operation":"task"} 返回当前就绪任务、相关笔记和来源定位；task_id 可指定其他任务 |
+| 确切卡片或事件 | 'read_records' 的 record_ids 读取卡成员；'read_audit_events' 的 event_ids 精确读取原始事件 |
+
+'update_investigation' 的 finding 沿用现有格式。检测器事实引用 ANOM，行为事实引用 EV。程序检查来源存在并已展示；受支持的恶意判断要求有 EV。'manage_alert' 还要求每个预测节点至少出现在一张所引 EV 的已展示成员中，其余引用可补充行为链背景。行为是否支持恶意结论由主 Agent 在 reason 中说明。
+
+mini-agent 返回 {"status":"completed","selected_indices":[]} 表示可判断但无匹配。另一种结果为 {"status":"needs_clarification","issue":"需求片段：…；当前材料：…；具体障碍：…"}。程序核实第一段来自原需求，并校验格式；后两段是供主 Agent 对照原文复核的判断。合法澄清直接交主 Agent。非法格式、越界、重复下标和实际输出截断先在 mini 内纠正。单候选超容量和服务错误分别返回具体原因。已成功批次继续有效，实验轨迹单独记录 origin。

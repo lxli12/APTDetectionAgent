@@ -238,6 +238,44 @@ def evidence_view(card, offset=0, limit=None):
     return view
 
 
+def material_member(record, selector):
+    """按一个已展示成员提取原文及其必要端点。"""
+    body = record["observation"] if record["kind"] == "evidence" else record
+    field, value = next(iter(selector.items()))
+    events, neighbors = [], []
+    if field == "event_id":
+        events = [e for e in body.get("events", []) if e["event_id"] == value]
+        if not events:
+            return None
+    elif field == "neighbor_uuid":
+        neighbors = [n for n in body.get("neighbors", []) if n["entity"]["node_uuid"] == value]
+        if not neighbors:
+            return None
+        ids = set(neighbors[0].get("event_ids", []))
+        events = [e for e in body.get("events", []) if e["event_id"] in ids]
+    nodes = {n for e in events for n in (e["src_uuid"], e["dst_uuid"])}
+    if field != "event_id":
+        nodes.add(value)
+    entities = [n for n in body.get("entities", []) if n["node_uuid"] in nodes]
+    if neighbors and not any(n["node_uuid"] == value for n in entities):
+        entities.append(neighbors[0]["entity"])
+    if field == "node_uuid" and not entities:
+        return None
+    view = {k: copy.deepcopy(v) for k, v in record.items()
+            if k not in {"events", "entities", "neighbors", "page", "coverage", "raw_refs", "observation", "previously_displayed"}}
+    selected = {"entities": copy.deepcopy(entities)}
+    if events:
+        selected["events"] = copy.deepcopy(events)
+    if neighbors:
+        selected["neighbors"] = copy.deepcopy(neighbors)
+    view.update(node_uuids=sorted(nodes), edge_ids=[e["event_id"] for e in events])
+    if record["kind"] == "evidence":
+        view["observation"] = selected
+    else:
+        view.update(selected, observation=record["observation"])
+    return view
+
+
 def case_view(case):
     """案件目录只提供保留材料的计数与回读入口，不携带工作集正文。"""
     result = {key: copy.deepcopy(value) for key, value in case.items() if key != "retained_materials"}
@@ -245,7 +283,7 @@ def case_view(case):
     if materials:
         result["retained_materials"] = {
             "record_count": len(materials),
-            "page_count": sum(len(pages) for pages in materials.values()),
+            "member_count": sum(len(pages) for pages in materials.values()),
             "read": {"tool_name": "read_memory", "arguments": {"operation": "materials", "case_id": case["case_id"]}},
         }
     return result

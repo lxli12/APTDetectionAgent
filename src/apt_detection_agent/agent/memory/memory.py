@@ -179,6 +179,7 @@ class MemoryController:
         self._record_heads = record_heads(self.investigation_records)
         self.presented_records = set(data["presented_records"])
         self._trigger_index = TriggerIndex(data["trigger_records"])
+        self._search.db.close()
         self._search = MemoryIndex()
         for kind in ("evidence", "anomalies"):
             for key, value in getattr(self, kind).items():
@@ -221,7 +222,7 @@ class MemoryController:
             copy.deepcopy(task),
             *copy.deepcopy(notes),
             *[
-                copy.deepcopy(self.evidence.get(key) or self.anomalies[key])
+                {"record_id": key, "kind": "source_locator", "read": {"tool_name": "read_records", "arguments": {"record_ids": [key]}}}
                 for key in sorted(refs)
                 if key in self.evidence or key in self.anomalies
             ],
@@ -361,6 +362,8 @@ class MemoryController:
                 "arguments": action.get("arguments", decision.action.arguments if decision else {}),
                 "requested_decision": requested,
                 "result_ref": result_ref,
+                "selection_progress": {k: copy.deepcopy(v) for k, v in result.payload.get("selection", {}).items()
+                                       if k in {"reading_progress", "resume_selection", "source_continuation", "selected_ref", "feedback"}} if result else {},
                 "raw_read": copy.deepcopy((result.payload.get("selection") or {}).get("raw_read")) if result else None,
                 "memory_changes": memory_changes or [],
                 "resolved_action": (decision.action.model_dump() if decision else None),
@@ -393,6 +396,10 @@ class MemoryController:
         """返回独立的有效告警视图。"""
         return [copy.deepcopy(a) for a in self.alerts.values() if a["status"] == "active"]
 
+    def close(self):
+        """释放本调查或事务预演拥有的全文检索连接。"""
+        self._search.db.close()
+
     def capabilities(self):
         """给出当前记忆事务支持的操作名。"""
         return {"trigger_limits": {name: self.trigger_limits[name] for name in ("per_case", "per_run")}}
@@ -400,8 +407,12 @@ class MemoryController:
     def preview(self, operations, env, context_ids, decision_id):
         """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
         projected = type(self)(self.run_id, self.partition, trigger_limits=self.trigger_limits, retrieval=self.retrieval)
-        projected.restore(self.snapshot())
-        projected.transaction(operations, env, context_ids, decision_id)
+        try:
+            projected.restore(self.snapshot())
+            projected.transaction(operations, env, context_ids, decision_id)
+        except BaseException:
+            projected.close()
+            raise
         return projected
 
     def _refs(self, op, context_ids):

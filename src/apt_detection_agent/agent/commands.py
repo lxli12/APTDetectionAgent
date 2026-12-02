@@ -139,7 +139,7 @@ def agent_setup_main(argv=None):
             sub.add_argument("--config", type=Path, default=Path("configs/agent.yaml"))
             sub.add_argument("--model", required=True)
             sub.add_argument("--mini-agent-model", help="明确启用mini-agent并选择注册模型；省略则关闭需求筛选")
-            sub.add_argument("--mini-agent-context-window-tokens", type=int, help="mini-agent总容量；比例复用主Agent，默认取agent.yaml的mini_agent_defaults")
+            sub.add_argument("--mini-agent-context-window-tokens", type=int, help="mini-agent总容量；独立输出比例，默认取agent.yaml的mini_agent_defaults")
             sub.add_argument("--models-config", type=Path, default=MODELS_CONFIG)
             sub.add_argument("--detector-config", type=Path, default=Path("configs/detectors.yaml"))
             sub.add_argument("--detector-python", type=Path, help="本次原生检测器的 Python；默认沿用 execution.yaml 或部署产物")
@@ -255,7 +255,7 @@ def check_model(config, output, *, llm_gpu=None, mini_agent_gpu=None):
         if route:
             context = route.request("Select entries containing the word network.", [{"content": {"text": "network activity"}}, {"content": {"text": "ordinary file read"}}])
             response = route.policy.act(context)
-            child_report = {"model": route.config["model_name"], "mini_agent_gpu": mini_agent_gpu, "context_window": route.builder.model_context["context_window"], "checks": [{"purpose": "material_selection", "decision": response.decision, "raw_response": response.raw_response, "usage": response.usage}], "passed": response.decision == {"selected_indices": [0]}}
+            child_report = {"model": route.config["model_name"], "mini_agent_gpu": mini_agent_gpu, "context_window": route.builder.model_context["context_window"], "checks": [{"purpose": "material_selection", "decision": response.decision, "raw_response": response.raw_response, "usage": response.usage}], "passed": response.decision == {"status": "completed", "selected_indices": [0]}}
             atomic_json(route.paths.results / "model-check.json", child_report)
             if not child_report["passed"]:
                 raise ValueError("FORMAT_ERROR: mini-agent preflight did not select the requested original entry.")

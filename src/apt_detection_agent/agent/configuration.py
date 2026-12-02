@@ -3,13 +3,13 @@
 import logging
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.agent.trace import same_run_configuration
-from apt_detection_agent.utils.configuration import context_settings, MethodPaths, load_configuration
+from apt_detection_agent.utils.configuration import agent_defaults, context_settings, MethodPaths, load_configuration
 
 
 class MiniAgentConfig(BaseModel):
@@ -19,6 +19,15 @@ class MiniAgentConfig(BaseModel):
     model_name: str
     policy: dict
     context: dict
+    format_retry_limit: int = Field(default_factory=lambda: agent_defaults()["mini_agent_defaults"]["format_retry_limit"], ge=0)
+
+    @field_validator("context")
+    @classmethod
+    def selection_context(cls, value):
+        defaults = agent_defaults()["mini_agent_defaults"]
+        context = context_settings({"context_window_tokens": defaults["context_window_tokens"], "output_ratio": defaults["output_ratio"], **value})
+        context["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = False
+        return context
 
 
 class RuntimeConfig(BaseModel):
@@ -40,18 +49,6 @@ class RuntimeConfig(BaseModel):
     source_checkpoint: str | None = None
     task_family_id: str | None = None
 
-    @model_validator(mode="after")
-    def mini_budget_policy(self):
-        """在配置入口拒绝两角色比例分叉，绝对容量保持独立。"""
-        if self.mini_agent:
-            parent = context_settings(self.context)
-            child = context_settings(self.mini_agent.context)
-            shared = ("output_ratio", "safety_margin_tokens")
-            compaction = set(parent["compaction"]) - {"max_input_tokens", "max_output_tokens", "max_summary_tokens"}
-            if any(parent[key] != child[key] for key in shared) or any(parent["compaction"][key] != child["compaction"][key] for key in compaction):
-                raise ValueError("INVALID_ARGUMENT: mini-agent budget ratios must match 'context', configure the shared parent policy and prepare a new experiment.")
-        return self
-
 
 def load_runtime(paths, overrides=()):
     """文件按给定顺序递归覆盖，--set 最后覆盖；叶值使用 YAML 类型。"""
@@ -60,7 +57,7 @@ def load_runtime(paths, overrides=()):
 
 
 def freeze_runtime(config, output, resume=False):
-    """保存最终运行配置，恢复仅允许执行额度变化。"""
+    """保存最终运行配置，恢复仅允许调查纠错提醒设置变化。"""
     paths = MethodPaths(Path(output), "agent")
     path = paths.results / "config.yaml"
     value = config.model_dump(mode="json")
@@ -70,7 +67,7 @@ def freeze_runtime(config, output, resume=False):
             raise ValueError("effective configuration changed; start a separate episode")
         if saved["task"]["budgets"] != value["task"]["budgets"]:
             logging.getLogger("apt_detection_agent.configuration").info(
-                "Resuming with execution limits: previous=%s current=%s", saved["task"]["budgets"], value["task"]["budgets"]
+                "Resuming with correction reminder settings: previous=%s current=%s", saved["task"]["budgets"], value["task"]["budgets"]
             )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(value, allow_unicode=True, sort_keys=False))

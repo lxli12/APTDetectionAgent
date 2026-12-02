@@ -10,7 +10,7 @@ from apt_detection_agent.agent.model_adapter import chat_messages
 from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.environment.event_store import EventRecorder
-from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error
+from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, action_feedback
 from apt_detection_agent.utils.configuration import MethodPaths, resource_root
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest
 
@@ -21,12 +21,29 @@ INFORMATION_NEED = {
     "pattern": r"\S",
     "description": "The investigation information needed from these candidate results. State the behaviors, relationships, context and counterexamples to retain. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
 }
-SELECTION_SCHEMA = {
+COMPLETED = {
     "type": "object",
-    "properties": {"selected_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "uniqueItems": True}},
-    "required": ["selected_indices"],
+    "properties": {"status": {"const": "completed"}, "selected_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "uniqueItems": True}},
+    "required": ["status", "selected_indices"],
     "additionalProperties": False,
 }
+ISSUE_PARTS = ("需求片段：", "；当前材料：", "；具体障碍：")
+CLARIFICATION = {
+    "type": "object",
+    "properties": {"status": {"const": "needs_clarification"}, "issue": {"type": "string", "minLength": 1}},
+    "required": ["status", "issue"],
+    "additionalProperties": False,
+}
+
+
+def valid_issue(issue, need):
+    if not isinstance(issue, str) or not issue.startswith(ISSUE_PARTS[0]):
+        return False
+    quote, separator, remainder = issue[len(ISSUE_PARTS[0]):].partition(ISSUE_PARTS[1])
+    material, obstacle_separator, obstacle = remainder.partition(ISSUE_PARTS[2])
+    return bool(separator and obstacle_separator and quote.strip() and quote.strip() in need and material.strip() and obstacle.strip())
+
+
 logger = logging.getLogger("apt_detection_agent.mini-agent")
 
 
@@ -36,6 +53,7 @@ def uses_selection(name, arguments):
         name == "query_detector" and not arguments.get("node_uuids")
         or name == "read_audit_events" and not arguments.get("event_ids")
         or name == "query_entity_events" and arguments.get("operation") in {"events", "neighbors"}
+        or name == "read_records" and "node_uuid" in arguments and "information_need" in arguments
         or name == "search_observed_entities"
     )
 
@@ -63,6 +81,7 @@ def route_specs(specs):
                 direct = None
             schema["oneOf"] = [routed, *([direct] if direct else []), *branches[1:]]
         if spec.name == "read_records":
+            schema["oneOf"][0]["oneOf"][1]["properties"]["information_need"] = INFORMATION_NEED
             schema["oneOf"].insert(1, {
                 "type": "object",
                 "properties": {"result_ref": {"type": "string", "minLength": 1, "description": "Copy the original-result locator returned by a tool. Reads the unfiltered candidate page without mini-agent selection."}},
@@ -77,9 +96,10 @@ def route_specs(specs):
                     branch["properties"]["processing"] = {"type": "object"}
         description = spec.description
         if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
-            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. Use supplied raw_read arguments to inspect unselected source content."
+            description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
+            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. These are distinct actions; do not treat partial or empty delivery as complete coverage."
         if spec.name == "read_records":
-            description += " Alternatively, result_ref reads an original unfiltered candidate result; copy raw_read arguments from a prior tool result."
+            description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. Alternatively, result_ref reads an original unfiltered candidate result; copy raw_read arguments from a prior tool result."
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
     return result
 
@@ -147,18 +167,37 @@ class ToolRoute:
         self.shared = shared
         self.paths = MethodPaths(Path(output), "mini-agent")
         self.sources = {}
-        self.completed = {}
+        self.selection_progress = {}
         self.sequence = 0
         self.recorder = None
         self.handler = None
         self.resources = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "unknown_output_requests": 0, "policy_seconds": 0.0}
         self.system = (resource_root() / "apt_detection_agent/prompts/mini_agent.text").read_text().strip()
 
+    def collect_candidate_page(self, env, call, call_id, executor, raw):
+        """按完整请求token容量合并底层读取块，超出容量的下一块留给查询续页。"""
+        payload, page, evidence, anomalies = raw
+        while page.get("next_page_token"):
+            context = self.request(call.arguments["information_need"], candidates(payload), scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0})
+            if context["serialized_token_count"] > self.builder.token_budget:
+                break
+            next_call = call.model_copy(update={"arguments": {**call.arguments, "page_token": page["next_page_token"]}})
+            more, next_page, more_evidence, more_anomalies = env.execute_query(next_call, call_id, executor)
+            combined = {**payload, "records": [*payload.get("records", []), *more.get("records", [])]}
+            combined_page = {**next_page, "start": page["start"]}
+            context = self.request(call.arguments["information_need"], candidates(combined), scope={"source_page": combined_page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0})
+            if context["serialized_token_count"] > self.builder.token_budget:
+                break
+            payload, page = combined, combined_page
+            evidence = [*evidence, *more_evidence]
+            anomalies = [*anomalies, *more_anomalies]
+        return payload, page, evidence, anomalies
+
     def start(self, task, state=None):
         """恢复与父检查点一致的来源索引、调用序号及模型状态。"""
         state = state or {}
         self.sources = deepcopy(state.get("sources", {}))
-        self.completed = deepcopy(state.get("completed", {}))
+        self.selection_progress = deepcopy(state.get("selection_progress", {}))
         self.sequence = state.get("sequence", 0)
         self.resources.update(state.get("resources", {}))
         self.handler = attach_file_handler(self.paths.logs / "debug.log", logger_name="apt_detection_agent.mini-agent")
@@ -172,21 +211,33 @@ class ToolRoute:
         """读取原候选页后按需求筛选，精确回读保持无模型的直接路径。"""
         if call.tool_name == "read_records" and call.arguments.get("result_ref"):
             return env.execute_query(call, call_id, self.read_query)
-        raw = env.execute_query(call, call_id, executor)
         if not uses_selection(call.tool_name, call.arguments):
-            return raw
-        payload, page, evidence, anomalies = raw
+            return env.execute_query(call, call_id, executor)
+        offset = env._page_token(call.arguments, tool_name=call.tool_name)
+        if call.arguments.get("page_token"):
+            identity = call.arguments["page_token"].rsplit(":", 1)[0]
+            boundary = env.page_queries[identity]["visible_until"]
+        else:
+            boundary = env.visible_until
+        key = digest([self.config, call.tool_name, {k: v for k, v in call.arguments.items() if k != "page_token"}, offset, boundary])
+        if call.tool_name == "read_records":
+            key = digest([key, env._page_token(call.arguments, offset, call.tool_name)])
+        cached = self.selection_progress.get(key)
+        if cached:
+            previous = self.source(cached["source_ref"])
+            payload, page, evidence, anomalies = deepcopy(previous["payload"]), deepcopy(previous["page"]), [], []
+        else:
+            raw = env.execute_query(call, call_id, executor)
+            payload, page, evidence, anomalies = self.collect_candidate_page(env, call, call_id, executor, raw)
         ref = call_id
         path = self.paths.runtime / "materials" / f"{ref}.json"
-        boundary = env.page_queries.get(page.get("query_id"), {}).get("visible_until", env.visible_until)
         source = {"payload": payload, "page": page, "action": call.model_dump(), "visible_until_exclusive": boundary}
         atomic_json(path, source)
         self.sources[ref] = str(path.resolve())
         items = candidates(payload)
-        key = digest([self.config, call.tool_name, {k: v for k, v in call.arguments.items() if k != "page_token"}, page, boundary])
-        cached = self.completed.get(key)
         selected_indices = list(cached["indices"]) if cached else []
-        start = len(items) if cached else 0
+        start = cached["processed"] if cached else 0
+        feedback = None
         while start < len(items):
             end = len(items)
             while end > start:
@@ -194,13 +245,26 @@ class ToolRoute:
                 if context["serialized_token_count"] <= self.builder.token_budget:
                     break
                 end = start + (end - start) // 2
-            if end == start:
-                raise PublicValidationError("LENGTH_LIMIT: one candidate exceeds mini-agent input capacity, narrow the query or source member page.")
-            indices = self.select(env, context, call_id, start)
+            try:
+                if end == start:
+                    raise PublicValidationError("LENGTH_LIMIT: one complete candidate exceeds mini-agent input capacity. Narrow the query or read the saved source with 'read_records' using raw_read arguments.")
+                decision = self.select(env, context, call_id, start)
+                if decision["status"] == "needs_clarification":
+                    feedback = decision
+                    self.recorder.append("selection_interrupted", {"origin": "mini_agent", "feedback": feedback, "processed": start, "candidate_count": len(items), "parent_call_id": call_id})
+                    break
+                indices = decision["selected_indices"]
+            except PublicValidationError as exc:
+                feedback = action_feedback(exc, call.model_dump(), boundary, tool_executed=True)
+                self.recorder.append("selection_interrupted", {"origin": "tool_feedback", "feedback": feedback, "processed": start, "candidate_count": len(items), "parent_call_id": call_id})
+                break
             selected_indices.extend(start + index for index in indices)
             start = end
-        self.completed[key] = {"indices": selected_indices, "source_ref": ref}
-        selected = [items[index] for index in selected_indices]
+        complete = start == len(items)
+        self.selection_progress[key] = {"indices": selected_indices, "processed": start, "source_ref": ref}
+        continuing = cached and call.arguments.get("page_token") and cached["processed"] < len(items)
+        prior = len(cached["indices"]) if continuing else 0
+        selected = [items[index] for index in selected_indices[prior:]]
         shown = project(payload, selected)
         shown["selection"] = {
             "information_need": call.arguments["information_need"],
@@ -208,35 +272,47 @@ class ToolRoute:
             "source_scope": {k: v for k, v in call.arguments.items() if k not in {"page_token", "information_need"}},
             "source_page": deepcopy(page),
             "source_complete": not bool(page.get("next_page_token")),
-            "reading_progress": {"processed": len(items), "candidate_count": len(items)},
-            "selection_complete": True,
+            "reading_progress": {"processed": start, "candidate_count": len(items)},
+            "selection_complete": complete,
             "selected_count": len(selected),
             "reused_from": cached["source_ref"] if cached else None,
             "raw_read": {"tool_name": "read_records", "arguments": {"result_ref": ref}},
             "source_continuation": {"tool_name": call.tool_name, "arguments": {"page_token": page["next_page_token"]}} if page.get("next_page_token") else None,
         }
+        if not complete:
+            offset = env._page_token(call.arguments)
+            token = env._page_token(call.arguments, offset, call.tool_name)
+            shown["selection"]["feedback"] = feedback
+            shown["selection"]["resume_selection"] = {"tool_name": call.tool_name, "arguments": {"page_token": token}}
         selected_ref = ref + "-selected"
         selected_path = self.paths.runtime / "materials" / f"{selected_ref}.json"
         shown["selection"]["selected_ref"] = selected_ref
         atomic_json(selected_path, {**source, "payload": shown})
         self.sources[selected_ref] = str(selected_path.resolve())
         atomic_json(self.paths.predictions / "selection.json", {"sources": self.sources})
-        delivery = {"next_page_token": page.get("next_page_token"), "truncated": bool(page.get("next_page_token")), "unit": "candidate_page", "returned_members": len(selected)}
+        delivery = {"next_page_token": page.get("next_page_token") if complete else token, "truncated": not complete or bool(page.get("next_page_token")), "unit": "candidate_page", "returned_members": len(selected), "continuation_tool": call.tool_name}
         return shown, delivery, evidence, anomalies
 
     def request(self, need, items, feedback=None, scope=None):
-        """用mini-agent自己的模板计完整输入，正常输出比例与主配置共用。"""
-        body = model_view({"information_need": need, "scope": scope or {}, "candidates": [item["content"] for item in items]})
+        """用mini-agent自己的模板计完整输入，输出预算由筛选角色决定。"""
+        selection = {
+            "candidate_count": len(items),
+            "valid_indices": list(range(len(items))),
+            "index_rule": "Return only candidate_index values from this batch as JSON integers, without duplicates. Strings, booleans, source-page positions and source totals are not candidate indices. Return completed with an empty selected_indices array if none match.",
+        }
+        body = model_view({"information_need": need, "selection_contract": selection, "scope": scope or {}, "candidates": [{"candidate_index": index, "content": item["content"]} for index, item in enumerate(items)]})
         messages = chat_messages(self.system, body)
         if feedback:
             messages.append({"role": "user", "content": feedback})
         count = self.builder.message_counter(messages, thinking=False) if self.builder.message_counter else self.builder.count(canonical(messages))
-        return {"purpose": "material_selection", "thinking": False, "messages": messages, "decision_schema": SELECTION_SCHEMA, "max_output_tokens": self.builder.model_context["max_output_tokens"], "serialized_token_count": count, "candidate_count": len(items)}
+        schema = deepcopy(COMPLETED)
+        schema["properties"]["selected_indices"]["items"]["maximum"] = len(items) - 1
+        return {"purpose": "material_selection", "thinking": False, "messages": messages, "decision_schema": {"oneOf": [schema, CLARIFICATION]}, "information_need": need, "max_output_tokens": self.builder.model_context["max_output_tokens"], "serialized_token_count": count, "candidate_count": len(items)}
 
     def select(self, env, context, parent, start):
         """记录有界格式纠正与真实用量，失败不会伪装为空选择。"""
         self.recorder.set_window(env.replay.sequence, env.manifest)
-        for attempt in range(self.builder.compaction["retry_limit"] + 1):
+        for attempt in range(self.config["format_retry_limit"] + 1):
             if context["serialized_token_count"] > self.builder.token_budget:
                 raise PublicValidationError("LENGTH_LIMIT: mini-agent correction exceeds input capacity, narrow the source page.")
             ref = self.recorder.append("decision_start", {"context": context, "parent_call_id": parent, "candidate_start": start, "step_index": self.sequence})
@@ -249,25 +325,34 @@ class ToolRoute:
                 self.resources["policy_seconds"] += time.perf_counter() - started
                 self.recorder.append("execution_error", {"error": str(exc), "raw_response": getattr(self.policy, "last_raw_response", None), "policy_seconds": time.perf_counter() - started}, ref)
                 self.recorder.append("decision_end", {"selection_accepted": False, "parent_call_id": parent}, ref)
-                raise
+                raise PublicValidationError("RUNTIME_ERROR: mini-agent model request failed: " + str(exc) + ". Review the service error before retrying this selection or use the supplied raw_read entry.") from exc
             charged = output.usage.get("input_tokens")
             self.resources["input_tokens"] += context["serialized_token_count"] if charged is None else charged
             self.resources["output_tokens"] += output.usage.get("output_tokens") or 0
             self.resources["unknown_output_requests"] += int(output.usage.get("output_tokens") is None)
             self.resources["policy_seconds"] += time.perf_counter() - started
-            budget_ok = env.record_input_tokens(context["serialized_token_count"] if charged is None else charged)
             value = output.decision
             indices = value.get("selected_indices") if isinstance(value, dict) else None
-            valid = isinstance(value, dict) and set(value) == {"selected_indices"} and isinstance(indices, list)
+            valid = isinstance(value, dict) and set(value) == {"status", "selected_indices"} and value["status"] == "completed" and isinstance(indices, list)
             valid = valid and all(type(index) is int and 0 <= index < context["candidate_count"] for index in indices) and len(set(indices)) == len(indices)
+            clarification = (isinstance(value, dict) and set(value) == {"status", "issue"}
+                             and value["status"] == "needs_clarification" and valid_issue(value["issue"], context["information_need"]))
+            reason = output.provider_metadata.get("finish_reason")
+            valid = (valid or clarification) and reason != "length"
             self.recorder.append("llm", {"decision": value, "raw_response": output.raw_response, "usage": output.usage, "provider_metadata": output.provider_metadata, "accepted": valid, "policy_seconds": time.perf_counter() - started}, ref)
             self.recorder.append("decision_end", {"selection_accepted": valid, "parent_call_id": parent}, ref)
             logger.info("窗口%s｜mini-agent筛选｜父调用=%s｜输入/输出token=%s/%s｜通过=%s", env.replay.sequence, parent, charged, output.usage.get("output_tokens"), valid)
-            if not budget_ok:
-                raise PublicValidationError("LENGTH_LIMIT: experiment input-token budget is exhausted, no further mini-agent calls are available.")
             if valid:
-                return sorted(indices)
-            feedback = generation_error(value) or f"FORMAT_ERROR: 'selected_indices' must contain unique integer positions in [0, {context['candidate_count']}), return one complete JSON object."
+                return value if clarification else {"status": "completed", "selected_indices": sorted(indices)}
+            feedback = generation_error(value) or (
+                f"FORMAT_ERROR: received {canonical(value)}. Follow the two JSON formats in the system prompt. "
+                f"Use unique integer indices 0 through {context['candidate_count'] - 1} for completed. "
+                "For needs_clarification quote the exact requirement and supply all three issue parts in order."
+            )
+            if reason == "length":
+                feedback = "LENGTH_LIMIT: finish_reason was length. Return a shorter complete selection within the output budget."
+            if feedback.startswith("RUNTIME_ERROR:"):
+                raise PublicValidationError(feedback)
             context = {**context, "messages": [*context["messages"][:2], {"role": "user", "content": feedback}]}
             context["serialized_token_count"] = self.builder.message_counter(context["messages"], thinking=False) if self.builder.message_counter else self.builder.count(canonical(context["messages"]))
         raise PublicValidationError(feedback + " Allowed mini-agent attempts are exhausted; retry with a narrower source page.")
@@ -303,16 +388,16 @@ class ToolRoute:
         if len(items) <= limit:
             return shown
         selection = payload["selection"]
-        selected_ref = selection["selected_ref"]
-        offset = env._page_token(action["arguments"]) if action and action["tool_name"] == "read_records" else 0
+        selected_ref = selection.get("selected_ref") or selection["source_ref"]
+        offset = env._page_token(action["arguments"]) if action and action["arguments"].get("result_ref") else 0
         shown["payload"] = project(payload, items[:limit])
         shown["payload"]["selection"]["delivery_complete"] = False
-        shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection["selected_count"], "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_records"), "continuation_tool": "read_records", "truncated": True}
+        shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_records"), "continuation_tool": "read_records", "truncated": True}
         return shown
 
     def snapshot(self):
         """让父检查点拥有唯一恢复位置，角色检查点仅为同次快照副本。"""
-        state = {"sources": self.sources, "completed": self.completed, "sequence": self.sequence, "trace_sequence": self.recorder.sequence, "policy_state": None if self.shared else self.policy.snapshot(), "resources": self.resources}
+        state = {"sources": self.sources, "selection_progress": self.selection_progress, "sequence": self.sequence, "trace_sequence": self.recorder.sequence, "policy_state": None if self.shared else self.policy.snapshot(), "resources": self.resources}
         atomic_json(self.paths.runtime / "checkpoint.json", state)
         return state
 
