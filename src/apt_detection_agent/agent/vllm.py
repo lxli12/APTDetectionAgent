@@ -79,7 +79,7 @@ class VLLMPolicy(APIClient):
             if address.scheme != "http" or address.hostname not in {"127.0.0.1", "localhost"} or address.port is None or address.path.rstrip("/") != "/v1" or address.query or address.fragment or address.username:
                 raise ValueError("service_url must be a local http://127.0.0.1:<port>/v1 endpoint")
         self.process = None
-        self.log_file = None
+        self.output_relay = None
         self.terminate_handler = None
         self.request_index = 0
         self.options = options
@@ -133,19 +133,25 @@ class VLLMPolicy(APIClient):
                 self._wait_ready()
                 return
             self.terminate_handler = signal.signal(signal.SIGTERM, self._terminate)
-            self.log_file = log_path.open("ab", buffering=0)
             scope = cuda_process_environment(options["devices"])
             if len(options["devices"]) != self.settings.tensor_parallel_size:
                 raise ValueError("tensor parallel size must match the selected physical GPU count")
             environment = {
                 **os.environ,
                 **scope,
+                "PYTHONUNBUFFERED": "1",
                 CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
             }
             logger.info("正在启动vLLM服务：物理卡=%s；TP=%s；容量=%s；详细日志=%s", options["devices"], self.settings.tensor_parallel_size, self.capacity, log_path)
-            self.process = subprocess.Popen(self._command(port), env=environment, stdout=self.log_file, stderr=subprocess.STDOUT, start_new_session=True)
+            # 独立进程组保证在 tmux 中按 Ctrl+C 时，转发器仍能交付服务退出前的输出。
+            tee = ["tee", *(["-p"] if sys.platform.startswith("linux") else []), "-a", str(log_path)]
+            self.output_relay = subprocess.Popen(tee, stdin=subprocess.PIPE, start_new_session=True)
+            try:
+                self.process = subprocess.Popen(self._command(port), env=environment, stdout=self.output_relay.stdin, stderr=subprocess.STDOUT, start_new_session=True)
+            finally:
+                self.output_relay.stdin.close()
             self._wait_ready()
         except BaseException:
             self.close()
@@ -262,9 +268,13 @@ class VLLMPolicy(APIClient):
                     pass
                 self.process.wait()
             self.process = None
-        if self.log_file is not None:
-            self.log_file.close()
-            self.log_file = None
+        if self.output_relay is not None:
+            try:
+                self.output_relay.wait(timeout=self.settings.shutdown_timeout_seconds)
+            except subprocess.TimeoutExpired:
+                self.output_relay.kill()
+                self.output_relay.wait()
+            self.output_relay = None
         if self.terminate_handler is not None:
             signal.signal(signal.SIGTERM, self.terminate_handler)
             self.terminate_handler = None

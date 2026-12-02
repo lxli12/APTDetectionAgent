@@ -912,6 +912,8 @@ bash scripts/run_agent.sh serve-model \
   --role mini-agent --mini-agent-gpu 5
 ```
 
+`serve-model`、`check-model` 和 `run` 启动的 vLLM 子进程会把标准输出与错误实时打印到启动它的终端，同时追加到对应的 `logs/vllm.log`。共享 4B 的引擎输出显示在其服务会话。
+
 等到`service_ready`后，按Ctrl+b再按d脱离，保持该会话运行。独立日志可在另一个容器终端查看：
 
 ```bash
