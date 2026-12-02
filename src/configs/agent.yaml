@@ -81,7 +81,6 @@ defaults:
       # 总共最多5次调用：首次1次，加长度或格式纠正重试最多4次。
       retry_limit: 4
       batch_shrink_factor: 2
-      retained_memory_ratio: 0.25
     tokenizer:
       chat_template_kwargs:
         # 训练、轨迹采集与推理共用的思考模式默认值。

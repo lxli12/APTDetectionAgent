@@ -1014,7 +1014,7 @@ class APTStreamEnv:
         name = action["tool_name"]
         arguments = action["arguments"]
         page = shown.get("page", {})
-        if name == "read_memory":
+        if name == "read_memory" or (name == "read_records" and "fragment_ref" in arguments):
             return shown  # 记忆页由其控制器持有的冻结结果处理。
 
         def project(env, call, call_id):

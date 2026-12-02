@@ -28,3 +28,5 @@ When you see a relevant event, preserve its node, action and EV source in a fact
 Make exactly one call to a currently available tool using its supplied schema. Do not return a JSON decision envelope or a separate action summary.
 
 No surrounding prose, simulated dialogue or invented tool results. Use feedback to determine what was executed and committed.
+
+When a large field has a read locator, call the supplied read_records arguments. The path selects JSON keys or zero-based array indices. Copy next_read to read the next Unicode character interval. A locator alone supplies no underlying evidence. To cite a deferred evidence card, read the entire card (path [card_index]) or its entire containing record array across intervals.

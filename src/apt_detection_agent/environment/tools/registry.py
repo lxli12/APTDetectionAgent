@@ -290,8 +290,9 @@ def default_registry(limits=None):
             {"oneOf": [
                 object_schema({"record_ids": STRINGS}, ("record_ids",)),
                 object_schema({"node_uuid": STRING, "time": TIME, "relation_types": STRINGS}, ("node_uuid",)),
+                object_schema({"fragment_ref": STRING, "path": {"type": "array", "items": {"anyOf": [STRING, {"type": "integer", "minimum": 0}]}}, "offset": {"type": "integer", "minimum": 0}}, ("fragment_ref",)),
             ]},
-            "Read registered evidence in this run. Supply record_ids for exact EV or ANOM member pages. Supply node_uuid to find saved EV members containing that entity, including unexpanded members. Optional time (event time) or relation_types restrict matches to events. Without either, include entity attributes, matching neighbor summaries and incident events across released history. Continue with page_token alone. For events outside saved evidence use 'query_entity_events'.",
+            "Copy a returned fragment read to recover frozen public JSON. Optional path selects object keys or zero-based array indices. The offset is a zero-based Unicode character position in the serialized selected value. Follow next_read until complete. Read registered evidence in this run. Supply record_ids for exact EV or ANOM member pages. Supply node_uuid to find saved EV members containing that entity, including unexpanded members. Optional time (event time) or relation_types restrict matches to events. Without either, include entity attributes, matching neighbor summaries and incident events across released history. Continue with page_token alone. For events outside saved evidence use 'query_entity_events'.",
         ),
         "read_memory": (
             "memory_read",
@@ -346,7 +347,7 @@ def default_registry(limits=None):
                 object_schema({"scores": {"type": "array"}, "score_status": STRING}, ("scores", "score_status")),
             ]
         },
-        "read_records": object_schema({"records": {"type": "array"}}, ("records",)),
+        "read_records": object_schema({"records": {"type": "array"}, "fragment": {"type": "object"}}, ("records",)),
         "read_memory": object_schema(
             {"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING, "conclusion": STRING, "conclusion_sources": SOURCES, "retained_materials": {"type": "object"}},
             ("records",),
@@ -439,6 +440,9 @@ def advance_time(env, call, call_id):
 def read_records(env, call, call_id):
     """读取已取得证据或告警记录，按成员页返回原始内容。"""
     a = dict(call.arguments)
+    if "fragment_ref" in a:
+        payload = env.memory_reader(a)
+        return payload, {"next_page_token": None, "truncated": False}, [], []
     offset = env._page_token(a)
     limit = env.task.tool_limits["read_records"]["record_members_per_page"]
     if "node_uuid" in a:

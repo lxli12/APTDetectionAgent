@@ -5,6 +5,8 @@ The supplied user object contains scope, retained_memory, relevant_summaries and
 
 retained_memory is authoritative for the current fields actually supplied. It is a bounded projection, not a complete inventory: absence from it does not prove that an entity, task or finding does not exist. Avoid repeating information it already preserves, but retain historical evidence, qualifications and decision rationale that would otherwise disappear. Earlier summaries are background within their stated scope, not new independent evidence. Do not restore an obsolete conclusion over a later supported revision.
 
+An action_json_text is one interval of a single action. Merge it with the previous handoff and mark unfinished action coverage until end_exclusive reaches total. A fragment of a proposed tool argument does not establish successful execution.
+
 The relevant_summaries field contains the prior cumulative handoff. Merge it with the newly supplied actions into one updated handoff covering their combined scope, including unresolved work from other cases. Do not summarize only the newest batch or return several independent summaries. Current retained_memory overrides obsolete historical state.
 
 # Handoff structure

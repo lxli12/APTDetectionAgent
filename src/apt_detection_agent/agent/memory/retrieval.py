@@ -10,6 +10,7 @@ from apt_detection_agent.environment.tools.feedback import PublicValidationError
 from apt_detection_agent.environment.tools.registry import restore_page_arguments
 from apt_detection_agent.environment.tools.interface import parse_page_token
 from apt_detection_agent.utils.configuration import agent_defaults
+from apt_detection_agent.utils.storage import canonical, digest
 
 
 def task_ready(task, now):
@@ -147,6 +148,9 @@ class MemoryIndex:
 def read_memory(self, arguments, size=None):
     """按操作读取记忆或执行 BM25 搜索，续页复用原冻结结果。"""
     size = agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"] if size is None else size
+    if "fragment_ref" in arguments:
+        text, _ = fragment_text(self, arguments)
+        return {"records": [], "fragment": {"total": len(text), **arguments}}
     arguments = restore_page_arguments(arguments, self.query_pages)
     offset = 0
     if arguments.get("page_token"):
@@ -244,3 +248,37 @@ def memory_page(self, identity, offset, size):
             saved["issued_offsets"].append(offset + size)
         result["next_page_token"] = f"{identity}:{offset + size}"
     return result
+
+
+def fragment_read(ref, path=(), offset=0):
+    """生成定位冻结字段的下一次工具调用。"""
+    return {"tool_name": "read_records", "arguments": {"fragment_ref": ref, "path": list(path), "offset": offset}}
+
+
+def freeze_fragment(preview, value, records=()):
+    """在展示预览中注册不可变字段及其证据成员。"""
+    ref = "F-" + digest([value, records]).split(":")[1]
+    if ref not in preview.query_pages:
+        preview.query_pages[ref] = {"fragment": copy.deepcopy(value), "records": copy.deepcopy(list(records))}
+    return {"read": fragment_read(ref), "json_characters": len(canonical(value))}
+
+
+def fragment_text(memory, args):
+    """按路径定位模型可见原文，检查续读起点。"""
+    try:
+        saved = memory.query_pages[args["fragment_ref"]]
+        value = saved["fragment"]
+        for key in args.get("path", []):
+            if isinstance(value, list) and type(key) is int and key >= 0:
+                value = value[key]
+            elif isinstance(value, dict) and isinstance(key, str):
+                value = value[key]
+            else:
+                raise KeyError(key)
+        text = canonical(value)
+        offset = args.get("offset", 0)
+        if type(offset) is not int or not 0 <= offset < len(text):
+            raise ValueError()
+    except (KeyError, IndexError, ValueError, TypeError):
+        raise PublicValidationError("INVALID_REFERENCE: copy the returned fragment_ref; path uses JSON object keys or zero-based array indices, offset must be inside the serialized field.") from None
+    return text, saved

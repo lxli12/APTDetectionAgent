@@ -145,3 +145,5 @@ GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调�
 'update_investigation' 的 finding 沿用现有格式。检测器事实引用 ANOM，行为事实引用 EV。程序检查来源存在并已展示；受支持的恶意判断要求有 EV。'manage_alert' 还要求每个预测节点至少出现在一张所引 EV 的已展示成员中，其余引用可补充行为链背景。行为是否支持恶意结论由主 Agent 在 reason 中说明。
 
 mini-agent 返回 {"status":"completed","selected_indices":[]} 表示可判断但无匹配。另一种结果为 {"status":"needs_clarification","issue":"需求片段：…；当前材料：…；具体障碍：…"}。程序核实第一段来自原需求，并校验格式；后两段是供主 Agent 对照原文复核的判断。合法澄清直接交主 Agent。非法格式、越界、重复下标和实际输出截断先在 mini 内纠正。单候选超容量和服务错误分别返回具体原因。已成功批次继续有效，实验轨迹单独记录 origin。
+
+`read_records` 的 `fragment_ref` 分支读取当前运行已经展示过定位符的冻结字段。示例参数为 `{"fragment_ref":"<复制返回值>","path":[0,"observation"],"offset":0}`。省略 path 表示整个冻结值。返回 `json_text` 和 `next_read`，字符区间以右端点为开区间。读取子字段时，证据成员资格仍以完整卡片展示记录为准。

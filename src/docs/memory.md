@@ -134,13 +134,12 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 | trigger_ratio／target_ratio | 0.8／0.4；按调查实际输入预算触发，主Agent默认目标约83558 token |
 | summary_target_ratio／summary_limit_ratio | 0.8／0.9；正文目标略低于正文硬限制，显式缩小硬限制时同步缩小提示目标 |
 | retry_limit | 4；总共5次调用：首次＋纠正重试4次 |
-| keep_recent_decisions | 1；保护的完整最近决策数，最新观察与错误始终单独保留 |
-| batch_shrink_factor | 2；真实摘要输入装不下时按完整动作缩小批次，不截断证据页 |
-| retained_memory_ratio | 0.25；为当前案件状态的有界投影分配摘要输入空间 |
+| keep_recent_decisions | 1；近期动作免于摘要的条数。超长参数、结果和错误可通过冻结定位符回读 |
+| batch_shrink_factor | 2；真实摘要输入装不下时先按完整动作缩小批次，单个动作仍过长则分段累计摘要 |
 
 工作区每轮整理，不等待80%才消除重复展示。LLM摘要只在输入触发或硬超限时按需调用，不在每个窗口末强制执行。接受后重建输入并报告实际前后长度；没有新历史但累计摘要过大时可重压旧摘要。不为达到40%目标删除必需状态，也不反复处理已经覆盖的同一批动作。
 
-格式错误返回正确JSON结构；长度过大时把摘要prompt、最后一次摘要、明确长度要求交给同一模型再压缩。最后一次满足正文硬限制且JSON完整才提交；仍不可用则以summary_error停止，原始历史保留。API请求错误按请求错误处理，不把截断字符串当成可再压缩的合法摘要。摘要调用独立记录，thinking在Qwen中关闭，在GLM-5.3中使用low。
+格式错误返回正确JSON结构；长度过大时把摘要prompt、最后一次摘要、明确长度要求交给同一模型再压缩。最后一次满足正文硬限制且JSON完整才提交；仍不可用则保留原始历史，重新按调查输入容量决定是否继续。API请求错误按请求错误处理，不把截断字符串当成可再压缩的合法摘要。摘要调用独立记录，thinking在Qwen中关闭，在GLM-5.3中使用low。
 
 不再按额外摘要展示上限静默删除旧summary，也没有自动omit_history。必要输入仍超限时以context_budget停止并保留已提交检查点；显式no_action_history实验组才不展示操作历史和其派生摘要。旧字段input_ratio、max_context_tokens、context_ratio和failure_cooldown_decisions不属于新配置。
 

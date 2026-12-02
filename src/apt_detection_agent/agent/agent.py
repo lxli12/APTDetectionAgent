@@ -320,7 +320,7 @@ class APTDetectionAgent:
                 return
         if (
             not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+            and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
             while self._summarize_context(run):
                 before_tokens = context["serialized_token_count"]
@@ -507,7 +507,7 @@ class APTDetectionAgent:
                 and self.builder.count(response["summary"]) <= self.builder.compaction["max_summary_tokens"]
             )
             previous = memory.summaries.get("history", {}).get("segments", [])
-            if accepted and end == first_index and self.builder.count(response["summary"]) >= sum(self.builder.count(row["text"]) for row in previous):
+            if accepted and end == first_index and not context["body"]["scope"].get("next_action_offset") and self.builder.count(response["summary"]) >= sum(self.builder.count(row["text"]) for row in previous):
                 accepted = False
                 error = "LENGTH_LIMIT: recompressing 'previous_summary' must reduce its token count, remove repetition and preserve unresolved work."
             elif accepted:

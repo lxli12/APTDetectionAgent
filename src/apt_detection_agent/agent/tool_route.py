@@ -247,7 +247,10 @@ class ToolRoute:
                 end = start + (end - start) // 2
             try:
                 if end == start:
-                    raise PublicValidationError("LENGTH_LIMIT: one complete candidate exceeds mini-agent input capacity. Narrow the query or read the saved source with 'read_records' using raw_read arguments.")
+                    empty = self.request(call.arguments["information_need"], [], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start})
+                    if empty["serialized_token_count"] > self.builder.token_budget:
+                        raise PublicValidationError("LENGTH_LIMIT: requirement and query scope alone exceed mini-agent input capacity. Shorten information_need or narrow the query; raw_read remains available.")
+                    raise PublicValidationError(f"LENGTH_LIMIT: the complete source candidate at zero-based offset {start} exceeds mini-agent input capacity. Use raw_read to inspect it, following fragment next_read when present.")
                 decision = self.select(env, context, call_id, start)
                 if decision["status"] == "needs_clarification":
                     feedback = decision
@@ -345,7 +348,7 @@ class ToolRoute:
             if valid:
                 return value if clarification else {"status": "completed", "selected_indices": sorted(indices)}
             feedback = generation_error(value) or (
-                f"FORMAT_ERROR: received {canonical(value)}. Follow the two JSON formats in the system prompt. "
+                f"FORMAT_ERROR: the response failed the selection schema or index check. "
                 f"Use unique integer indices 0 through {context['candidate_count'] - 1} for completed. "
                 "For needs_clarification quote the exact requirement and supply all three issue parts in order."
             )
@@ -355,6 +358,10 @@ class ToolRoute:
                 raise PublicValidationError(feedback)
             context = {**context, "messages": [*context["messages"][:2], {"role": "user", "content": feedback}]}
             context["serialized_token_count"] = self.builder.message_counter(context["messages"], thinking=False) if self.builder.message_counter else self.builder.count(canonical(context["messages"]))
+            if context["serialized_token_count"] > self.builder.token_budget:
+                # 额外反馈装不下时保留完整原批次，格式合同仍在系统消息中。
+                context["messages"] = context["messages"][:2]
+                context["serialized_token_count"] = self.builder.message_counter(context["messages"], thinking=False) if self.builder.message_counter else self.builder.count(canonical(context["messages"]))
         raise PublicValidationError(feedback + " Allowed mini-agent attempts are exhausted; retry with a narrower source page.")
 
     def source(self, ref):

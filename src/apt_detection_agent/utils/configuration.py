@@ -363,6 +363,7 @@ def context_settings(options=None):
     tokenizer["chat_template_kwargs"] = {**defaults["tokenizer"]["chat_template_kwargs"], **tokenizer.get("chat_template_kwargs", {})}
     merged["tokenizer"] = tokenizer
     merged["compaction"] = {**defaults["compaction"], **merged.get("compaction", {})}
+    merged["compaction"].pop("retained_memory_ratio", None)  # 旧冻结配置中的该字段已停用。
     return merged
 
 
