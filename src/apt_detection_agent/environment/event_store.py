@@ -50,8 +50,8 @@ class EventRecorder:
         "context_compaction": "compaction",
     }
 
-    def __init__(self, root, run_id, resource_refs, recover_sequence=None, model_name=None, model_context=None, episode_id=None):
-        """绑定运行身份，恢复已提交记录并建立独立写锁。"""
+    def __init__(self, root, run_id, resource_refs, model_name=None, model_context=None, episode_id=None):
+        """绑定运行身份并建立独立写锁。"""
         self.root = Path(root)
         self.path = self.root / "calls"
         self.path.mkdir(parents=True, exist_ok=True)
@@ -62,7 +62,8 @@ class EventRecorder:
         self._lock = (self.root / ".writer.lock").open("a+")
         self.active_path = None
         self.active_document = None
-        self.window_index = 1
+        self.window_index = None
+        self.window_document = None
         self.shared_refs = set()
         self.next_call = 1
         try:
@@ -81,8 +82,6 @@ class EventRecorder:
                     raise ResumeStateMismatch("trace belongs to another run")
             else:
                 durable_json(metadata, identity)
-            if recover_sequence is not None:
-                self._recover(recover_sequence)
             rows = self.read()
             self.sequence = rows[-1]["sequence_id"] if rows else 0
         except BaseException:
@@ -90,7 +89,10 @@ class EventRecorder:
             raise
 
     def set_window(self, index, window=None):
-        """选择实际回放窗口编号；新窗口内的调用从 call-000001 开始。"""
+        """切窗时一次保存窗口事件；同窗复用编号，调用文件各自只写一次。"""
+        if self.window_index == index:
+            return
+        self._flush_window()
         self.window_index = index
         self.window = {
             key: (utc_time(value) if key in {"window_start", "window_end", "visible_until_exclusive"} else value)
@@ -101,12 +103,10 @@ class EventRecorder:
         folder.mkdir(parents=True, exist_ok=True)
         existing = sorted(folder.glob("call-*.json"))
         self.next_call = int(existing[-1].stem[5:]) + 1 if existing else 1
-        manifest = folder / "window.json"
-        if not manifest.exists():
-            durable_json(manifest, {"schema_version": TRACE_SCHEMA_VERSION, "window_index": index, "window": self.window, "events": []})
+        self.window_document = {"schema_version": TRACE_SCHEMA_VERSION, "window_index": index, "window": self.window, "events": []}
 
     def append(self, kind, payload, parent=None):
-        """原子更新本轮 JSON；辅助压缩请求也各自占用一个调用编号。"""
+        """内存追加事件，仅在决策、摘要或显式中断结束时一次保存调用。"""
         self.sequence += 1
         row = {
             "attempt_id": self.attempt_id,
@@ -166,19 +166,14 @@ class EventRecorder:
                 )
             if kind == "decision_interrupted":
                 self.active_document["status"] = "interrupted"
-            durable_json(self.active_path, self.active_document)
             if kind in {"decision_end", "context_compaction", "decision_interrupted"}:
+                durable_json(self.active_path, self.active_document)
                 self.active_path = self.active_document = None
         else:
             path = folder / "window.json"
-            body = (
-                json.loads(path.read_text())
-                if path.exists()
-                else {"schema_version": TRACE_SCHEMA_VERSION, "window_index": self.window_index, "window": None, "events": []}
-            )
+            body = self.window_document
             row["span_id"] = str(path.resolve()) + f"#events/{len(body['events'])}"
             body["events"].append({**row, "payload": copy.deepcopy(payload)})
-            durable_json(path, body)
         return row["span_id"]
 
     def _share(self, value):
@@ -194,32 +189,22 @@ class EventRecorder:
         return {"path": str(self.active_path.resolve()), "field": "decision_rejection" if rejected else "tool_result"}
 
     def read(self):
-        """还原新格式决策文件与窗口事件，不读取旧 JSONL。"""
+        """收尾时保存当前窗口事件，再读取完整已结束调用。"""
+        self._flush_window()
         return read_events(self.path)
 
     def close(self):
-        """释放运行写锁，保留未完成决策供查看或下次恢复归档。"""
+        """保存窗口事件并释放写锁，不补写未结束的调用。"""
+        self._flush_window()
         if getattr(self, "_lock", None) is not None:
             self._lock.close()
             self._lock = None
 
-    def _recover(self, sequence):
-        """按检查点的提交序号归档未完成尾部，不覆盖已完成调用。"""
-        archive = self.root / "interrupted" / self.attempt_id
-        for path in sorted(self.path.glob("win-*/*.json")):
-            document = json.loads(path.read_text())
-            events = document.get("events", [])
-            kept = [event for event in events if event["sequence_id"] <= sequence]
-            if len(kept) == len(events):
-                continue
-            target = archive / path.relative_to(self.path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-            if not kept and path.name != "window.json":
-                path.unlink()
-            else:
-                document["events"] = kept
-                durable_json(path, document)
+    def _flush_window(self):
+        """仅在切窗或收尾时一次保存累计窗口事件。"""
+        if self.window_document is not None:
+            durable_json(self.path / f"win-{self.window_index:06d}" / "window.json", self.window_document)
+            self.window_document = None
 
 
 class DetectorWindowStore:

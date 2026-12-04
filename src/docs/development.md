@@ -1,10 +1,10 @@
 # 开发与实验流程
 
-更新日期：2026-12-02。当前 GPU 入口必须分别指定本地模型 `--llm-gpu`、检测器 `--detector-gpu`、训练 `--train-gpus` 或 rollout `--rollout-gpus`；独立检测器仍使用 `--gpu`。本页较早的模型预检和命令记录保留当时写法，当前启动与续跑以 README 和 docs/sft-rl.md 的角色参数为准；无设备声明的库导入默认隐藏全部 GPU。历史日志保留在本地 `archive/`，不作为当前实验结论。
+更新日期：2026-12-04。当前 GPU 入口必须分别指定本地模型 `--llm-gpu`、检测器 `--detector-gpu`、训练 `--train-gpus` 或 rollout `--rollout-gpus`；独立检测器仍使用 `--gpu`。本页较早的模型预检和命令记录保留当时写法，当前启动以 README 和 docs/sft-rl.md 的角色参数为准；无设备声明的库导入默认隐藏全部 GPU。历史日志保留在本地 `archive/`，不作为当前实验结论。
 
 ## mini-agent新增配置与验证
 
-参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，输出比例独立配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
+参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，输出比例独立配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与同进程续读、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
 
 ## 准备输入与共享产物
 
@@ -15,6 +15,74 @@ bash scripts/data_process.sh --datasets_name theia_e3 --exp_name 26112802
 ```
 
 此阶段只使用 CPU，发布 `artifacts/shared/events/` 和 `artifacts/shared/graphs/graph.sqlite`。重复执行复用已发布产物。`results/shared/resources.json` 保存该入口首次调用的实际用量；若调用时产物已存在，记录的是复用开销，后续调用不覆盖它。
+
+## 实验与论文可视化
+
+`apt_detection_agent/utils/pics.py` 集中维护实验分析和论文所需的离线绘图逻辑，通过子命令区分图种类。`window-graph` 绘制真实溯源连接，`window-nodes` 仅展示节点存在及状态，`window-tsne` 为可选降维图。均复用处理好的 Parquet 图、独立评价标签及 NODLINK 原生异常结果，不重新运行 detector，不接入训练、推理或 Agent 调查热路径。使用项目已有 NetworkX、scikit-learn 和 Matplotlib，未新增或升级服务器依赖。
+
+### 窗口溯源图（真实节点与有向事件连接）
+
+```bash
+python -m apt_detection_agent.utils.pics window-graph \
+  --datasets_name theia_e3 --prepare_path 26112802 --start-window 8
+```
+
+本入口默认只画一个窗口；可用 `--window-count` 选择多个连续窗口。其余图种类默认窗口数量不变。每个实际端点 UUID 一个节点，绿色圆点／红色大三角表示真实标签，黄色光晕表示 NODLINK 节点异常预测。节点位置使用 NetworkX `spring_layout`，只接收真实连接拓扑，不读取标签或异常标记；不再将红绿点人为分带。布局使用无向、无权拓扑计算力导向位置，图中的箭头保持原图事件的有向端点关系，自环用灰色圆圈表示。灰色边只表示观察到的连接，不因端点标签而被当作活动级异常。
+
+读取复用共享 `graph_input` 的批量查询、原始索引映射和回放筛选。在内存 DuckDB 中一次物化所选事件，后续关系聚合和事件 CSV 导出复用该表，不重复扫描 Parquet。在项目既定有效事件范围内保留全部窗口节点、事件、关系类型和自环，不按美观度抽样。数据图按 `(src_uuid, dst_uuid, relation)` 聚合重复事件并保存 `event_count`；绘图时同一个有向端点对共用连接线，不同关系和重复事件不会被误作独立空间位置。所选有效事件逐行完整导出，节点数、事件总数、带类型关系数和可视连接数分别保存，不能将连接线条数当作事件数。
+
+输出目录为 `outputs/theia_e3/pics/26112802/nodlink/window-graph/000008-001/`：
+
+- `win-000008.pdf`：完整窗口溯源图，低饱和度节点与淡灰连接，文字为矢量，密集图形层栅格化。
+- `win-000008-nodes.csv`：节点显示编号、完整 UUID、类型、图布局坐标及两个状态标记。
+- `win-000008-relations.csv`：各有向节点对的关系类型及事件次数。
+- `win-000008-events.csv`：全部原始事件 UUID、源行索引、事件纳秒、两端 UUID 和操作类型，保留重复事件。
+- `counts.csv`：逐窗节点状态计数、范围外预测数量及各粒度边数量。
+
+`--layout-iterations` 控制布局迭代数，更多迭代会增加计算量；大型窗口的完整图可能较密，不代表可以逐条辨认所有路径。默认不绘制文字标签，避免数千节点被文字遮挡；`--node-labels` 显示 `n编号:类型`，通过节点 CSV 回查 UUID；`--edge-labels` 显示关系类型与事件次数，适合较小图。该入口不调用 GPU、检测器或模型训练，也不需要重新 eval；不修改源图、标签或预测。
+
+### 窗口节点存在图（每窗每节点一个点，无时间轴）
+
+默认绘制第 8–12 个检测器发布窗口，每窗保存一张节点存在图。一个点表示该 UUID 在当前窗口的有效图事件中出现过；同一节点无论参与多少次事件、跨多少分钟或出现在自环两端，都只画一次。不同窗口各自去重，不跨窗口合并。图中没有时间轴或分钟分组，也不再按活动次数重复绘点。
+
+绿色圆点、明显放大的红色三角形分别表示独立标签中的 benign 与 malicious，黄色光晕表示 NODLINK 将该节点判为异常。绿色采用评价口径，即活动节点中未标为 malicious 的节点，不能声称逐一确认了真实 benign。当前 NODLINK 的结果是节点级异常预测；光晕不表示该节点参与的每条活动都异常，也不表达异常发生的精确时刻。未在当前窗口图中出现的预测节点不画，其数量单列在 `counts.csv` 的 `predicted_outside_window`。
+
+位置仅用于排版：按“普通绿色 → 异常绿色 → 异常红色 → 普通红色”从下往上分带，异常成员位于红绿交界处，每个异常节点加淡黄色光晕，相邻光晕自然重叠。坐标由项目种子和窗口编号驱动的独立随机生成器固定生成，各类内部按排序后的 UUID 分配；不修改模型或全局随机状态。为使稀少的红点可见，各带分配可读空间，带宽不表示数量比例。图中明确注明这些位置和分带不编码时间、相似度或数量，不是 t-SNE、聚类结果或检测器学出的表示；不能用上下分离证明模型的类别可分性。图例显示真实节点计数，红三角不会随总节点数增加而缩小。
+
+节点集合来自 `data/datasets/<dataset>/` 已处理的 Parquet 测试图，批量查询复用 `DatasetAdapter` 的原始索引映射、关系白名单、源日期开区间和回放窗口左闭右开边界；使用带窗口编号的 `UNION` 对两端 UUID 去重。共享 `artifacts/shared/graphs/graph.sqlite` 只包含正常 train/validation，不能作为测试窗口节点总体。标签复用 `load_ground_truth`，异常成员复用 `predictions/nodlink/scores.json` 的对应窗口分片及 `is_anomalous` 原生选择，不重新计算阈值，不需要重跑 detector eval。
+
+在现有容器内激活外层 `.venv` 后，从 `src/` 执行：
+
+```bash
+python -m apt_detection_agent.utils.pics window-nodes \
+  --datasets_name theia_e3 --prepare_path 26112802
+```
+
+可用 `--start-window` 和 `--window-count` 指定连续窗口；本图已移除 `--time-bin-seconds`，命令不再传分钟参数。输出位于 `outputs/theia_e3/pics/26112802/nodlink/window-nodes/000008-005/`，包含 `win-000008.pdf` 至 `win-000012.pdf`、同名节点 CSV 及一份 `counts.csv`。节点 CSV 保存 `node_uuid`、`display_x`、`display_y`、`malicious`、`anomalous`，坐标只是排版坐标；`counts.csv` 每窗一行，保存节点总数、标签与异常成员的节点数，所有计数均为窗口内去重 UUID 数，不是活动次数。只保存 PDF 图像；文字保留矢量，密集点与光晕以 300 dpi 栅格化控制文件体积。重跑覆盖这组图片与节点清单，来源图、标签和评分保持只读。产物目录从 `configs/paths.yaml` 的输出根派生，结构见 [仓库结构](repository-layout.md#实验目录)。
+
+### 可选：逐窗 t-SNE
+
+```bash
+python -m apt_detection_agent.utils.pics window-tsne \
+  --datasets_name theia_e3 --prepare_path 26112802
+```
+
+默认第 8–12 窗分别独立拟合 t-SNE、各输出一张 PDF，不需要重跑 `test eval`。每窗每个活动 UUID 一个点，覆盖进程、文件和网络节点；绿色小圆点表示评价口径下的 benign，较大的红色三角形表示 malicious，被 NODLINK 判为异常的节点加淡黄色光晕，相邻光晕自然重叠，不使用包络或密度轮廓。图中不展示分类矩阵。外边距、标题和图例采用紧凑布局，坐标范围按实际点集收紧，保留降维本身的簇间空隙。
+
+已有同名 CSV 时，只修改样式可用 `--redraw-only`，直接复用保存的坐标及标签、异常成员重绘，不读取原图、不重跑 t-SNE，也不改写 CSV：
+
+```bash
+python -m apt_detection_agent.utils.pics window-tsne \
+  --datasets_name theia_e3 --prepare_path 26112802 --redraw-only
+```
+
+标记大小采用固定视觉尺寸，不随节点总数缩小；恶意点使用明显更大的红三角、白色细边并最后绘制，图例同时给出 benign、malicious 和异常节点数量。字体使用普通字重，避免请求 DejaVu Sans 不具备的 medium 字重。完全重合的坐标仍会叠在一起，不能凭可见点数反推节点数量；不通过人为移动坐标填充簇间空白。
+
+降维输入是从原图提取的通用节点统计特征，不是 NODLINK 的 VAE 进程行为 embedding：节点类型采用共享 `NODE_TYPES` 的 one-hot，每种共享关系分别统计入、出事件数，另统计不同入、出邻居数量。关系列表复用 `source_relations`；事件和邻居数先 `log1p`，再在当前窗口标准化，类型 one-hot 保持原值。特征不含真实标签、异常分数或异常标记；标签和 NODLINK `is_anomalous` 只用于最终点形、颜色及光晕，不参与降维。不能将这些图描述为 NODLINK 内部表示的可分性实验。
+
+每窗使用项目种子独立拟合，`--perplexity` 和 `--max-iter` 控制 t-SNE 参数，具体约束沿用 scikit-learn。横纵轴均为降维位置，不表示时间、节点数量或异常分数；不同窗口之间的簇位置没有坐标对齐关系。输出位于 `outputs/theia_e3/pics/26112802/nodlink/window-tsne/000008-005/`，包含 `win-000008.pdf` 至 `win-000012.pdf`，各自附同名 CSV，保存 `node_uuid`、二维坐标、`malicious` 和 `anomalous` 成员关系。只导出 PDF 图像；密集点与光晕层栅格化控制文件体积，文字保留矢量。
+
+本地使用人工 Parquet 小图验证节点集合与 `DatasetAdapter.iter_scan` 一致，覆盖标签、异常标记和窗口内 UUID 去重；节点存在图的排版还复用了此前取得的真实 8–12 窗节点清单。溯源图在项目固定的 NetworkX 3.4.2 下核对全部事件行、方向、关系类型、重复次数、自环、反向边、同端点多关系及 CSV 输出，并运行了标签开启的 PDF 排版检查。默认单窗和原有图种类默认五窗的 CLI 行为分别验证。尚未在服务器运行真实窗口的溯源图；人工测试图不作为实验结果。
 
 ## 按方法训练
 
@@ -52,27 +120,26 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --ex
 
 共享图和 detector 继续保存在 `outputs/<datasets_name>/<prepare_path>/`；调查结果独立写入 `outputs/<datasets_name>/agent/<exp_name>/`。`prepare_path` 是必填准备目录名，不是绝对路径。
 
-运行和续跑必须按角色显式指定物理卡号：本地模型使用 --llm-gpu，原生检测器使用 --detector-gpu；API 模型不接受 --llm-gpu。启动脚本保留已有可见设备限制，轻量入口在导入 CUDA 依赖前设置进程范围。每个检测器子进程只看见自己指定的卡，父进程不会因快照或清缓存访问检测器卡。prepare 中的设备只作为冻结来源身份，run 参数只覆盖本次执行设备，不改任务、模型、产物身份和检查点恢复校验。GLM 分词器仍从已上传的 @model_root/llm-models/glm-5.3-tokenizer 读取，API 密钥仍通过 ZHIPU_API_KEY 提供。
+运行必须按角色显式指定物理卡号：本地模型使用 --llm-gpu，原生检测器使用 --detector-gpu；API 模型不接受 --llm-gpu。启动脚本保留已有可见设备限制，轻量入口在导入 CUDA 依赖前设置进程范围。每个检测器子进程只看见自己指定的卡，父进程不会因快照或清缓存访问检测器卡。prepare 中的设备只作为冻结来源身份，run 参数只覆盖本次执行设备，不改任务、模型、产物身份。GLM 分词器仍从已上传的 @model_root/llm-models/glm-5.3-tokenizer 读取，API 密钥仍通过 ZHIPU_API_KEY 提供。
 
 先完成本次配置启用的 detector。`prepare` 只准备 Agent 任务，`run` 才启动调查；模型凭据由对应环境变量提供。Agent 的 detector 并发仍读取 detector_inference.workers，实际运行设备由本次 --detector-gpu 指定，不从 LLM 或训练角色回退。
 
 ## 历史实验恢复
 
-旧 JSON 协议实验使用独立归档的精确历史源码恢复，不能直接用当前原生工具调用源码续跑。当前新实验启动、设备选择和续跑命令见文末“2026-12-02 五个独立 tmux”。历史模型路径 Qwen3.8-27B 不代表本次 Qwen3.5-27B。
+旧 JSON 协议实验使用独立归档的精确历史源码恢复，不能直接用当前原生工具调用源码续跑。当前新实验启动和设备选择命令见文末“2026-12-02 五个独立 tmux”。历史模型路径 Qwen3.8-27B 不代表本次 Qwen3.5-27B。
 
-## 分支调查与同一运行恢复
+## 从头调查与线索缓存复用
+
+当前版本不保存 Agent 或 mini-agent 调查检查点，已删除 --resume、--source-run 和 --from-window。进程中断后从第1窗重跑；保留失败现场时使用新实验名。完整结果仍按配置和实际设备复用。
 
 ```bash
-# 第 10 窗开始前的检查点，连续跑 1 窗，即只调查第 10 窗。
 bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10 --model glm-5.3 \
-  --source-run ../outputs/theia_e3/agent/source_run --from-window 10 --window-count 1
-bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10
-# 同一分支中断后恢复：
-bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name branch_win10 --resume
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name cached_first3 --model glm-5.3 \
+  --reuse-detectors-from ../outputs/theia_e3/agent/source_run --window-count 3
+bash scripts/run_agent.sh run --datasets_name theia_e3 --prepare_path 26112802 --exp_name cached_first3
 ```
 
-新分支必须使用独立实验名，并保留引用的源检查点和 detector 缓存。只复用线索、从空调查开始时，使用 `--reuse-detectors-from` 替代 `--source-run`。轨迹、检查点和 SFT 关系见 [学习流程](sft-rl.md)。
+该方式从空调查开始，只复用检测器缓存；源缓存仍被引用，不能删除。轨迹及 SFT/RL 关系见 [学习流程](sft-rl.md)。
 
 ## 产物与发布
 
@@ -567,7 +634,7 @@ bash scripts/run_agent.sh run \
   --exp_name glm_no_notes_tasks --detector-gpu 5
 ```
 
-同一命令中的关闭项按AND组合，不是多个实验；实验网格用--variant选择预注册组合，其YAML每个variant包含ablations列表。resume不改变冻结组件与思考设置。普通Agent、轨迹generate/batch和RL rollout消费同一套组件语义。
+同一命令中的关闭项按AND组合，不是多个实验；实验网格用--variant选择预注册组合，其YAML每个variant包含ablations列表。每次调查的实际组件与思考设置写入冻结配置。普通Agent、轨迹generate/batch和RL rollout消费同一套组件语义。
 
 本次结论参数与消融配置是新合同，不能把新源码直接覆盖旧实验历史源码后承诺原地恢复。旧实验按独立归档的精确历史源码读取／恢复；不新增旧commit白名单或兼容转发。服务器目前未部署这些改动，运行中的实验不受本地修改影响。
 
@@ -579,7 +646,7 @@ API、本地 vLLM、tokenizer 计数、SFT 导出和 Swift RL 复用 model_adapt
 
 ## 2026-12-02 五个独立 tmux
 
-本节用于工具输出合同修复后的全新重跑，实验名统一改为 26120202，tmux 名增加 _v2；保留旧 26120201 的失败轨迹、检查点和日志，不迁移旧哈希，不对旧实验执行 prepare 或无 --resume 的 run。先执行本页“每次从本地上传完整 src”，只同步 src，保持外层环境、凭据、数据、detector 准备产物和历史实验不变；上传前停止自己仍使用当前 src 的旧作业，历史实验继续使用归档源码。
+本节用于工具输出合同修复后的全新重跑，实验名统一改为 26120202，tmux 名增加 _v2；保留旧 26120201 的失败轨迹、检查点和日志，不迁移旧哈希，不对旧实验执行当前源码的 prepare 或 run；恢复只使用归档的精确历史源码。先执行本页“每次从本地上传完整 src”，只同步 src，保持外层环境、凭据、数据、detector 准备产物和历史实验不变；上传前停止自己仍使用当前 src 的旧作业，历史实验继续使用归档源码。
 
 服务器项目内只读核对确认：theia_e3 和 clearscope_e3 的 outputs/<数据集>/26112802/artifacts 均含现有 detector 产物。本次不重做 detector 训练或共享数据准备，Agent prepare 只是为新实验引用这些部署。用户确认新增 27B 宿主路径为 /data1/lexinLi/llm-models/Qwen3.5-27B，与旧 Qwen3.8-27B 不同；现有容器模型目录为 /workspace/llm-models。paths.yaml 的 model_root 相对于运行根目录解析，在容器中为 /workspace；9B 使用 models.student，27B 使用 models.qwen35_27b，GLM tokenizer 沿用该根目录的已上传资源。
 
@@ -792,19 +859,21 @@ tmux ls
 tmux attach-session -t apt_theia_qwen27_v2
 ```
 
-正式调查日志在 outputs/<数据集>/agent/<实验名>/logs/agent/debug.log，原生本地服务日志在同一实验根目录的 logs/vllm.log；原始调用保存在 traces/agent/calls/。中断后复用相同实验名及本次 run 的 GPU 参数，末尾增加 --resume；不重新 prepare，不把旧 JSON 实验当作本次实验续跑。预检失败时先检查 model-check.json 或预检 vLLM.log，修复后重跑 check-model，再执行 run。
+正式调查日志在 outputs/<数据集>/agent/<实验名>/logs/agent/debug.log，原生本地服务日志在同一实验根目录的 logs/vllm.log；原始调用保存在 traces/agent/calls/。中断后从第1窗重跑；需要保留旧产物时先以新实验名prepare，旧实验只使用精确历史源码。预检失败时先检查 model-check.json 或预检 vLLM.log，修复后重跑 check-model，再执行 run。
 
 GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limit=29 表示首次请求加最多 29 次重试。调查和摘要共用该策略；其他 API 保留默认 10 次重试，本地 vLLM 不增加重试。鉴权、参数等不可重试错误仍立即停止；失败尝试保留实际错误与 request_attempts，不伪装成多个调查决策。
 
 此次离线检查从现有实验的 147 条工具调用提取 18 种成功返回／分页变体，并执行工具分支回归，覆盖正常画像有／无参考、空结果、定向 detector 分数、实体搜索、成员分页、案件结案／重开和记忆续页。修复仅补齐 read_memory 已实际返回的 conclusion 与 conclusion_sources，不放宽其他字段，也不向运行热路径新增校验。该检查不等于真实全天调查效果验证。
 
-## 2026-12-02主/mini-agent默认容量与恢复边界
+## 主/mini-agent默认容量与进程状态边界
 
 新实验主Agent默认256K、mini-agent独立默认128K；统一比例仍在configs/agent.yaml维护，容量可独立覆盖。历史命令中显式指定的128K属于对应实验冻结值，不随默认值变化。
 
-检查点合同6.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存mini-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
+当前版本在完整主调用结束后只保存决策轨迹、必要的告警变更并累计窗口计时；窗口边界和收尾保存window_timings.json，不保存主/mini-agent调查检查点。任务、分页、筛选进度和摘要在内存中继续执行。中断后重新开始，历史检查点使用精确历史源码。
 
-本地实际调用及中断恢复回归已通过；模型响应和外部检测器数据源为本地替身，未修改服务器或运行真实GPU/完整RL实验。
+告警版本的实际输出时点在本批告警版本文件同步写出成功后采集，保存在window_timings.json的alert_publications。独立evaluate读取该文件，按全部历史版本计算首次正确检出的Agent调查TTD；最终节点指标仍取最终有效告警。首次攻击窗口开放前的准备和跨窗等待不计入调查TTD，前置工作与阻塞等待在resources.json单独汇总。各时间字段、并行边界及不可用状态见[架构说明](architecture.md)。
+
+本地实际调用及同进程续读回归已通过；模型响应和外部检测器数据源为本地替身，未修改服务器或运行真实GPU/完整RL实验。
 
 ## 三卡双实验与共享mini-agent
 
@@ -821,13 +890,13 @@ GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limi
 
 - `policy.vllm.tensor_parallel_size`通过现有`--set`配置，真正传给vLLM；`--llm-gpu 5 6`指定有序物理卡。自管mini-agent同理使用`--mini-agent-gpu`。卡数必须等于TP，且不能超出外层白名单。
 - 模型名为`qwen3.5-27b`、`qwen3.5-35b-a3b`和`qwen3.5-4b`，复用`local`公共默认值。路径只在`configs/paths.yaml`维护。
-- `mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1`表示连接独立服务；客户端不传`--mini-agent-gpu`，不加载第二份4B权重，也不关闭服务。两个客户端独立计数、恢复和保存轨迹。
+- `mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1`表示连接独立服务；客户端不传`--mini-agent-gpu`，不加载第二份4B权重，也不关闭服务。两个客户端在各自进程内独立计数并保存轨迹。
 - `serve-model`读取某个已prepare实验的冻结角色配置，独立持有服务。其日志位于`runtime/services/mini-agent/logs/vllm.log`，不在普通run重置的`runtime/mini-agent`内。
 - 端点当前限定本机HTTP服务；启动连接时一次核对服务模型名与容量，不增加逐事件或逐窗口检查。模型权重与服务运行配置由服务启动命令保证，`/models`不是权重内容证明。
 - 共享服务允许两个实验并发，不保证每时每刻都有两条请求；每个主Agent仍顺序执行自己的工具链。共享调度和TP可能改变浮点计算与采样结果，不承诺跨并发顺序逐token复现。
 - 本地验证不加载Torch/vLLM内核。先前手工服务的显存截图和并发指标只证明那个阶段；没有把它当作修改后完整THEIA调查或detector峰值已通过。
 
-本轮本地执行了10项针对性回归（配置副本、TP命令、设备数量/顺序、外层白名单、共享客户端独立计数、关闭边界、服务身份/容量、独立服务所有权、普通入口与服务入口的CUDA隔离）；另外执行真实prepare预算/覆盖、客户端请求与SSE解析及恢复、CLI参数消费检查，传输与进程使用受控响应。全仓库86个Python文件语法、YAML配置及本节12个Bash代码块语法通过。这些不代表真实vLLM引擎、完整CUDA调查或训练验证。
+本轮本地执行了10项针对性回归（配置副本、TP命令、设备数量/顺序、外层白名单、共享客户端独立计数、关闭边界、服务身份/容量、独立服务所有权、普通入口与服务入口的CUDA隔离）；另外执行真实prepare预算/覆盖、客户端请求与SSE解析及请求序号管理、CLI参数消费检查，传输与进程使用受控响应。全仓库86个Python文件语法、YAML配置及本节12个Bash代码块语法通过。这些不代表真实vLLM引擎、完整CUDA调查或训练验证。
 
 ### 1. 上传当前工作区
 
@@ -970,7 +1039,7 @@ bash scripts/run_agent.sh run \
 )
 ```
 
-### 7. 监控、恢复和评价
+### 7. 监控、重跑和评价
 
 在另一个容器终端执行：
 
@@ -982,7 +1051,7 @@ curl -fsS http://127.0.0.1:8043/metrics \
 
 detector的运行显存仍需通过这次真实数据实验观察，不能只凭启动预分配确认无OOM。两个Agent的筛选请求可能错峰，mini-agent不一直运行两条请求是正常的。
 
-中断恢复先确保共享服务在线；若服务已停止，重新执行第4步。仅在本次新实验的run命令末尾添加`--resume`，不要重新prepare或修改冻结模型、TP、服务设置和预算。选卡可显式重新指定，但卡数仍须匹配已冻结TP。
+中断后先确保共享服务在线；若服务已停止，重新执行第4步。当前版本不接受--resume；重新从第1窗运行，需要保留失败现场时使用新实验名prepare。共享服务与调查进程生命周期独立，选卡数量仍须匹配TP。
 
 两个实验分别结束后执行：
 
@@ -994,3 +1063,23 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 \
 ```
 
 仅在两个实验都不再使用4B时，进入`mini4_shared`会话按Ctrl+C关闭共享服务。
+
+Agent 调查产物按 `predictions/agent/investigation/` 分离：每次告警提交写入 `alert_history/<alert_id>/version-000001.json` 等完整版本，以最大版本表示当前状态，不额外写 `alerts.json`；收尾另存 `cases.json`。不再生成最终 Markdown 报告或单体 investigation.json。旧实验不自动迁移，仍使用其精确历史源码。
+
+Case、Alert、Note、Task 已分别改为从 1 开始的六位连续编号，保留类型前缀，不再嵌入决策轮次；失败事务回滚不占号。编号合同见 memory.md。
+
+Trace 事件先在内存中累积；每个决策在 decision_end、每个摘要在 context_compaction、显式中断在 decision_interrupted 时各写一次调用 JSON，不逐事件重写。窗口事件在切窗或收尾时一次写入 window.json；mini-agent 重复进入同窗不重置调用编号。已结束调用的路径及事件引用保持原格式，后续查询、训练和评估直接读取。进程被强制终止时，未结束调用及尚未写出的窗口事件可能缺失，不为调查续跑保存半轮检查点。
+
+独立 Agent 评估新增唯一对比产物 results/agent/node_comparison.json，汇总各告警首次正式发布节点并集与最终 active 节点并集，分别展示 TP/FP/FN、Precision/Recall/F1 和节点清单，复用最终主指标。逐告警首次/最终版本计时取自 window_timings.json；官方攻击时间、首次正确检出和 TTD 继续唯一保存在 per_attack.json，通过文件引用关联。缺失计时为 null，归档内容回退单独标注，不用数据边界或运行结束时间补造。完整口径见 architecture.md。
+
+本地隔离模拟验证（2026-12-04）：直接导入真实 AgentRunner、APTDetectionAgent、ContextBuilder、ActionValidator、MemoryController、EventRecorder 和独立 evaluate_agent_output；只替换模型响应、来源环境/detector 与隐藏标签加载。使用现有 .venv-core 检查解释器，未修改正式 .venv、服务器环境或源码。跨三窗口执行 12 个主调用，覆盖开案、笔记、任务、首次误报、跨窗修订命中、独立告警、撤回、另行发布及正常收尾；Trace 还原 70 条事件，read_completed_run 能读取全部 12 个训练决策。另一组全程无告警，完成三次窗口推进并还原 17 条事件。两组均生成 node_comparison.json、per_attack.json 和 metrics.json，未复制对比正文进 metrics.json，也没有生成 report.md 或 alerts.json。
+
+以上为人工数据和脚本模型的流程验证，不是 35B/27B 或真实 detector 的效果与速度实验。另通过 26 项针对性回归，覆盖首次/最终并集、重复 UUID、总体外标签、撤回、同批中间版本、缺失时间、TTD、连续编号及 Trace 单次写盘。模拟脚本和产物留在 /tmp，不新增公开测试脚本。真实 GPU 模型与生产数据实验仍待授权运行，不以模拟指标代替论文实验结论。
+
+## 调查用途与参与实体合同验证（2026-12-05）
+
+本轮只修改四个默认 detector 的 spec.description、system prompt 和工具描述字符串，复用既有查询、Note/Task、分页及 Alert 版本流程。字符串归一化后的 tool_route.py 与 registry.py AST 与改前一致；四个 detector 配置除 description 外完全一致，未调整模型、阈值、数据或校验逻辑。重复案件的结案约束保留，另项讨论。
+
+使用现有 .venv-core 检查解释器执行隔离模拟，未改正式 .venv 或服务器。真实 AgentRunner、APTDetectionAgent、ContextBuilder、ActionValidator、MemoryController、Trace、独立评估及训练读取入口参与三窗口19步闭环，确认四个能力描述和新工具说明进入模型请求；通过既有续页取得后续进程、通信和输出文件，沿同一 Case/Alert 提交三个版本；普通分数的参与实体依据原始事件进入告警，背景实体保留在证据中；ready任务在续读与提交后done，未来任务保持waiting。输出还原105条Trace事件。独立真实ToolRoute闭环验证四个候选中选择三个（含反证）、原文投影、未筛选回读及单次调用落盘。
+
+另外重跑跨窗修订/撤回和无告警两组完整流程模拟，以及26项既有计时、版本、范围、编号和Trace回归；全部通过，全部Python源码编译及git diff --check通过。临时脚本及人工产物位于/tmp/apt-purpose-simulation和/tmp/apt-purpose-mini-simulation等隔离目录，不加入公开源码。模型响应、数据源和detector评分为可控替身；这些结果验证消息传递、协议兼容与提交流程，不能证明真实模型的覆盖率、误报率或关联能力改善。

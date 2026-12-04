@@ -1,4 +1,4 @@
-"""管理调查产物复用、覆盖及检查点关联，读取已提交决策记录。"""
+"""管理调查产物复用和覆盖，读取已保存决策记录。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,10 @@ from pathlib import Path
 import shutil
 
 from apt_detection_agent.environment.event_store import read_call_document, read_events
-from apt_detection_agent.utils.storage import atomic_json
-from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, load_yaml
+from apt_detection_agent.utils.storage import atomic_json, durable_json
+from apt_detection_agent.utils.configuration import MethodPaths, load_yaml
 from apt_detection_agent.environment.windows import task_inputs
 
-CHECKPOINT_SCHEMA_VERSION = "6.0"
 EXECUTION_RECORD = "execution.json"
 
 
@@ -32,19 +31,15 @@ def same_run_configuration(previous, current):
     return {**previous, "task": task_inputs(previous["task"])} == {**current, "task": task_inputs(current["task"])}
 
 
-def prepare_agent_run(config, output, resume=False, *, execution_devices):
-    """完成则复用，明确请求且有检查点则恢复，其余情况仅重置本次调查产物。"""
+def prepare_agent_run(config, output, *, execution_devices):
+    """完成则复用，其余情况重置本次调查产物并从头运行。"""
     paths = MethodPaths(Path(output), "agent")
     saved = paths.results / "config.yaml"
     same = saved.is_file() and same_run_configuration(load_yaml(saved), config)
     if same and completed_agent_output(paths, execution_devices):
-        return True, False
-    if resume and (paths.runtime / "checkpoint.json").is_file():
-        if not same:
-            raise ResumeStateMismatch("effective configuration changed; preserve the checkpoint and start a separate experiment")
-        return False, True
+        return True
     reset_agent_output(config, output)
-    return False, False
+    return False
 
 
 def reset_agent_output(config, output):
@@ -71,29 +66,26 @@ def reset_agent_output(config, output):
 
 
 def completed_agent_output(paths, execution_devices):
-    """启动时一次确认终止状态、最终报告和实际设备记录完整。"""
+    """启动时一次确认终止状态、分离调查产物和实际设备记录完整。"""
     required = [
         paths.runtime / "run.json",
         paths.runtime / EXECUTION_RECORD,
         paths.results / "resources.json",
-        paths.predictions / "investigation.json",
-        paths.predictions / "report.md",
+        paths.investigation / "cases.json",
     ]
-    if not all(path.is_file() for path in required):
+    if not all(path.is_file() for path in required) or not paths.alert_history.is_dir():
         return False
     try:
         metadata = json.loads((paths.runtime / "run.json").read_text())
         devices = json.loads((paths.runtime / EXECUTION_RECORD).read_text())
         resources = json.loads((paths.results / "resources.json").read_text())
-        investigation = json.loads((paths.predictions / "investigation.json").read_text())
+        cases = json.loads((paths.investigation / "cases.json").read_text())
         return (
             investigation_completed(metadata)
             and devices == execution_devices
             and "runtime" in resources
-            and ("tools" in resources or ((paths.predictions / "alerts.json").is_file()
-                 and all((paths.results / f).is_file() for f in ("tool_use.json", "window_timings.json"))))
-            and "cases" in investigation
-            and "alerts" in investigation
+            and ("tools" in resources or all((paths.results / f).is_file() for f in ("tool_use.json", "window_timings.json")))
+            and isinstance(cases, dict)
         )
     except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError):
         return False
@@ -158,38 +150,23 @@ def iter_artifact_records(path, record=None):
 
 
 def read_investigation(root):
-    """读取最终调查报告。"""
-    return json.loads((MethodPaths(Path(root), "agent").predictions / "investigation.json").read_text())
+    """一次读取告警历史并派生最新有效版本，不加载案件工作状态。"""
+    paths = MethodPaths(Path(root), "agent")
+    history = read_alert_history(paths.alert_history)
+    latest = {alert["alert_id"]: alert for alert in history}
+    return {"alerts": [alert for alert in latest.values() if alert["status"] == "active"], "alert_history": history}
 
 
-def checkpoint_path(run_root, window_index):
-    """定位第 x 窗开始调查前的检查点，窗口号从 1 开始。"""
-    return MethodPaths(Path(run_root), "agent").runtime / "checkpoints" / f"win-{window_index:06d}.json"
+def read_alert_history(directory):
+    """按原始提交序号读取分文件版本，避免按告警分组打乱跨告警顺序。"""
+    records = [json.loads(path.read_text()) for path in Path(directory).glob("*/version-*.json")]
+    return sorted(records, key=lambda record: record["history_index"])
 
 
-def export_checkpoint(run_root, window_index, output):
-    """按窗口号导出可读源路径引用，复用已有检查点而不复制环境状态。"""
-    atomic_json(
-        output, {"schema_version": CHECKPOINT_SCHEMA_VERSION, "checkpoint_path": str(checkpoint_path(run_root, window_index).resolve())}
-    )
-    return str(Path(output).resolve())
-
-
-def load_checkpoint(path):
-    """直接读取指定窗口检查点；来源状态只读，续跑写入新实验。"""
-    state = checkpoint_document(path)[1]
-    if state.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
-        raise ResumeStateMismatch(f"checkpoint schema {state.get('schema_version')!r} differs from {CHECKPOINT_SCHEMA_VERSION!r}; use its exact historical source or start a new experiment")
-    return state
-
-
-def checkpoint_document(path):
-    """解析检查点路径引用，返回实际源路径与状态正文。"""
-    path = Path(path)
-    value = json.loads(path.read_text())
-    if "checkpoint_path" in value:
-        return checkpoint_document(path.parent / value["checkpoint_path"])
-    return path.resolve(), value
+def write_alert_versions(paths, versions, history_offset):
+    """只写本次新提交的完整告警版本，不重写旧版本或复制整段调查。"""
+    for index, alert in enumerate(versions, history_offset + 1):
+        durable_json(paths.alert_version(alert["alert_id"], alert["version"]), {**alert, "history_index": index})
 
 
 def trace_steps(records):
@@ -360,9 +337,12 @@ def public_window(row):
     """投影单窗公共输入、调查时段及每种检测器的实际产出。"""
     raw = row["detector"]
     result = {k: v for k, v in row.items() if k not in {"detector", "decision_start"}}
-    for key in ("source_read_ms", "all_detectors_ms", "publication_wait_ms", "cache_read_ms"):
+    for key in ("source_read_ms", "all_detectors_ms", "publication_wait_ms", "preparation_wait_ms", "cache_read_ms",
+                "preparation_wait_started_at_utc", "preparation_wait_completed_at_utc"):
         if key in raw:
             result[key] = raw[key]
+    if "preparation" in raw:
+        result["preparation"] = raw["preparation"]
     measurements = {d["detector_id"]: d for d in raw["detectors"]}
     detectors = {}
     for name in dict.fromkeys([*measurements, *raw.get("processing", {})]):
@@ -389,7 +369,7 @@ def public_window(row):
 
 
 def window_report(windows):
-    """恢复时从已提交的窗口状态重建展示文件。"""
+    """从内存中的实际窗口统计生成展示内容。"""
     return {key: public_window(row) for key, row in windows.items()}
 
 
@@ -416,3 +396,15 @@ def detector_resources(windows):
                 if item.get(key) is not None:
                     row[key] = max(row.get(key, 0), item[key])
     return dict(result)
+
+
+def preparation_resources(windows):
+    """分别汇总前置工作和实际阻塞等待，不与并行调查耗时相加。"""
+    preparation = [row["detector"]["preparation"] for row in windows.values() if "preparation" in row["detector"]]
+    fields = ("source_read_seconds", "detector_seconds", "publication_seconds", "cache_read_seconds", "total_seconds")
+    return {
+        "preparation": {field.removesuffix("_seconds"): durations([row[field] for row in preparation if field in row])
+                        for field in fields if any(field in row for row in preparation)},
+        "preparation_wait": durations([row["detector"]["preparation_wait_ms"] / 1000 for row in windows.values()
+                                       if "preparation_wait_ms" in row["detector"]]),
+    }

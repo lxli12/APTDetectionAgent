@@ -41,10 +41,8 @@ def ablation_settings(values=None):
     return {name: values.get(name, False) for name in ABLATION_FLAGS}
 
 
-def select_ablations(settings, selected, resume=False):
+def select_ablations(settings, selected):
     """组合多个独立no开关，并在新实验首次运行前冻结。"""
-    if resume and selected:
-        raise ValueError("UNAVAILABLE: --resume preserves frozen ablations; omit --ablation.")
     if selected:
         settings["ablations"] = ablation_settings({**settings.get("ablations", {}), **dict.fromkeys(selected, True)})
     return settings
@@ -355,6 +353,20 @@ class MethodPaths:
     def predictions(self):
         """定位无标签推理结果。"""
         return self.directory("predictions")
+
+    @property
+    def investigation(self):
+        """定位 Agent 分离保存的调查状态和告警。"""
+        return self.predictions / "investigation"
+
+    @property
+    def alert_history(self):
+        """定位按告警身份和版本保存的完整历史。"""
+        return self.investigation / "alert_history"
+
+    def alert_version(self, alert_id, version):
+        """从运行时生成的告警身份及版本派生唯一历史文件位置。"""
+        return self.alert_history / alert_id / f"version-{version:06d}.json"
 
     @property
     def traces(self):

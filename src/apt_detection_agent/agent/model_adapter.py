@@ -504,9 +504,3 @@ def configure_thinking(settings, thinking=None, effort=None):
         options["reasoning_effort"] = effort
     if thinking is not None:
         settings["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = thinking == "on"
-
-
-def validate_resume_options(resume, thinking, effort, overrides):
-    """恢复沿用冻结的思考、后端和消融设置，拒绝点路径覆盖绕过。"""
-    if resume and (thinking is not None or effort is not None or any(any(word in item.partition("=")[0] for word in ("thinking", "reasoning_effort", "ablations", "backend", "policy.vllm")) for item in overrides)):
-        raise ValueError("UNAVAILABLE: --resume preserves frozen thinking, backend and ablation settings; omit these overrides.")

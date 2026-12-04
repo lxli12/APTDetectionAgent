@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+from apt_detection_agent.agent.trace import read_alert_history
 from apt_detection_agent.evaluation.eval_agent import read_completed_run, report_main, write_agent_evaluation
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import evaluate_node_submission, evaluate_run, summarize_usage
@@ -23,7 +24,7 @@ def evaluate_main():
     parser.add_argument("--universe", type=Path, required=True, help="JSON unique source node:UUID array")
     parser.add_argument("--submission", type=Path, help="JSON active alert array or baseline node array")
     parser.add_argument("--run", type=Path, help="Completed Agent-Train run; output post-rollout scalar training signals")
-    parser.add_argument("--alert-history", type=Path, help="Complete versioned alert JSONL")
+    parser.add_argument("--alert-history", type=Path, help="Agent alert_history directory; other systems use complete versioned alert JSONL")
     parser.add_argument("--usage", type=Path, help="Measured runner usage, including execution profile/hardware/concurrency")
     parser.add_argument("--expected-manifest", type=Path, required=True, help="Previously frozen hidden split manifest")
     parser.add_argument("--node-only", action="store_true")
@@ -65,8 +66,17 @@ def evaluate_main():
     elif args.node_only:
         result = evaluate_node_submission(universe, attacks, submission)
     else:
-        history = [json.loads(line) for line in args.alert_history.read_text().splitlines() if line.strip()]
-        result = evaluate_run(universe, attacks, submission, history, starts, usage, effectiveness_only=args.method == "agent")
+        history = (read_alert_history(args.alert_history) if args.method == "agent"
+                   else [json.loads(line) for line in args.alert_history.read_text().splitlines() if line.strip()])
+        agent_windows = None
+        campaign_ends = None
+        if args.method == "agent":
+            results = MethodPaths(agent_root(partition, args.exp_name), "agent").results
+            agent_windows = json.loads((results / "window_timings.json").read_text())
+            campaigns = next(row["campaigns"] for row in manifest["partitions"] if row["partition"] == partition)
+            campaign_ends = {row["campaign_id"]: row["attack_end_ns"] for row in campaigns}
+        result = evaluate_run(universe, attacks, submission, history, starts, usage, effectiveness_only=args.method == "agent",
+                              campaign_ends=campaign_ends, agent_windows=agent_windows)
     if not run:
         result["metadata"] = {
             **{k: usage[k] for k in ("execution_profile", "warm_cached", "hardware_profile", "concurrency_profile")},

@@ -293,7 +293,6 @@ class ContextBuilder:
                         k: copy.deepcopy(case[k])
                         for k in (
                             "case_id",
-                            "report_number",
                             "question",
                             "status",
                             "event_time_start",

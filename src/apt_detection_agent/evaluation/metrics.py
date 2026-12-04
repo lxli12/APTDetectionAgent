@@ -19,7 +19,7 @@ from apt_detection_agent.detectors.artifacts import iter_visible_rows, score_rel
 from apt_detection_agent.detectors.inference import score_is_anomalous
 from apt_detection_agent.utils.configuration import WINDOW_NS
 from apt_detection_agent.utils.runtime import log_tqdm
-from apt_detection_agent.utils.storage import atomic_json, canonical, digest
+from apt_detection_agent.utils.storage import atomic_json, canonical, digest, utc_time
 
 EFFECTIVENESS_DETAILS = {
     "positive_nodes": "true-positive-nodes.csv",
@@ -94,8 +94,8 @@ def _history_by_lineage(history):
     return grouped
 
 
-def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_ends=None):
-    """计算持续到最终状态的有效命中起点，排除后来失效的旧命中。"""
+def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_ends=None, *, agent_windows=None):
+    """按已指定的工作时钟计算 Agent 首次正确检出，其他系统沿用自身事件时间协议。"""
     grouped = _history_by_lineage(history)
     rows = []
     active_ids = {a["alert_id"] for a in active_alerts}
@@ -106,6 +106,8 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
         final = grouped[alert["alert_id"]][-1]
         if set(final["predicted_malicious_nodes"]) != set(alert["predicted_malicious_nodes"]) or final["version"] != alert["version"]:
             raise ValueError("final alert does not match its latest history version")
+    if agent_windows is not None:
+        return agent_time_to_detection(attacks, history, attack_starts, campaign_ends or {}, agent_windows)
     # 分别计算每个真实攻击的持续命中起点与延迟。
     for campaign_id, nodes in sorted(attacks.items()):
         if campaign_id not in attack_starts or not isinstance(attack_starts[campaign_id], int):
@@ -170,6 +172,59 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
     return summary, rows
 
 
+def alert_publications(windows):
+    """从已有窗口计时索引正式发布版本，不读取或重建运行时记录。"""
+    return {
+        (publication["alert_id"], publication["version"]): publication
+        for window in windows.values() for publication in window.get("alert_publications", [])
+    }
+
+
+def agent_time_to_detection(attacks, history, attack_starts, campaign_ends, windows):
+    """从攻击起始窗开放时的累计调查时钟，计算全部历史版本中的首次正确输出。"""
+    history = [_record(value) for value in history]
+    publications = alert_publications(windows)
+    clock_recorded = any("agent_elapsed_start_seconds" in window for window in windows.values())
+    rows = []
+    for campaign, nodes in sorted(attacks.items()):
+        start, end = attack_starts[campaign], campaign_ends.get(campaign)
+        origin = next((window for window in windows.values() if window["window_start_ns"] <= start < window["window_end_ns"]), None)
+        correct = [alert for alert in history if alert["status"] == "active"
+                    and (not clock_recorded or (alert["alert_id"], alert["version"]) in publications)
+                    and alert["updated_at"] >= start and set(alert["predicted_malicious_nodes"]) & nodes
+                    and any(edge["event_ns"] >= start and (end is None or edge["event_ns"] < end)
+                            and {edge["src_uuid"], edge["dst_uuid"]} & nodes & set(alert["predicted_malicious_nodes"])
+                            for edge in alert.get("evidence_edges", []))]
+        hit = (min(correct, key=lambda alert: publications[(alert["alert_id"], alert["version"])]["agent_elapsed_seconds"])
+               if clock_recorded and correct else next(iter(correct), None))
+        publication = publications.get((hit["alert_id"], hit["version"])) if hit else None
+        elapsed = origin.get("agent_elapsed_start_seconds") if origin else None
+        measured = publication is not None and elapsed is not None
+        rows.append({
+            "campaign_id": campaign, "detected": hit is not None,
+            "status": "detected" if measured else "timing_unavailable" if hit else "not_detected",
+            "basis": "first_historical_node_overlap_with_attack_time_evidence",
+            "official_attack_start_ns": start, "official_attack_start_utc": utc_time(start),
+            "official_attack_end_ns": end, "official_attack_end_utc": utc_time(end) if end is not None else None,
+            "origin_window_index": origin["window_id"] if origin else None,
+            "origin_window_opened_at_utc": origin.get("opened_at_utc") if origin else None,
+            "agent_elapsed_start_seconds": elapsed,
+            "alert_id": hit["alert_id"] if hit else None, "alert_version": hit["version"] if hit else None,
+            "first_correct_published_at_utc": publication["published_at_utc"] if publication else None,
+            "agent_elapsed_at_detection_seconds": publication["agent_elapsed_seconds"] if publication else None,
+            "agent_investigation_ttd_seconds": publication["agent_elapsed_seconds"] - elapsed if measured else None,
+        })
+    samples = [row["agent_investigation_ttd_seconds"] for row in rows if row["agent_investigation_ttd_seconds"] is not None]
+    summary = {"agent_investigation_ttd_" + name + "_seconds": value for name, value in distribution(samples).items()}
+    summary.update(
+        ttd_clock="agent_investigation_active_time", ttd_origin="official_attack_start_window_opened",
+        ttd_endpoint="first_correct_alert_version_durably_published", detected_attacks_with_ttd=len(samples),
+        missed_attacks=sum(not row["detected"] for row in rows),
+        attacks_with_unavailable_timing=sum(row["status"] == "timing_unavailable" for row in rows),
+    )
+    return summary, rows
+
+
 def _evidence_size(alert):
     """统计告警所含去重节点及证据边。"""
     nodes = set(alert.get("predicted_malicious_nodes", ())) | set(alert.get("anchor_nodes", ()))
@@ -181,7 +236,7 @@ def _evidence_size(alert):
     return nodes, edges
 
 
-def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None, *, effectiveness_only=False):
+def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None, *, effectiveness_only=False, agent_windows=None):
     """在固定节点总体上计算节点、攻击、告警图及检测延迟，标签不进入 Agent。"""
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
     if any(not nodes for nodes in attacks.values()):
@@ -211,7 +266,9 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
     campaign_ids = sorted(attacks)
     matches = graph_matching(predictions, [attacks[key] for key in campaign_ids])
     graph = alert_graph_metrics(active, attacks, matches)
-    streaming, ttd_rows = time_to_detection(attacks, active, alert_history, attack_starts, campaign_ends)
+    if effectiveness_only and agent_windows is None:
+        agent_windows = {}
+    streaming, ttd_rows = time_to_detection(attacks, active, alert_history, attack_starts, campaign_ends, agent_windows=agent_windows)
     history = [_record(a) for a in alert_history]
     diagnostics = {
         "alert_updates": sum(a["status"] == "active" and a["version"] > 1 for a in history),
@@ -231,21 +288,72 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
         "diagnostics": diagnostics,
     }
 
+    if agent_windows is not None:
+        result["node_comparison"] = build_node_comparison(universe, truth, history, prediction, node, agent_windows)
+
     if effectiveness_only:
-        streaming.update(ttd_clock="event_time_window_end_exclusive", ttd_release_interval_seconds=900)
         return result
 
     cost, efficiency = summarize_usage(usage or {})
     result["agent_cost"] = cost
     result["streaming"].update(efficiency)
-    result["streaming"]["ttd_clock"] = "event_time_window_end_exclusive"
-    result["streaming"]["ttd_release_interval_seconds"] = 900
+    if agent_windows is None:
+        result["streaming"].update(ttd_clock="event_time_window_end_exclusive", ttd_release_interval_seconds=900)
     result["metric_availability"] = {
         "status": "not_defined_by_node_ground_truth",
         "complete_chain_delay_seconds": None,
         "edge_attack_classification": "not_scored_without_edge_labels",
     }
     return result
+
+
+def build_node_comparison(universe, truth, history, final_prediction, final_metrics, windows):
+    """离线比较各告警首次发布与最终有效节点，复用主评估真值及最终指标。"""
+    publications = alert_publications(windows)
+    grouped = defaultdict(list)
+    for alert in history:
+        grouped[alert["alert_id"]].append(alert)
+    first_prediction, alerts = set(), []
+    for alert_id, versions in grouped.items():
+        published = [row for row in versions if (alert_id, row["version"]) in publications]
+        first, final = (published[0] if published else versions[0]), versions[-1]
+        if first["status"] == "active":
+            first_prediction.update(first["predicted_malicious_nodes"])
+        row = {"alert_id": alert_id, "case_id": final["case_id"]}
+        for name, version in (("first_publication", first), ("final_version", final)):
+            publication = publications.get((alert_id, version["version"]))
+            row[name] = {
+                "version": version["version"], "status": version["status"],
+                "visible_until_utc": utc_time(version["updated_at"]),
+                "published_at_utc": publication["published_at_utc"] if publication else None,
+                "agent_elapsed_seconds": publication["agent_elapsed_seconds"] if publication else None,
+                "timing_status": "recorded" if publication else "timing_unavailable",
+            }
+        row["first_publication"]["selection_basis"] = "published_version" if published else "first_archived_version_timing_unavailable"
+        row["first_publication"]["included_in_first_union"] = first["status"] == "active"
+        row["final_version"]["included_in_final_union"] = final["status"] == "active"
+        alerts.append(row)
+    comparison = {
+        "first_correct_detection": {"file": "per_attack.json", "field": "<campaign_id>.first_detection"},
+        "time_semantics": {
+            "published_at_utc": "actual_execution_utc_after_durable_output",
+            "visible_until_utc": "dataset_event_time_boundary_not_execution_time",
+            "agent_elapsed_seconds": "cumulative_agent_work_excluding_preparation_and_between_window_waits",
+            "final_version": "latest_agent_submission_not_an_extra_confirmation_or_attack_end",
+            "missing_timing": "null_without_event_time_fallback",
+        },
+        "alerts": alerts,
+    }
+    for name, predicted, metrics in (
+        ("first_publication", first_prediction, node_metrics(universe, truth, first_prediction)),
+        ("final_active", final_prediction, final_metrics),
+    ):
+        comparison[name] = {
+            "predicted_nodes": sorted(predicted),
+            "tp_nodes": sorted(predicted & truth), "fp_nodes": sorted(predicted - truth), "fn_nodes": sorted(truth - predicted),
+            "metrics": {key: metrics[key] for key in ("tp", "fp", "fn", "precision", "recall", "f1")},
+        }
+    return comparison
 
 
 def alert_graph_metrics(active, attacks, matches):

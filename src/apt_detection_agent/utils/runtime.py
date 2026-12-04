@@ -178,7 +178,7 @@ class ResourceMeter:
             "decision_latency_seconds": self.decisions,
             "window_latency_seconds": self.windows,
             "active_seconds": sum(self.windows),
-            "active_measurement_method": "sum of Agent-visible investigation intervals including harness/checkpoint work; detector compute and publication waits are reported separately",
+            "active_measurement_method": "sum of Agent-visible investigation intervals including harness and artifact writes; detector compute and publication waits are reported separately",
             "end_to_end_wall_seconds": time.perf_counter() - self.started,
             "cpu_utilization_mean": mean(cpu) if cpu else None,
             "cpu_utilization_p90": (cpu[max(0, math.ceil(0.9 * len(cpu)) - 1)] if cpu else None),

@@ -1,4 +1,4 @@
-"""调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存恢复状态。"""
+"""调查 Agent：按观察、决策、记忆提交、工具执行顺序推进并保存实验产物。"""
 
 from __future__ import annotations
 
@@ -14,18 +14,15 @@ from urllib.error import HTTPError
 from apt_detection_agent.agent.context import ContextBudgetExceeded
 from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
-from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, detector_resources, durations, load_checkpoint, public_window, tool_use_report, window_report
+from apt_detection_agent.agent.trace import detector_resources, durations, preparation_resources, tool_use_report, window_report, write_alert_versions
 from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.environment.tools.registry import ToolRegistry
-from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, ablation_settings, summary_target_tokens
+from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings, summary_target_tokens
 from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error
-from apt_detection_agent.environment.tools.interface import ToolCall
-from apt_detection_agent.environment.windows import task_inputs
-from apt_detection_agent.utils.runtime import ResourceMeter, timed
+from apt_detection_agent.utils.runtime import ResourceMeter
 from apt_detection_agent.utils.storage import canonical, digest, durable_json, utc_time
 
 logger = logging.getLogger("apt_detection_agent.agent")
@@ -42,13 +39,11 @@ class RunState:
     initial_decisions: int
     initial_counters: dict
     observation: dict
-    resumed: bool
     windows: dict = field(default_factory=dict)
-    reported_windows: dict = field(default_factory=dict)
     window_segment_started: float | None = None
+    agent_elapsed_seconds: float = 0.0
     compaction_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
-    source_checkpoint: str | None = None
 
 
 class APTDetectionAgent:
@@ -81,16 +76,15 @@ class APTDetectionAgent:
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
         self.builder.ablations = self.ablations
 
-    def reset(self, task, *, resume=False, source_checkpoint=None):
-        """初始化或恢复一次 Episode；不执行模型决策。"""
+    def reset(self, task):
+        """从头初始化一次 Episode；不执行模型决策。"""
         if self.state is not None:
             raise RuntimeError("agent already initialized; create a new instance for another episode")
         self.task = task
         logger.info("正在准备调查：%s", task.run_id)
-        self.state = self._initialize_run(task, resume, source_checkpoint)
+        self.state = self._initialize_run(task)
         logger.info(
-            "调查%s：%s；数据集=%s；模型=%s；窗口从 %s 开始",
-            "恢复" if resume else "启动",
+            "调查启动：%s；数据集=%s；模型=%s；窗口从 %s 开始",
             task.run_id,
             task.partition,
             self.model_name,
@@ -112,7 +106,7 @@ class APTDetectionAgent:
         return StepResult(observation=observation, done=self.env.done, reason=observation.get("termination_reason") or self.env.reason)
 
     def finish(self):
-        """结束调查并汇总最终报告及资源用量。"""
+        """结束调查并汇总调查产物及资源用量。"""
         if self.state is None or not self.env.done:
             raise RuntimeError("finish requires a terminated episode")
         return self._finish_run(self.task, self.state)
@@ -134,16 +128,12 @@ class APTDetectionAgent:
             finally:
                 self.env.close()
 
-    def _initialize_run(self, task, resume, source_checkpoint):
-        """按新运行、原地恢复或独立续跑装配状态，并绑定记忆读取接口。"""
-        source_checkpoint = str(Path(source_checkpoint).resolve()) if source_checkpoint else None
-        checkpoint = self.paths.runtime / "checkpoint.json"
-        if resume and not checkpoint.is_file():
-            raise FileNotFoundError("resume requires an existing checkpoint.json")
-        if resume and source_checkpoint:
-            raise ValueError("choose resume or source_checkpoint, not both")
-        if not resume and any((self.paths.traces / name).exists() for name in ("calls", "trace.json")):
-            raise ValueError("run output exists; use resume")
+    def _initialize_run(self, task):
+        """装配全新调查，绑定记忆读取和轨迹记录，不导出恢复快照。"""
+        if task.start_window != 1:
+            raise ValueError("new investigations must start at window 1")
+        if any((self.paths.traces / name).exists() for name in ("calls", "trace.json")):
+            raise ValueError("run output exists; start a new investigation directory")
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_budget": self.builder.token_budget,
@@ -154,131 +144,44 @@ class APTDetectionAgent:
             "memory_implementation": type(memory).__module__ + "." + type(memory).__qualname__,
             "mini_agent": self.env.tool_route.config if getattr(self.env, "tool_route", None) else None,
         }
-        try:
-            state = load_checkpoint(checkpoint) if resume else None
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise ResumeStateMismatch("checkpoint is unreadable") from error
-        if resume:
-            logger.info("检查点读取完成；正在核对冻结调查设置")
-            try:
-                self._validate_resume(state, task, settings)
-            except (KeyError, TypeError) as error:
-                raise ResumeStateMismatch("checkpoint fields are incomplete") from error
         meter = ResourceMeter()
         env = self.env
         env.configure_storage(Path(self.output) / "runtime/environment/windows")
-        observation = env.reset(task, defer_window=bool(resume or source_checkpoint))
+        observation = env.reset(task)
         meter.window_started = env.window_started_monotonic
         env.configure_investigation(self.ablations)
-        recover_sequence = state["trace_sequence"] if resume else None
         recorder = EventRecorder(
             self.paths.traces,
             task.run_id,
             {**task.resource_hashes, "policy": self.policy.policy_ref, "ablations": digest(self.ablations)},
-            recover_sequence,
             model_name=self.model_name,
             model_context=self.builder.model_context,
             episode_id=task.episode_id or f"{task.partition}/windows/{task.start_window:06d}+{task.window_count or 'all'}",
         )
         self._recorder = recorder
-        if resume:
-            logger.info("正在恢复检测器与环境状态")
-            try:
-                env.restore(state["environment"], retry_execution_error=True)
-                logger.info("环境状态恢复完成；正在恢复调查记忆")
-                memory.restore(state["memory"])
-                logger.info("调查记忆恢复完成；正在恢复策略随机状态与调查进度")
-            except (ValueError, KeyError, TypeError, FileNotFoundError, EOFError) as error:
-                raise ResumeStateMismatch("saved environment or memory cannot be restored") from error
-            observation = env.observe()
-            if recorder.sequence != state["trace_sequence"]:
-                raise ResumeStateMismatch("uncommitted trace tail requires explicit recovery")
-        elif recorder.sequence:
-            raise ValueError("run output exists; use resume")
-        initial_decisions = 0
-        if source_checkpoint and not resume:
-            state = load_checkpoint(source_checkpoint)
-            if state["ablations"] != self.ablations:
-                raise ResumeStateMismatch("STATE_CONFLICT: source checkpoint uses different ablations; start a new investigation or use a checkpoint with the same components.")
-            if state["window_index"] != task.start_window:
-                raise ValueError("checkpoint must precede the requested start window")
-            observation = env.start_from_snapshot(state["environment"], task)
-            prior = copy.deepcopy(state["memory"])
-            prior["run_id"] = task.run_id
-            prior["provisional_snapshots"] = []
-            memory.restore(prior)
-            initial_decisions = env.decisions
-            recorder.set_window(env.replay.sequence, env.manifest)
-            recorder.append(
-                "initial_state",
-                {
-                    "source_checkpoint": str(Path(source_checkpoint).resolve()),
-                    "source_window": state["window_index"],
-                    "memory": memory.snapshot(),
-                    "visible_until_exclusive": env.visible_until,
-                    "initial_policy_decisions": initial_decisions,
-                    "initial_incidents": [
-                        case["provisional_malicious_nodes"]
-                        for case in memory.cases.values()
-                        if case["provisional_malicious_nodes"] and case["status"] not in CLOSED_CASE_STATUSES
-                    ],
-                },
-            )
-        elif resume:
-            initial_decisions = state["initial_decisions"]
-        else:
-            if task.start_window != 1:
-                raise ValueError("starting after window 1 requires its saved checkpoint")
-            recorder.set_window(env.replay.sequence, env.manifest)
+        if recorder.sequence:
+            raise ValueError("run output exists; start a new investigation directory")
+        recorder.set_window(env.replay.sequence, env.manifest)
         env.configure_investigation(
             self.ablations, lambda arguments: memory.read_memory(arguments, task.tool_limits["read_memory"]["memory_entries_per_page"])
         )
         if getattr(env, "tool_route", None):
             env.registry = ToolRegistry(route_specs(env.registry.specs.values()), env.registry.executors)
-            route_state = state.get("tool_route") if state else None
-            if route_state and not resume:
-                route_state = {**route_state, "trace_sequence": None, "sequence": 0, "policy_state": None}
-            env.tool_route.start(task, route_state)
+            env.tool_route.start(task)
         self.policy.reset(task)
-        if resume:
-            self.policy.restore(state["policy_state"], recorder.read())
-            recorder.set_window(env.replay.sequence, env.manifest)
         run = RunState(
             memory=memory,
             recorder=recorder,
             meter=meter,
             settings=settings,
-            initial_decisions=initial_decisions,
-            initial_counters=(state["initial_counters"] if resume else copy.deepcopy(env.snapshot(include_components=False)["counters"])),
+            initial_decisions=0,
+            initial_counters=copy.deepcopy(env.snapshot(include_components=False)["counters"]),
             observation=observation,
-            resumed=resume,
-            source_checkpoint=(state.get("source_checkpoint") if resume else source_checkpoint),
-            loop_control=(LoopControl(**state["loop_control"]) if resume else LoopControl()),
         )
-        run.windows = state.get("window_timings", {}) if resume else {}
-        run.window_segment_started = time.perf_counter() if resume or source_checkpoint else env.window_started_monotonic
-        durable_json(self.paths.predictions / "alerts.json", list(memory.alerts.values()))
-        if resume:
-            run.reported_windows = window_report(run.windows)
-            durable_json(self.paths.results / "window_timings.json", run.reported_windows)
-        if not resume:
-            self._save_checkpoint(run, window_start=True)
-        if env.pending_advance:
-            self._open_next_window(run)
+        self.paths.alert_history.mkdir(parents=True, exist_ok=True)
+        run.window_segment_started = time.perf_counter()
+        self._update_window_timing(run)
         return run
-
-    def _validate_resume(self, state, task, settings):
-        """恢复时核对任务、模型和状态合同，不限制源码修复。"""
-        if state["policy_ref"] != self.policy.policy_ref:
-            raise ResumeStateMismatch("policy changed: cannot resume rollout")
-        previous_settings = state["runner_settings"]
-        current_settings = settings
-        if previous_settings != current_settings:
-            raise ResumeStateMismatch("resume changes context or memory settings")
-        if task_inputs(state["environment"]["task"]) != task_inputs(task.model_dump()):
-            raise ResumeStateMismatch("resume task mismatch")
-        if state.get("ablations") != self.ablations:
-            raise ResumeStateMismatch("resume changes ablations")
 
     @staticmethod
     def _record_model_response(recorder, output, parent):
@@ -324,7 +227,7 @@ class APTDetectionAgent:
                     return
                 logger.error("%s", failure)
                 recorder.append("context_budget_exceeded", {"detail": failure})
-                self._save_checkpoint(run)
+                self._update_window_timing(run)
                 env.stop("context_budget", "token")
                 return
         if (
@@ -340,7 +243,7 @@ class APTDetectionAgent:
                     self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
                     logger.error("%s", exceeded)
                     recorder.append("context_budget_exceeded", {"detail": str(exceeded)})
-                    self._save_checkpoint(run)
+                    self._update_window_timing(run)
                     env.stop("context_budget", "token")
                     return
                 self._record_compaction_effect(run, before_tokens, context["serialized_token_count"], before_sections, self._section_sizes(context))
@@ -597,7 +500,7 @@ class APTDetectionAgent:
         return False
 
     def _error_observation(self, reason, original):
-        """尝试保存终止状态；清理失败时保留原始异常，不伪造检查点。"""
+        """取得终止观察；清理失败时保留原始异常。"""
         try:
             if not self.env.done:
                 self.env.stop(reason)
@@ -607,7 +510,7 @@ class APTDetectionAgent:
             raise original from cleanup
 
     def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=()):
-        """记录本次决策统计、窗口耗时和持久检查点。"""
+        """保存决策轨迹并更新内存中的窗口耗时。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
             "context_ref": parent,
@@ -644,13 +547,24 @@ class APTDetectionAgent:
         if result and result.status == "invalid":
             logger.warning("动作被拒绝：%s", result.error)
         run.observation = env.observe()
-        self._save_checkpoint(run)
         if alert_versions:
-            durable_json(self.paths.predictions / "alerts.json", list(memory.alerts.values()))
+            write_alert_versions(self.paths, alert_versions, len(memory.alert_history) - len(alert_versions))
+            published = time.perf_counter()
+            published_at = utc_time(time.time_ns())
+            self._update_window_timing(run, at=published)
+            window = run.windows[str(env.replay.sequence)]
+            published_versions = {row["alert_id"]: row for row in alert_versions}
+            window.setdefault("alert_publications", []).extend(
+                {"alert_id": row["alert_id"], "version": row["version"], "published_at_utc": published_at,
+                 "agent_elapsed_seconds": run.agent_elapsed_seconds}
+                for row in published_versions.values()
+            )
             for row in alert_versions:
                 operation = "撤回" if row["status"] == "retracted" else "发布" if row["version"] == 1 else "修订"
                 logger.info("⚠️ %s告警｜窗口%s｜告警=%s｜案件=%s｜版本=%s｜状态=%s｜恶意节点=%s",
                             operation, env.replay.sequence, row["alert_id"], row["case_id"], row["version"], row["status"], len(row["nodes"]))
+        else:
+            self._update_window_timing(run)
         if result and result.tool_name == "advance_time" and result.status == "ok":
             self._open_next_window(run)
 
@@ -702,62 +616,45 @@ class APTDetectionAgent:
                 parent,
             )
 
-    @timed("checkpoint.agent_total")
-    def _save_checkpoint(self, run, *, window_start=False):
-        """保存最新恢复位置；每个窗口另存调查开始前的检查点。"""
-        env, memory, recorder = self.env, run.memory, run.recorder
-        settings, initial_decisions = run.settings, run.initial_decisions
-        state = {
-            "schema_version": CHECKPOINT_SCHEMA_VERSION,
-            "policy_ref": self.policy.policy_ref,
-            "model_name": self.model_name,
-            "source_checkpoint": run.source_checkpoint,
-            "runner_settings": settings,
-            "ablations": self.ablations,
-            "trace_sequence": recorder.sequence,
-            "run_root": str(self.output.resolve()),
-            "window_index": env.replay.sequence,
-            "phase": "window_start" if window_start else "window_completed" if env.pending_advance else "decision_completed",
-            "initial_counters": run.initial_counters,
-            "environment": env.snapshot(),
-            "memory": memory.snapshot(),
-            "visible_until_exclusive": env.visible_until,
-            "initial_decisions": initial_decisions,
-            "policy_state": self.policy.snapshot(),
-            "loop_control": run.loop_control.snapshot(),
-            "tool_route": self.env.tool_route.snapshot() if getattr(self.env, "tool_route", None) else None,
-        }
-
+    def _update_window_timing(self, run, *, at=None, completed=False):
+        """累计窗口开放后的调查时间，关闭后暂停累计并排除窗口准备等待。"""
+        env = self.env
+        if not env.manifest:
+            return
+        now = time.perf_counter() if at is None else at
         window_id = str(env.replay.sequence)
-        if env.manifest:
-            row = run.windows.setdefault(window_id, {
+        if window_id not in run.windows:
+            run.windows[window_id] = {
                 "window_id": env.replay.sequence, "window_start_ns": env.manifest["window_start"],
                 "window_end_ns": env.manifest["window_end"], "agent_seconds": 0.0,
                 "decision_start": env.decisions, "decisions": 0, "completed": False,
                 "detector": env.detector_window_timings[-1],
-            })
-            now = time.perf_counter()
-            if run.window_segment_started is not None and not row["completed"]:
-                row["agent_seconds"] += now - run.window_segment_started
-            run.window_segment_started = now
-            row["decisions"] = env.decisions - row["decision_start"]
-            row["completed"] = row["completed"] or env.pending_advance
-        state["window_timings"] = run.windows
-        if window_start:
-            # win-000010 是第 10 窗开始调查前的状态；从 10 跑 1 窗只处理第 10 窗。
-            durable_json(self.paths.runtime / "checkpoints" / f"win-{env.replay.sequence:06d}.json", state)
-        durable_json(self.paths.runtime / "checkpoint.json", state)
-        if env.manifest:
-            run.reported_windows[window_id] = public_window(row)
-        durable_json(self.paths.results / "window_timings.json", run.reported_windows)
+                "agent_elapsed_start_seconds": run.agent_elapsed_seconds,
+                "opened_at_utc": utc_time(time.time_ns() - int((now - run.window_segment_started) * 1e9)),
+            }
+        row = run.windows[window_id]
+        if run.window_segment_started is not None and not row["completed"]:
+            elapsed = now - run.window_segment_started
+            row["agent_seconds"] += elapsed
+            run.agent_elapsed_seconds += elapsed
+        run.window_segment_started = None if completed else now
+        row["decisions"] = env.decisions - row["decision_start"]
+        if completed:
+            row["completed"] = env.pending_advance
+            row["closed_at_utc"] = utc_time(time.time_ns() - int((time.perf_counter() - now) * 1e9))
+
+    def _save_window_timings(self, run):
+        """仅在窗口边界及调查结束时发布已累计的窗口统计。"""
+        durable_json(self.paths.results / "window_timings.json", window_report(run.windows))
 
     def _open_next_window(self, run):
-        """已提交调查之后开放新窗口；失败保留刚完成的 Agent 提交。"""
+        """保存当前窗口统计后开放新窗口，维持调查的时间可见边界。"""
         env, memory = self.env, run.memory
+        self._update_window_timing(run, completed=True)
+        self._save_window_timings(run)
         if self.task.window_count is not None and env.replay.sequence >= (self.task.start_window + self.task.window_count - 1):
             env.stop("window_range_complete")
             run.observation = env.observe()
-            self._save_checkpoint(run)
             return
         run.observation = env.open_next_window()
         run.meter.close_window(env.previous_window_finished_monotonic)
@@ -768,7 +665,7 @@ class APTDetectionAgent:
             wake = {} if self.ablations["no_event_wakeup"] else memory.wake(env)
             run.recorder.set_window(env.replay.sequence, env.manifest)
             run.recorder.append("window_opened", {"window": run.observation.get("window"), "wake": wake})
-            self._save_checkpoint(run, window_start=True)
+            self._update_window_timing(run)
             self._print_window_start(run)
 
     def _print_window_start(self, run):
@@ -785,11 +682,9 @@ class APTDetectionAgent:
     def _build_reports(self, task, run, events):
         """从已提交事件与最终状态汇总调查输出和实际资源用量。"""
         env, memory, meter = self.env, run.memory, run.meter
-        investigation = {"cases": memory.cases, "alerts": memory.active_alerts(), "alert_history": memory.alert_history}
         summary = {
             "task": task.model_dump(),
             "model_name": self.model_name,
-            "source_checkpoint": getattr(run, "source_checkpoint", None),
             "policy_ref": self.policy.policy_ref,
             "runner_settings": run.settings,
             "loop_control": run.loop_control.snapshot(),
@@ -814,13 +709,14 @@ class APTDetectionAgent:
                    if value is not None and key not in {"decision_latency_seconds", "window_latency_seconds", "active_measurement_method"}}
         runtime.update(
             active_seconds=sum(row["agent_seconds"] for row in run.windows.values()),
-            active_measurement_method="checkpointed investigation intervals excluding downtime and publication waits",
-            measurement_scope="current_process_segment" if run.resumed else "full_run",
+            active_measurement_method="sum of Agent investigation intervals including alert output; excluding startup, window preparation waits and boundary statistics writes",
+            measurement_scope="full_run",
             execution_profile=summary["execution_profile"],
             hardware_profile=summary["hardware_profile"],
             concurrency_profile=summary["concurrency_profile"],
         )
         state = env.snapshot()
+        summary["detector_store"] = state["detector_store"]
         runtime["replayed_span_seconds"] = sum(row["window_end_ns"] - row["window_start_ns"] for row in run.windows.values()) / 1e9
         if self.execution_devices is not None:
             runtime["requested_gpu_devices"] = self.execution_devices
@@ -828,6 +724,7 @@ class APTDetectionAgent:
         runtime["windows"] = durations([row["agent_seconds"] for row in run.windows.values() if row["completed"]])
         runtime["context_assembly"] = durations(totals["context_seconds"])
         runtime["detectors"] = detector_resources(run.windows)
+        runtime.update(preparation_resources(run.windows))
         models = {}
         for role, usage in totals["models"].items():
             models[role] = {k: v for k, v in usage.items() if v is not None} if usage["calls"] else {"calls": 0}
@@ -869,17 +766,18 @@ class APTDetectionAgent:
             "spans": events,
         }
 
-        return {"investigation.json": investigation, "run.json": summary, "resources.json": metrics, "tool_use.json": tool_use}, result
+        return {"cases.json": memory.cases, "run.json": summary, "resources.json": metrics, "tool_use.json": tool_use}, result
 
     def _finish_run(self, task, run):
-        """记录结束状态并导出本次运行的最终报告。"""
+        """记录结束状态并导出案件及运行统计。"""
+        if run.window_segment_started is not None:
+            self._update_window_timing(run, completed=True)
+        self._save_window_timings(run)
         events = run.recorder.read()
         reports, result = self._build_reports(task, run, events)
-        self.paths.predictions.mkdir(parents=True, exist_ok=True)
-        (self.paths.predictions / "report.md").write_text(render_report(run.memory), encoding="utf-8")
         for name, report in reports.items():
             directory = {
-                "investigation.json": self.paths.predictions,
+                "cases.json": self.paths.investigation,
                 "run.json": self.paths.runtime,
                 "resources.json": self.paths.results,
                 "tool_use.json": self.paths.results,
@@ -917,47 +815,3 @@ class APTDetectionAgent:
             elif kind == "memory_transaction":
                 totals["memory_write_operations"] += len(payload["operations"])
         return totals
-
-
-def render_report(memory):
-    """从已提交案件及有效告警生成报告，不重新调用模型。"""
-    sections = []
-    for case in sorted(memory.cases.values(), key=lambda c: c.get("report_number", float("inf"))):
-        cid = case["case_id"]
-        title = f"Attack {case['report_number']}" if "report_number" in case else f"Case {cid}"
-        lines = [f"# {title}", "", f"Case: {cid} — {case['status']}", "", case["question"]]
-        if case.get("event_time_start") is not None:
-            lines += ["", f"Investigation starts: {utc_time(case['event_time_start'])}"]
-        if case.get("conclusion"):
-            lines += ["", "Conclusion: " + case["conclusion"], "Sources: " + ", ".join(ref["record_id"] for ref in case["conclusion_sources"])]
-        for note in memory.notes.values():
-            if note["case_id"] == cid:
-                lines += [
-                    "",
-                    f"{note['kind']} ({note['note_id']}, {note['status']}, {note['judgment']}): {note['text']}",
-                    "Sources: " + ", ".join(ref["record_id"] for ref in note["sources"]),
-                ]
-        alerts = [a for a in memory.alerts.values() if a["case_id"] == cid and a["status"] == "active"]
-        if not alerts and "report_number" in case:
-            lines += ["", "No active alert; previous reporting has been withdrawn."]
-        for alert in alerts:
-            lines += ["", f"## Alert {alert['alert_id']}", "", alert["summary"], "", "| UUID | Role | Evidence |", "|---|---|---|"]
-            for node in alert["nodes"]:
-                lines.append(
-                    "| "
-                    + " | ".join(
-                        [node["node_uuid"], node["reason"].replace("|", "\\|"), ", ".join(s["record_id"] for s in node["sources"])]
-                    )
-                    + " |"
-                )
-        for link in case.get("links", []):
-            lines += ["", f"Related case {link['related_case_id']}: {link['reason']}"]
-        for task in memory.tasks.values():
-            if task["case_id"] != cid:
-                continue
-            if task["state"] in {"ready", "waiting"}:
-                lines += ["", f"Open question ({task['state']}): {task['question']}"]
-            elif task["state"] == "done":
-                lines += ["", f"Completed task: {task['question']}", task["conclusion"], "Sources: " + ", ".join(ref["record_id"] for ref in task["sources"])]
-        sections.append("\n".join(lines))
-    return "\n\n".join(sections) + "\n"

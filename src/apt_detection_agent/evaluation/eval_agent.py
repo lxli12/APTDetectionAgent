@@ -124,7 +124,7 @@ def read_completed_run(path):
         "artifact_paths": {
             "run": str(paths.runtime / "run.json"),
             "decisions": str(trace_path(root)),
-            "investigation": str(paths.predictions / "investigation.json"),
+            "investigation": str(paths.investigation),
         },
         "source_run_id": manifest["task"]["run_id"],
     }
@@ -201,6 +201,7 @@ def evaluate_agent_output(settings, output):
         investigation["alert_history"],
         starts,
         effectiveness_only=True,
+        agent_windows=json.loads((results / "window_timings.json").read_text()),
         campaign_ends={c["campaign_id"]: c["attack_end_ns"] for c in campaigns},
     )
     manifest = json.loads(run_metadata_path(output).read_text())
@@ -224,6 +225,7 @@ def evaluate_agent_output(settings, output):
 def write_agent_evaluation(results, result):
     """先发布逐攻击明细，再发布整次评估的汇总及完成状态。"""
     result = result.copy()
+    comparison = result.pop("node_comparison")
     delays = {row["campaign_id"]: row for row in result.pop("per_attack_ttd")}
     matches = {row["campaign_id"]: row["alert_id"] for row in result.pop("alert_graph_matching")}
     details = {}
@@ -235,4 +237,5 @@ def write_agent_evaluation(results, result):
             "final_matched_alert_id": matches.get(campaign),
         }
     atomic_json(results / "per_attack.json", details, indent=2)
+    atomic_json(results / "node_comparison.json", comparison, indent=2)
     atomic_json(results / "metrics.json", result, indent=2)

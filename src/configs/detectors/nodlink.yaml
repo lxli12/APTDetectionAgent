@@ -1,11 +1,14 @@
 # 原始 Sysdig NODLINK 参数；仅用正常训练行为拟合并计算加权 Q80。
 spec:
   template_id: nodlink
-  description: Finds process behavior deviations using native Sysdig embeddings, VAE
-    reconstruction and event-time graph updates. Selected process scores meet the
-    frozen benign training Q80 using online stability weights. Native text identities
-    can map to multiple observed UUIDs; retrieve entity timelines for raw events.
-    Scores do not imply a complete attack subgraph.
+  description: Builds process behavior representations from command text and interaction
+    objects, updates them with observed events, and scores VAE reconstruction deviation
+    with normal-training stability weights. Leads identify process UUIDs and a scoring
+    interval when scores meet the frozen benign training Q80. Use their original event
+    timelines to investigate execution, descendants, file activity and communication.
+    Several UUIDs can share one text identity and score; establish each instance's role
+    from its own events. Retrieve those events separately because these leads carry
+    no original event edges.
   feature_view: process_behavior
   anomaly_view: reconstruction
   output_granularity: node

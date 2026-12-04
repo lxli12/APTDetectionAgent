@@ -1,4 +1,4 @@
-"""管理普通Agent专属的本机vLLM服务、流式生成和请求序号恢复。"""
+"""管理普通Agent专属的本机vLLM服务、流式生成和进程内请求序号。"""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -215,19 +215,9 @@ class VLLMPolicy(APIClient):
         raise TimeoutError(f"STARTUP_ERROR: vLLM did not become ready within {self.settings.startup_timeout_seconds} seconds; inspect {self.log_path}.")
 
     def reset(self, task):
-        """开始新调查时重置请求序号，恢复另由检查点设置。"""
+        """开始新调查时重置请求种子序号。"""
         super().reset(task)
         self.request_index = 0
-
-    def snapshot(self):
-        """只保存下次请求种子序号，不将KV缓存当成调查状态。"""
-        return {"backend": "vllm", "request_index": self.request_index}
-
-    def restore(self, state, events):
-        """恢复vLLM请求序号，只接受同后端的请求序号。"""
-        if not isinstance(state, dict) or state.get("backend") != "vllm":
-            raise ValueError("UNAVAILABLE: checkpoint is not a vLLM policy snapshot.")
-        self.request_index = state["request_index"]
 
     def act(self, context):
         """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""

@@ -114,10 +114,10 @@ def default_tool_limits():
 
 
 class EpisodeTask(Contract):
-    """声明一次调查的数据范围、冻结资源、预算与续跑来源。"""
+    """声明从第1窗开始调查的数据范围、冻结资源和预算。"""
 
     run_id: str
-    # 相同检查点与窗口范围的采样共用任务标识，每次实际运行另有 run_id。
+    # 相同调查输入与窗口范围的采样共用任务标识，每次实际运行另有 run_id。
     episode_id: str | None = None
     partition: str
     host: str
@@ -133,13 +133,13 @@ class EpisodeTask(Contract):
     frozen_config_hash: str | None = None
     frozen_inventory_path: str | None = None
     public_freeze_receipt: str | None = None
-    # 从第 x 窗开始运行 n 窗；x=10、n=1 表示只调查第 10 窗。
-    start_window: int = Field(default=1, ge=1)
+    # 调查从第1窗开始，可限定前 window_count 窗。
+    start_window: Literal[1] = 1
     window_count: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def bounds(self):
-        """检查预算结构、完整窗口边界及续跑来源是否自洽。"""
+        """检查预算结构和完整窗口边界是否自洽。"""
         defaults = default_tool_limits()
         if set(self.tool_limits) != set(defaults) or any(
             set(self.tool_limits[name]) != set(fields) or any(type(v) is not int or v <= 0 for v in self.tool_limits[name].values())
@@ -154,7 +154,7 @@ class EpisodeTask(Contract):
 
 
 def task_inputs(task: dict) -> dict:
-    """纠错提醒设置可在续跑时调整，不改变数据、模型或窗口输入。"""
+    """提取数据与窗口输入；纠错提醒预算不参与输入身份。"""
     return {key: value for key, value in task.items() if key != "budgets"}
 
 

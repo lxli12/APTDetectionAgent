@@ -1,6 +1,5 @@
 """运行配置的分层合并、严格边界校验与最终快照。"""
 
-import logging
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -8,7 +7,6 @@ import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
 from apt_detection_agent.environment.windows import EpisodeTask
-from apt_detection_agent.agent.trace import same_run_configuration
 from apt_detection_agent.utils.configuration import agent_defaults, context_settings, MethodPaths, load_configuration
 
 
@@ -46,7 +44,6 @@ class RuntimeConfig(BaseModel):
     mini_agent: MiniAgentConfig | None = None
     memory: MemorySettings = Field(default_factory=MemorySettings)
     ablations: dict[str, bool] = Field(default_factory=dict)
-    source_checkpoint: str | None = None
     task_family_id: str | None = None
 
 
@@ -56,19 +53,11 @@ def load_runtime(paths, overrides=()):
     return resolved
 
 
-def freeze_runtime(config, output, resume=False):
-    """保存最终运行配置，恢复仅允许调查纠错提醒设置变化。"""
+def freeze_runtime(config, output):
+    """保存本次从头调查使用的最终运行配置。"""
     paths = MethodPaths(Path(output), "agent")
     path = paths.results / "config.yaml"
     value = config.model_dump(mode="json")
-    if resume:
-        saved = yaml.safe_load(path.read_text())
-        if not same_run_configuration(saved, value):
-            raise ValueError("effective configuration changed; start a separate episode")
-        if saved["task"]["budgets"] != value["task"]["budgets"]:
-            logging.getLogger("apt_detection_agent.configuration").info(
-                "Resuming with correction reminder settings: previous=%s current=%s", saved["task"]["budgets"], value["task"]["budgets"]
-            )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(value, allow_unicode=True, sort_keys=False))
     return config.model_dump(mode="python")

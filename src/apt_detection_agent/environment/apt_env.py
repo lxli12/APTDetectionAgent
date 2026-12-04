@@ -15,7 +15,7 @@ import time
 
 import yaml
 
-from apt_detection_agent.agent.memory.records import AnomalyCard, EvidenceCard, evidence_view
+from apt_detection_agent.agent.memory.records import evidence_view
 from apt_detection_agent.agent.memory.triggers import TriggerIndex
 from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
 from apt_detection_agent.detectors.configuration import load_config
@@ -29,7 +29,7 @@ from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar,
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.configuration import TRAIN_PARTITIONS, MethodPaths, agent_root, WINDOW_NS, load_yaml, resource_root, ResumeStateMismatch
-from apt_detection_agent.utils.storage import atomic_json, canonical, digest, read_json
+from apt_detection_agent.utils.storage import atomic_json, canonical, digest, read_json, utc_time
 
 
 def build_environment(config, task=None, *, detector_gpu=None):
@@ -72,32 +72,24 @@ def build_environment(config, task=None, *, detector_gpu=None):
         raise
 
 
-def select_agent_detectors(environment, selected, *, resume=False):
+def select_agent_detectors(environment, selected):
     """从已经准备的检测器中冻结本次工具可查询的名单。"""
     if selected is None:
         return
     deployed = environment["detector_artifacts"]
     if not selected or len(set(selected)) != len(selected) or set(selected) - deployed.keys():
         raise ValueError(f"--detectors requires unique deployed IDs; available: {', '.join(deployed)}")
-    frozen = environment.get("agent_detectors", list(deployed))
-    if resume and set(selected) != set(frozen):
-        raise ValueError("--resume must preserve the detector selection of the saved investigation")
-    if not resume:
-        environment["agent_detectors"] = list(selected)
+    environment["agent_detectors"] = list(selected)
 
 
 def prepare_agent_environment(
-    settings, job, *, source_run=None, start_window=1, window_count=None, reuse_detectors_from=None, detector_gpu=None, detector_python=None
+    settings, job, *, window_count=None, reuse_detectors_from=None, detector_gpu=None, detector_python=None
 ):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
-    if source_run or reuse_detectors_from:
+    if reuse_detectors_from:
         if detector_gpu is not None or detector_python is not None:
-            raise ValueError("cached detector branches do not launch detectors; omit --detector-gpu and --detector-python")
-        return prepare_agent_branch(
-            settings, source_run or reuse_detectors_from, start_window, window_count, restore_investigation=bool(source_run)
-        )
-    if start_window != 1:
-        raise ValueError("--from-window after 1 requires --source-run")
+            raise ValueError("cached investigations do not launch detectors; omit --detector-gpu and --detector-python")
+        return prepare_cached_investigation(settings, reuse_detectors_from, window_count)
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
     runtime = load_yaml(resource_root() / "configs/execution.yaml")["detector_inference"]
@@ -167,7 +159,6 @@ def prepare_agent_environment(
         tool_limits=settings["tool_limits"],
         tool_execution=settings["tool_execution"],
         resource_hashes={},
-        start_window=start_window,
         window_count=window_count,
     )
     task.resource_hashes.update(
@@ -205,31 +196,23 @@ def prepare_agent_environment(
     return task
 
 
-def prepare_agent_branch(settings, source_run, start_window, window_count, *, restore_investigation=True):
-    """选择任意模型复用既有线索；从第 x 窗开始跑 n 窗，x=10、n=1 只跑第 10 窗。"""
+def prepare_cached_investigation(settings, source_run, window_count):
+    """复用既有检测器线索，从第一个窗口开始建立全新调查。"""
     source_run = Path(source_run).resolve()
     previous = load_yaml(MethodPaths(source_run, "agent").results / "config.yaml")
     if (previous["task"]["partition"], previous["prepare_path"]) != (settings["partition"], settings["prepare_path"]):
         raise ValueError("source investigation uses a different dataset or prepare_path")
-    source_checkpoint = None
-    if restore_investigation:
-        source_checkpoint = MethodPaths(source_run, "agent").runtime / "checkpoints" / f"win-{start_window:06d}.json"
-        state = read_json(source_checkpoint)
-        cache_root = state["environment"]["detector_store"]
-    else:
-        if start_window != 1:
-            raise ValueError("cache-only new investigations start at window 1")
-        cache_root = previous["environment"]["execution"].get("cache_root") or str(source_run / "runtime/environment/windows")
+    cache_root = previous["environment"]["execution"].get("cache_root") or str(source_run / "runtime/environment/windows")
     latest = read_json(Path(cache_root) / "latest.json")["sequence"]
-    if window_count is not None and start_window + window_count - 1 > latest:
+    if window_count is not None and window_count > latest:
         raise ValueError("requested windows exceed the saved detector clues")
     task = EpisodeTask.model_validate(
         {
             **previous["task"],
             "resource_hashes": {**previous["task"]["resource_hashes"], "tool_registry": default_registry(previous["task"]["tool_limits"]).hash},
             "run_id": settings["run_id"],
-            "episode_id": f"{source_checkpoint or source_run}#windows/{start_window}+{window_count or 'all'}",
-            "start_window": start_window,
+            "episode_id": f"{source_run}#windows/1+{window_count or 'all'}",
+            "start_window": 1,
             "window_count": window_count,
             "budgets": settings["budgets"],
         }
@@ -243,7 +226,6 @@ def prepare_agent_branch(settings, source_run, start_window, window_count, *, re
         "model_name": settings["model_profile"],
         "task": task.model_dump(),
         "environment": environment,
-        "source_checkpoint": str(source_checkpoint) if source_checkpoint else None,
         "task_family_id": previous.get("task_family_id") or str(source_run.resolve()),
         "evaluation": previous["evaluation"],
         **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent")},
@@ -481,12 +463,12 @@ class TimeGatedReplayEngine:
 class WindowPipeline:
     """独占 detector 状态，最多计算调用方请求的下一个窗口。"""
 
-    def __init__(self, env, store_root=None):
+    def __init__(self, env):
         """初始化独立检测窗口执行器，并恢复已提交的窗口状态。"""
         self.env = env
         self.runtime = env._detector_runtime
         self.replay = TimeGatedReplayEngine(env.adapter, env.task)
-        root = store_root or env._storage_root
+        root = env._storage_root
         if root is None:
             self.temporary = TemporaryDirectory(prefix="apt-windows-")
             root = self.temporary.name
@@ -536,9 +518,13 @@ class WindowPipeline:
         if sequence > len(self.replay.windows):
             return None
         self.advance(sequence)
-        if self.requested == sequence:
-            self.future.result()
+        wait_started_at = utc_time(time.time_ns())
+        wait_started = time.perf_counter()
+        preparation = self.future.result() if self.requested == sequence else None
+        preparation_wait_ms = (time.perf_counter() - wait_started) * 1000 if self.requested == sequence else 0.0
+        wait_completed_at = utc_time(time.time_ns())
         began = time.perf_counter()
+        read_started_at = utc_time(time.time_ns())
         window = self.store.window(sequence)
         replay = copy.copy(self.replay)
         replay.nodes = set()
@@ -549,17 +535,24 @@ class WindowPipeline:
         view.rows = window["scores"]
         view.score_store = self.store
         view.backends = {}
-        telemetry = window["telemetry"]
+        telemetry = {**window["telemetry"], "preparation_wait_ms": preparation_wait_ms,
+                     "preparation_wait_started_at_utc": wait_started_at, "preparation_wait_completed_at_utc": wait_completed_at}
+        if preparation is not None:
+            telemetry = {**telemetry, "preparation": preparation}
         if self.cache_only:
+            cache_seconds = time.perf_counter() - began
             telemetry = {
                 **telemetry,
                 "profile": "warm_cached",
                 "warm_cached": True,
                 "direct_inference": False,
                 "all_detectors_ms": 0.0,
+                "source_read_ms": 0.0,
                 "detectors": [],
-                "cache_read_ms": (time.perf_counter() - began) * 1000,
+                "cache_read_ms": cache_seconds * 1000,
                 "cache_source": str(self.store.root),
+                "preparation": {"started_at_utc": read_started_at, "completed_at_utc": utc_time(time.time_ns()),
+                                "cache_read_seconds": cache_seconds, "total_seconds": cache_seconds},
             }
         return window["manifest"], replay, view, telemetry
 
@@ -573,11 +566,13 @@ class WindowPipeline:
     def _compute(self):
         """读取下一窗口并完成四路评分，再原子保存结果与恢复状态。"""
         began = time.perf_counter()
+        started_at = utc_time(time.time_ns())
         manifest = self.replay.advance()
         if manifest is None:
             return
         source_ms = (time.perf_counter() - began) * 1000
         telemetry = self.runtime.advance_window(self.replay.window_start, self.replay.window_end, self.replay.batch)
+        detectors_finished = time.perf_counter()
         telemetry["source_read_ms"] = source_ms
         window = {
             "manifest": manifest,
@@ -588,6 +583,10 @@ class WindowPipeline:
             "input_edge_ids": [edge.edge_id for edge in self.replay.batch],
         }
         self.store.commit(self.replay.sequence, window, {"replay": self.replay.snapshot(), "detector": self.runtime.snapshot()})
+        completed = time.perf_counter()
+        return {"started_at_utc": started_at, "completed_at_utc": utc_time(time.time_ns()),
+                "source_read_seconds": source_ms / 1000, "detector_seconds": detectors_finished - began - source_ms / 1000,
+                "publication_seconds": completed - detectors_finished, "total_seconds": completed - began}
 
 
 class APTStreamEnv:
@@ -624,8 +623,8 @@ class APTStreamEnv:
         """设置窗口结果和恢复状态的存储位置。"""
         self._storage_root = Path(root)
 
-    def reset(self, task, *, defer_window=False):
-        """绑定任务并重置调查状态，可延迟打开首个窗口。"""
+    def reset(self, task):
+        """绑定任务并重置调查状态，打开首个窗口。"""
         self._stop_prefetch()
         self.detectors = self._detector_runtime
         if task.partition != self.adapter.partition or task.partition != self.detectors.partition:
@@ -662,9 +661,8 @@ class APTStreamEnv:
         self.manifest = None
         self.window_started_monotonic = time.perf_counter()
         self.previous_window_finished_monotonic = self.window_started_monotonic
-        if not defer_window:
-            self._window_pipeline = WindowPipeline(self)
-            self._advance_window()
+        self._window_pipeline = WindowPipeline(self)
+        self._advance_window()
         return self.observe()
 
     @property
@@ -877,53 +875,6 @@ class APTStreamEnv:
             state["detector_store"] = str(self._window_pipeline.store.root)
             state["pending_advance"] = self.pending_advance
         return state
-
-    def restore(self, state, retry_execution_error=False):
-        """恢复已提交的调查状态，按显式选项重试执行故障。"""
-        self._stop_prefetch()
-        if task_inputs(state["task"]) != task_inputs(self.task.model_dump()):
-            raise ResumeStateMismatch("resume task mismatch")
-        self.detectors = self._detector_runtime
-        self.replay = TimeGatedReplayEngine(self.adapter, self.task)
-        source_root = Path(state["detector_store"])
-        # 同一运行和独立续跑都引用已提交线索；不复制源缓存。
-        self._window_pipeline = WindowPipeline(self, store_root=source_root)
-        sequence = state["replay"]["sequence"]
-        prepared = self._window_pipeline.take(sequence)
-        if prepared is not None:
-            self.manifest, self.replay, self.detectors, restored_timing = prepared
-        self.pending_advance = state["pending_advance"]
-        if self.prefetch and not state["counters"]["done"]:
-            self._window_pipeline.advance(sequence + 1)
-        self.detector_window_timings = copy.deepcopy(state["detector_window_timings"])
-        self.restored_window_timing = restored_timing if prepared is not None else None
-        self.last_result = ToolResult.model_validate(state["last_result"]) if state.get("last_result") else None
-        self.page_keys = dict(state["page_keys"])
-        self.page_queries = copy.deepcopy(state["page_queries"])
-        self.observed_nodes = set(state["observed_nodes"])
-        self.observed_edges = set(state["observed_edges"])
-        self.evidence = {k: EvidenceCard.model_validate(v) for k, v in state["evidence"].items()}
-        self.anomalies = {k: AnomalyCard.model_validate(v) for k, v in state["anomalies"].items()}
-        for k, v in state["counters"].items():
-            setattr(self, k, v)
-        # 显式恢复可重试策略或工具故障；保留成本和回滚后的窗口，其他终止原因不变。
-        if retry_execution_error and self.done and self.reason in {"policy_error", "tool_error"}:
-            self.done, self.reason = False, None
-
-    def start_from_snapshot(self, state, task):
-        """从指定窗口开始前的调查状态续跑，线索始终通过当前可见边界查询。"""
-        state = copy.deepcopy(state)
-        state["task"] = task.model_dump()
-        state["counters"]["done"] = False
-        state["counters"]["reason"] = None
-        state["replay"]["done"] = False
-        self.task = task
-        self.restore(state)
-        # 分支只统计本次缓存读取，不能继承源运行的真实推理耗时。
-        self.detector_window_timings = [self.restored_window_timing]
-        self.exhaustion = {name: False for name in self.exhaustion}
-        self.invalid_streak = 0
-        return self.observe()
 
     def close(self):
         """停止窗口预计算并关闭检测器与数据连接。"""

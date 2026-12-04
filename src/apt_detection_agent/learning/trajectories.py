@@ -1,4 +1,4 @@
-"""按模型名称采集完整或窗口分支轨迹，并导出逐决策 SFT 样本。"""
+"""按模型名称从头采集调查轨迹，并导出逐决策 SFT 样本。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model
 from apt_detection_agent.agent.vllm import local_execution_policy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.trace import checkpoint_document, export_checkpoint, prepare_agent_run, record_execution_devices
+from apt_detection_agent.agent.trace import prepare_agent_run, record_execution_devices
 from apt_detection_agent.environment.apt_env import cached_environment
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
@@ -69,7 +69,7 @@ def plan_batch(registry, episodes, output, models, models_config=None):
     return {"models": list(models), "jobs": jobs}
 
 
-def execute_batch(plan, output, resume=False, max_attempts=None, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
+def execute_batch(plan, output, max_attempts=None, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
     """顺序执行模型任务并记录结果，不复制既有线索或轨迹正文。"""
     paths = MethodPaths(Path(output), "trajectories")
     states, candidates = [], []
@@ -77,7 +77,7 @@ def execute_batch(plan, output, resume=False, max_attempts=None, *, llm_gpu=None
         if max_attempts is not None and len(states) >= max_attempts:
             break
         try:
-            result = run_attempt(job["config"], job["root"], resume=resume, llm_gpu=llm_gpu, detector_gpu=detector_gpu, mini_agent_gpu=mini_agent_gpu)
+            result = run_attempt(job["config"], job["root"], llm_gpu=llm_gpu, detector_gpu=detector_gpu, mini_agent_gpu=mini_agent_gpu)
             candidates.append(str(MethodPaths(Path(job["root"]), "agent").results / "candidate.json"))
             states.append({"run_id": job["run_id"], "status": "completed", "candidate": result["run_path"]})
         except Exception as exc:
@@ -89,7 +89,7 @@ def execute_batch(plan, output, resume=False, max_attempts=None, *, llm_gpu=None
     return report
 
 
-def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
+def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
     """运行指定模型并保存候选索引，完整正文只保留在窗口决策目录。"""
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])
@@ -119,7 +119,6 @@ def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None
             "context",
             "memory",
             "ablations",
-            "source_checkpoint",
             "task_family_id",
             "mini_agent",
         )
@@ -130,7 +129,7 @@ def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None
     devices, _ = agent_cuda_roles(runtime, llm_gpu if local else None, detector_gpu if native else None, mini_agent_gpu=mini_agent_gpu)
     ablation_settings(runtime.get("ablations"))
     execution_devices = {"llm": llm_gpu if local else None, "detector": detector_gpu if native else None, "mini-agent": mini_agent_gpu}
-    complete, resume = prepare_agent_run(runtime, root, resume, execution_devices=execution_devices)
+    complete = prepare_agent_run(runtime, root, execution_devices=execution_devices)
     paths.results.mkdir(parents=True, exist_ok=True)
     (paths.results / "config.yaml").write_text(yaml.safe_dump(runtime, allow_unicode=True, sort_keys=False))
     atomic_json(paths.runtime / "attempt.json", identity)
@@ -142,7 +141,7 @@ def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None
         try:
             env = get_environment(config["environment"], task, detector_gpu=detector_gpu if native else None)
             agent = get_agent(runtime, env=env, policy=policy, output=root, builder=builder, mini_agent_gpu=mini_agent_gpu)
-            generate(task, agent, source_checkpoint=config.get("source_checkpoint"), resume=resume)
+            generate(task, agent)
         finally:
             policy.close()
         record_execution_devices(root, execution_devices)
@@ -168,35 +167,13 @@ def run_attempt(config, output, resume=False, *, llm_gpu=None, detector_gpu=None
     return candidate
 
 
-def generate(task, agent, *, source_checkpoint=None, resume=False):
+def generate(task, agent):
     """直接使用选定模型调查，不按教师或学生身份分派。"""
-    return AgentRunner(agent=agent).run(task, resume=resume, source_checkpoint=None if resume else source_checkpoint)
-
-
-def continuation(path, run_id=None, window_count=None):
-    """第 x 窗检查点就是该窗开始前；count=1 只处理这一窗。"""
-    path, state = checkpoint_document(path)
-    source_root = Path(state["run_root"])
-    config = load_yaml(MethodPaths(source_root, "agent").results / "config.yaml")
-    task = {
-        **state["environment"]["task"],
-        "run_id": run_id or f"branch-win-{state['window_index']:06d}",
-        "start_window": state["window_index"],
-        "episode_id": f"{path}#windows/{state['window_index']}+{window_count or 'all'}",
-        "window_count": window_count,
-    }
-    task = EpisodeTask.model_validate(task).model_dump()
-    config.update(
-        task=task,
-        task_family_id=config.get("task_family_id") or str(source_root.resolve()),
-        source_checkpoint=str(path),
-        environment=cached_environment(config["environment"], task, state["environment"]["detector_store"]),
-    )
-    return config
+    return AgentRunner(agent=agent).run(task)
 
 
 def main():
-    """统一分派按模型采集、窗口分支、检查点导出及 SFT 筛选。"""
+    """统一分派从头按模型采集、批量执行及 SFT 筛选。"""
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     generate_parser = sub.add_parser("generate")
@@ -206,7 +183,6 @@ def main():
     generate_parser.add_argument("--datasets_name", required=True)
     generate_parser.add_argument("--exp_name", required=True)
     generate_parser.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
-    generate_parser.add_argument("--resume", action="store_true")
     generate_parser.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int)
     generate_parser.add_argument("--llm-gpu", nargs="+", action="extend", type=int, help="本地LLM物理卡列表，数量等于TP")
     generate_parser.add_argument("--detector-gpu", type=int, help="原生检测器必填的物理 GPU 编号")
@@ -219,7 +195,6 @@ def main():
     batch.add_argument("--exp_name", required=True)
     batch.add_argument("--execute", action="store_true")
     batch.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
-    batch.add_argument("--resume", action="store_true")
     batch.add_argument("--max-attempts", type=int)
     batch.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int)
     batch.add_argument("--llm-gpu", nargs="+", action="extend", type=int, help="本批本地LLM物理卡列表，数量等于TP")
@@ -233,31 +208,16 @@ def main():
     select.add_argument("--review-receipt")
     select.add_argument("--label-metadata", required=True)
     select.add_argument("--universe-path", type=Path, required=True)
-    checkpoint = sub.add_parser("checkpoint")
-    checkpoint.add_argument("--run", required=True)
-    checkpoint.add_argument("--window", type=int, required=True, help="第 x 窗开始调查前的检查点；不是完成该窗后的状态")
-    checkpoint.add_argument("--output", required=True)
-    construct = sub.add_parser("construct")
-    construct.add_argument("--checkpoints", required=True)
-    construct.add_argument("--window-count", type=int, required=True, help="从每个检查点对应窗口开始跑 n 窗；10/1 只跑第 10 窗")
-    construct.add_argument("--output", required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args())))
-    if args.command == "checkpoint":
-        print(export_checkpoint(args.run, args.window, args.output))
-        return
-    if args.command == "construct":
-        paths = json.loads(Path(args.checkpoints).read_text())
-        atomic_json(args.output, [continuation(path, window_count=args.window_count) for path in paths])
-        return
     if args.command == "batch":
         episodes = [row for row in json.loads(Path(args.episodes).read_text()) if row["task"]["partition"] == args.datasets_name]
         output = agent_root(args.datasets_name, args.exp_name)
         plan = plan_batch(load_yaml(args.config), episodes, output, args.model, args.models_config)
         for job in plan["jobs"]:
-            select_ablations(job["config"], args.ablation, args.resume)
+            select_ablations(job["config"], args.ablation)
         print(
             json.dumps(
-                (execute_batch(plan, output, args.resume, args.max_attempts, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu) if args.execute else plan), ensure_ascii=False, indent=2
+                (execute_batch(plan, output, args.max_attempts, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu) if args.execute else plan), ensure_ascii=False, indent=2
             )
         )
         return
@@ -265,12 +225,12 @@ def main():
         config = load_yaml(args.config)
         settings = model_settings(load_yaml(resource_root() / "configs/agent.yaml"), args.model, args.models_config)
         config.update({key: settings[key] for key in ("policy", "context", "memory", "ablations")})
-        select_ablations(config, args.ablation, args.resume)
+        select_ablations(config, args.ablation)
         config.update(model_name=args.model, exp_name=args.exp_name)
         config["task"]["run_id"] = f"{args.exp_name}-{args.datasets_name}"
         config["environment"]["task"] = config["task"]
         agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu)
-        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), args.resume, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu), ensure_ascii=False, indent=2))
+        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu), ensure_ascii=False, indent=2))
         return
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)

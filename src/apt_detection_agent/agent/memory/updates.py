@@ -89,7 +89,7 @@ def update_investigation(memory, case, operation, a, env):
     elif operation in {"note", "revise_note"}:
         seen = set()
         for item in a["notes"]:
-            nid = item["note_id"] if operation == "revise_note" else f"NOTE-{env.decisions:06}-{len(memory.notes):06}"
+            nid = item["note_id"] if operation == "revise_note" else f"NOTE-{len(memory.notes) + 1:06}"
             if nid in seen:
                 raise PublicValidationError("duplicate_note_in_request")
             seen.add(nid)
@@ -115,7 +115,7 @@ def update_investigation(memory, case, operation, a, env):
         old = memory.tasks.get(tid, {})
         if operation == "revise_task" and (not old or old["case_id"] != cid):
             raise PublicValidationError("task_not_in_case")
-        tid = tid or f"TASK-{env.decisions:06}-{len(memory.tasks):06}"
+        tid = tid or f"TASK-{len(memory.tasks) + 1:06}"
         task = {
             "state": "ready",
             **old,
@@ -179,7 +179,7 @@ def resolve_alert_id(alerts, cid):
 def update_alert(memory, case, operation, a, env):
     """核对逐节点原始依据，发布、修改或撤回告警并更新案件判断。"""
     cid, now = case["case_id"], env.visible_until
-    aid = f"ALERT-{env.decisions:06}-{len(memory.alerts):06}" if operation == "publish" else a.get("alert_id") or resolve_alert_id(memory.alerts, cid)
+    aid = f"ALERT-{len(memory.alerts) + 1:06}" if operation == "publish" else a.get("alert_id") or resolve_alert_id(memory.alerts, cid)
     prior = memory.alerts.get(aid)
     if operation != "publish" and (not prior or prior["case_id"] != cid or prior["status"] != "active"):
         raise PublicValidationError("invalid_alert_transition")
@@ -231,8 +231,6 @@ def update_alert(memory, case, operation, a, env):
         alert["nodes"] = a["nodes"]
         if operation == "update":
             alert["changes"] = {key: a[key] for key in ("add_nodes", "edit_nodes", "remove_nodes") if key in a}
-    if operation == "publish" and "report_number" not in case:
-        case["report_number"] = 1 + max((c.get("report_number", 0) for c in memory.cases.values()), default=0)
     memory.alerts[aid] = alert
     memory.alert_history.append(deepcopy(alert))
     case["provisional_malicious_nodes"] = sorted(

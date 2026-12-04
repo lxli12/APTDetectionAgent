@@ -111,7 +111,7 @@ models:
     policy: &local_policy
       # 模型来源类型；本地模型统一使用vLLM。
       kind: local
-      # 普通Agent生成后端；vllm由run管理本机独立服务，恢复时保持冻结值。
+      # 普通Agent生成后端；vllm由run管理本机独立服务，服务设置写入本次冻结配置。
       backend: vllm
       # 本地基础模型路径；运行前必须指定真实路径。
       base_model_path: '@models.student'

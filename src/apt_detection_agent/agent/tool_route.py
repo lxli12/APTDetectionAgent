@@ -1,4 +1,4 @@
-"""按工具操作调度临时mini-agent，投影原文并维护可恢复材料定位。"""
+"""按工具操作调度临时mini-agent，投影原文并维护同进程材料定位。"""
 
 from copy import deepcopy
 import json
@@ -19,7 +19,7 @@ INFORMATION_NEED = {
     "type": "string",
     "minLength": 1,
     "pattern": r"\S",
-    "description": "The investigation information needed from these candidate results. State the behaviors, relationships, context and counterexamples to retain. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
+    "description": "State the specific investigation question and the observations needed to resolve it: participant roles, execution or descendant links, file use, communication, context and counterexamples. This guides which original candidates to retain within the hard query scope. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation. Establish attack participation from retained evidence during investigation.",
 }
 COMPLETED = {
     "type": "object",
@@ -98,7 +98,7 @@ def route_specs(specs):
         description = spec.description
         if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
-            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. These are distinct actions; do not treat partial or empty delivery as complete coverage."
+            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. Choose the entry matching the unread information: resume_selection for remaining selection work, source_continuation for the next original-source page, and the displayed result continuation for further delivery. selection_complete describes the current candidate page; source_complete describes the original source. Preserve remaining investigation branches in existing notes/tasks."
         if spec.name == "read_records":
             description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. To read an original result page, pass only result_ref from raw_read. To continue it, pass only page_token from next_page_token. To select one known card, pass record_ids with its complete ID."
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
@@ -194,19 +194,15 @@ class ToolRoute:
             anomalies = [*anomalies, *more_anomalies]
         return payload, page, evidence, anomalies
 
-    def start(self, task, state=None):
-        """恢复与父检查点一致的来源索引、调用序号及模型状态。"""
-        state = state or {}
-        self.sources = deepcopy(state.get("sources", {}))
-        self.selection_progress = deepcopy(state.get("selection_progress", {}))
-        self.sequence = state.get("sequence", 0)
-        self.resources.update(state.get("resources", {}))
+    def start(self, task):
+        """初始化本次筛选的来源、进度和调用记录，不读取恢复状态。"""
+        self.sources = {}
+        self.selection_progress = {}
+        self.sequence = 0
         self.handler = attach_file_handler(self.paths.logs / "debug.log", logger_name="apt_detection_agent.mini-agent")
-        self.recorder = EventRecorder(self.paths.traces, task.run_id, {}, state.get("trace_sequence"), model_name=self.config["model_name"], model_context=self.builder.model_context)
+        self.recorder = EventRecorder(self.paths.traces, task.run_id, {}, model_name=self.config["model_name"], model_context=self.builder.model_context)
         if not self.shared:
             self.policy.reset(task)
-        if state.get("policy_state") is not None and not self.shared:
-            self.policy.restore(state["policy_state"], self.recorder.read())
 
     def invoke(self, env, call, call_id, executor):
         """读取原候选页后按需求筛选，精确回读保持无模型的直接路径。"""
@@ -405,12 +401,6 @@ class ToolRoute:
         shown["payload"]["selection"]["delivery_complete"] = False
         shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_records"), "continuation_tool": "read_records", "truncated": True}
         return shown
-
-    def snapshot(self):
-        """让父检查点拥有唯一恢复位置，角色检查点仅为同次快照副本。"""
-        state = {"sources": self.sources, "selection_progress": self.selection_progress, "sequence": self.sequence, "trace_sequence": self.recorder.sequence, "policy_state": None if self.shared else self.policy.snapshot(), "resources": self.resources}
-        atomic_json(self.paths.runtime / "checkpoint.json", state)
-        return state
 
     def close(self):
         """关闭子记录与独立服务，不关闭共享的主模型服务。"""

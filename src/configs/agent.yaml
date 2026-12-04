@@ -95,7 +95,7 @@ defaults:
     context_window_tokens: 262144
     # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: null
-    # 显式输出上限（含thinking）；null时按output_ratio派生，恢复时保留旧实验显式值。
+    # 显式输出上限（含thinking）；null时按output_ratio派生，实际值写入本次冻结配置。
     max_output_tokens: null
     output_ratio: 0.20
     # 主调查按完整输入装入材料的软目标，独立于摘要触发比例。

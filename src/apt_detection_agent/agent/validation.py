@@ -123,7 +123,7 @@ class ActionValidator:
                 raise PublicValidationError(
                     "new_case_id_is_generated: omit case_id for {\"operation\": \"open\"} and use the generated case_id returned after success"
                 )
-            focus = f"CASE-{env.decisions:06}"
+            focus = f"CASE-{len(memory.cases) + 1:06}"
         if name in MEMORY_TOOLS or (name == "read_memory" and args["operation"] in {"case", "materials"}):
             if not focus:
                 raise PublicValidationError("case_id_required: choose an existing case or open one")

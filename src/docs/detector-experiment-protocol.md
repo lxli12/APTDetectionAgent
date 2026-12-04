@@ -69,7 +69,7 @@ MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择�
 ## 统一执行与测量口径
 --datasets_name 选择具体数据集，不将研究划分作为检测器训练门禁。每个数据集训练仅开放 benign train/val；测试日期由环境日历独立读取。preprocessing/featurization.py 不导出测试特征，detectors/features/ 保留四方法的特征计算。训练与校准生成冻结资源后停止。
 
-独立测试和 Agent 共用完整十五分钟回放及冻结窗口推理实现；独立测试每次通过 `--detector_name`、`--gpu` 指定一个方法，Agent 仍按配置并发四路。测试结束后加载标签，复用 metrics.py 报告固定节点总体上的混淆矩阵、Precision/Recall/F1/MCC、逐攻击节点覆盖和命中、首个攻击开始后的异常窗口发布延迟。未检出延迟为 null；没有边标签或完整攻击链标注时，不宣称能够计算边级攻击效果或完整链恢复指标。
+独立测试和 Agent 共用完整十五分钟回放及冻结窗口推理实现；独立测试每次通过 `--detector_name`、`--gpu` 指定一个方法，Agent 仍按配置并发四路。测试结束后加载标签，复用 metrics.py 报告固定节点总体上的混淆矩阵、Precision/Recall/F1/MCC、逐攻击节点覆盖和命中。独立 detector 的时延是首个攻击开始后的异常窗口发布差；项目 Agent 使用首次正确告警的累计调查工作时间，具体边界见[架构说明](architecture.md)，两种时间不能直接比较。未检出延迟为 null；没有边标签或完整攻击链标注时，不宣称能够计算边级攻击效果或完整链恢复指标。
 
 `results/shared/resources.json` 记录共享准备入口首次调用开销；各方法 `resources.json` 将方法预处理与训练校准开销分开。已有产物复用开销不能冒充原始构建成本。CPU RSS 为 50 ms 采样峰值，训练 CUDA 为当前阶段 PyTorch 峰值；独立测试报告模型装载、完整窗口推理、总流程耗时、超出 900 秒的窗口数及进程资源峰值。窗口语义通过不代表双 A800 实时吞吐已经达标，真实硬件性能仍需实测。
 

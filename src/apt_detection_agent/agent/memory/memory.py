@@ -249,7 +249,6 @@ class MemoryController:
         return [
             {
                 "case_id": cid,
-                "report_number": self.cases[cid].get("report_number"),
                 "question": self.cases[cid]["question"],
                 "status": self.cases[cid]["status"],
                 "shared_entities": shared,

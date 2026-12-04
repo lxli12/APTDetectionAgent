@@ -154,7 +154,7 @@ def append_versions(records, state, *, source, event_time, case_ids):
 
 
 def record_heads(records):
-    """从已有版本记录恢复轻量索引，不把缓存重复写入检查点。"""
+    """从已有版本记录重建轻量索引，不复制领域记录。"""
     heads = {}
     for row in records:
         key = row["collection"], row["record_id"]

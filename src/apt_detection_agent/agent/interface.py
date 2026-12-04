@@ -31,8 +31,8 @@ class StepResult:
 class Agent(Protocol):
     """教师、推理和学习共用的调查生命周期接口。"""
 
-    def reset(self, task, *, resume: bool = False, source_checkpoint=None) -> dict:
-        """初始化或恢复指定调查任务。"""
+    def reset(self, task) -> dict:
+        """从头初始化指定调查任务。"""
         ...
 
     def step(self) -> StepResult:
@@ -228,16 +228,12 @@ class Environment(Protocol):
         """对新窗口匹配前瞻记忆条件。"""
         ...
 
-    def start_from_snapshot(self, state: dict, task) -> dict:
-        """从已验证状态启动独立续跑任务。"""
-        ...
-
     def close(self) -> None:
         """释放回放和检测器资源。"""
         ...
 
-    def reset(self, task, *, defer_window: bool = False) -> dict:
-        """重置任务状态，可延迟首窗发布。"""
+    def reset(self, task) -> dict:
+        """重置任务状态并发布首个窗口。"""
         ...
 
     def observe(self) -> dict:
@@ -270,8 +266,4 @@ class Environment(Protocol):
 
     def snapshot(self) -> dict:
         """导出环境和已提交窗口状态。"""
-        ...
-
-    def restore(self, state, retry_execution_error=False) -> None:
-        """恢复已提交状态，可显式重试执行故障。"""
         ...

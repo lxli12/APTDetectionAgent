@@ -15,11 +15,11 @@
 
 工具由注册表唯一维护 name、description、parameters，按稳定顺序通过请求独立的 tools 字段提供。system 维护固定调查目标、证据原则、跨工具选择标准和输出结构；具体工具用法、参数及结果语义由 tools 维护，不复制完整参数合同。摘要调用没有工具目录，只返回 summary。
 
-## System prompt 的报告要求
+## System prompt 的告警要求
 
 system prompt 要求 Agent 及时通过 manage_alert 提交有证据支持的节点 UUID、逐节点角色与来源，并维护事件范围、行为解释、关联案件和未决问题。只在 prose、笔记或摘要里提到实体不算检测提交；检测器异常分数也不直接构成恶意依据。首次告警不结束调查，后续在原案件内修订。
 
-最终报告按 `# Attack N` 显示案件，编号由案件的 report_number 派生；身份与评价口径以 architecture.md 为准。模型不猜数据集 campaign_id，不自行重排报告编号，不每步重写完整报告。每步仍输出唯一原生工具调用，运行结束由报告渲染器读取已提交状态生成 Markdown，不新增 report 工具或第二种输出协议。context 分区由输入结构和 memory.md 定义，system 不重复布局及完整参数合同；示例只用格式占位，不使用数据集内容。
+正式输出是 Agent 提交的告警及其版本，不生成最终 Markdown 报告，不将 Case 编号解释为 Attack。模型不猜数据集 campaign_id；每步仍输出唯一原生工具调用。context 分区由输入结构和 memory.md 定义，system 不重复布局及完整参数合同；示例只用格式占位，不使用数据集内容。
 
 System 按身份、Gaol、Doing tasks、Using your tools、Style 组织。Gaol 说明攻击参与节点的预测目标、告警所需内容和实际计入口径；工具部分只指导选择，不重复工具定义和参数合同。固定 prompt 不写当前时间、进度或服务器路径，运行信息由 user 上下文提供。
 
@@ -37,7 +37,7 @@ System 按身份、Gaol、Doing tasks、Using your tools、Style 组织。Gaol �
 
 ## Detector 与定向取证
 
-新实验默认部署 `velox orthrus nodlink magic`。在 `bash scripts/run_agent.sh prepare` 后追加 `--detectors magic orthrus` 可以只部署这两个方法；在 `run` 后追加同一选项可以从已部署方法中选择本次 Agent 可查的子集。仅在 run 筛选时，底层仍按 prepare 的名单推理。恢复实验沿用已保存的选择。复用已有评分缓存时，可选方法限于源实验已部署的集合。
+新实验默认部署 `velox orthrus nodlink magic`。在 `bash scripts/run_agent.sh prepare` 后追加 `--detectors magic orthrus` 可以只部署这两个方法；在 `run` 后追加同一选项可以从已部署方法中选择本次 Agent 可查的子集。仅在 run 筛选时，底层仍按 prepare 的名单推理。本次选择写入冻结配置。复用已有评分缓存时，可选方法限于源实验已部署的集合。
 
 MAGIC 和 ORTHRUS 都发布节点卡。`scored_node_uuids` 是得到分数的节点，`node_uuids` 还可包含本页展示事件的另一端。MAGIC 附上该节点本窗关联的原始事件；ORTHRUS 附上产生该节点最大损失的事件。原始事件按卡片成员分页，定向评分查询只返回分数与评分范围。
 
@@ -56,7 +56,7 @@ read_audit_events 在可见范围按事件与端点条件过滤后分页，不�
 
 ## 案件、任务与记忆工具
 
-结案（manage_case operation=close）直接要求outcome、conclusion和sources；完成任务（update_investigation operation=revise_task,state=done）直接要求conclusion和sources，不再接受conclusion_note_id或completion_note_id。来源格式为[{"record_id":"EV-..."}]，需已实际读取；案件与任务保存相同结论正文及引用，最终报告实际消费这些字段。无笔记组也使用同一合同。
+结案（manage_case operation=close）直接要求outcome、conclusion和sources；完成任务（update_investigation operation=revise_task,state=done）直接要求conclusion和sources，不再接受conclusion_note_id或completion_note_id。来源格式为[{"record_id":"EV-..."}]，需已实际读取；案件与任务保存相同结论正文及引用，供后续调查读取和检索。无笔记组也使用同一合同。
 
 新建笔记用 operation=note，只填内容、判断与来源；新建任务用 operation=task，只填问题及必要的状态、等待条件和已有来源。新建 schema 不提供 note_id/task_id；程序生成编号并通过记忆变更返回。修改笔记用 revise_note 选择已有笔记；修改当前任务用 revise_task，程序从当前案件推导任务 ID，只有选择其他任务时才提供已有 task_id。新建案件同样不提供 case_id。case_id 仍可用于选择已有案件，hypothesis_ids、sources 等表示已有来源，不能从文本自动猜测；同批新建的笔记不能立刻被另一更新引用。
 
@@ -125,7 +125,7 @@ GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调�
 
 `defaults.budgets.consecutive_rejection_reminder_interval` 默认为5。连续失败达到该次数后，模型输入的 `scope.loop_control.correction_reminder` 要求重新阅读所选工具的完整描述、JSON参数schema及最新feedback，修正请求或改用其他可用工具/动作。成功执行清零；新窗口清零。提醒持续到成功或窗口切换，不限制工具目录、不强制调用 'advance_time'，不自动推进窗口或因失败次数停止。
 
-这次任务和循环控制合同更新使用检查点5.0；历史检查点及冻结配置不修改，旧实验使用其精确历史源码恢复。
+当前调查不保存恢复检查点；历史检查点及冻结配置不修改，旧实验使用其精确历史源码恢复。
 
 ## mini-agent候选页与部分筛选
 
@@ -133,7 +133,7 @@ GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调�
 
 查询续页token绑定原工具、原information_need、查询条件、时间范围及可见边界；续页不重新套用当前窗口或默认页大小。mini-agent每批接收明确的当前页范围和批内编号，无需凭对话记忆推断位置。
 
-筛选中断时返回此前成功选择的原文，`selection_complete=false`，`reading_progress.processed`只计成功完成的候选；失败批次不计为已处理，空交付不表示没有相关信息。保存选择及进度到父检查点。`resume_selection`继续当前查询页且跳过成功批次，普通结果页的next_page_token也指向该恢复入口；`source_continuation`独立指向下一查询页，`raw_read`用于无筛选回读当前原始页。原查询失败仍是查询失败，不伪装成部分成功。
+筛选中断时返回此前成功选择的原文，`selection_complete=false`，`reading_progress.processed`只计成功完成的候选；失败批次不计为已处理，空交付不表示没有相关信息。选择及进度保留在同进程路由状态中，不保存恢复检查点。`resume_selection`继续当前查询页且跳过成功批次，普通结果页的next_page_token也指向该恢复入口；`source_continuation`独立指向下一查询页，`raw_read`用于无筛选回读当前原始页。原查询失败仍是查询失败，不伪装成部分成功。
 
 内部子模型请求失败、格式纠正耗尽或单个候选装不进context，都作为本次筛选中断反馈交回主Agent；不丢弃此前结果，也不因此结束实验。该反馈通过action_feedback生成，实验轨迹记录origin=tool_feedback，主Agent输入不增加origin字段。部分筛选带失败反馈时仍计入主循环连续失败提醒，避免因已交付部分材料而清空失败计数；模型语义澄清报告的合同另按确认方案实施。
 
@@ -154,4 +154,18 @@ mini-agent 返回 {"status":"completed","selected_indices":[]} 表示可判断�
 
 ### 告警修订和实时产物
 
-发布回执提供告警 ID 和版本。修订可提交 add_nodes、edit_nodes、remove_nodes 和变化的 summary，移除项包含 node_uuid 和 reason。未指定 alert_id 时仅在目标案件的有效告警唯一时解析。每次提交后 predictions/agent/alerts.json 提供最新状态，含已撤回告警。决策 trace 中相同系统消息和工具定义按内容寻址，回放时还原。复制调用供回放时，同时复制对应角色 traces 目录下的 calls/、shared/ 和 run.json。
+发布回执提供告警 ID 和版本。修订可提交 add_nodes、edit_nodes、remove_nodes 和变化的 summary，移除项包含 node_uuid 和 reason。未指定 alert_id 时仅在目标案件的有效告警唯一时解析。每次提交后 predictions/agent/investigation/alert_history/<alert_id>/version-000001.json 等保存每个完整版本，便于独立阅读和比较；最大版本即当前状态，包含撤回，不额外写全量 alerts.json。决策 trace 中相同系统消息和工具定义按内容寻址，回放时还原。复制调用供回放时，同时复制对应角色 traces 目录下的 calls/、shared/ 和 run.json。
+
+Trace 事件先在内存中累积；每个决策在 decision_end、每个摘要在 context_compaction、显式中断在 decision_interrupted 时各写一次调用 JSON，不逐事件重写。窗口事件在切窗或收尾时一次写入 window.json；mini-agent 重复进入同窗不重置调用编号。已结束调用的路径及事件引用保持原格式，后续查询、训练和评估直接读取。进程被强制终止时，未结束调用及尚未写出的窗口事件可能缺失，不为调查续跑保存半轮检查点。
+
+## 调查角色、覆盖与提交约定
+
+system prompt 按实体角色组织已获支持的攻击范围：承载被利用执行、执行攻击和延续行为的进程实例；投递或执行载荷、脚本、加载代码、具有攻击功能的配置/数据及输出等文件实体；参与执行、控制或传输的通信实体。文件与运行它的进程分别判断；通信角色由真实地址、端口、方向和事件解释，保留本地、远程或尚未解析的信息。普通名称的实体按具体行为与因果关系判断。节点自己的行为、时间、来源和关联证据用于解释参与角色。
+
+四个默认 detector 的具体调查用途唯一维护于 configs/detectors/ 下各自 spec.description，经公开能力目录进入 environment.detector_catalog。VELOX 提供语义关系预测损失对应的具体交互；ORTHRUS 提供时序邻域交互评分及每实体最高关联边线索；NODLINK 提供进程行为表示偏离及文本身份到 UUID 的候选，原始事件另查；MAGIC 提供节点类型、关系类型与连接结构的嵌入距离及原始关联事件。Agent 结合问题、已有方法/时间范围和能力目录选取信息，或者直接回查事件；不预设调用顺序或攻击类型专长。方法间的一致和差异由实际行为解释，分数按各自粒度与阈值理解。
+
+已知交互后，沿执行来源、派生、文件使用和通信关系继续取证，可以发现分数普通或缺少评分的参与实体。information_need 说明具体问题，以及需要保留的参与角色、关系、背景和反证。mini-agent 只在既定查询范围选择原文。区分当前候选页的 selection_complete、原始来源的 source_complete 和主上下文展示续页，使用相应返回入口继续。分页完成只说明相应读取范围，分支状态由实际调查证据决定。
+
+沿用 Note/Task 字段保存未读分支：在 text/question 中说明候选实体或关系、缺少的证据、时间范围及下一读取或续页入口；已发布数据即可执行的工作使用 ready，依赖未来观察使用 waiting 与 wake。保留原字段消费者，不新增任务协议或逐节点检查。
+
+Alert summary 简述攻击假设、已确认行为链、当前范围和未决部分；nodes[].reason 简述角色、已观察行为和参与依据，sources 引用支持该节点的已展示原始 EV。根据已读材料核对入口、执行/派生、攻击相关文件及通信角色，将已有支持落实为告警节点，将未决部分落实为调查问题。同一假设的新发现更新原 alert_id；独立假设说明独立依据及与既有发现的关系；关系未决时记录假设及下一步。相同调查问题沿用既有 Case。本轮沿用原结案校验，不改变重复案件的结案方式。

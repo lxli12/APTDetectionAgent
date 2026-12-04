@@ -13,10 +13,10 @@ class AgentRunner:
         """绑定已完成组件装配的 Agent。"""
         self.agent = agent
 
-    def run(self, task, resume=False, source_checkpoint=None):
+    def run(self, task):
         """从初始化持续执行单步到结束，异常时清理并保留原始失败。"""
         try:
-            self.agent.reset(task, resume=resume, source_checkpoint=source_checkpoint)
+            self.agent.reset(task)
             while True:
                 result = self.agent.step()
                 if result.done:
@@ -56,7 +56,7 @@ class LoopControl:
         self.consecutive_rejection_count = 0
 
     def snapshot(self):
-        """导出可恢复的窗口和连续失败状态。"""
+        """导出运行报告使用的当前窗口和连续失败计数。"""
         return asdict(self)
 
     def observation(self, budgets):

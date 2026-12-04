@@ -9,6 +9,7 @@ from statistics import mean, pstdev
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import maximum_weight_matching
+from apt_detection_agent.utils.configuration import MethodPaths
 
 
 def incident_reward(predicted_incidents, attack_node_sets):
@@ -77,11 +78,12 @@ def score_run(run_path: str | Path, metadata: str | Path, universe_path: str | P
         raise ValueError("training reward requires an Agent-Train task")
     attacks, _ = load_ground_truth(metadata, task["partition"])
     if scope == "segment_new_nodes":
-        checkpoint = json.loads((Path(run_path) / "runtime/agent/checkpoint.json").read_text())
-        state = checkpoint["environment"]
-        root = Path(state["detector_store"])
+        root = Path(run["manifest"]["detector_store"])
+        timings = MethodPaths(Path(run_path), "agent").results / "window_timings.json"
+        windows = json.loads(timings.read_text())
         universe = set()
-        for index in range(task["start_window"], state["replay"]["sequence"] + 1):
+        for row in windows.values():
+            index = row["window_id"]
             window = json.loads((root / f"win-{index:06d}.json").read_text())
             universe.update(window["new_node_ids"])
         run = project_reward_nodes(run, universe)
