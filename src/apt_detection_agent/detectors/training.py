@@ -21,6 +21,7 @@ from apt_detection_agent.detectors.inference import NormalReference, ocr_scores,
 from apt_detection_agent.detectors.models import orthrus
 from apt_detection_agent.detectors.models.flash import FlashModel, flash_batches, flash_predictions, flash_scores
 from apt_detection_agent.detectors.models.magic import MagicKNN, MagicModel
+from apt_detection_agent.detectors.models.provfusion import ProvFusionModel, ProvFusionKNN, ProvFusionVoting, provfusion_scores
 from apt_detection_agent.detectors.models.nodlink import NodlinkScorer, VariationalAutoencoder
 from apt_detection_agent.detectors.models.ocr_apt import TypedOCRAPTModel
 from apt_detection_agent.detectors.models.velox import VeloxModel
@@ -29,7 +30,7 @@ from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, date_bounds, public_dataset
 from apt_detection_agent.preprocessing.events import NODE_TYPES, input_identity, prepare_source
 from apt_detection_agent.preprocessing.graph_data import get_rel2id
-from apt_detection_agent.preprocessing.featurization import featurize_velox, featurize_orthrus, featurize_nodlink, featurize_flash, featurize_magic, featurize_ocr, prepare_graph
+from apt_detection_agent.preprocessing.featurization import featurize_velox, featurize_orthrus, featurize_nodlink, featurize_flash, featurize_magic, featurize_provfusion, featurize_ocr, prepare_graph
 from apt_detection_agent.preprocessing.runtime import set_seed
 from apt_detection_agent.utils.artifacts import ResultStore, update_run
 from apt_detection_agent.utils.configuration import MethodPaths, SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, load_yaml, resource_root, cuda_device
@@ -212,6 +213,7 @@ def preparation_method(name: str):
         "nodlink": GraphPreparation,
         "flash": GraphPreparation,
         "magic": GraphPreparation,
+        "provfusion": GraphPreparation,
         "ocr_apt": OCRPreparation,
     }[name]
 
@@ -244,11 +246,17 @@ class GraphPreparation:
                 "nodlink": lambda: featurize_nodlink(graph_store, root, settings, partition),
                 "flash": lambda: featurize_flash(graph_store, root, settings),
                 "magic": lambda: featurize_magic(graph_store, root, settings, partition),
+                "provfusion": lambda: featurize_provfusion(graph_store, root, settings, partition),
             }[method]()
         with measure_resources(settings["device"]) as training_cost:
-            {"velox": train_velox, "orthrus": train_orthrus, "nodlink": train_nodlink, "flash": train_flash, "magic": train_magic}[method](
-                prepared, root, settings
-            )
+            {
+                "velox": train_velox,
+                "orthrus": train_orthrus,
+                "nodlink": train_nodlink,
+                "flash": train_flash,
+                "magic": train_magic,
+                "provfusion": train_provfusion,
+            }[method](prepared, root, settings)
         atomic_json(
             config.paths(partition, method).results / "resources.json", {"preprocessing": preprocessing_cost, "training": training_cost}
         )
@@ -260,13 +268,13 @@ class GraphPreparation:
         )
         runtime = load_yaml(resource_root() / "configs/execution.yaml")["detector_inference"]
         devices = runtime.pop("devices")
-        runtime["device"] = execution["device"] if method == "magic" else devices[method]
+        runtime["device"] = execution["device"] if method in {"magic", "provfusion"} else devices[method]
         runtime["blas_coretype"] = settings.get("blas_coretype")
         if method == "nodlink":
             runtime.update(load_yaml(MethodPaths.from_method_directory(root).results / "config.yaml")["algorithm"]["stream"])
         elif method == "orthrus":
             runtime["fuse_edges"] = settings["fuse_edges"]
-        else:
+        elif method != "provfusion":
             native = load_yaml(MethodPaths.from_method_directory(root).results / "config.yaml")["algorithm"]
             runtime["fuse_edges"] = native["fuse_edges"]
         return {
@@ -522,6 +530,112 @@ def train_magic(prepared, output, settings):
             "reference_nodes": len(detector.reference),
         },
     )
+
+
+def train_provfusion(prepared, output, settings):
+    """训练双 GMAE 与因果 MLP，以完整正常验证集冻结三路分布及原生投票。"""
+    cfg, splits = prepared
+    device = torch.device(settings["device"])
+    paths = MethodPaths.from_method_directory(output)
+    model = ProvFusionModel(cfg).to(device)
+    for name, width in (("attribute", None), ("structure", 3)):
+        _train_provfusion_mae(getattr(model, name), width, splits["train"], cfg["optimization"], paths, device, name)
+    model.eval()
+    attributes, structures, source_features, target_features, labels = [], [], [], [], []
+    with torch.no_grad():
+        for path in log_tqdm(splits["train"], "ProvFusion benign embeddings", unit="window"):
+            graph = torch.load(path, weights_only=False, map_location=device)
+            embedding = model.attribute.embed(graph, graph.x)
+            nonself = graph.edge_index[0] != graph.edge_index[1]
+            src, dst = graph.edge_index[:, nonself]
+            attributes.append(graph.x.cpu().numpy())
+            structures.append(model.structure.embed(graph, graph.x[:, :3]).cpu().numpy())
+            source_features.append(embedding[src].cpu())
+            target_features.append(embedding[dst].cpu())
+            labels.append(graph.edge_attr[nonself].cpu())
+    source_features, target_features, labels = map(torch.cat, (source_features, target_features, labels))
+    # 新日期划分按论文公式一次性计算类别权重，不沿用上游数据库的人工固定表。
+    counts = (labels > 0).sum(0)
+    weights = torch.where(counts > 0, ((len(labels) - counts) / counts.clamp_min(1)).sqrt(), 0).to(device)
+    options = cfg["causal"]
+    optimizer = torch.optim.Adam(model.causal.parameters(), lr=options["learning_rate"], weight_decay=options["weight_decay"])
+    for epoch in range(options["epochs"]):
+        model.causal.train()
+        total, batches = 0.0, 0
+        for indices in log_tqdm(
+            torch.randperm(len(labels)).split(options["batch_size"]),
+            f"ProvFusion causal epoch {epoch + 1}/{options['epochs']}",
+            unit="batch",
+            leave=False,
+        ):
+            prediction = model.causal(torch.cat((source_features[indices], target_features[indices]), dim=1).to(device))
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(prediction, labels[indices].to(device), weight=weights)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total += loss.item()
+            batches += 1
+        append_metrics(paths.logs, {"algorithm": "provfusion_causal", "epoch": epoch + 1, "step": epoch + 1, "loss": total / max(1, batches)})
+    del source_features, target_features, labels
+    model.eval()
+    paths.model_weights.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), paths.model_weights)
+    references = {"attribute": np.concatenate(attributes), "structure": np.concatenate(structures)}
+    del attributes, structures
+    structure_knn = ProvFusionKNN(references["structure"], cfg["knn"], device)
+    attribute_knn = ProvFusionKNN(references["attribute"], cfg["knn"], device)
+    validation = []
+    with torch.no_grad():
+        for path in log_tqdm(splits["validation"], "ProvFusion full benign validation", unit="window"):
+            graph = torch.load(path, weights_only=False, map_location=device)
+            validation.append(provfusion_scores(model, graph, structure_knn, attribute_knn))
+    validation = np.concatenate(validation)
+    voting = ProvFusionVoting(validation.T, cfg["voting"]).calibrate(validation)
+    paths.model_state.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        paths.knn_reference, **references, **{f"distribution_{index}": values for index, values in enumerate(voting.distributions)}
+    )
+    atomic_json(
+        paths.calibration,
+        {
+            "threshold": cfg["voting"]["minimum_votes"],
+            "source": "benign_validation",
+            "score_unit": "node_window_votes",
+            "rule": "seven_rule_voting_full_validation",
+            "dimension_thresholds": voting.thresholds.tolist(),
+            "validation_nodes": len(validation),
+        },
+    )
+    atomic_json(
+        paths.results / "fit.json",
+        {
+            "split": "train",
+            "selection_rule": "fixed_last_epoch_per_stage",
+            "selected_epochs": {"gmae": cfg["optimization"]["epochs"], "causal": options["epochs"]},
+            "reference_nodes": len(references["attribute"]),
+            "edge_class_weights": weights.cpu().tolist(),
+            "edge_class_weight_rule": "sqrt_inverse_frequency_from_current_benign_train",
+        },
+    )
+
+
+def _train_provfusion_mae(model, width, paths, config, output, device, name):
+    """逐图训练指定视图，保留 Adam 和每轮余弦学习率调度，选固定末轮。"""
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda epoch: (1 + math.cos(epoch * math.pi / config["epochs"])) * 0.5)
+    for epoch in range(config["epochs"]):
+        model.train()
+        total = 0.0
+        for path in log_tqdm(paths, f"ProvFusion {name} epoch {epoch + 1}/{config['epochs']}", unit="window", leave=False):
+            graph = torch.load(path, weights_only=False, map_location=device)
+            loss = model(graph, graph.x if width is None else graph.x[:, :width])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total += loss.item()
+        scheduler.step()
+        append_metrics(output.logs, {"algorithm": f"provfusion_{name}", "epoch": epoch + 1, "step": epoch + 1, "loss": total / len(paths)})
+    model.eval()
 
 
 def train_flash(prepared, output, settings):

@@ -418,7 +418,6 @@ class ToolRoute:
             if self.recorder:
                 self.recorder.close()
                 self.recorder = None
-                atomic_json(self.paths.results / "resources.json", {"model_context": self.builder.model_context, **self.resources})
                 atomic_json(self.paths.runtime / "run.json", {"model_name": self.config["model_name"], "status": "closed", "calls": self.sequence})
         finally:
             if self.handler is not None:

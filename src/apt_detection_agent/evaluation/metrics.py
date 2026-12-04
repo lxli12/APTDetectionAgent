@@ -181,7 +181,7 @@ def _evidence_size(alert):
     return nodes, edges
 
 
-def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None):
+def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None, *, effectiveness_only=False):
     """在固定节点总体上计算节点、攻击、告警图及检测延迟，标签不进入 Agent。"""
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
     if any(not nodes for nodes in attacks.values()):
@@ -210,26 +210,7 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
     }
     campaign_ids = sorted(attacks)
     matches = graph_matching(predictions, [attacks[key] for key in campaign_ids])
-    tp, fp, fn = len(matches), len(active) - len(matches), len(attacks) - len(matches)
-    burdens = [_evidence_size(a) for a in active]
-    node_burden = distribution([len(n) for n, _ in burdens])
-    edge_burden = distribution([len(e) for _, e in burdens])
-    graph = {
-        "agtp": tp,
-        "agfp": fp,
-        "agfn": fn,
-        "precision": ratio(tp, tp + fp),
-        "recall": ratio(tp, tp + fn),
-        "f1": ratio(2 * tp, 2 * tp + fp + fn),
-        "active_alerts": len(active),
-        "false_active_alerts": fp,
-        "evidence_nodes_per_alert_median": node_burden["median"],
-        "evidence_nodes_per_alert_p90": node_burden["p90"],
-        "evidence_edges_per_alert_median": edge_burden["median"],
-        "evidence_edges_per_alert_p90": edge_burden["p90"],
-        "total_unique_evidence_nodes": (len(set().union(*(n for n, _ in burdens))) if burdens else 0),
-        "total_unique_evidence_edges": (len(set().union(*(e for _, e in burdens))) if burdens else 0),
-    }
+    graph = alert_graph_metrics(active, attacks, matches)
     streaming, ttd_rows = time_to_detection(attacks, active, alert_history, attack_starts, campaign_ends)
     history = [_record(a) for a in alert_history]
     diagnostics = {
@@ -250,6 +231,10 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
         "diagnostics": diagnostics,
     }
 
+    if effectiveness_only:
+        streaming.update(ttd_clock="event_time_window_end_exclusive", ttd_release_interval_seconds=900)
+        return result
+
     cost, efficiency = summarize_usage(usage or {})
     result["agent_cost"] = cost
     result["streaming"].update(efficiency)
@@ -261,6 +246,30 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
         "edge_attack_classification": "not_scored_without_edge_labels",
     }
     return result
+
+
+def alert_graph_metrics(active, attacks, matches):
+    """共享告警集合匹配后的计数与证据规模计算，不引入时间或新的业务检查。"""
+    tp, fp, fn = len(matches), len(active) - len(matches), len(attacks) - len(matches)
+    burdens = [_evidence_size(a) for a in active]
+    node_burden = distribution([len(n) for n, _ in burdens])
+    edge_burden = distribution([len(e) for _, e in burdens])
+    return {
+        "agtp": tp,
+        "agfp": fp,
+        "agfn": fn,
+        "precision": ratio(tp, tp + fp),
+        "recall": ratio(tp, tp + fn),
+        "f1": ratio(2 * tp, 2 * tp + fp + fn),
+        "active_alerts": len(active),
+        "false_active_alerts": fp,
+        "evidence_nodes_per_alert_median": node_burden["median"],
+        "evidence_nodes_per_alert_p90": node_burden["p90"],
+        "evidence_edges_per_alert_median": edge_burden["median"],
+        "evidence_edges_per_alert_p90": edge_burden["p90"],
+        "total_unique_evidence_nodes": (len(set().union(*(n for n, _ in burdens))) if burdens else 0),
+        "total_unique_evidence_edges": (len(set().union(*(e for _, e in burdens))) if burdens else 0),
+    }
 
 
 def evaluate_node_submission(universe, attacks, predicted_nodes):

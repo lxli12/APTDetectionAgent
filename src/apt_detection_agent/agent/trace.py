@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from math import ceil
+from statistics import median
 import json
 from pathlib import Path
 import shutil
 
-from apt_detection_agent.environment.event_store import read_events
+from apt_detection_agent.environment.event_store import read_call_document, read_events
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.utils.configuration import MethodPaths, ResumeStateMismatch, load_yaml
 from apt_detection_agent.environment.windows import task_inputs
@@ -87,7 +90,8 @@ def completed_agent_output(paths, execution_devices):
             investigation_completed(metadata)
             and devices == execution_devices
             and "runtime" in resources
-            and "tools" in resources
+            and ("tools" in resources or ((paths.predictions / "alerts.json").is_file()
+                 and all((paths.results / f).is_file() for f in ("tool_use.json", "window_timings.json"))))
             and "cases" in investigation
             and "alerts" in investigation
         )
@@ -113,7 +117,7 @@ def run_metadata_path(root):
 def read_trace_document(path):
     """读取按窗口保存的决策目录或新格式可读导出。"""
     path = Path(path)
-    return {"events": read_events(path)} if path.is_dir() else json.loads(path.read_text())
+    return {"events": read_events(path)} if path.is_dir() else read_call_document(path)
 
 
 def iter_artifact_records(path, record=None):
@@ -125,10 +129,10 @@ def iter_artifact_records(path, record=None):
         files = sorted(path.glob("win-*/call-*.json"))
         for index, file in enumerate(files, 1):
             if record is None or record == index:
-                yield json.loads(file.read_text())
+                yield read_call_document(file)
         return
     if path.suffix == ".json":
-        value = json.loads(path.read_text())
+        value = read_call_document(path) if path.name.startswith("call-") else json.loads(path.read_text())
         if record is None:
             yield value
             return
@@ -217,3 +221,198 @@ def trace_steps(records):
                 calls.append(current)
                 current = None
     return calls
+
+
+def tool_use_report(events, registry, detectors=()):
+    """按已提交决策的原始调用统计成功数、尝试数和显式可选参数。"""
+    tools = {name: {"success": 0, "total": 0, "branches": {}} for name in registry.specs}
+
+    def leaves(schema):
+        """展开工具合同的可选调用形态。"""
+        if "oneOf" in schema:
+            for child in schema["oneOf"]:
+                yield from leaves(child)
+        else:
+            yield schema
+
+    def count(row, success):
+        """同一调用在对应维度只累计一次。"""
+        row["total"] = row.get("total", 0) + 1
+        row["success"] = row.get("success", 0) + int(success)
+
+    def select(schema, args):
+        """根据显式字段与判别值选择合同分支，包括能识别分支的失败调用。"""
+        candidates = []
+        for leaf in leaves(schema):
+            props = leaf.get("properties", {})
+            if not props:
+                continue
+            if any(
+                ("const" in prop and args[key] != prop["const"]) or ("enum" in prop and args[key] not in prop["enum"])
+                for key, prop in props.items() if key in args
+            ):
+                continue
+            forbidden = leaf.get("not", {}).get("required", [])
+            if forbidden and set(forbidden) <= args.keys():
+                continue
+            required = set(leaf.get("required", []))
+            for rule in leaf.get("allOf", []):
+                condition = rule.get("if", {}).get("properties", {})
+                if condition and all(args.get(k) == v.get("const") for k, v in condition.items()):
+                    required.update(rule.get("then", {}).get("required", []))
+            score = (len(required - args.keys()) + len(args.keys() - props.keys()), -len(required & args.keys()))
+            candidates.append((score, props, required))
+        if candidates:
+            _, props, required = min(candidates, key=lambda entry: entry[0])
+            return props, required
+        return {}, set()
+
+    def optional_paths(props, required, args, prefix=""):
+        """同一调用内嵌套数组字段按参数路径去重，忽略参数的具体值。"""
+        paths = set()
+        for key in args.keys() & props.keys():
+            path = prefix + key
+            if key not in required:
+                paths.add(path)
+            schema, value = props[key], args[key]
+            rows = value if isinstance(value, list) else [value]
+            child = schema.get("items", schema)
+            for row in rows:
+                if isinstance(row, dict):
+                    fields, needed = select(child, row)
+                    paths.update(optional_paths(fields, needed, row, path + ("[]." if isinstance(value, list) else ".")))
+        return paths
+
+    by_detector = {name: {"success": 0, "total": 0} for name in detectors}
+    rejected = unassigned = empty_pages = measured_pages = unidentified = 0
+    seen = set()
+    for event in events:
+        if event["kind"] != "decision_end":
+            continue
+        payload = event["payload"]
+        identity = payload.get("context_ref") or event.get("span_id")
+        if identity is not None and identity in seen:
+            continue
+        seen.add(identity)
+        proposal = payload.get("requested_decision")
+        action = proposal.get("action") if isinstance(proposal, dict) else None
+        if not isinstance(action, dict) or not isinstance(action.get("tool_name"), str) or action["tool_name"] not in tools:
+            unidentified += 1
+            continue
+        name = action["tool_name"]
+        args = action.get("arguments")
+        args = args if isinstance(args, dict) else {}
+        success = (payload.get("result") or {}).get("status") == "ok"
+        result = payload.get("result") or {}
+        if (result.get("feedback") or {}).get("tool_executed") is False:
+            rejected += 1
+        if success and registry.specs[name].category in {"detector", "provenance"}:
+            page = result.get("page") or {}
+            if "returned_members" in page:
+                measured_pages += 1
+                empty_pages += page["returned_members"] == 0
+            elif "start" in page and "end" in page:
+                measured_pages += 1
+                empty_pages += page["start"] == page["end"] == 0
+        if name == "query_detector":
+            resolved = (payload.get("decision") or {}).get("action") or {}
+            detector = args.get("detector_id") or (resolved.get("arguments") or {}).get("detector_id")
+            if isinstance(detector, str) and detector in by_detector:
+                count(by_detector[detector], success)
+            else:
+                unassigned += 1
+        tool = tools[name]
+        count(tool, success)
+        props, required = select(registry.specs[name].input_schema, args)
+        if set(args) == {"page_token"}:
+            branch = "page_token"
+        elif isinstance(args.get("operation"), str) and "operation" in props:
+            branch = args["operation"]
+        elif not props or "operation" in required:
+            branch = "unresolved"
+        else:
+            branch = next((key for key in ("fragment_ref", "record_ids", "result_ref", "node_uuids", "event_ids", "node_uuid", "detector_id")
+                           if key in args), "default")
+        row = tool["branches"].setdefault(branch, {})
+        count(row, success)
+        for path in optional_paths(props, required, args):
+            count(row.setdefault("optional_parameters", {}).setdefault(path, {}), success)
+    attempted = sum(row["total"] for row in tools.values())
+    successful = sum(row["success"] for row in tools.values())
+    return {"tools": tools, "by_detector": by_detector, "unassigned_detector_attempts": unassigned,
+            "totals": {"tool_calls_attempted": attempted, "tool_calls_successful": successful,
+                       "tool_calls_failed_or_invalid": attempted - successful,
+                       "rejected_before_execution": rejected, "decisions_without_registered_tool": unidentified,
+                       "measured_query_pages": measured_pages,
+                       "empty_returned_query_pages": empty_pages}}
+
+
+def durations(samples):
+    """汇总实测耗时，省略没有样本的分布。"""
+    if not samples:
+        return {}
+    ordered = sorted(samples)
+    return {"count": len(samples), "total_seconds": sum(samples), "median_seconds": median(ordered),
+            "p90_seconds": ordered[ceil(0.9 * len(ordered)) - 1]}
+
+
+def public_window(row):
+    """投影单窗公共输入、调查时段及每种检测器的实际产出。"""
+    raw = row["detector"]
+    result = {k: v for k, v in row.items() if k not in {"detector", "decision_start"}}
+    for key in ("source_read_ms", "all_detectors_ms", "publication_wait_ms", "cache_read_ms"):
+        if key in raw:
+            result[key] = raw[key]
+    measurements = {d["detector_id"]: d for d in raw["detectors"]}
+    detectors = {}
+    for name in dict.fromkeys([*measurements, *raw.get("processing", {})]):
+        measurement = measurements.get(name, {})
+        processing = raw.get("processing", {}).get(name, {})
+        detail = {k: measurement[k] for k in ("total_ms", "feature_update_ms", "state_update_ms",
+                  "inference_ms", "materialization_ms") if measurement.get(k) is not None}
+        coverage = dict(processing.get("input_coverage", measurement.get("input_coverage", {})))
+        inputs = coverage.pop("input_events", measurement.get("edge_count"))
+        if inputs is not None:
+            result.setdefault("input_events", inputs)
+            if inputs != result["input_events"]:
+                coverage["input_events"] = inputs
+        if coverage:
+            detail["input_coverage"] = coverage
+        for key, normal in (("execution", "completed"), ("input_state", "complete"), ("pending_events", 0)):
+            if key in processing and processing[key] != normal:
+                detail[key] = processing[key]
+        if "new_score_rows" in processing:
+            detail["new_score_rows"] = processing["new_score_rows"]
+        detectors[name] = detail
+    result["detectors"] = detectors
+    return result
+
+
+def window_report(windows):
+    """恢复时从已提交的窗口状态重建展示文件。"""
+    return {key: public_window(row) for key, row in windows.items()}
+
+
+def detector_resources(windows):
+    """汇总实际计算窗口的处理耗时、产出和工作进程资源峰值。"""
+    result = defaultdict(dict)
+    for window in windows.values():
+        raw = window["detector"]
+        if raw.get("warm_cached"):
+            continue
+        for item in raw["detectors"]:
+            name = item["detector_id"]
+            row = result[name]
+            processing = raw.get("processing", {}).get(name, {})
+            if processing.get("execution") == "completed":
+                row["completed_windows"] = row.get("completed_windows", 0) + 1
+            if "new_score_rows" in processing:
+                count = processing["new_score_rows"]
+                row["new_score_rows"] = row.get("new_score_rows", 0) + count
+                row["windows_with_scores"] = row.get("windows_with_scores", 0) + int(count > 0)
+            if item.get("total_ms") is not None:
+                row["processing_seconds"] = row.get("processing_seconds", 0) + item["total_ms"] / 1000
+            for key in ("peak_gpu_allocated_bytes", "peak_gpu_reserved_bytes", "peak_cpu_rss_bytes"):
+                if item.get(key) is not None:
+                    row[key] = max(row.get(key, 0), item[key])
+    return dict(result)

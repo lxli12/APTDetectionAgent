@@ -1,5 +1,7 @@
 # Agent 总体设计
 
+系统 baseline 通过独立入口保留各自作者流程；它们复用共享数据、模型接入和独立指标，不替换本项目 Agent，也不进入现有 SFT/RL 调查循环。流式与离线比较及产物隔离见 [comparisons.md](comparisons.md)。
+
 更新日期：2026-12-02。本文与 [Memory 与 Context](memory.md)、[工具设计](tools.md) 构成统一设计，对应本地实现。命令与产物操作另见 development.md 和 repository-layout.md。
 
 ## tool_route与mini-agent实施边界
@@ -46,7 +48,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 ## 上下文与语义摘要
 
-正常决策消息为 system 与 user，tools 独立声明，user 固定顺序为 environment → scope → investigation → history → observation。静态合同在前、当前边界和工作集居中、最新反馈在后。按需读取内容填入相应分区，不任意追加新区域；investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions；具体格式与按需读取位置唯一规定在 memory.md。
+正常决策消息为 system 与 user，tools 独立声明，user 固定顺序为 environment → scope → investigation → history → observation。静态合同在前、当前边界和工作集居中、最新反馈在后。按需读取内容填入相应分区，不任意追加新区域；investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → materials → pending_reads；具体格式与按需读取位置唯一规定在 memory.md。
 
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 
@@ -106,3 +108,17 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 调查输入继续使用当前状态视图，不改成完整追加式消息历史。实际可用工具由工具注册表唯一派生，作为独立tools传给模型官方模板；状态正文不重复保存工具定义。每次调查必须返回一个原生tool call，适配层只还原内部action，不生成或要求独立动作摘要。工具名称、参数、使用规则、事务、反馈与预算语义保持原有实现。历史压缩仍输出原有summary JSON，不提供调查工具。
 
 模型适配集中在agent/model_adapter.py，普通API、vLLM、模板计数、SFT导出与RL复用；上下文模块负责领域状态，模型模块负责传输，环境负责校验和执行。工具调用格式失败继续作为决策拒绝反馈，不执行半成品或默取多个调用中的第一个。
+
+### 调查资源产物
+
+Agent 的五份统计文件位于 `results/agent/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| metrics.json | 评估范围、节点与攻击及告警匹配指标、事件时间首次检出延迟汇总、评估状态 |
+| per_attack.json | 按 campaign_id 合并最终节点覆盖、首次有效告警及版本与时间、最终匹配告警 |
+| resources.json | 分别汇总主模型决策、历史摘要、mini-agent 的调用和 token、实际运行耗时与资源峰值、检测器逐方法汇总和运行配置 |
+| tool_use.json | 按工具、分支、显式可选参数和已知 detector 统计成功数、尝试数及执行前拒绝。空返回页按实际交付成员数或分页范围统计并记录可测页数。未提取节点或边的查询另计 |
+| window_timings.json | 按窗口号记录调查时段、决策数、完成状态、输入量、读取和等待耗时，以及逐检测器处理耗时、覆盖和产出 |
+
+窗口按 checkpoint 累加调查时段并排除停机等待。固定配置仅在运行汇总记录；每次决策及摘要的详细耗时和输出保存在 trace。未测阶段省略，实测零产出保留。末次节点覆盖与首次有效告警分别按各自口径计算。

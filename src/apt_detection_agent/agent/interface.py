@@ -70,6 +70,7 @@ class Memory(Protocol):
     alerts: dict
     evidence: dict
     anomalies: dict
+    pending_reads: dict
     queries: list
     alert_history: list
     provisional_snapshots: list

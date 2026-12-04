@@ -13,12 +13,11 @@ from urllib.error import HTTPError
 
 from apt_detection_agent.agent.context import ContextBudgetExceeded
 from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
-from apt_detection_agent.agent.model_adapter import GENERATION_USAGE_FIELDS
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
-from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
+from apt_detection_agent.agent.trace import CHECKPOINT_SCHEMA_VERSION, detector_resources, durations, load_checkpoint, public_window, tool_use_report, window_report
 from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.environment.tools.registry import ToolRegistry
@@ -27,7 +26,7 @@ from apt_detection_agent.environment.tools.feedback import is_contract_error, pu
 from apt_detection_agent.environment.tools.interface import ToolCall
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.runtime import ResourceMeter, timed
-from apt_detection_agent.utils.storage import digest, durable_json, utc_time
+from apt_detection_agent.utils.storage import canonical, digest, durable_json, utc_time
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -44,6 +43,9 @@ class RunState:
     initial_counters: dict
     observation: dict
     resumed: bool
+    windows: dict = field(default_factory=dict)
+    reported_windows: dict = field(default_factory=dict)
+    window_segment_started: float | None = None
     compaction_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
     source_checkpoint: str | None = None
@@ -75,6 +77,7 @@ class APTDetectionAgent:
         self._recorder = None
         self.task = None
         self.builder = context_builder
+        self.execution_devices = None
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
         self.builder.ablations = self.ablations
 
@@ -252,6 +255,12 @@ class APTDetectionAgent:
             source_checkpoint=(state.get("source_checkpoint") if resume else source_checkpoint),
             loop_control=(LoopControl(**state["loop_control"]) if resume else LoopControl()),
         )
+        run.windows = state.get("window_timings", {}) if resume else {}
+        run.window_segment_started = time.perf_counter() if resume or source_checkpoint else env.window_started_monotonic
+        durable_json(self.paths.predictions / "alerts.json", list(memory.alerts.values()))
+        if resume:
+            run.reported_windows = window_report(run.windows)
+            durable_json(self.paths.results / "window_timings.json", run.reported_windows)
         if not resume:
             self._save_checkpoint(run, window_start=True)
         if env.pending_advance:
@@ -320,9 +329,10 @@ class APTDetectionAgent:
                 return
         if (
             not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+            and self._history_needs_compaction(context)
         ):
             while self._summarize_context(run):
+                before_sections = self._section_sizes(context)
                 before_tokens = context["serialized_token_count"]
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
@@ -333,7 +343,7 @@ class APTDetectionAgent:
                     self._save_checkpoint(run)
                     env.stop("context_budget", "token")
                     return
-                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
+                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"], before_sections, self._section_sizes(context))
                 if context["serialized_token_count"] <= self.builder.token_budget * self.builder.compaction["target_ratio"]:
                     break
                 if context["serialized_token_count"] >= before_tokens:
@@ -351,6 +361,7 @@ class APTDetectionAgent:
         policy_meta = {}
         result = None
         memory_changes = []
+        alert_offset = len(memory.alert_history)
         stage = "policy"
         policy_started = time.perf_counter()
         policy_seconds = None
@@ -422,6 +433,9 @@ class APTDetectionAgent:
                 observation = self._error_observation("policy_error" if stage == "policy" else "runtime_error", exc)
         if policy_seconds is None:
             policy_seconds = time.perf_counter() - policy_started
+        alert_versions = memory.alert_history[alert_offset:]
+        if result and result.status == "ok" and alert_versions:
+            result.payload["alert_changes"] = [{key: row[key] for key in ("alert_id", "case_id", "version")} for row in alert_versions]
         self._ingest_result(run, result, parent)
         memory.record_query(
             decision,
@@ -434,19 +448,47 @@ class APTDetectionAgent:
         )
         self._complete_step(
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
-            run.compaction_seconds - compaction_before,
+            run.compaction_seconds - compaction_before, alert_versions,
         )
 
-    def _record_compaction_effect(self, run, before_tokens, after_tokens):
+    def _history_needs_compaction(self, context):
+        """材料分页完成后，只在历史使最终请求跨过软阈值时启动主动摘要。"""
+        trigger = self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+        if context["serialized_token_count"] < trigger:
+            return False
+        messages = list(context["messages"])
+        body = json.loads(messages[-1]["content"])
+        body["history"] = {"summaries": [], "recent_decisions": []}
+        messages[-1] = {**messages[-1], "content": json.dumps(body, ensure_ascii=False, separators=(",", ":"))}
+        if self.builder.message_counter:
+            without_history = self.builder.message_counter(messages, tools=context["tools"])
+        else:
+            without_history = self.builder.count(canonical({"messages": messages, "tools": context["tools"]}))
+        return without_history < trigger
+
+    def _section_sizes(self, context):
+        """仅在发生压缩时测量已序列化输入区段，区段估计不含消息包装。"""
+        body = json.loads(context["messages"][-1]["content"])
+        history = body.get("history", {})
+        parts = {"actions": history.get("recent_decisions"), "summaries": history.get("summaries"),
+                 "investigation": body.get("investigation"), "observation": body.get("observation")}
+        sections = {key: self.builder.count(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) for key, value in parts.items()}
+        displayed = context["display_receipt"]["records"]
+        members = {(record_id, field, member) for record_id, card in displayed.items()
+                   for field in ("edge_ids", "node_uuids") for member in card[field]}
+        return sections, members
+
+    def _record_compaction_effect(self, run, before_tokens, after_tokens, before_sections=None, after_sections=None):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""
         released = before_tokens - after_tokens
-        run.recorder.append(
-            "context_compaction_effect",
-            {"before_tokens": before_tokens, "after_tokens": after_tokens, "released_tokens": released},
-        )
+        effect = {"before_tokens": before_tokens, "after_tokens": after_tokens, "released_tokens": released}
+        if before_sections is not None and after_sections is not None:
+            effect.update(before_sections=before_sections[0], after_sections=after_sections[0],
+                          newly_displayed_members=len(after_sections[1] - before_sections[1]))
+        run.recorder.append("context_compaction_effect", effect)
         logger.info(
-            "窗口%s｜压缩后重建调查上下文｜输入 token=%s → %s｜减少=%s",
-            self.env.replay.sequence, before_tokens, after_tokens, released,
+            "窗口%s｜压缩后重建调查上下文｜输入 token=%s → %s｜变化=%+d",
+            self.env.replay.sequence, before_tokens, after_tokens, -released,
         )
 
     def _summarize_context(self, run):
@@ -564,7 +606,7 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
-    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds):
+    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=()):
         """记录本次决策统计、窗口耗时和持久检查点。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
@@ -581,11 +623,6 @@ class APTDetectionAgent:
         }
         meter.decision(record["elapsed_seconds"], policy_meta)
         recorder.append("decision_end", record, parent)
-        if decision:
-            if result and result.status == "ok":
-                alerts = [op for op in decision.memory_ops if op.op == "manage_alert"]
-                for alert in alerts:
-                    logger.info("告警操作成功｜案件=%s｜操作=%s", alert.arguments.case_id, alert.arguments.operation)
         if result and result.status == "tool_error":
             logger.error("Tool execution failed: %s %s", result.tool_name, result.error)
 
@@ -608,6 +645,12 @@ class APTDetectionAgent:
             logger.warning("动作被拒绝：%s", result.error)
         run.observation = env.observe()
         self._save_checkpoint(run)
+        if alert_versions:
+            durable_json(self.paths.predictions / "alerts.json", list(memory.alerts.values()))
+            for row in alert_versions:
+                operation = "撤回" if row["status"] == "retracted" else "发布" if row["version"] == 1 else "修订"
+                logger.info("⚠️ %s告警｜窗口%s｜告警=%s｜案件=%s｜版本=%s｜状态=%s｜恶意节点=%s",
+                            operation, env.replay.sequence, row["alert_id"], row["case_id"], row["version"], row["status"], len(row["nodes"]))
         if result and result.tool_name == "advance_time" and result.status == "ok":
             self._open_next_window(run)
 
@@ -685,10 +728,28 @@ class APTDetectionAgent:
             "tool_route": self.env.tool_route.snapshot() if getattr(self.env, "tool_route", None) else None,
         }
 
+        window_id = str(env.replay.sequence)
+        if env.manifest:
+            row = run.windows.setdefault(window_id, {
+                "window_id": env.replay.sequence, "window_start_ns": env.manifest["window_start"],
+                "window_end_ns": env.manifest["window_end"], "agent_seconds": 0.0,
+                "decision_start": env.decisions, "decisions": 0, "completed": False,
+                "detector": env.detector_window_timings[-1],
+            })
+            now = time.perf_counter()
+            if run.window_segment_started is not None and not row["completed"]:
+                row["agent_seconds"] += now - run.window_segment_started
+            run.window_segment_started = now
+            row["decisions"] = env.decisions - row["decision_start"]
+            row["completed"] = row["completed"] or env.pending_advance
+        state["window_timings"] = run.windows
         if window_start:
             # win-000010 是第 10 窗开始调查前的状态；从 10 跑 1 窗只处理第 10 窗。
             durable_json(self.paths.runtime / "checkpoints" / f"win-{env.replay.sequence:06d}.json", state)
         durable_json(self.paths.runtime / "checkpoint.json", state)
+        if env.manifest:
+            run.reported_windows[window_id] = public_window(row)
+        durable_json(self.paths.results / "window_timings.json", run.reported_windows)
 
     def _open_next_window(self, run):
         """已提交调查之后开放新窗口；失败保留刚完成的 Agent 提交。"""
@@ -701,6 +762,7 @@ class APTDetectionAgent:
         run.observation = env.open_next_window()
         run.meter.close_window(env.previous_window_finished_monotonic)
         if not env.done:
+            run.window_segment_started = env.window_started_monotonic
             run.meter.window_started = env.window_started_monotonic
             memory.ingest(env)
             wake = {} if self.ablations["no_event_wakeup"] else memory.wake(env)
@@ -747,64 +809,58 @@ class APTDetectionAgent:
             "concurrency_profile": env.detector_window_timings[-1].get("concurrency_profile", {}),
         }
         totals = self._event_totals(events)
-        token_usage = {"input_tokens": env.input_tokens - run.initial_counters.get("input_tokens", 0), **totals["usage"]}
         meter.close_window()
-        telemetry = meter.report()
-        state = env.snapshot()
-        counters = state["counters"]
-        for key in ("calls", "decisions", "input_tokens", "output_bytes", "successful", "failed", "empty_queries", "successful_queries"):
-            counters[key] -= run.initial_counters.get(key, 0)
-        counters["categories"] = {
-            key: value - run.initial_counters.get("categories", {}).get(key, 0) for key, value in counters["categories"].items()
-        }
-        categories = counters["categories"]
-        telemetry.update(
-            policy_decisions=counters["decisions"],
-            tool_calls_attempted=counters["calls"],
-            tool_calls_successful=counters["successful"],
-            tool_calls_failed_or_invalid=counters["failed"],
-            analytical_tool_calls=categories["detector"] + categories["provenance"],
-            memory_retrieval_calls=categories["memory_read"],
-            memory_write_operations=totals["memory_write_operations"],
-            control_actions=categories["control"],
-            detector_tool_calls=categories["detector"],
-            provenance_tool_calls=categories["provenance"],
-            unique_nodes_retrieved=len(env.observed_nodes),
-            unique_edges_retrieved=len(env.observed_edges),
-            released_unique_nodes=state["released_unique_nodes"],
-            released_unique_edges=state["released_unique_edges"],
-            tool_output_bytes=counters["output_bytes"],
-            input_tokens=counters["input_tokens"],
-            successful_empty_query_calls=counters["empty_queries"],
-            successful_query_calls=counters["successful_queries"],
-            budget_exhaustion=counters["exhaustion"],
-            replayed_span_seconds=sum(row["window_end_ns"] - row["window_start_ns"] for row in state["detector_window_timings"]) / 1e9,
-            execution_profile=state["detector_window_timings"][-1]["profile"],
-            warm_cached=state["detector_window_timings"][-1]["warm_cached"],
-            hardware_profile=state["detector_window_timings"][-1].get("hardware_profile", {}),
-            concurrency_profile=state["detector_window_timings"][-1].get("concurrency_profile", {}),
-            detector_window_timings=state["detector_window_timings"],
-            direct_inference=state["detector_window_timings"][-1].get("direct_inference", False),
-            context_seconds=totals["context_seconds"],
-            policy_seconds=totals["policy_seconds"],
-            tool_timings=totals["tool_timings"],
+        runtime = {key: value for key, value in meter.report().items()
+                   if value is not None and key not in {"decision_latency_seconds", "window_latency_seconds", "active_measurement_method"}}
+        runtime.update(
+            active_seconds=sum(row["agent_seconds"] for row in run.windows.values()),
+            active_measurement_method="checkpointed investigation intervals excluding downtime and publication waits",
             measurement_scope="current_process_segment" if run.resumed else "full_run",
+            execution_profile=summary["execution_profile"],
+            hardware_profile=summary["hardware_profile"],
+            concurrency_profile=summary["concurrency_profile"],
         )
-        telemetry.update(token_usage)
+        state = env.snapshot()
+        runtime["replayed_span_seconds"] = sum(row["window_end_ns"] - row["window_start_ns"] for row in run.windows.values()) / 1e9
+        if self.execution_devices is not None:
+            runtime["requested_gpu_devices"] = self.execution_devices
+        runtime["decisions"] = durations(totals["decision_seconds"])
+        runtime["windows"] = durations([row["agent_seconds"] for row in run.windows.values() if row["completed"]])
+        runtime["context_assembly"] = durations(totals["context_seconds"])
+        runtime["detectors"] = detector_resources(run.windows)
+        models = {}
+        for role, usage in totals["models"].items():
+            models[role] = {k: v for k, v in usage.items() if v is not None} if usage["calls"] else {"calls": 0}
+        models["summary"]["failures"] = totals["summary_failures"]
+        effects = totals["compaction_effects"]
+        models["summary"]["context_increases"] = sum(e["released_tokens"] < 0 for e in effects)
         if getattr(env, "tool_route", None):
-            telemetry["mini_agent_usage"] = dict(env.tool_route.resources)
-        telemetry["summary_calls"] = totals["summary_calls"]
-        telemetry["summary_failures"] = totals["summary_failures"]
-        telemetry["summary_usage"] = totals["summary_usage"]
-        telemetry["compaction_effects"] = totals["compaction_effects"]
-        telemetry["decision_input_tokens"] = counters["input_tokens"]
-        metrics = {
-            "runtime": telemetry,
-            "tools": counters,
-            "api_cost_usd": None,
-            "cost_note": "Provider billing rates are not configured.",
-            "evaluation_status": "pending",
-        }
+            models["mini_agent"] = {k: v for k, v in env.tool_route.resources.items() if v is not None}
+        metrics = {"runtime": runtime, "models": models}
+        catalog = (item["detector_id"] for item in run.observation.get("catalog", []) if item.get("ready"))
+        tool_use = tool_use_report(events, env.registry, catalog)
+        counters = state["counters"]
+        tool_use["totals"].update(
+            queries_without_retrieved_nodes_or_edges=counters["empty_queries"] - run.initial_counters.get("empty_queries", 0),
+            successful_query_calls=counters["successful_queries"] - run.initial_counters.get("successful_queries", 0),
+            output_bytes=counters["output_bytes"] - run.initial_counters.get("output_bytes", 0),
+            memory_write_operations=totals["memory_write_operations"],
+            unique_nodes_retrieved=len(env.observed_nodes), unique_edges_retrieved=len(env.observed_edges),
+            released_unique_nodes=state["released_unique_nodes"], released_unique_edges=state["released_unique_edges"],
+        )
+        counts = tool_use["totals"]
+        for field, numerator, denominator in (
+            ("tool_error_rate", "tool_calls_failed_or_invalid", "tool_calls_attempted"),
+            ("empty_returned_page_rate", "empty_returned_query_pages", "measured_query_pages"),
+            ("node_retrieval_ratio", "unique_nodes_retrieved", "released_unique_nodes"),
+            ("edge_retrieval_ratio", "unique_edges_retrieved", "released_unique_edges"),
+        ):
+            if counts[denominator]:
+                counts[field] = counts[numerator] / counts[denominator]
+        if runtime["active_seconds"]:
+            runtime["effective_edges_per_second"] = counts["released_unique_edges"] / runtime["active_seconds"]
+        if runtime["replayed_span_seconds"]:
+            runtime["real_time_factor"] = runtime["active_seconds"] / runtime["replayed_span_seconds"]
         result = {
             "alerts": memory.active_alerts(),
             "history": memory.alert_history,
@@ -813,7 +869,7 @@ class APTDetectionAgent:
             "spans": events,
         }
 
-        return {"investigation.json": investigation, "run.json": summary, "resources.json": metrics}, result
+        return {"investigation.json": investigation, "run.json": summary, "resources.json": metrics, "tool_use.json": tool_use}, result
 
     def _finish_run(self, task, run):
         """记录结束状态并导出本次运行的最终报告。"""
@@ -826,6 +882,7 @@ class APTDetectionAgent:
                 "investigation.json": self.paths.predictions,
                 "run.json": self.paths.runtime,
                 "resources.json": self.paths.results,
+                "tool_use.json": self.paths.results,
             }[name]
             durable_json(directory / name, report)
         return result
@@ -833,45 +890,32 @@ class APTDetectionAgent:
     @staticmethod
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
-        totals = {
-            "usage": dict.fromkeys(GENERATION_USAGE_FIELDS, 0),
-            "summary_usage": dict.fromkeys(GENERATION_USAGE_FIELDS, 0),
-            "summary_calls": 0,
-            "summary_failures": 0,
-            "compaction_effects": [],
-            "memory_write_operations": 0,
-            "context_seconds": [],
-            "policy_seconds": [],
-            "tool_timings": [],
-        }
+        fields = ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_seconds")
+        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary")}
+        totals = {"models": models, "summary_failures": 0, "compaction_effects": [],
+                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": []}
         for event in events:
             payload, kind = event["payload"], event["kind"]
             if kind in {"llm", "context_compaction"}:
-                for key in totals["usage"]:
+                role = "decision" if kind == "llm" else "summary"
+                model = models[role]
+                model["calls"] += 1
+                for key in fields:
                     value = payload.get("usage", {}).get(key)
-                    if value is None or totals["usage"][key] is None:
-                        totals["usage"][key] = None
-                    else:
-                        totals["usage"][key] += value
-                if kind == "context_compaction":
-                    totals["summary_calls"] += 1
+                    model[key] = model[key] + value if model[key] is not None and value is not None else None
+                if role == "summary":
                     totals["summary_failures"] += not payload["accepted"]
-                    for key in totals["summary_usage"]:
-                        value = payload.get("usage", {}).get(key)
-                        prior = totals["summary_usage"][key]
-                        totals["summary_usage"][key] = prior + value if prior is not None and value is not None else None
-                if kind == "context_compaction" and "policy_seconds" in payload:
-                    totals["policy_seconds"].append(payload["policy_seconds"])
+                    models[role]["policy_seconds"] += payload.get("policy_seconds", 0)
+            elif kind == "decision_end":
+                if "context_seconds" in payload:
+                    totals["context_seconds"].append(payload["context_seconds"])
+                if "elapsed_seconds" in payload:
+                    totals["decision_seconds"].append(payload["elapsed_seconds"])
+                models["decision"]["policy_seconds"] += payload.get("policy_seconds", 0)
             elif kind == "context_compaction_effect":
                 totals["compaction_effects"].append(payload)
             elif kind == "memory_transaction":
                 totals["memory_write_operations"] += len(payload["operations"])
-            elif kind == "decision_end":
-                for key in ("context_seconds", "policy_seconds"):
-                    if key in payload:
-                        totals[key].append(payload[key])
-            elif kind == "tool" and "latency_ms" in payload["usage"]:
-                totals["tool_timings"].append({"tool": payload["tool_name"], "seconds": payload["usage"]["latency_ms"] / 1000})
         return totals
 
 

@@ -66,11 +66,23 @@ class JSONFormatter:
             state = body["investigation"]
             body["investigation"] = {
                 k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials")
+                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "materials", "pending_reads")
             }
             if "pages" in state:
                 body["investigation"]["pages"] = state["pages"]
         return chat_messages(system, body)
+
+
+def action_locator(action, status):
+    """成功写入的调查内容只回显工具和归属，失败时保留原参数供纠正。"""
+    if not action or status != "ok":
+        return action
+    name, args = action.get("tool_name"), action.get("arguments", {})
+    if name in {"manage_case", "manage_alert", "update_investigation"}:
+        return {"tool_name": name, "arguments": {key: args[key] for key in ("operation", "case_id", "alert_id", "task_id") if key in args}}
+    if name == "advance_time" and args.get("updates"):
+        return {"tool_name": name, "arguments": {"updates": [action_locator(op, status) for op in args["updates"]]}}
+    return action
 
 
 def compact_read_history(history):
@@ -80,15 +92,13 @@ def compact_read_history(history):
     for item in reversed(history):
         args = item.get("arguments") or {}
         page = item.get("page") or {}
-        if item.get("tool") == "read_records" and item.get("status") == "ok" and args.get("result_ref") and page.get("unit") == "source_members":
-            key = (item.get("case_id"), args["result_ref"], page.get("start"), page.get("end"), page.get("total"))
+        if item.get("tool") == "read_records" and item.get("status") == "ok" and (args.get("record_ids") or args.get("result_ref")):
+            key = canonical([item.get("case_id"), args, item.get("card_refs"), item.get("content_hash"),
+                             [page.get(k) for k in ("unit", "start", "end", "total", "next_page_token")]])
             if key in seen:
-                latest = seen[key]
-                latest["read_count"] = latest.get("read_count", 1) + 1
                 continue
-            item = dict(item)
-            seen[key] = item
-        result.append(item)
+            seen[key] = True
+        result.append({k: v for k, v in item.items() if k != "content_hash"})
     return result[::-1]
 
 
@@ -104,7 +114,7 @@ def decision_view(body):
             result["payload"][key] = state[key]
     investigation = {
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials")
+        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "materials", "pending_reads")
     }
     page = result.get("page") or {}
     if page.get("newly_displayed_members") == 0 and page.get("start"):
@@ -118,7 +128,7 @@ def decision_view(body):
         "environment": body["environment"],
         "scope": {k: observed[k] for k in ("window", "visible_until_exclusive", "done", "loop_control") if k in observed},
         "investigation": investigation,
-        "history": {"summaries": state.get("history_summary", []), "recent_decisions": compact_read_history(state.get("history", []))},
+        "history": {"summaries": state.get("history_summary", []), "recent_decisions": state.get("history", [])},
         "observation": result,
     }
 
@@ -201,6 +211,9 @@ class ContextBuilder:
         environment_receipt = {}
         observation = copy.deepcopy(observation)
         latest_query = memory.queries[-1] if memory.queries else None
+        if latest_query and latest_query.get("visible_until_exclusive", observation["visible_until_exclusive"]) != observation["visible_until_exclusive"]:
+            latest_query = None
+            observation.pop("last_result", None)
         if page_limit is None and latest_query:
             page_limit = latest_query.get("display_limit")
         if page_limit is not None and observation.get("last_result") and latest_query:
@@ -296,10 +309,11 @@ class ContextBuilder:
                     if case
                     else None
                 ),
+                "pending_reads": [row for row in memory.pending_reads.values() if row["visible_until_exclusive"] != now],
                 "notes": notes,
                 "current_task": copy.deepcopy(task),
                 "records": record_rows,
-                "latest_action": (latest_query or {}).get("resolved_action"),
+                "latest_action": action_locator((latest_query or {}).get("resolved_action"), (latest_query or {}).get("status")),
                 "materials": [
                     copy.deepcopy(value)
                     for pages in (case or {}).get("retained_materials", {}).values()
@@ -312,18 +326,23 @@ class ContextBuilder:
         if not self.ablations["no_detector"]:
             body["investigation"]["detector_queries"] = memory.detector_queries(now, cards)
         # 已摘要历史按范围选取，最新结果不重复展示。
-        body["investigation"].update(history_view(memory, last, self.ablations["no_action_history"]))
-        body["investigation"]["open_questions"] = [
-            {k: copy.deepcopy(t[k]) for k in ("task_id", "case_id", "question", "state", "wake", "wake_matches") if k in t}
-            for t in memory.tasks.values()
-            if t["state"] not in {"done", "cancelled"} and (not task or t["task_id"] != task["task_id"])
-        ]
+        history = history_view(memory, last, self.ablations["no_action_history"], now)
+        history["history"] = compact_read_history(history["history"])
+        body["investigation"].update(history)
         members = {n for c in cards.values() for n in c.get("node_uuids", [])}
         related = [] if self.ablations["no_case_context"] else memory.related_cases(members, focus)
         body["investigation"]["related_cases"] = related
         associations = {row["case_id"] for row in related}
+        for note in (memory.notes.values() if associations else ()):
+            if note["case_id"] in associations and note["case_id"] != focus and any(
+                members.intersection(memory.presented_members.get(ref["record_id"], {}).get("node_uuids", []))
+                for ref in note.get("sources", [])
+            ):
+                notes.append(copy.deepcopy(note))
         body["investigation"]["alerts"] = [
-            {k: a[k] for k in ("alert_id", "case_id", "status", "summary", "nodes") if k in a}
+            {**{k: a[k] for k in ("alert_id", "case_id", "status", "summary") if k in a},
+             **({"nodes": a.get("nodes", [])} if a["case_id"] == focus else
+                {"read": {"tool_name": "read_memory", "arguments": {"operation": "case", "case_id": a["case_id"]}}})}
             for a in memory.alerts.values()
             if a["case_id"] in {focus, *associations}
         ]
@@ -332,7 +351,6 @@ class ContextBuilder:
             # 当前工作集分页仍由 read_memory 续接；不能把未展示目录静默裁掉。
             for field, arguments in (
                 ("materials", {"operation": "materials", "case_id": focus}),
-                ("open_questions", {"operation": "tasks"}),
                 ("related_cases", {"operation": "cases"}),
                 ("detector_queries", {"operation": "detector_queries"}),
                 ("notes", {"operation": "case", "case_id": focus}),
@@ -550,7 +568,7 @@ class ContextBuilder:
             "cases": {k: {"event_time_start": c["event_time_start"]} for k, c in memory.cases.items()},
             "notes": {k: {"case_id": n["case_id"]} for k, n in memory.notes.items()},
             "tasks": {k: {"case_id": n["case_id"]} for k, n in memory.tasks.items()},
-            "alerts": {k: {"case_id": n["case_id"]} for k, n in memory.alerts.items()},
+            "alerts": {k: {"case_id": n["case_id"], "status": n["status"]} for k, n in memory.alerts.items()},
             "evidence": {
                 k: {"event_time_min": c["event_time_min"], "event_time_max": c["event_time_max"]} for k, c in memory.evidence.items()
             },
@@ -562,14 +580,16 @@ class ContextBuilder:
 
     def build_compaction(self, observation, memory, registry, *, result_presenter=None):
         """合并累计摘要与完整决策批次，只读取操作元数据和已保存调查状态。"""
+        now = observation["visible_until_exclusive"]
         original_covered = memory.summaries.get("history", {}).get("count", 0)
-        covered = original_covered
+        covered = max(original_covered, window_history_start(memory.queries, now))
         summaries = memory.summaries.get("history", {}).get("segments", [])
+        summaries = [s for s in summaries if s["scope"].get("visible_until_exclusive") == now]
         end = len(memory.queries) - self.compaction["keep_recent_decisions"]
         if end <= covered and not any(row["text"] for row in summaries):
             return None
         end = max(covered, end)
-        actions = history_view(memory, None, False)["history"][covered - original_covered : end - original_covered]
+        actions = history_view(memory, None, False, now)["history"][:end - covered]
         count = len(actions)
         while count or summaries:
             batch = copy.deepcopy(actions[:count])
@@ -721,10 +741,20 @@ def has_window_detector_result(queries: list[dict], window: dict, visible_until:
     return False
 
 
-def history_view(memory, last, disabled):
+def window_history_start(queries, now):
+    """定位本窗口连续操作的起点。"""
+    start = len(queries)
+    while start and queries[start - 1].get("visible_until_exclusive") == now:
+        start -= 1
+    return start
+
+
+def history_view(memory, last, disabled, now=None):
     """按已覆盖动作序号保留未压缩历史，最新结果不重复放入正文。"""
     summary = None if disabled else memory.summaries.get("history")
     covered = summary["count"] if summary else 0
+    if now is not None:
+        covered = max(covered, window_history_start(memory.queries, now))
     history = []
     for index, query in enumerate([] if disabled else memory.queries[covered:], covered):
         item = {
@@ -736,6 +766,7 @@ def history_view(memory, last, disabled):
                 "status",
                 "error",
                 "feedback",
+                "content_hash",
                 "card_refs",
                 "raw_read",
                 "selection_progress",
@@ -745,6 +776,9 @@ def history_view(memory, last, disabled):
             )
             if query.get(k) is not None
         }
+        if item.get("status") == "ok" and not (item.get("feedback") or {}).get("error"):
+            item.pop("feedback", None)
+        item["arguments"] = action_locator({"tool_name": query.get("tool"), "arguments": item.get("arguments") or {}}, item.get("status"))["arguments"]
         item["decision_id"] = query["decision_id"]
         if index == len(memory.queries) - 1 and last:
             item["page"] = copy.deepcopy(last.get("page", {}))
@@ -756,7 +790,7 @@ def history_view(memory, last, disabled):
     if summary:
         result["history_summary"] = [
             {"scope": row["scope"], "summary": row["text"]}
-            for row in summary["segments"]
+            for row in summary["segments"] if now is None or row["scope"].get("visible_until_exclusive") == now
         ]
     return result
 

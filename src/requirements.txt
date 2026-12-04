@@ -9,6 +9,7 @@
 numpy==2.2.6
 # FLASH 使用 PyG NeighborLoader/SAGEConv、Gensim；邻居采样后端使用下方 torch-sparse。
 # MAGIC 使用 PyTorch/PyG 类型图与 scikit-learn kNN；不需要 DGL、XGBoost 或额外词向量包。
+# ProvFusion 使用现有张量算子和分块精确 KNN，不新增 DGL、Faiss 或编译扩展。
 torch==2.10.0+cu128
 torch-geometric==2.8.1
 # 不强制预编译 wheel 后缀，允许旧 glibc 系统复用按本机环境编译的同版本扩展。

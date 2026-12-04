@@ -1,0 +1,25 @@
+# 论文未给出的训练实现选择明确列在 comparisons.md，不冒充官方默认值。
+model:
+  semantic_dim: 32
+  hidden_dim: 32
+  layers: 2
+training:
+  epochs: 12
+  learning_rate: 0.00001
+  weight_decay: 0.00001
+  temperature: 0.1
+  batch_size: 1024
+  graphs_per_step: 2
+features:
+  word2vec_epochs: 50
+  word2vec_window: 5
+  word2vec_negative: 5
+calibration:
+  tolerance: 0.02
+inference:
+  query_batch_size: 2048
+  reference_batch_size: 2048
+investigation:
+  # 原论文以线索和假设耗尽结束；额外上限只标记未完成，不能当作阴性完成。
+  max_rounds: 50
+  peer_count: 3

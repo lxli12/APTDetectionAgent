@@ -4,7 +4,7 @@
 
 ## mini-agent角色目录
 
-[tool_route方案](tool-route-plan.md)沿用同一实验根outputs/<dataset>/agent/<exp_name>/，只将分类目录下的角色切换为mini-agent，例如traces/mini-agent、runtime/mini-agent、logs/mini-agent和results/mini-agent。共享environment不复制，主Agent正式告警仍在predictions/agent；mini-agent选择结果不是恶意节点预测。配置、检查、清理和恢复须覆盖两种角色，不扩大实验根删除范围。
+[tool_route方案](tool-route-plan.md)沿用同一实验根outputs/<dataset>/agent/<exp_name>/，只将分类目录下的角色切换为mini-agent，例如traces/mini-agent、runtime/mini-agent、logs/mini-agent。共享environment不复制，主Agent正式告警仍在predictions/agent；mini-agent选择结果不是恶意节点预测。配置、检查、清理和恢复须覆盖两种角色，不扩大实验根删除范围。
 
 ## 发布目录与运行目录
 
@@ -28,6 +28,7 @@
 | `environment/event_store.py` | 决策记录、可读 detector 窗口及续算状态。 |
 | `environment/tools/` | 工具合同、分派、取证和线索查询。 |
 | `agent/` | 模型接入、预算、记忆、调查循环、轨迹和恢复。 |
+| `baselines/<method>/`、`baselines/commands.py` | 每个系统 baseline 独立目录；方法模型、数据、作者流程和运行实现位于方法目录，共用命令入口位于外层。不调用项目 Agent 的调查循环。 |
 | `agent/model_adapter.py` | 固定消息格式、供应商参数映射、官方聊天模板调用、响应解析与训练消息转换。 |
 | `learning/` | 模型轨迹采样、样本筛选、ms-swift 原生训练入口与 rollout/DEC 扩展。 |
 | `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
@@ -47,6 +48,7 @@
 | `scripts/eval_det_base.sh` | 指定一个已冻结 detector 的窗口推理和评价；数据集、方法、GPU、实验名必填。 |
 | `scripts/run_agent.sh` | 按模型名准备任务、运行与恢复调查。 |
 | `scripts/eval_agent.sh` | 读取已保存调查进行评价。 |
+| `scripts/eval_base_llm.sh` | 指定系统 baseline、注册 LLM 和流式/离线协议；默认运行后独立评价，也可单独 train/run/evaluate。 |
 | `scripts/train_sft.sh`、`scripts/train_rl.sh` | 独立策略学习阶段。 |
 
 ## 实验目录
@@ -75,6 +77,8 @@ APTDetectionAgent/outputs/<datasets_name>/
 
 `run_agent.sh` 的 `--datasets_name`、`--prepare_path` 和 `--exp_name` 必填。`prepare_path` 只填写准备目录名，例如 `26112802`；图和 detector 产物从 `outputs/<datasets_name>/26112802/` 读取，不会在 Agent 目录下重新训练。
 
+系统 baseline 调查位于同级的 `outputs/<dataset>/baselines/<exp_name>/`，内部仍使用 `artifacts/results/predictions/logs/traces/runtime/<method>` 分类；训练保持原准备实验布局。模型调用保存在 `traces/<method>/calls/win-*/call-*.json`，最终报告和结构化结果位于 `predictions/<method>/`，独立指标和 TP/FP/FN 清单位于 `results/<method>/`。详细配置、调用链和差异见 [comparisons.md](comparisons.md)。
+
 `deployment.json` 引用 `results/<detector>/config.yaml` 中的冻结推理配置；阈值正文保存在校准产物，装载时读取。配置不复制到 OCR `fit.json`；训练和推理所需的实际资源仍保留。检测器元数据不包含源码审计清单、Git commit、特征 hash 或 SHA 任务编号。
 
 ## 决策与检查点
@@ -94,3 +98,5 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 独立测试每次只选择一个方法，`--gpu` 使用原始设备编号。四个 tmux 可以分别选择四种方法，评分位于各自 `predictions/<method>/`，评价及协调进程统计位于各自 `results/<method>/`；不再共同写 `runtime/resources.json`。测试不修改冻结配置、模型、校准或 Agent 推理设备。
 
 学习环境和产物合同见 [SFT/RL](sft-rl.md)：`requirements-learning.txt` 使用独立 Torch/vLLM 环境，`requirements-agent.txt` 维护共用依赖；训练 checkpoint 由 ms-swift 原生管理。
+
+Agent 的检测效果、逐攻击明细、运行资源（含 mini-agent）、工具统计和逐窗时段分别落在 `results/agent/{metrics,per_attack,resources,tool_use,window_timings}.json`。窗口时段随检查点更新，资源和工具统计在调查收尾写出，检测效果和逐攻击明细由独立 evaluate 生成。字段口径见 [架构说明](architecture.md)。

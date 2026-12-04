@@ -60,6 +60,7 @@ def build_environment(config, task=None, *, detector_gpu=None):
         env = APTStreamEnv(
             adapter, manager, profiles, registry=default_registry(task.tool_limits), prefetch=execution.get("detector_prefetch", True)
         )
+        env.agent_detectors = tuple(config.get("agent_detectors", artifacts))
         if task.resource_hashes.get("tool_registry") != env.registry.hash:
             raise ValueError("task must pin the actual tool registry hash")
         expected = task.resource_hashes.get("detector_registry")
@@ -69,6 +70,20 @@ def build_environment(config, task=None, *, detector_gpu=None):
     except BaseException:
         adapter.close()
         raise
+
+
+def select_agent_detectors(environment, selected, *, resume=False):
+    """从已经准备的检测器中冻结本次工具可查询的名单。"""
+    if selected is None:
+        return
+    deployed = environment["detector_artifacts"]
+    if not selected or len(set(selected)) != len(selected) or set(selected) - deployed.keys():
+        raise ValueError(f"--detectors requires unique deployed IDs; available: {', '.join(deployed)}")
+    frozen = environment.get("agent_detectors", list(deployed))
+    if resume and set(selected) != set(frozen):
+        raise ValueError("--resume must preserve the detector selection of the saved investigation")
+    if not resume:
+        environment["agent_detectors"] = list(selected)
 
 
 def prepare_agent_environment(
@@ -211,6 +226,7 @@ def prepare_agent_branch(settings, source_run, start_window, window_count, *, re
     task = EpisodeTask.model_validate(
         {
             **previous["task"],
+            "resource_hashes": {**previous["task"]["resource_hashes"], "tool_registry": default_registry(previous["task"]["tool_limits"]).hash},
             "run_id": settings["run_id"],
             "episode_id": f"{source_checkpoint or source_run}#windows/{start_window}+{window_count or 'all'}",
             "start_window": start_window,
@@ -219,6 +235,7 @@ def prepare_agent_branch(settings, source_run, start_window, window_count, *, re
         }
     )
     environment = cached_environment(previous["environment"], task.model_dump(), cache_root)
+    select_agent_detectors(environment, settings.get("explicit_detectors"))
     destination = MethodPaths(agent_root(task.partition, settings["exp_name"]), "agent").results / "config.yaml"
     if destination.resolve().is_relative_to(source_run):
         raise ValueError("continuation must use a new experiment directory")
@@ -576,6 +593,8 @@ class WindowPipeline:
 class APTStreamEnv:
     """协调时间门控、四路检测器、调查工具、预算和可恢复状态。"""
 
+    agent_detectors: tuple[str, ...] | None = None
+
     def __init__(self, adapter, detectors, profiles=None, registry=None, *, prefetch=True):
         """注入回放、检测器与工具依赖，初始化环境状态容器。"""
         if type(prefetch) is not bool:
@@ -648,12 +667,21 @@ class APTStreamEnv:
             self._advance_window()
         return self.observe()
 
+    @property
+    def detector_processing(self):
+        """按调查可查询范围展示已发布的检测器状态。"""
+        rows = self.detector_window_timings[-1].get("processing", {}) if self.detector_window_timings else {}
+        return rows if self.agent_detectors is None else {key: rows[key] for key in self.agent_detectors if key in rows}
+
     def observe(self):
         """返回当前公开窗口、处理状态和剩余预算。"""
+        catalog = self.detectors.capabilities()
+        if self.agent_detectors is not None:
+            catalog = [row for row in catalog if row["detector_id"] in self.agent_detectors]
         return {
             "disabled_components": [name for name, disabled in self.ablations.items() if disabled],
             "available_tools": [name for name, spec in self.registry.specs.items()],
-            "catalog": self.detectors.capabilities(),
+            "catalog": catalog,
             "schema": {
                 "node_types": ["subject", "file", "netflow"],
                 # 公开适配器实际返回的字段及其证据含义，供策略确定查询范围。
@@ -680,7 +708,7 @@ class APTStreamEnv:
             "partition": self.task.partition,
             "visible_until_exclusive": self.replay.visible.event_ns,
             "window": self.manifest,
-            "detector_processing": (self.detector_window_timings[-1].get("processing", {}) if self.detector_window_timings else {}),
+            "detector_processing": self.detector_processing,
             "done": self.done,
             "termination_reason": self.reason,
             "last_result": self.last_result.model_dump() if self.last_result else None,
@@ -974,6 +1002,8 @@ class APTStreamEnv:
         """校验工具名称、参数及当前执行条件。"""
         self.registry.validate(call)
         a = call.arguments
+        if call.tool_name == "query_detector" and self.agent_detectors is not None and a["detector_id"] not in self.agent_detectors:
+            raise PublicValidationError("INVALID_ARGUMENT: choose detector_id from this experiment: " + ", ".join(self.agent_detectors))
         if a.get("page_token") and call.tool_name != "read_memory":
             self._page_token(a, tool_name=call.tool_name)
         now = self.replay.visible.event_ns

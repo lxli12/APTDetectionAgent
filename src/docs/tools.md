@@ -37,7 +37,11 @@ System 按身份、Gaol、Doing tasks、Using your tools、Style 组织。Gaol �
 
 ## Detector 与定向取证
 
-四个 detector 按十五分钟事件时间窗推理；query_detector 读取已经发布的对应方法结果，不由 Agent 决定启动哪个模型。目录说明评分对象、能力和可查询范围。选择 detector 表示选择哪一路线索用于调查，各路评分保持原尺度，异常分数不等于恶意证据。下一窗口可在 Agent 调查当前窗口时预取，未发布结果不可查询。
+新实验默认部署 `velox orthrus nodlink magic`。在 `bash scripts/run_agent.sh prepare` 后追加 `--detectors magic orthrus` 可以只部署这两个方法；在 `run` 后追加同一选项可以从已部署方法中选择本次 Agent 可查的子集。仅在 run 筛选时，底层仍按 prepare 的名单推理。恢复实验沿用已保存的选择。复用已有评分缓存时，可选方法限于源实验已部署的集合。
+
+MAGIC 和 ORTHRUS 都发布节点卡。`scored_node_uuids` 是得到分数的节点，`node_uuids` 还可包含本页展示事件的另一端。MAGIC 附上该节点本窗关联的原始事件；ORTHRUS 附上产生该节点最大损失的事件。原始事件按卡片成员分页，定向评分查询只返回分数与评分范围。
+
+已部署 detector 按十五分钟事件时间窗推理；query_detector 读取已经发布的对应方法结果，不由 Agent 决定启动哪个模型。目录说明评分对象、能力和可查询范围。选择 detector 表示选择哪一路线索用于调查，各路评分保持原尺度，异常分数不等于恶意证据。下一窗口可在 Agent 调查当前窗口时预取，未发布结果不可查询。
 
 query_detector 在同一接口内支持两种用途，不增加平行工具：
 
@@ -79,13 +83,13 @@ advance_time.updates 只包含允许的记忆更新，不包含读取；与普�
 
 reopen 是同一案件工具的操作，不新增另一套接口；读取关闭案件不等于重开。案件关联和告警更新仍使用原记录依据，不能引用摘要代替证据。时间间隔不单独决定新旧攻击，历史告警有效也不意味着其节点的全部后续行为均恶意。
 
-更新告警替换完整节点集合前，若当前只获得节点投影，使用 read_memory 按需取回完整告警；已读取的同版本完整内容直接复用，保留仍有依据的节点；不能将 context 中按需展示的节点子集误作完整集合。攻击停止活动不应撤回正确告警；撤回仅用于结论被推翻。
+告警更新只提交变化的节点及理由；现有成员可通过 read_memory 按案件回读。攻击停止活动不应撤回正确告警；撤回仅用于结论被推翻。
 
 ## 反馈与按需内容位置
 
 工具反馈统一进入正常决策的 observation，依次组织动作、status、feedback、payload、page。payload 保存实际结果与记录引用；page 保存查询范围、已展示位置和可靠续页信息。错误反馈说明失败字段、执行与提交状态，以及可操作的修正方式；拒绝动作不伪装成执行成功或空结果。
 
-续页传回上次返回的 page_token，复用冻结查询参数与可见边界，不扩大到后来窗口。读取记忆返回的正文与取证返回一样放在 observation.payload，不在上下文末尾追加第二套记忆区。后续工作集由 investigation 和 history 的固定位置承接，记录正文不重复。investigation 的 alerts 位于 notes 后，related_cases 位于 alerts 后、open_questions 前；提醒和相关案件在此呈现，新返回的证据正文进入 observation.payload，明确保留的已读页进入 investigation.materials，历史摘要仍只进入 history.summaries。
+续页传回上次返回的 page_token，复用冻结查询参数与可见边界，不扩大到后来窗口。读取记忆返回的正文与取证返回一样放在 observation.payload，不在上下文末尾追加第二套记忆区。后续工作集由 investigation 和 history 的固定位置承接，记录正文不重复。investigation 的 alerts 位于 notes 后，related_cases 位于 alerts 后；提醒和相关案件在此呈现，新返回的证据正文进入 observation.payload，明确保留的已读页进入 investigation.materials，历史摘要仍只进入 history.summaries。
 
 ## 实现与评价边界
 
@@ -147,3 +151,7 @@ GLM 网络暂时故障的重试由模型客户端负责，不计为新工具调�
 mini-agent 返回 {"status":"completed","selected_indices":[]} 表示可判断但无匹配。另一种结果为 {"status":"needs_clarification","issue":"需求片段：…；当前材料：…；具体障碍：…"}。程序核实第一段来自原需求，并校验格式；后两段是供主 Agent 对照原文复核的判断。合法澄清直接交主 Agent。非法格式、越界、重复下标和实际输出截断先在 mini 内纠正。单候选超容量和服务错误分别返回具体原因。已成功批次继续有效，实验轨迹单独记录 origin。
 
 `read_records` 的 `fragment_ref` 分支读取当前运行已经展示过定位符的冻结字段。示例参数为 `{"fragment_ref":"<复制返回值>","path":[0,"observation"],"offset":0}`。省略 path 表示整个冻结值。返回 `json_text` 和 `next_read`，字符区间以右端点为开区间。读取子字段时，证据成员资格仍以完整卡片展示记录为准。
+
+### 告警修订和实时产物
+
+发布回执提供告警 ID 和版本。修订可提交 add_nodes、edit_nodes、remove_nodes 和变化的 summary，移除项包含 node_uuid 和 reason。未指定 alert_id 时仅在目标案件的有效告警唯一时解析。每次提交后 predictions/agent/alerts.json 提供最新状态，含已撤回告警。决策 trace 中相同系统消息和工具定义按内容寻址，回放时还原。复制调用供回放时，同时复制对应角色 traces 目录下的 calls/、shared/ 和 run.json。

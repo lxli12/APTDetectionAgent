@@ -15,7 +15,7 @@ defaults:
     # 交互终端进度刷新间隔，单位秒。
     terminal_refresh_seconds: 0.5
   # 运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
-  detectors: [velox, orthrus, ocr_apt, nodlink]
+  detectors: [velox, orthrus, nodlink, magic]
   # 显式指定方法名到 deployment.json 的映射；空值读取命令行 prepare_path 指定的准备实验。
   detector_artifacts: {}
   # 是否预计算下一窗口检测器结果；不提前向模型释放未来数据。

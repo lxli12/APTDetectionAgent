@@ -1,0 +1,85 @@
+# 发布源码的三视图训练与投票；日图改为共享十五分钟窗口，正常验证全量校准。
+spec:
+  template_id: provfusion
+  description: Scores observed nodes through attribute and structural nearest-neighbor
+    distances and incident causal prediction losses, with frozen seven-rule voting.
+  feature_view: semantic_and_typed_graph
+  anomaly_view: attribute_structure_causality
+  output_granularity: node
+training: {}
+algorithm:
+  edge_featurization:
+    embed_nodes:
+      emb_dim: 128
+      feature_word2vec:
+        use_node_types: false
+        use_cmd: true
+        use_port: false
+        window_size: 5
+        min_count: 1
+        use_skip_gram: true
+        epochs: 50
+        compute_loss: true
+        negative: 5
+        decline_rate: 30
+  model:
+    hidden_dim: 64
+    heads: 2
+    layers: 2
+    mask_rate: 0.3
+    feature_dropout: 0.2
+    attention_dropout: 0.1
+    negative_slope: 0.2
+    sce_alpha: 3
+  optimization:
+    epochs: 5
+    learning_rate: 0.0015
+    weight_decay: 0.001
+  causal:
+    epochs: 50
+    learning_rate: 0.001
+    weight_decay: 0.0001
+    dropout: 0.1
+    batch_size: 1024
+  knn:
+    neighbors: 10
+    query_batch_size: 2048
+    reference_batch_size: 2048
+  voting:
+    alpha: 5
+    single_view_threshold: 0.99999
+    minimum_votes: 4
+  # 默认配置取作者 CADETS E3；未列分区属于使用该预固定配置的扩展实验。
+  # THEIA E3、CLEARSCOPE E5 使用 README 明确给出 hidden 的再生成配置。
+  profiles:
+    theia_e3:
+      model: {heads: 8}
+      optimization: {epochs: 20}
+      causal: {weight_decay: 0.00001}
+    clearscope_e3:
+      model: {heads: 4, mask_rate: 0.1}
+      optimization: {epochs: 200}
+    cadets_e5:
+      model: {heads: 8, mask_rate: 0.5}
+      optimization: {epochs: 500, weight_decay: 0.0001}
+      causal: {epochs: 10, weight_decay: 0.00005}
+    theia_e5:
+      model: {heads: 8, mask_rate: 0.5}
+      optimization: {epochs: 500, weight_decay: 0.00001}
+      causal: {epochs: 10, weight_decay: 0.000002}
+    clearscope_e5:
+      model: {heads: 8, mask_rate: 0.1}
+      optimization: {epochs: 200, weight_decay: 0.0001}
+      causal: {epochs: 20, weight_decay: 0.00005}
+    optc_201:
+      model: {heads: 2, mask_rate: 0.5}
+      optimization: {epochs: 500, weight_decay: 0.0001}
+      causal: {epochs: 10, weight_decay: 0.000002}
+    optc_051:
+      model: {heads: 8, mask_rate: 0.5}
+      optimization: {epochs: 500, weight_decay: 0.0001}
+      causal: {epochs: 10, learning_rate: 0.0005, weight_decay: 0.00005}
+    optc_501:
+      model: {heads: 2, mask_rate: 0.3}
+      optimization: {epochs: 500, weight_decay: 0.00005}
+      causal: {epochs: 10, learning_rate: 0.0005, weight_decay: 0.00005}

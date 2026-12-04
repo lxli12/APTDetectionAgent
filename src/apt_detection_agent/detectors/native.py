@@ -32,6 +32,7 @@ from apt_detection_agent.detectors.features.ocr_apt import ocr_features
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
 from apt_detection_agent.detectors.features.flash import FlashFeatures
 from apt_detection_agent.detectors.features.magic import MagicFeatures
+from apt_detection_agent.detectors.features.provfusion import ProvFusionFeatures
 from apt_detection_agent.detectors.interface import BatchedDetector, WindowResult
 from apt_detection_agent.detectors.inference import load_ocr_model, ocr_score_rows, ocr_scores
 from apt_detection_agent.detectors.models import orthrus as model
@@ -39,6 +40,7 @@ from apt_detection_agent.detectors.models.nodlink import NodlinkGraph, Variation
 from apt_detection_agent.detectors.models.velox import VeloxModel
 from apt_detection_agent.detectors.models.flash import FlashModel, flash_scores
 from apt_detection_agent.detectors.models.magic import MagicKNN, MagicModel
+from apt_detection_agent.detectors.models.provfusion import ProvFusionModel, ProvFusionKNN, ProvFusionVoting, provfusion_scores
 from apt_detection_agent.detectors.models.ocr_subgraphs import score_window_subgraphs
 from apt_detection_agent.environment.event_store import BinaryState
 from apt_detection_agent.preprocessing.events import Edge, NODE_TYPES
@@ -181,7 +183,7 @@ def _worker(connection, descriptor):
         try:
             device = "cuda:0" if descriptor["device"].startswith("cuda") else descriptor["device"]
             execution_descriptor = {**descriptor, "device": device}
-            if descriptor["method"] in {"velox", "orthrus"}:
+            if descriptor["method"] in {"velox", "orthrus", "provfusion"}:
                 require_tokenizer_resources()
             torch.set_num_threads(descriptor["cpu_threads"])
             random.seed(SEED)
@@ -197,6 +199,7 @@ def _worker(connection, descriptor):
                     "ocr_apt": OCRRuntime,
                     "flash": FlashRuntime,
                     "magic": MagicRuntime,
+                    "provfusion": ProvFusionRuntime,
                 }[descriptor["method"]]
                 model = constructor(descriptor, device=device) if descriptor["method"] == "ocr_apt" else constructor(execution_descriptor)
             connection.send({"result": {**loading, "worker_pid": os.getpid()}})
@@ -413,6 +416,65 @@ class MagicRuntime:
 
     def restore(self, payload):
         """恢复窗口位置，后续评分仍使用同一冻结正常参照。"""
+        self.end = _deserialize(payload)["end"]
+
+
+class ProvFusionRuntime:
+    """冻结双 GMAE、正常近邻与三路分位，逐十五分钟窗口发布七路投票。"""
+
+    def __init__(self, descriptor):
+        """一次性装载权重、词表、近邻参照和阈值，不导入 DGL 或拟合测试数据。"""
+        self.d = descriptor
+        self.device = torch.device(descriptor["device"])
+        cfg = descriptor["algorithm"]
+        resources = descriptor["resources"]
+        text = Word2Vec.load(str(Path(resources["features"]["path"]) / "feature_word2vec.model"))
+        self.features = ProvFusionFeatures(CfgNode(cfg), {}, text=text)
+        self.model = ProvFusionModel(cfg).to(self.device)
+        self.model.load_state_dict(torch.load(resources["weights"]["path"], map_location=self.device, weights_only=True))
+        self.model.eval()
+        calibration = json.loads(Path(resources["calibration"]["path"]).read_text())
+        with np.load(resources["state"]["path"]) as reference:
+            self.structure_knn = ProvFusionKNN(reference["structure"], cfg["knn"], self.device)
+            self.attribute_knn = ProvFusionKNN(reference["attribute"], cfg["knn"], self.device)
+            self.voting = ProvFusionVoting(
+                [reference[f"distribution_{index}"] for index in range(3)], cfg["voting"], calibration["dimension_thresholds"]
+            )
+        self.reset()
+
+    def reset(self):
+        """只清空窗口游标，网络及正常参照保持冻结。"""
+        self.end = None
+        self.coverage = {"input_events": 0, "scored_nodes": 0, "graph_edges": 0}
+
+    @torch.no_grad()
+    def advance_window(self, start, end, edges, nodes):
+        """对当前公开窗口执行作者三视图评分，保留原始事件与判定边界。"""
+        self.end = end
+        self.coverage = {"input_events": len(edges), "scored_nodes": 0, "graph_edges": 0}
+        if not edges:
+            return []
+        observed = [Edge.model_construct(**edge) for edge in edges]
+        graph, uuids = self.features.encode(observed, nodes)
+        graph = graph.to(self.device)
+        scores = provfusion_scores(self.model, graph, self.structure_knn, self.attribute_knn)
+        votes, flags, normalized = self.voting.predict(scores)
+        rows = _node_score_rows(observed, uuids, votes.tolist(), self.d["threshold"], end, "", inclusive=True)
+        for index, row in enumerate(rows):
+            row["observation"] = (
+                f"ProvFusion raw [structure,attribute,causal]={scores[index].tolist()}; "
+                f"benign percentiles={normalized[index].tolist()}; seven votes={flags[index].astype(int).tolist()}; "
+                f"anomalous when votes >= {self.d['threshold']}."
+            )
+        self.coverage.update(scored_nodes=len(uuids), graph_edges=graph.num_edges)
+        return rows
+
+    def snapshot(self):
+        """保存窗口位置，不复制冻结词向量、网络或训练参照。"""
+        return _serialize({"end": self.end})
+
+    def restore(self, payload):
+        """恢复已提交窗口位置，后续窗口仍使用相同冻结资源。"""
         self.end = _deserialize(payload)["end"]
 
 

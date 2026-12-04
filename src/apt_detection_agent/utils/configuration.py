@@ -200,6 +200,13 @@ def bootstrap_cuda_environment():
             allowed_devices = local_model_devices(policy, selected)
         else:
             process_devices, allowed_devices = agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, model_only=action == "agent-jobs" and argv[0] == "check-model", mini_agent_gpu=args.mini_agent_gpu)
+    elif not help_only and action == "baseline":
+        if argv and argv[0] == "train":
+            process_devices = requested[:1]
+        else:
+            allowed_devices = [f"cuda:{gpu}" for gpu in args.llm_gpu or ()]
+            if args.detector_gpu is not None:
+                allowed_devices.append(f"cuda:{args.detector_gpu}")
     elif not help_only and action == "detector" and argv and argv[0] == "train":
         if not requested:
             raise ValueError("Detector training requires --gpu")
@@ -310,7 +317,7 @@ class MethodPaths:
 
     @property
     def knn_reference(self):
-        """统一定位 MAGIC 正常训练参照及标准化统计的唯一文件。"""
+        """统一定位方法的正常训练近邻参照及其冻结统计。"""
         return self.model_state / "knn-reference.npz"
 
     @property
@@ -325,7 +332,7 @@ class MethodPaths:
             resources["features"] = {"path": str(self.artifacts / "features")}
         if self.method in {"orthrus", "nodlink"}:
             resources["state"] = {"path": str(self.model_state)}
-        elif self.method == "magic":
+        elif self.method in {"magic", "provfusion"}:
             resources["state"] = {"path": str(self.knn_reference)}
         return resources
 
@@ -422,6 +429,12 @@ def agent_root(dataset, exp_name):
     """将调查输出独立放入数据集的 agent 目录，准备产物继续使用原目录。"""
     root = experiment_root(dataset, exp_name)
     return root.parent / "agent" / root.name
+
+
+def baseline_root(dataset, exp_name):
+    """将系统 baseline 调查与共享准备、检测器训练及项目 Agent 实验隔离。"""
+    root = experiment_root(dataset, exp_name)
+    return root.parent / "baselines" / root.name
 
 
 def resolve_root_paths(value):

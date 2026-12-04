@@ -6,3 +6,4 @@ detectors:
 - nodlink
 - flash
 - magic
+- provfusion

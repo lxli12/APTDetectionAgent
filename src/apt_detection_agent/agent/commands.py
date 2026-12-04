@@ -22,7 +22,7 @@ from apt_detection_agent.agent.model_adapter import chat_messages, configure_thi
 from apt_detection_agent.agent.vllm import local_execution_policy, VLLMPolicy, load_vllm_resources
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import iter_artifact_records, prepare_agent_run, record_execution_devices
-from apt_detection_agent.environment.apt_env import prepare_agent_environment
+from apt_detection_agent.environment.apt_env import prepare_agent_environment, select_agent_detectors
 from apt_detection_agent.environment.event_store import export_readable
 from apt_detection_agent.environment.tools.registry import default_registry, model_tools, ToolRegistry
 from apt_detection_agent.agent.tool_route import route_specs
@@ -46,6 +46,7 @@ def run(
     llm_gpu: Annotated[list[int] | None, typer.Option("--llm-gpu", min=0, help="模型物理卡；Typer入口重复该选项，数量等于TP")] = None,
     mini_agent_gpu: Annotated[list[int] | None, typer.Option("--mini-agent-gpu", min=0, help="自管mini-agent物理卡；独立共享服务不传")] = None,
     detector_gpu: Annotated[int | None, typer.Option("--detector-gpu", min=0, help="原生检测器运行时必填的物理 GPU 编号")] = None,
+    detectors: Annotated[list[str] | None, typer.Option("--detectors", help="选择可查询检测器；此入口重复选项提供多个 ID")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
     thinking: Annotated[str | None, typer.Option("--thinking")] = None,
     reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort")] = None,
@@ -56,6 +57,7 @@ def run(
     output = agent_root(datasets_name, exp_name)
     validate_resume_options(resume, thinking, reasoning_effort, overrides or ())
     resolved = load_runtime(config, overrides or ())
+    select_agent_detectors(resolved.environment, detectors, resume=resume)
     selected = select_ablations(resolved.model_dump(mode="python"), ablation or (), resume)
     resolved = type(resolved).model_validate(selected)
     if thinking is not None or reasoning_effort is not None:
@@ -151,6 +153,7 @@ def agent_setup_main(argv=None):
             sub.add_argument("--window-count", type=int, help="连续调查 n 个实际回放窗口，不按自然日空档计数")
             sub.add_argument("--reuse-detectors-from", type=Path, help="复用已有实验的 detector 线索，从第 1 窗建立新调查")
         if command in {"prepare", "run"}:
+            sub.add_argument("--detectors", nargs="+", action="extend", metavar="ID", help="prepare 选择要部署的方法，run 从已部署方法中选择 Agent 可查询的方法")
             sub.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS, help="关闭一个组件；重复该选项可同时关闭多个组件")
             sub.add_argument("--thinking", choices=("on", "off"))
             sub.add_argument("--reasoning-effort", choices=("low", "high", "max"))
@@ -195,6 +198,7 @@ def agent_setup_main(argv=None):
     elif args.command == "run":
         validate_resume_options(args.resume, args.thinking, args.reasoning_effort, args.overrides)
         resolved = load_runtime([saved], args.overrides)
+        select_agent_detectors(resolved.environment, args.detectors, resume=args.resume)
         settings = select_ablations(resolved.model_dump(mode="python"), args.ablation, args.resume)
         resolved = type(resolved).model_validate(settings)
         if args.thinking is not None or args.reasoning_effort is not None:
@@ -331,6 +335,7 @@ def run_agent(config, output, resume=False, *, llm_gpu=None, detector_gpu=None, 
             f"cuda:{detector_gpu}" if detector_gpu is not None else "沿用已保存配置",
         )
         agent = get_agent(config, env=env, policy=policy, output=output, builder=builder, mini_agent_gpu=mini_agent_gpu)
+        agent.execution_devices = {"llm": llm_gpu, "detector": detector_gpu, "mini-agent": mini_agent_gpu}
         result = AgentRunner(agent=agent).run(task, resume=resume, source_checkpoint=None if resume else config.get("source_checkpoint"))
         reason = result["environment"]["counters"]["reason"]
         print(json.dumps({"run_id": task.run_id, "termination_reason": reason, "active_alerts": len(result["alerts"])}))

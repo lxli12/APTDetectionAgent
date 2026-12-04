@@ -36,7 +36,7 @@ class MemorySettings(BaseModel):
     retrieval: RetrievalConfig = Field(default_factory=lambda: RetrievalConfig.model_validate(agent_defaults()["memory"]["retrieval"]))
 
 
-def get_model(config, *, output=None):
+def get_model(config, *, output=None, log_path=None):
     """API使用远程客户端，本地模型使用自管或独立共享的vLLM服务。"""
     kind = config["policy"].get("kind", "api")
     components = _context_components(config)
@@ -45,7 +45,7 @@ def get_model(config, *, output=None):
             raise ValueError("UNAVAILABLE: local inference requires 'vllm', prepare a new vLLM experiment.")
         if output is None:
             raise ValueError("INVALID_ARGUMENT: local inference requires an output directory for its vLLM service.")
-        return _vllm_model(config, components, output)
+        return _vllm_model(config, components, output, log_path=log_path)
     if kind == "api":
         return _api_model(config, components)
     raise ValueError("unknown model kind: " + kind)
@@ -330,12 +330,12 @@ def _context_components(config):
     }
 
 
-def _vllm_model(config, context_components, output):
+def _vllm_model(config, context_components, output, *, log_path=None):
     """仅加载元数据与分词器，按相同预算启动项目管理的vLLM服务。"""
     options = config["policy"]
     tokenizer, model_config = load_vllm_resources(options)
     builder, output_limit = resolve_context(config, options, tokenizer, SimpleNamespace(config=model_config), **context_components)
-    return VLLMPolicy(options, builder, output_limit, output, tokenizer, model_config), builder
+    return VLLMPolicy(options, builder, output_limit, output, tokenizer, model_config, log_path=log_path), builder
 
 
 def _api_model(config, context_components):

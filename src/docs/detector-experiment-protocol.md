@@ -1,5 +1,7 @@
 # Detector 实验边界
 
+所有 detector 与系统 baseline 的共同要求和逐方法对齐差异统一记录在 [comparisons.md](comparisons.md)；后续每次新增或修改方法都必须同步更新该文档。
+
 2026-11-29。实验边界、主方案及 15 分钟窗口要求已确认。代码按统一训练入口实现；真实数据联合运行与硬件吞吐仍需验证。
 
 ## 已确认原则
@@ -21,6 +23,7 @@
 | OCR-APT | 按类型独立训练固定末轮，benign validation 按类型 Q99.9。 | detectors/training.py::OCRAPTTrainer、models/ocr_apt.py |
 | FLASH | 统一采用官方 THEIA 参数，保留 20 个连续快照；任一快照类型正确且置信度 >0.53 即正常。正常验证只统计固定门槛结果，不重拟合阈值。 | detectors/training.py::train_flash、features/flash.py、models/flash.py |
 | MAGIC | 官方实体模型 50 轮固定末轮；正常 train 嵌入构建 kNN 参照，正常 validation 最大分数为阈值。 | detectors/training.py::train_magic、features/magic.py、models/magic.py |
+| ProvFusion | 双 GMAE 与因果 MLP 各自固定末轮；完整正常 validation 对齐三路节点窗口分数，冻结经验分布和七路规则，票数 ≥4。 | detectors/training.py::train_provfusion、features/provfusion.py、models/provfusion.py |
 
 固定上游版本、授权和方法适配见 THIRD_PARTY_NOTICES.md。训练和冻结推理不导入 baseline/。
 
@@ -30,7 +33,7 @@ FLASH 使用同一训练和测试入口的 `--detector_name flash`。Agent 默�
 
 MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择，直接使用现有 `data_process.sh` 的固定划分与图存储。三类节点和关系采用共享词表，单窗有向端点对保留首边；不会再次调整共享事件方向。训练保留官方实体模型与优化参数，逐窗图更新，选定固定末轮；参照包含全部正常训练节点窗口嵌入，不截断或去重。CADETS E3 的 k=200，其余注册分区默认 k=10。标准化与正常 kNN 均距只从 train 拟合；validation 最大分数冻结后，测试用严格 `score > threshold` 判断。原码按攻击召回选阈值和 PIDSMaker 按测试分数均值选阈值都不进入本流程。
 
-`artifacts/magic/features/train/`、`features/validation/` 保存类型图；`model/weights.pt` 保存末轮网络，`model/state/knn-reference.npz` 唯一保存训练参照、均值、标准差及正常均距，`calibration.json` 保存阈值。实际算法配置、训练选模、资源开销和评估结果沿用 `results/magic/`；进度与训练损失在 `logs/magic/`。独立测试复用统一窗口回放、评分流和 TP/FP/FN 导出。续算状态只保存窗口位置，不重复保存训练参照。MAGIC 与 FLASH 的 Agent 默认选择、工具及提示词接入方式本次保持现状。
+`artifacts/magic/features/train/`、`features/validation/` 保存类型图；`model/weights.pt` 保存末轮网络，`model/state/knn-reference.npz` 唯一保存训练参照、均值、标准差及正常均距，`calibration.json` 保存阈值。实际算法配置、训练选模、资源开销和评估结果沿用 `results/magic/`；进度与训练损失在 `logs/magic/`。独立测试复用统一窗口回放、评分流和 TP/FP/FN 导出。续算状态只保存窗口位置，不重复保存训练参照。MAGIC 也是 Agent 的默认检测器，使用 `query_detector` 查询。可选范围与两种查询方式见 tools.md。
 
 边注意力已适配为 PyTorch 张量计算，未添加 DGL 依赖。保留官方实际未启用归一化层的行为，负边由已有 PyG 均匀采样；不宣称与 DGL 的随机序列逐位一致。针对短窗口，至少掩码一个节点，正边采样数量不超过图中实际边数。标准差与参照均距的数值下限沿用 PIDSMaker 的退化嵌入处理，细节记录于 THIRD_PARTY_NOTICES.md；这些属于模型数值运算，不添加逐记录审计或校验。
 
@@ -77,6 +80,28 @@ MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择�
 OCR-APT 在 Agent 环境中只执行冻结特征变换、分类型模型评分、阈值判断和异常子图提取，按 15 分钟窗口向工具发布异常线索与原始事件引用。原方法的 LLM 攻击重构、攻击叙事和调查报告生成均不进入该 detector 调用链。攻击调查、证据判断与告警由外层 Agent 完成。
 
 当前代码链路为 detectors/native.py 的 OCRRuntime → inference.py 的 ocr_scores / ocr_score_rows → models/ocr_subgraphs.py 的 score_window_subgraphs。子图关联、扩展和去重属于图处理，可保留；它们与 LLM 攻击重构分别处理。该边界不应设计成可开启 LLM 的配置开关。
+
+## ProvFusion 统一协议适配
+
+2026-12-04。采用提供的 ProvFusion 发布源码，固定来源记录于 THIRD_PARTY_NOTICES.md。共享原始事件、三类节点、关系方向、train/validation/test 日期及独立评价完全沿用本项目；不引入作者 PostgreSQL 读取、索引标签、预先计算的测试分数或论文补充真值。
+
+作者构图入口实际生成日图，十五分钟切图代码已注释。本实现改为当前完整十五分钟图，正常训练和验证同样使用该粒度；不以日图未来邻居补充早期窗口。因此属于统一协议适配，不宣称等价复现论文日图结果。静态图不跨窗继承邻居，恢复只保存窗口游标。空事件窗口不伪造图；短图至少掩码一个节点，属于明确的数值运算适配。
+
+Word2Vec 和分词复用 ORTHRUS 的同源实现，只用 benign train 拟合：128 维 skip-gram、window=5、min_count=1、negative=5、50 轮、位置递减权重和归一化；进程使用路径及命令行，网络默认只用远端地址。词向量线程来自 execution.yaml，种子使用项目固定值42，未知词沿用零向量处理。作者直接查询全库节点的特征拟合方式不进入本流程。
+
+图内有向同端点关系取并集、做 L1 归一化；不额外增加反向边。加入独立自环类型，供 GMAE 使用。属性图为类型独热加文本向量，结构图仅类型独热，两套 GMAE 独立训练；保留 GATv2 式边注意力、编码中间层 LayerNorm、共享 PReLU、单层 GAT 解码器、SCE、Adam 和余弦调度。因果 MLP 使用冻结属性图嵌入，按全部训练边打乱后分批训练；训练用类别加权 BCE，推理用未加权 BCE 在全部输出维度取均值，再向两端节点取最大值。真实自环不作为因果训练或评分对象。
+
+为适应新日期划分，类别权重采用论文公式 sqrt((N-n_i)/n_i)，由当前 benign train 的合并非自环边一次性统计；某类无训练样本时权重为0。此规则替换作者发布代码中的人工固定／截断权重表，不能称为该固定表的未经修改复现。实际权重保存于 fit.json。所有阶段选固定末轮，不根据测试指标选参数。
+
+结构 KNN 使用编码嵌入，属性 KNN 使用含类型独热的完整原始节点特征；保留全部正常训练节点窗口参照、k=10、平方欧氏距离均值和减训练均值的计算。分块查询与参照大小分别在方法配置维护，默认均2048；参照不足10个节点时截至实际数量。不复用 MAGIC 的标准化、距离比值或 k=200 特例。
+
+三路原始分数按同一个节点窗口对齐，汇集全部正常 validation；修正原入口 KNN 只取第一张图、因果分布只留最后一张图的问题。先以右侧经验秩归一化，再从完整验证集拟合四路组合门槛。保留发布代码单视图门槛0.99999、因果分位为1时以原始损失/验证最大损失延拓、多视图先除以当前参与分数最大值加1e-8再按 α=5 做 softmax 加权、D1–D5使用≥而D6–D7使用>、最终票数≥4。延拓只作用于多视图组合，单视图仍使用未延拓分位。校准单位始终为节点窗口，不先对跨窗 UUID 分数取最大值。最终节点评价仍按既有规则跨窗去重。
+
+`configs/detectors/provfusion.yaml` 保存预固定分区参数。已明确原始 hidden 的分区按作者 README 参数；THEIA E3 和 CLEARSCOPE E5 使用其中 hidden=64 的再生成配置，避免把缺失维数的历史产物猜成最佳参数。TRACE、FIVEDIRECTIONS 默认使用预固定 CADETS E3 配置，属于额外分区扩展，不称为作者在这些分区上的官方配置。修改这些业务参数应在测试前完成。
+
+两套 GMAE、因果 MLP 统一保存在 model/weights.pt；完整训练参照及三路验证排序分布保存在 model/state/knn-reference.npz；七路门槛与部署票数门槛保存在 calibration.json。窗口评分的主分数为票数，原生 is_anomalous 决定判定；observation 给出结构／属性／因果的原始分数、分位及七路布尔结果。票数不是恶意概率。训练、独立评价通过既有入口的 --detector_name provfusion 选择；Agent 默认四个方法不自动改变。
+
+环境采用现有 PyTorch/PyG/Gensim，不新增 DGL、Faiss 或二进制扩展；消息传递用张量算子表达作者公式，KNN 使用分块精确 top-k。2026-12-04 只读核对学校服务器项目环境为 Python3.11.18、Torch2.10.0+cu128、PyG2.8.1、NumPy2.2.6、Gensim4.4.0、glibc2.31，未装 DGL/Faiss。容器默认 nvcc 为12.1，这不代表项目专用12.8工具链不存在。检查过程中未安装依赖、未上传代码、未训练；不以包导入成功宣称 CUDA 实现、真实数据效果或900秒吞吐已验证。新增 DGL 依赖并未被禁止，但匹配当前版本的 DGL CUDA 安装与算子执行仍需独立验证。
 
 ## 节点清单与时延输出
 

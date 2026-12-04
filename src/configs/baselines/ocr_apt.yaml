@@ -1,0 +1,13 @@
+detector:
+  source: cached
+investigation:
+  context_attempts: 3
+retrieval:
+  # 默认保留作者向量检索；full_context 可使用现有 LLM 而无需嵌入 API。
+  mode: vector
+  chunk_tokens: 1024
+  top_k: 1
+  embedding:
+    model: text-embedding-3-large
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY

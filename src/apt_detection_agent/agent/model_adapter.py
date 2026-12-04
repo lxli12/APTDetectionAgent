@@ -1,9 +1,11 @@
 """统一聊天消息、供应商请求、本地模板及训练响应的适配转换。"""
 
 import json
+import os
 import re
 import sys
 import time
+import urllib.request
 from collections import deque
 from copy import deepcopy
 from importlib import import_module
@@ -132,7 +134,69 @@ def native_tool_message(parser, message, tools, *, reasoning_parser=None):
 
 def tools_for_context(context):
     """调查声明实际工具，摘要不传入任何调查工具。"""
+    if context.get("purpose") == "baseline" and not context["tools"]:
+        return None
     return None if context.get("purpose") in {"history_compaction", "material_selection"} else context["tools"]
+
+
+def smolagents_model(policy, builder, record):
+    """让作者 smolagents 循环复用项目模型、模板与真实用量，不接管调查流程。"""
+    smol = import_module("smolagents.models")
+
+    class ProjectModel(smol.Model):
+        """把 smolagents 的原生消息映射为项目统一模型请求。"""
+
+        def __init__(self):
+            """初始化作者框架需要的 token 计数字段。"""
+            super().__init__()
+
+        def __call__(self, messages, stop_sequences=None, grammar=None, tools_to_call_from=None, **kwargs):
+            """返回作者框架消息，所有模型角色共享同一冻结供应商配置。"""
+            messages = smol.get_clean_message_list(messages, role_conversions=smol.tool_role_conversions, flatten_messages_as_text=True)
+            tools = [smol.get_tool_json_schema(tool) for tool in tools_to_call_from or ()]
+            context = {"purpose": "baseline", "messages": messages, "tools": tools}
+            count = builder.message_counter(messages, tools=tools)
+            if count > builder.token_budget:
+                raise ValueError(f"ProvSeek input {count} exceeds frozen input budget {builder.token_budget}")
+            started = time.monotonic()
+            response = policy.act(context)
+            record(context, response, time.monotonic() - started)
+            if "invalid_provider_model" in response.decision:
+                raise ValueError(str(response.decision))
+            body = response.raw_response["choices"][0]["message"]
+            self.last_input_token_count = response.usage.get("input_tokens")
+            self.last_output_token_count = response.usage.get("output_tokens")
+            message = smol.ChatMessage.from_dict({key: deepcopy(body[key]) for key in ("role", "content", "tool_calls") if key in body})
+            return smol.parse_tool_args_if_needed(message) if message.tool_calls else message
+
+    return ProjectModel()
+
+
+def baseline_generate(policy, builder, system, prompt, record, history=None):
+    """固定领域流程复用同一供应商与模板，返回原始正文并记录实际调用。"""
+    messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": prompt}]
+    context = {"purpose": "baseline", "messages": messages, "tools": []}
+    count = builder.message_counter(messages, tools=[])
+    if count > builder.token_budget:
+        raise ValueError(f"baseline input {count} exceeds frozen input budget {builder.token_budget}")
+    started = time.monotonic()
+    response = policy.act(context)
+    record(context, response, time.monotonic() - started)
+    if "invalid_provider_model" in response.decision:
+        raise ValueError(str(response.decision))
+    return response.raw_response["choices"][0]["message"].get("content") or ""
+
+
+def baseline_embeddings(texts, options, timeout):
+    """使用指定嵌入端点批量编码检索材料，不改变生成模型配置。"""
+    request = urllib.request.Request(
+        options["base_url"].rstrip("/") + "/embeddings",
+        data=json.dumps({"model": options["model"], "input": texts}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ[options["api_key_env"]]},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = json.load(response)
+    return [row["embedding"] for row in sorted(body["data"], key=lambda row: row["index"])], body.get("usage", {})
 
 
 def tool_request(context):

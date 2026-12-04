@@ -16,6 +16,7 @@ CALIBRATION_SPLITS = {
     "ocr_apt": "validation",
     "flash": "validation",
     "magic": "validation",
+    "provfusion": "validation",
 }
 
 

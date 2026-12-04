@@ -21,5 +21,7 @@ detector_inference:
     velox: cuda:6
     orthrus: cuda:6
     nodlink: cuda:6
+    magic: cuda:6
     ocr_apt: cuda:6
     flash: cuda:6
+    provfusion: cuda:6

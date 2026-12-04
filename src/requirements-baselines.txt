@@ -1,0 +1,10 @@
+# 与项目检测器、Agent 共用同一外层 .venv，不重复维护基础依赖。
+-r requirements.txt
+
+# ProvSeek 作者发布代码所用框架版本；不安装旧版完整 Conda 环境。
+smolagents==1.6.0
+# 作者框架声明依赖，学校环境尚缺；保持其余已安装基础版本。
+markdownify==0.14.1
+duckduckgo-search==7.3.0
+# 学校服务器已有该版本；OCR 向量检索复用作者使用的分句/分块器。
+llama-index-core==0.14.25

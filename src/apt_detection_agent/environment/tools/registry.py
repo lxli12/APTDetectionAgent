@@ -118,10 +118,12 @@ def memory_schemas():
                 branch("publish", {"summary": STRING, "nodes": {"type": "array", "items": node, "minItems": 1}}, ("summary", "nodes")),
                 branch(
                     "update",
-                    {"alert_id": STRING, "summary": STRING, "nodes": {"type": "array", "items": node, "minItems": 1}},
-                    ("alert_id", "summary", "nodes"),
+                    {"alert_id": STRING, "summary": STRING,
+                     "add_nodes": {"type": "array", "items": node, "minItems": 1},
+                     "edit_nodes": {"type": "array", "items": node, "minItems": 1},
+                     "remove_nodes": {"type": "array", "minItems": 1, "items": object_schema({"node_uuid": STRING, "reason": STRING}, ("node_uuid", "reason"))}},
                 ),
-                branch("retract", {"alert_id": STRING, "reason": STRING}, ("alert_id", "reason")),
+                branch("retract", {"alert_id": STRING, "reason": STRING}, ("reason",)),
             ]
         },
     }
@@ -233,7 +235,7 @@ def default_registry(limits=None):
                 },
                 ("detector_id",),
             ),
-            "Purpose: discover ranked leads from one detector, or retrieve published scores for known node_uuids. Input: detector_id from environment.detector_catalog; optional time defaults to current, and entity_types narrows the entities. Omit node_uuids for discovery; include observed UUIDs for directed lookup, including below-threshold scores. Result: discovery returns anomaly records; directed lookup returns scores and score_status, retaining node/edge/graph granularity. A graph score is not an independent score for each member. No new inference or cross-detector fusion. Follow up with raw evidence; a score alone is not maliciousness. Continue with page_token alone.",
+            "Purpose: discover ranked leads from one detector, or retrieve published scores for known node_uuids. Input: detector_id from environment.detector_catalog; optional time defaults to current, and entity_types narrows the entities. Omit node_uuids for discovery; include observed UUIDs for directed lookup, including below-threshold scores. Result: discovery returns anomaly records; directed lookup returns scores and score_status, retaining node/edge/graph granularity. A graph score is not an independent score for each member. No new inference or cross-detector fusion. To inspect one process use 'query_entity_events' with operation events, its node_uuid and an information_need describing the behavior to verify. Continue with page_token alone.",
         ),
         "read_audit_events": (
             "provenance",
@@ -337,7 +339,7 @@ def default_registry(limits=None):
             {
                 "manage_case": "Purpose: manage an evidence-backed investigation question. Input: {\"operation\": \"open\"} requires question and already supplied sources; {\"operation\": \"update\"} changes question; {\"operation\": \"reopen\"} explicitly reactivates an existing case; {\"operation\": \"close\"} requires outcome, conclusion text and already read evidence sources; first finish or explicitly cancel unfinished tasks. A benign/malicious conclusion must be supported, and malicious closure also needs an active alert. Omit case_id when opening, because the runtime generates it; other operations select an existing case or current focus. Result: confirmed operation and returned case_id. Use returned IDs in later actions, not invented IDs. Closing a case does not retract its alerts.",
                 "update_investigation": "Purpose: preserve changed investigation knowledge. Input: {\"operation\": \"note\"} creates notes with kind, text and sources, optionally judgment and status; {\"operation\": \"task\"} creates a question with an optional initial ready/waiting state. Creation schemas omit note_id/task_id because the runtime generates them. {\"operation\": \"revise_note\"} selects existing note_ids to change their content; {\"operation\": \"revise_task\"} changes the current task without task_id, or selects a returned task_id for another task. Waiting needs reason and wake (future after time or an observed node_uuid), done needs conclusion and sources, and cancelled needs reason. hypothesis_ids refer only to previously returned notes; do not invent IDs or refer to a note created in the same submission. {\"operation\": \"link\"} relates existing cases using reason and sources. For retain_material and release_material, supply members with record_id and exactly one event_id, node_uuid or neighbor_uuid per member. Retain requires a reason and a previously shown member; release applies to the current task. Select case_id or current focus. Result: committed changes and generated IDs in memory changes. A link is not an automatic case merge; an unchanged finding needs no rewrite.",
-                "manage_alert": "Purpose: submit or revise only nodes with evidence-supported malicious behavior. Input: {\"operation\": \"publish\"} requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. {\"operation\": \"update\"} also requires alert_id and replaces the complete node set, so first read any missing current alert members. {\"operation\": \"retract\"} requires alert_id and reason. Select case_id or current focus. Result: committed alert changes and returned IDs. For each node, at least one cited EV must contain the node among previously displayed members; other citations may provide chain context. For each submitted process, file or flow, cite evidence of its specific malicious behavior or compromised use. Do not copy all nodes from evidence records or an interaction chain. Mere execution of an ordinary binary, normal file access, adjacency, victimhood or an unresolved network address is insufficient; retain such context in evidence and notes rather than the malicious-node set. An active alert is a retained conclusion, not proof of continuing activity.",
+                "manage_alert": "Purpose: submit or revise only nodes with evidence-supported malicious behavior. Input: {\"operation\": \"publish\"} requires summary and nodes, each with an observed node_uuid, reason and supplied sources; attack_stage is optional and must be evidence-supported. {\"operation\": \"update\"} accepts changed summary, add_nodes, edit_nodes, or remove_nodes (node_uuid and reason). Submit only changes. Use alert_id when the case has multiple active alerts. {\"operation\": \"retract\"} requires reason; omit alert_id only for the unique active alert in this case. Select case_id or current focus. Result: committed alert changes and returned IDs. For each node, at least one cited EV must contain the node among previously displayed members; other citations may provide chain context. For each submitted process, file or flow, cite evidence of its specific malicious behavior or compromised use. Do not copy all nodes from evidence records or an interaction chain. Mere execution of an ordinary binary, normal file access, adjacency, victimhood or an unresolved network address is insufficient; retain such context in evidence and notes rather than the malicious-node set. An active alert is a retained conclusion, not proof of continuing activity.",
             }[name],
         )
     outputs = {
@@ -359,6 +361,10 @@ def default_registry(limits=None):
     }
     for name in MEMORY_TOOLS:
         outputs[name] = object_schema({"operation": STRING, "case_id": STRING}, ("operation", "case_id"))
+
+    for name in ("manage_alert", "advance_time"):
+        outputs[name]["properties"]["alert_changes"] = {"type": "array", "items": object_schema(
+            {"alert_id": STRING, "case_id": STRING, "version": {"type": "integer"}}, ("alert_id", "case_id", "version"))}
 
     def initial_schema(schema):
         """从首次查询合同移除续页字段，避免重复提供两套查询参数。"""
@@ -429,7 +435,7 @@ def advance_time(env, call, call_id):
         {
             "window": env.manifest,
             "advance_pending": True,
-            "detector_processing": (env.detector_window_timings[-1].get("processing", {}) if env.manifest else {}),
+            "detector_processing": env.detector_processing if env.manifest else {},
         },
         page,
         [],

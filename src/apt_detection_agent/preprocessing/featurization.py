@@ -13,6 +13,7 @@ import yaml
 from apt_detection_agent.detectors.features.nodlink import NodlinkFeatures
 from apt_detection_agent.detectors.features.flash import FlashFeatures
 from apt_detection_agent.detectors.features.magic import MagicFeatures
+from apt_detection_agent.detectors.features.provfusion import ProvFusionFeatures
 from apt_detection_agent.detectors.features.ocr_apt import fit_time_bounds, ocr_features, typed_relation_vocabulary
 from apt_detection_agent.detectors.features.orthrus import OrthrusFeatures, extract_msg_from_data
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
@@ -201,6 +202,44 @@ def featurize_magic(store, output, settings, partition):
                 torch.save(graph, path)
                 paths.append(path)
     return cfg, splits
+
+
+def featurize_provfusion(store, output, settings, partition):
+    """按预固定分区参数拟合正常词表，只保存正常训练和验证窗口的合并图。"""
+    set_seed()
+    torch.set_num_threads(settings["cpu_threads"])
+    output = Path(output)
+    algorithm = load_yaml(ROOT / "configs/detectors/provfusion.yaml")["algorithm"]
+    profile = algorithm.pop("profiles").get(partition, {})
+    for section, overrides in profile.items():
+        algorithm[section].update(overrides)
+    cfg = CfgNode(algorithm)
+    cfg.relation_vocabulary = list(OPTC_RELATIONS if partition.startswith("optc_") else DARPA_RELATIONS)
+    cfg.dataset = CfgNode({"name": partition, "num_edge_types": len(cfg.relation_vocabulary)})
+    cfg.edge_featurization.embed_nodes.feature_word2vec.num_workers = settings["embedding_workers"]
+    save_algorithm_config(output, yaml.safe_load(cfg.dump()))
+    directory = output / "features"
+    directory.mkdir(parents=True, exist_ok=True)
+    splits = {"train": [], "validation": []}
+    with readonly_store(store) as db:
+        records, ids, nodes = graph_nodes(db)
+        features = ProvFusionFeatures(cfg, ids)
+        training_nodes = [
+            nodes[uuid]
+            for kind in ("NetFlowObject", "SUBJECT_PROCESS", "FILE_OBJECT_FILE")
+            for _, uuid, node_type, _, roles in records
+            if node_type == kind and roles & 1
+        ]
+        features.fit(training_nodes, directory / "feature_word2vec.model")
+        for split, paths in splits.items():
+            target = directory / split
+            target.mkdir(exist_ok=True)
+            for window, edges in log_tqdm(graph_windows(db, split), f"ProvFusion {split} features", unit="window"):
+                graph, _ = features.encode(edges, nodes)
+                path = target / f"win-{window:06d}.pt"
+                torch.save(graph, path)
+                paths.append(path)
+    return yaml.safe_load(cfg.dump()), splits
 
 
 def featurize_ocr(index, profile):

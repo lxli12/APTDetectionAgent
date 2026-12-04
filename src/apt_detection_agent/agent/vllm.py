@@ -67,7 +67,7 @@ def local_execution_policy(config, gpu):
 class VLLMPolicy(APIClient):
     """复用响应合同，通过单卡、多卡或独立共享服务生成。"""
 
-    def __init__(self, options, builder, output_limit, output, tokenizer, model_config, *, serve=False):
+    def __init__(self, options, builder, output_limit, output, tokenizer, model_config, *, serve=False, log_path=None):
         """冻结模型与服务参数，在空CUDA可见范围的协调进程中启动子服务。"""
         if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
             raise ValueError("UNAVAILABLE: the vLLM Agent coordinator must have no visible CUDA devices.")
@@ -124,7 +124,7 @@ class VLLMPolicy(APIClient):
             "stop_token_ids": self.stop_token_ids,
         }
         self.request_attempts = []
-        log_path = Path(output) / "logs" / "vllm.log"
+        log_path = Path(log_path) if log_path is not None else Path(output) / "logs" / "vllm.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log_path = log_path
         try:

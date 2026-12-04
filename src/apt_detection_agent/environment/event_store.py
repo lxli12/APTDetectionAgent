@@ -15,7 +15,7 @@ import uuid
 
 from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.configuration import ResumeStateMismatch
-from apt_detection_agent.utils.storage import atomic_json, durable_json, sync_directory, utc_time
+from apt_detection_agent.utils.storage import atomic_json, digest, durable_json, sync_directory, utc_time
 
 TRACE_SCHEMA_VERSION = "2.0"
 
@@ -63,6 +63,7 @@ class EventRecorder:
         self.active_path = None
         self.active_document = None
         self.window_index = 1
+        self.shared_refs = set()
         self.next_call = 1
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -141,6 +142,11 @@ class EventRecorder:
                     for key in ("messages", "tools", "serialized_token_count", "token_budget", "max_output_tokens", "purpose")
                     if key in saved["context"]
                 }
+                context = saved["context"]
+                if context.get("messages") and context["messages"][0]["role"] == "system":
+                    context["system_ref"] = self._share(context["messages"].pop(0))
+                if "tools" in context:
+                    context["tools_ref"] = self._share(context.pop("tools"))
             elif kind == "decision_end":
                 for key in ("requested_decision", "result", "usage"):
                     saved.pop(key, None)
@@ -174,6 +180,14 @@ class EventRecorder:
             body["events"].append({**row, "payload": copy.deepcopy(payload)})
             durable_json(path, body)
         return row["span_id"]
+
+    def _share(self, value):
+        """按内容保存本实验实际发给模型的静态消息或工具定义。"""
+        key = digest(json.dumps(value, ensure_ascii=False, separators=(",", ":"))).removeprefix("sha256:")
+        if key not in self.shared_refs:
+            durable_json(self.root / "shared" / (key + ".json"), value)
+            self.shared_refs.add(key)
+        return key
 
     def result_reference(self, rejected=False):
         """返回当前决策文件中的真实工具结果或决策拒绝位置。"""
@@ -369,6 +383,27 @@ class StateStore:
         return decode(_decode_json((self.root / path).read_bytes()))
 
 
+def read_call_document(file, shared=None):
+    """还原静态消息和工具定义，兼容原先自包含的调用记录。"""
+    file = Path(file)
+    doc = json.loads(file.read_text())
+    if not isinstance(doc, dict):
+        return doc
+    shared = {} if shared is None else shared
+    for field in ("input", "compaction"):
+        context = doc.get(field, {}).get("context", {})
+        for locator in ("system_ref", "tools_ref"):
+            if locator in context:
+                key = context.pop(locator)
+                if key not in shared:
+                    shared[key] = json.loads((file.parents[2] / "shared" / (key + ".json")).read_text())
+                if locator == "system_ref":
+                    context["messages"].insert(0, shared[key])
+                else:
+                    context["tools"] = shared[key]
+    return doc
+
+
 def read_events(path):
     """从按窗口组织的自包含 JSON 还原实际执行顺序。"""
     path = Path(path)
@@ -377,8 +412,9 @@ def read_events(path):
     identity = json.loads((root / "run.json").read_text())
     identity.pop("model_context", None)
     rows = []
+    shared = {}
     for file in sorted(directory.glob("win-*/*.json")):
-        document = json.loads(file.read_text())
+        document = read_call_document(file, shared)
         model_response = document.get("model_response", {})
         for stored in document["events"]:
             row = {

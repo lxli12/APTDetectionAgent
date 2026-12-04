@@ -38,6 +38,10 @@ bash scripts/eval_det_base.sh \
 
 `--gpu`表示服务器物理卡号，运行进程内部映射为逻辑卡号。一次入口只装载指定方法；其他方法使用其实际注册名称分别运行。共享数据与图复用；训练与测试推理分开，训练入口不计算测试标签指标。
 
+ProvFusion 使用同一入口的 `--detector_name provfusion`，参数见 `configs/detectors/provfusion.yaml`。它沿用现有 PyTorch/PyG/Gensim 环境，不需安装 DGL 或 Faiss；十五分钟图、完整正常验证校准与作者代码差异见[适配协议](docs/detector-experiment-protocol.md#provfusion-统一协议适配)。注册该方法不会自动改变 Agent 默认四路检测器。
+
+系统 baseline 统一使用 `bash scripts/eval_base_llm.sh --baseline provseek|ocr_apt|provagent --datasets_name ... --prepare_path ... --exp_name ... --llm-model ... --protocol streaming|offline`，默认无标签运行结束后独立评价。ProvSeek 支持 CTI 开/关；OCR-APT 复用已有 detector 并提供完整 LLM 后处理；ProvAgent 根据论文重实现，非作者源码复现。训练、环境、目录和完整命令见[比较协议](docs/comparisons.md)。以后每次新增 detector 或 baseline 均须更新该文档。
+
 流水线可直接执行：
 
 ```bash

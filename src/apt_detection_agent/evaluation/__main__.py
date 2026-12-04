@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from apt_detection_agent.evaluation.eval_agent import read_completed_run, report_main
+from apt_detection_agent.evaluation.eval_agent import read_completed_run, report_main, write_agent_evaluation
 from apt_detection_agent.evaluation.labels import load_ground_truth
 from apt_detection_agent.evaluation.metrics import evaluate_node_submission, evaluate_run, summarize_usage
 from apt_detection_agent.learning.reward import training_signals
@@ -54,6 +54,9 @@ def evaluate_main():
     submission = json.loads(args.submission.read_text()) if args.submission else None
     usage = json.loads(args.usage.read_text()) if args.usage else {}
     if not run:
+        usage = usage.get("runtime", usage)
+        if args.method == "agent" and "warm_cached" not in usage:
+            usage["warm_cached"] = usage.get("execution_profile") == "warm_cached"
         summarize_usage(usage)
         if not usage.get("execution_profile"):
             parser.error("usage must identify cold_integrated or warm_cached execution")
@@ -63,7 +66,7 @@ def evaluate_main():
         result = evaluate_node_submission(universe, attacks, submission)
     else:
         history = [json.loads(line) for line in args.alert_history.read_text().splitlines() if line.strip()]
-        result = evaluate_run(universe, attacks, submission, history, starts, usage)
+        result = evaluate_run(universe, attacks, submission, history, starts, usage, effectiveness_only=args.method == "agent")
     if not run:
         result["metadata"] = {
             **{k: usage[k] for k in ("execution_profile", "warm_cached", "hardware_profile", "concurrency_profile")},
@@ -75,8 +78,13 @@ def evaluate_main():
             "submission_hash": file_hash(args.submission),
         }
     destination = MethodPaths((agent_root if args.method == "agent" else experiment_root)(partition, args.exp_name), args.method).results
-    atomic_json(destination / "metrics.json", result)
-    atomic_json(destination / "config.yaml", {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()})
+    if args.method == "agent" and not run and not args.node_only:
+        result["evaluation_status"] = "complete"
+        write_agent_evaluation(destination, result)
+    else:
+        atomic_json(destination / "metrics.json", result)
+    if args.method != "agent" or not (destination / "config.yaml").exists():
+        atomic_json(destination / "config.yaml", {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()})
 
 
 if __name__ == "__main__":

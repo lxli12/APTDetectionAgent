@@ -1,0 +1,20 @@
+# 作者 AE 结构与事件特征保留；缺失训练项依据见 docs/comparisons.md。
+ae:
+  hidden: 64
+  bottleneck: 16
+  epochs: 12
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  batch_size: 1024
+  database_feature: true
+investigation:
+  max_steps: 5
+  followup_steps: 10
+  rare_fraction: 0.01
+  query_page_size: 100
+cti:
+  mode: disabled
+  top_k: 5
+  embedding_model: text-embedding-ada-002
+  embedding_base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY

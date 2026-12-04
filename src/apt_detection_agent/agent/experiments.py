@@ -105,6 +105,11 @@ def resolve_settings(config, args):
         configure_mini_context(settings["mini_agent"], getattr(args, "mini_agent_context_window_tokens", None),
                               defaults=merge(agent_defaults()["mini_agent_defaults"], config.get("defaults", {}).get("mini_agent_defaults", {})))
     apply_setting_overrides(settings, args.overrides)
+    chosen = getattr(args, "detectors", None)
+    if chosen is not None:
+        settings["detectors"] = chosen
+    if chosen is not None or any(item.partition("=")[0] == "detectors" for item in args.overrides):
+        settings["explicit_detectors"] = settings["detectors"]
     settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]

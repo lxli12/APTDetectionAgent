@@ -42,7 +42,7 @@ def build_report(config):
         if not metadata.get("hardware_profile") or not metadata.get("concurrency_profile"):
             raise ValueError("report requires frozen hardware/concurrency identity")
         streaming = result.get("streaming", {})
-        if streaming and any(
+        if "execution_profile" in streaming and any(
             streaming.get(k) != metadata[k] for k in ("execution_profile", "warm_cached", "hardware_profile", "concurrency_profile")
         ):
             raise ValueError("efficiency metadata differs from recorded telemetry")
@@ -150,7 +150,9 @@ def aggregate_partitions(results):
     macro = {key: mean_std([result["node"][key] for result in results]) for key in ("precision", "recall", "f1", "accuracy", "mcc")}
     detected = sum(result["attack"]["detected"] for result in results)
     total = sum(result["attack"]["total"] for result in results)
-    coverages = [row["node_coverage"] for result in results for row in result["per_attack"]]
+    # 按真实攻击数加权，避免再次读取逐攻击明细。
+    coverage_sum = sum(result["attack"]["macro_node_coverage"] * result["attack"]["total"]
+                       for result in results if result["attack"]["total"])
     output = {
         "partitions": len(results),
         "node_micro": micro,
@@ -159,7 +161,7 @@ def aggregate_partitions(results):
             "detected": detected,
             "total": total,
             "recall": ratio(detected, total),
-            "macro_node_coverage": mean(coverages) if coverages else None,
+            "macro_node_coverage": ratio(coverage_sum, total),
         },
     }
     if all("alert_graph" in result for result in results):
@@ -192,15 +194,13 @@ def evaluate_agent_output(settings, output):
     )
     investigation = read_investigation(output)
     results = MethodPaths(Path(output), "agent").results
-    current = json.loads((results / "resources.json").read_text())
-    usage = current["runtime"]
     result = evaluate_run(
         universe,
         attacks,
         investigation["alerts"],
         investigation["alert_history"],
         starts,
-        usage,
+        effectiveness_only=True,
         campaign_ends={c["campaign_id"]: c["attack_end_ns"] for c in campaigns},
     )
     manifest = json.loads(run_metadata_path(output).read_text())
@@ -217,5 +217,22 @@ def evaluate_agent_output(settings, output):
         "window_count": settings["task"]["window_count"],
     }
     result["evaluation_status"] = "complete"
-    atomic_json(results / "metrics.json", result, indent=2)
+    write_agent_evaluation(results, result)
     return result["node"]
+
+
+def write_agent_evaluation(results, result):
+    """先发布逐攻击明细，再发布整次评估的汇总及完成状态。"""
+    result = result.copy()
+    delays = {row["campaign_id"]: row for row in result.pop("per_attack_ttd")}
+    matches = {row["campaign_id"]: row["alert_id"] for row in result.pop("alert_graph_matching")}
+    details = {}
+    for row in result.pop("per_attack"):
+        campaign = row["campaign_id"]
+        details[campaign] = {
+            "detected": row["detected"], "node_coverage": row["node_coverage"],
+            "first_detection": {k: v for k, v in delays[campaign].items() if k != "campaign_id"},
+            "final_matched_alert_id": matches.get(campaign),
+        }
+    atomic_json(results / "per_attack.json", details, indent=2)
+    atomic_json(results / "metrics.json", result, indent=2)
