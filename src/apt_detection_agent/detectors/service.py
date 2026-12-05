@@ -184,8 +184,11 @@ class FrozenDetectorRegistry:
         inputs = [e.edge_id for e in edges]
         input_ref = digest(inputs)
         published = {}
+        anomaly_counts = {}
         for key, (rows, _) in zip(ids, results):
             compact = []
+            count = 0
+            threshold = self.artifacts[key]["threshold"]
             for original in rows:
                 row = dict(original)
                 event = row.get("score_event_time", row["event_ns"])
@@ -193,7 +196,9 @@ class FrozenDetectorRegistry:
                     raise ValueError("detector output violates current window")
                 row.pop("required_edge_ids", None)
                 row.update(required_input_ref=input_ref, available_ns=end_ns)
+                count += score_is_anomalous(row, threshold)
                 compact.append(row)
+            anomaly_counts[key] = count
             published[key] = compact
         self.rows = published
         self.end = end_ns
@@ -213,6 +218,7 @@ class FrozenDetectorRegistry:
                     "input_state": "complete",
                     "pending_events": 0,
                     "new_score_rows": len(self.rows[key]),
+                    "anomaly_candidates": anomaly_counts[key],
                     **({"input_coverage": info["input_coverage"]} if "input_coverage" in info else {}),
                 }
                 for key, (_, info) in zip(ids, results)

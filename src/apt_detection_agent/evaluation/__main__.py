@@ -69,12 +69,11 @@ def evaluate_main():
         history = (read_alert_history(args.alert_history) if args.method == "agent"
                    else [json.loads(line) for line in args.alert_history.read_text().splitlines() if line.strip()])
         agent_windows = None
-        campaign_ends = None
+        campaigns = next(row["campaigns"] for row in manifest["partitions"] if row["partition"] == partition)
+        campaign_ends = {row["campaign_id"]: row["attack_end_ns"] for row in campaigns}
         if args.method == "agent":
             results = MethodPaths(agent_root(partition, args.exp_name), "agent").results
             agent_windows = json.loads((results / "window_timings.json").read_text())
-            campaigns = next(row["campaigns"] for row in manifest["partitions"] if row["partition"] == partition)
-            campaign_ends = {row["campaign_id"]: row["attack_end_ns"] for row in campaigns}
         result = evaluate_run(universe, attacks, submission, history, starts, usage, effectiveness_only=args.method == "agent",
                               campaign_ends=campaign_ends, agent_windows=agent_windows)
     if not run:

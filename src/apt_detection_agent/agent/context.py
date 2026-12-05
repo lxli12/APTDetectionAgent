@@ -185,13 +185,13 @@ class ContextBuilder:
                     "variable_tokens": variable_bytes / self.estimate_bytes_per_token, "candidate": candidate}
         return self._finish_candidate(candidate)
 
-    def build_compaction(self, observation, memory, registry, *, result_presenter=None):
+    def build_compaction(self, observation, memory, registry, *, result_presenter=None, allow_summary_only=True):
         """合并累计摘要与完整决策批次，只读取操作元数据和已保存调查状态。"""
         original_covered = memory.summaries.get("history", {}).get("count", 0)
         covered = original_covered
         summaries = memory.summaries.get("history", {}).get("segments", [])
         end = len(memory.queries) - self.compaction["keep_recent_decisions"]
-        if end <= covered and not any(row["text"] for row in summaries):
+        if end <= covered and (not allow_summary_only or not any(row["text"] for row in summaries)):
             return None
         end = max(covered, end)
         actions = history_view(memory, None, False, self._history_cache)["history"][covered - original_covered : end - original_covered]
@@ -404,7 +404,9 @@ class ContextBuilder:
         }
         # 检测器导航与调查记忆共用冻结分页，只展示查询定位和重叠计数。
         if not self.ablations["no_detector"]:
-            body["investigation"]["detector_queries"] = memory.detector_queries(now, cards)
+            queries = memory.detector_queries(now, cards)
+            body["investigation"]["detector_queries"] = queries
+            describe_detector_queries(body["environment"]["detector_processing"], observation.get("window") or {}, queries)
         # 已摘要历史按范围选取，最新结果不重复展示。
         history = _prepared["history"]
         if last and history["history"]:
@@ -765,6 +767,30 @@ class ContextBuilder:
 def load_prompt(name):
     """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
     return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
+
+
+def describe_detector_queries(processing, window, queries):
+    """在本轮环境副本中标明最近成功的整窗发现与局部查询，复用由新到旧排列的回执。"""
+    interval = {"start": window.get("window_start"), "end": window.get("window_end")}
+    for query in queries:
+        detector = processing.get(query["detector_id"])
+        if detector is None or query["status"] != "ok":
+            continue
+        lookup = query.get("lookup")
+        whole_window = not lookup and query["time_range"] == interval
+        field = "window_discovery" if whole_window else "latest_scoped_query"
+        if field in detector:
+            continue
+        receipt = {"call_id": query["call_id"]}
+        if not whole_window:
+            receipt.update(lookup=lookup or "time_range", time_range=query["time_range"])
+        if "source_page_selection" in query:
+            receipt["source_page_selection"] = query["source_page_selection"]
+        else:
+            receipt["page"] = query["page"]
+        detector[field] = receipt
+    for detector in processing.values():
+        detector.setdefault("window_discovery", "not_queried")
 
 
 def has_window_detector_result(queries: list[dict], window: dict, visible_until: int) -> bool:

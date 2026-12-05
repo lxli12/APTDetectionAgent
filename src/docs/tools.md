@@ -41,6 +41,10 @@ System 按身份、Gaol、Doing tasks、Using your tools、Style 组织。Gaol �
 
 四个 detector 按十五分钟事件时间窗推理；query_detector 读取已经发布的对应方法结果，不由 Agent 决定启动哪个模型。目录说明评分对象、能力和可查询范围。选择 detector 表示选择哪一路线索用于调查，各路评分保持原尺度，异常分数不等于恶意证据。下一窗口可在 Agent 调查当前窗口时预取，未发布结果不可查询。
 
+模型决策前可在 `environment.detector_processing` 查看各方法的当前已发布窗口。`new_score_rows` 是发布的评分行数，`anomaly_candidates` 是其中按该方法原生规则入选的行数，对应未加实体过滤、未经 mini-agent 筛选的候选总数。发布评分时在原循环中累计一次。旧窗口若没有冻结这个数，保留缺省，不回扫或填零。
+
+`window_discovery` 记录本窗整段、无实体过滤的最近成功发现查询。尚无此类回执时显示 `not_queried`，即使发布的候选数为零也如此。查询后显示调用编号、当前来源页与筛选进度；页内选中零条、整窗候选为零和还有页可读含义不同。`latest_scoped_query` 单独标明最近的定向查分、类型过滤或其他时间范围的成功调用。候选数只用于选择下一步，各 detector 仍可用于定向查分，推进窗口不要求查遍所有方法。
+
 query_detector 在同一接口内支持两种用途，不增加平行工具：
 
 - 未提供实体条件时，按 detector_id、时间与可选 entity_types 查询异常线索，按该方法原评分排序。
@@ -157,6 +161,8 @@ mini-agent 返回 {"status":"completed","selected_indices":[]} 表示可判断�
 主、mini-agent 不保存调查恢复检查点；中断后从头调查。事务预演和失败回滚的内存 snapshot/restore、同进程分页、筛选进度和摘要继续保留。Trace 每个完成调用写一次，不随每条事件重写。
 
 `results/agent/node_comparison.json` 比较各 Alert 首次正式发布版本节点并集与最终 active 节点并集，分别给出节点清单及 TP、FP、FN、Precision、Recall、F1。`per_attack.json` 保存官方攻击时间、首次正确检出及 Agent 工作 TTD；`window_timings.json` 分离 Agent 调查、前置准备与跨窗等待。缺失时间标记不可用，不使用数据窗口差替代。计时与标签只进入实验记录和独立评价，不注入模型上下文。
+
+事件时间 TTD、调查工作 TTD、静态覆盖及各方法结果目录统一见[评估比较协议](comparisons.md#评估结果的含义与位置)。
 
 非法 relation_types 在现有工具参数入口返回 INVALID_ARGUMENT，字段为 action.arguments.relation_types，并列出当前数据源允许的完整关系名称；不自动补 EVENT_ 前缀，不进入底层查询后再以 tool_error 终止。该修复是本次明确批准的历史行为例外。
 

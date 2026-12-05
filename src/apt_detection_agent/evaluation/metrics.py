@@ -108,10 +108,14 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
             raise ValueError("final alert does not match its latest history version")
     if agent_windows is not None:
         return agent_time_to_detection(attacks, history, attack_starts, campaign_ends or {}, agent_windows)
-    # 分别计算每个真实攻击的持续命中起点与延迟。
+    versions_in_order = [version for lineage in grouped.values() for version in lineage]
+    # 同时保留最终持续命中和全历史首次检出两个口径。
     for campaign_id, nodes in sorted(attacks.items()):
         if campaign_id not in attack_starts or not isinstance(attack_starts[campaign_id], int):
             raise ValueError("every attack requires its official start in integer nanoseconds")
+        start = attack_starts[campaign_id]
+        correct = list(evidence_supported_alerts(versions_in_order, nodes, start, (campaign_ends or {}).get(campaign_id)))
+        qualified = {(alert["alert_id"], alert["version"]) for alert in correct}
         candidates = []
         for alert in active_alerts:
             if not set(alert["predicted_malicious_nodes"]) & nodes:
@@ -124,15 +128,7 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
             ):
                 suffix -= 1
             for version in versions[suffix:]:
-                start = attack_starts[campaign_id]
-                end = (campaign_ends or {}).get(campaign_id)
-                supported = any(
-                    edge["event_ns"] >= start
-                    and (end is None or edge["event_ns"] < end)
-                    and {edge["src_uuid"], edge["dst_uuid"]} & nodes & set(version["predicted_malicious_nodes"])
-                    for edge in version.get("evidence_edges", [])
-                )
-                if version["updated_at"] >= start and supported:
+                if (version["alert_id"], version["version"]) in qualified:
                     candidates.append((version["updated_at"], alert["alert_id"], version["version"]))
                     break
         if candidates:
@@ -164,6 +160,7 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
                     "ttd_seconds": None,
                 }
             )
+        rows[-1]["event_time_detection"] = event_time_detection(correct, start)
     timings = distribution([row["ttd_seconds"] for row in rows if row["detected"]])
     summary = {"ttd_" + name + "_seconds": value for name, value in timings.items()}
     summary["detected_attacks_with_ttd"] = sum(row["detected"] for row in rows)
@@ -189,14 +186,10 @@ def agent_time_to_detection(attacks, history, attack_starts, campaign_ends, wind
     for campaign, nodes in sorted(attacks.items()):
         start, end = attack_starts[campaign], campaign_ends.get(campaign)
         origin = next((window for window in windows.values() if window["window_start_ns"] <= start < window["window_end_ns"]), None)
-        correct = [alert for alert in history if alert["status"] == "active"
-                    and (not clock_recorded or (alert["alert_id"], alert["version"]) in publications)
-                    and alert["updated_at"] >= start and set(alert["predicted_malicious_nodes"]) & nodes
-                    and any(edge["event_ns"] >= start and (end is None or edge["event_ns"] < end)
-                            and {edge["src_uuid"], edge["dst_uuid"]} & nodes & set(alert["predicted_malicious_nodes"])
-                            for edge in alert.get("evidence_edges", []))]
-        hit = (min(correct, key=lambda alert: publications[(alert["alert_id"], alert["version"])]["agent_elapsed_seconds"])
-               if clock_recorded and correct else next(iter(correct), None))
+        correct = list(evidence_supported_alerts(history, nodes, start, end))
+        published = (alert for alert in correct if (alert["alert_id"], alert["version"]) in publications)
+        hit = (min(published, key=lambda alert: publications[(alert["alert_id"], alert["version"])]["agent_elapsed_seconds"], default=None)
+               if clock_recorded else next(iter(correct), None))
         publication = publications.get((hit["alert_id"], hit["version"])) if hit else None
         elapsed = origin.get("agent_elapsed_start_seconds") if origin else None
         measured = publication is not None and elapsed is not None
@@ -204,6 +197,7 @@ def agent_time_to_detection(attacks, history, attack_starts, campaign_ends, wind
             "campaign_id": campaign, "detected": hit is not None,
             "status": "detected" if measured else "timing_unavailable" if hit else "not_detected",
             "basis": "first_historical_node_overlap_with_attack_time_evidence",
+            "event_time_detection": event_time_detection(correct, start),
             "official_attack_start_ns": start, "official_attack_start_utc": utc_time(start),
             "official_attack_end_ns": end, "official_attack_end_utc": utc_time(end) if end is not None else None,
             "origin_window_index": origin["window_id"] if origin else None,
@@ -223,6 +217,32 @@ def agent_time_to_detection(attacks, history, attack_starts, campaign_ends, wind
         attacks_with_unavailable_timing=sum(row["status"] == "timing_unavailable" for row in rows),
     )
     return summary, rows
+
+
+def evidence_supported_alerts(history, nodes, start, end):
+    """依次选出由攻击期事件支撑的活动版本，允许攻击结束后回溯报告。"""
+    for alert in history:
+        if alert["status"] != "active" or alert["updated_at"] < start:
+            continue
+        matched = nodes.intersection(alert["predicted_malicious_nodes"])
+        if matched and any(
+            edge["event_ns"] >= start and (end is None or edge["event_ns"] < end)
+            and (edge["src_uuid"] in matched or edge["dst_uuid"] in matched)
+            for edge in alert.get("evidence_edges", [])
+        ):
+            yield alert
+
+
+def event_time_detection(correct, start):
+    """取首次合格版本的可见窗口末端，用数据集时间计算回放发现延迟。"""
+    hit = min(correct, key=lambda alert: (alert["updated_at"], alert["alert_id"], alert["version"]), default=None)
+    return {
+        "alert_id": hit["alert_id"] if hit else None,
+        "alert_version": hit["version"] if hit else None,
+        "official_attack_start_ns": start,
+        "window_end_ns": hit["updated_at"] if hit else None,
+        "ttd_seconds": (hit["updated_at"] - start) / 1e9 if hit else None,
+    }
 
 
 def _evidence_size(alert):
@@ -269,6 +289,12 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
     if effectiveness_only and agent_windows is None:
         agent_windows = {}
     streaming, ttd_rows = time_to_detection(attacks, active, alert_history, attack_starts, campaign_ends, agent_windows=agent_windows)
+    event_delays = [row["event_time_detection"]["ttd_seconds"] for row in ttd_rows]
+    measured_delays = [delay for delay in event_delays if delay is not None]
+    streaming["event_time_detection"] = {
+        "detected_campaigns": len(measured_delays), "total_campaigns": len(event_delays),
+        "ttd_seconds": distribution(measured_delays),
+    }
     history = [_record(a) for a in alert_history]
     diagnostics = {
         "alert_updates": sum(a["status"] == "active" and a["version"] > 1 for a in history),

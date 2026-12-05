@@ -279,6 +279,18 @@ class MemoryController:
                 "page": {key: copy.deepcopy(value) for key, value in (query.get("display_page") or query.get("page") or {}).items() if key != "query_id"},
                 "error": query.get("error"),
             }
+            if arguments.get("node_uuids"):
+                row["lookup"] = "directed_scores"
+            elif arguments.get("entity_types"):
+                row["lookup"] = "type_filtered"
+            progress = query.get("selection_progress") or {}
+            if progress.get("reading_progress"):
+                row["source_page_selection"] = {
+                    **progress["reading_progress"],
+                    "selection_complete": not bool(progress.get("resume_selection")),
+                    "has_next_source_page": bool(progress.get("source_continuation")),
+                    "returned_members": (query.get("page") or {}).get("returned_members"),
+                }
             previous = [self.presented_members[key] for key in refs if key not in current_records and key in self.presented_members]
             if previous and current_records:
                 nodes = {node for record in previous for node in record.get("node_uuids", [])}

@@ -233,7 +233,8 @@ def write_agent_evaluation(results, result):
         campaign = row["campaign_id"]
         details[campaign] = {
             "detected": row["detected"], "node_coverage": row["node_coverage"],
-            "first_detection": {k: v for k, v in delays[campaign].items() if k != "campaign_id"},
+            "event_time_detection": delays[campaign]["event_time_detection"],
+            "first_detection": {k: v for k, v in delays[campaign].items() if k not in {"campaign_id", "event_time_detection"}},
             "final_matched_alert_id": matches.get(campaign),
         }
     atomic_json(results / "per_attack.json", details, indent=2)

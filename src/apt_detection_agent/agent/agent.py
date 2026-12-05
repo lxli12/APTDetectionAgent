@@ -234,7 +234,7 @@ class APTDetectionAgent:
             not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
-            while self._summarize_context(run):
+            while self._summarize_context(run, allow_summary_only=False):
                 before_tokens = context["serialized_token_count"]
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
@@ -363,7 +363,7 @@ class APTDetectionAgent:
             self.env.replay.sequence, before_tokens, after_tokens, released,
         )
 
-    def _summarize_context(self, run):
+    def _summarize_context(self, run, *, allow_summary_only=True):
         """调用模型摘要连续历史，原动作、反馈和正式记忆均不覆盖。"""
         if self.ablations["no_history_compaction"] or self.ablations["no_action_history"]:
             return False
@@ -373,7 +373,7 @@ class APTDetectionAgent:
             {**run.observation, "loop_control": run.loop_control.observation(self.task.budgets)},
             memory,
             self.env.registry,
-            result_presenter=self.env.present_result,
+            result_presenter=self.env.present_result, allow_summary_only=allow_summary_only,
         )
         if prepared is None:
             return False

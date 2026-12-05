@@ -1,6 +1,6 @@
 # Detector 与系统 baseline 的统一比较协议
 
-更新日期：2026-12-04。每次新增 detector、baseline 或改变适配规则，都必须同步更新本文：来源、保留机制、对齐修改、评价边界和验证状态缺一不可。方法来源与固定版本唯一维护于 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)，具体算法参数唯一维护于对应配置；本文解释差异，不另建一套默认配置。
+每次新增 detector、baseline 或改变适配规则，都必须同步更新本文：来源、保留机制、对齐修改、评价边界和验证状态缺一不可。方法来源与固定版本唯一维护于 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)，具体算法参数唯一维护于对应配置；本文解释差异，不另建一套默认配置。
 
 ## 实验对齐要求
 
@@ -8,11 +8,31 @@
 2. **研究分区**：Agent-Train / Agent-Test 是学习与泛化研究分区，不等同于每个数据集内部的 detector train / validation / test 日期。当前部分正常训练日期晚于首个测试日，实验属于离线拟合后冻结回放，不宣称严格按时间上线泛化。
 3. **时间与图**：主比较使用完整 UTC 十五分钟窗口。模型特征化、同端点聚合、采样及方法内部过滤可以独立保留，但不改写共享原始数据。查询、度数和重复计数不能读取尚未发布的数据。作者使用日图或整库统计时必须记录窗口适配，不能宣称论文原设置的等价复现。
 4. **预测与评价**：独立 detector 复用 `evaluation/eval_det_base.py`；系统 baseline 复用 `evaluation/metrics.py::evaluate_run`。系统的节点主指标使用最终有效告警 UUID 并集，与固定测试总体内真值比较，报告 TP/FP/TN/FN、Precision、Recall、F1、MCC。跨窗 UUID 去重。调查对象、查询命中和证据端点不能自动当作恶意节点。攻击覆盖、告警集合匹配和时延沿用现有定义，不能把节点重叠说成完整攻击链重构。
-5. **时延与成本**：项目 Agent 使用首次正确告警实际输出时的累计调查工作时间，减去官方攻击开始所在窗口开放时的累计值，字段为 agent_investigation_ttd_seconds。后续撤回不抹去首次正确命中；Agent 工作、前置工作、实际等待分别记录，预取重叠不相加。该口径不含窗口收集和 detector 准备，不是端到端在线 TTD。系统 baseline 的现有流式事件时间指标与独立 detector 的窗口发布指标本轮不改，不能与 Agent 调查 TTD 混排成同一延迟列；离线 baseline 仍不提供在线 TTD。没有时间依据的结果不编造 TTD。输入、输出、缓存及思考 token 使用服务真实统计；多角色调用全部计入系统总成本。不能用单次 context 容量冒充累计 token 消耗，不能用缓存实验冒充完整冷启动成本。没有边标签或完整链标注时，不报告相应准确率或完整链时延。
+5. **时延与成本**：流式调查系统用首次有证据支持的告警版本计算事件时间 TTD；项目 Agent 另外计算调查工作 TTD。独立 detector 按评分发布窗口计算候选延迟，离线重构仅报告实际计算成本。逐项定义、可比条件和结果位置见下文。
 6. **模型与情报**：系统 baseline 的 LLM 从项目 `models.yaml` 注册表按命令行选择，所有角色的实际模型与生成配置冻结保存。CTI 的许可范围作为实验条件，不与权重或评价规则混合；允许目标攻击情报的结果必须单列，比较方法获得相同情报条件。禁用 CTI 时不加载情报库、不开放检索工具，也不在提示词示例中保留目标攻击答案。
 7. **实现与环境**：保留作者模型、特征、损失及有依据的超参数；缺失项明确标明补充来源。所有组件使用外层统一环境，不覆盖当前 Python、Torch/CUDA、PyG 版本。公式检查、小样本闭环、真实 CUDA 执行和完整数据实验分开报告，不能由导入成功推断实验效果。
 
+调查输入的版本差异：新版在每个窗口发布后、主 Agent 选工具前，公开各 detector 的整窗异常候选数和本窗查询进度。旧版本只公开评分行数与处理状态。比较调查成本和检测效果时记录这一输入差异。第 84 窗已用冻结评分与真实查询回执本地回放至模型请求；该验证只覆盖输入展示。
+
 执行细节见 [detector 协议](detector-experiment-protocol.md)、[系统架构](architecture.md) 和 [工具协议](tools.md)。新增方法时，本文是必更新的比较记录。
+
+## 评估结果的含义与位置
+
+以下路径相对于项目输出根目录。Agent 使用 `<数据集>/agent/<实验>/results/agent/`，LLM 或调查系统 baseline 使用 `<数据集>/baselines/<实验>/results/<方法>/`，独立 detector 使用 `<数据集>/<实验>/results/<方法>/`。同一实验的 `predictions/` 保存预测原文，`results/` 保存评价结果和资源统计。仅使用相同测试范围、图节点总体、真值版本和信息权限的实验做效果对比；限定窗口实验须报告实际范围。
+
+| 评价问题 | 计算方式与解释 | 分类结果 |
+|---|---|---|
+| 全程找到了哪些实体 | 系统取最终活动告警提交的 UUID 并集，detector 取全部过阈值评分行的 UUID 并集。与测试图内所有攻击真值节点的并集比较，交集为 TP，仅预测为 FP，仅真值为 FN，其余测试节点为 TN。跨窗同一 UUID 只计一次。告警提前命中同一 UUID 也可贡献静态 TP。 | Agent 的 `metrics.json` 与 `node_comparison.json`；后者分别列首次发布并集与最终有效并集。detector 和系统 baseline 的 `metrics.json` 及 `true-positive-nodes.csv`、`false-positive-nodes.csv`、`false-negative-nodes.csv`。 |
+| 覆盖了哪些攻击 | 对每起攻击，预测集合与其真值节点有交集即记覆盖；交集大小除以该攻击真值节点数为节点覆盖率。攻击召回是已覆盖攻击数除以总数。这是 ORTHRUS、PIDSMaker 式节点覆盖，不能据此推断命中时刻。 | Agent 的 `per_attack.json` 中 `detected` 和 `node_coverage`；其他方法的 `metrics.json` 中 `per_attack`。 |
+| 最终告警如何对应攻击 | 在最终活动告警与攻击之间做一对一匹配，优先最大化有节点交集的匹配个数，再按重合节点数打破平局。报告匹配数、剩余告警及未匹配攻击；共享一个节点不能证明还原了攻击步骤。 | 系统的 `metrics.json → alert_graph`；Agent 的 `per_attack.json → <campaign> → final_matched_alert_id`。独立 detector 不构造告警图。 |
+| 调查系统在回放到哪一窗时首次给出有效证据 | 对每起攻击，遍历正式保存的告警历史版本：版本当时 active、更新窗末端不早于攻击起点，并且该版本所引用的一条证据边在攻击区间 `[start,end)` 内，其端点是该版本提交的真值节点。取最早合格版本的**更新窗末端**减官方攻击起点，单位秒。后来撤回仍保留首次检出；攻击结束后回溯出攻击期证据也可合格。同窗并列用告警 ID、版本号选择展示样本，同窗延迟相同。无命中时为 null。 | Agent 的 `per_attack.json → <campaign> → event_time_detection`；流式调查 baseline 的 `metrics.json → per_attack_ttd[] → event_time_detection`。两者均在 `metrics.json → streaming → event_time_detection` 报告命中数、总攻击数和已命中样本的时延分布。 |
+| Agent 实际调查了多久才正确报告 | 准入仍需该版本自己的攻击期证据。时钟从攻击起始窗开放时的累计调查秒数开始，到合格告警版本实际发布时的累计调查秒数截止。缺起始窗或发布时间记录时无法据此计算秒数。此指标用于相同运行条件的 Agent 版本对照。 | `per_attack.json → <campaign> → first_detection.agent_investigation_ttd_seconds`，结合 `window_timings.json` 的窗口及版本发布记录。 |
+| 独立 detector 何时首次提供相关线索 | 首个过阈值评分行包含该攻击的真值节点，且评分发布窗末端 ≥ 攻击起点；用窗末端减起点。该口径不验证调查证据边，Agent 又以 detector 作为输入，因此只解释线索何时可用。 | detector 的 `metrics.json → first_hit`、`detection_delay_seconds`、`campaign_hits`。 |
+| 实际运行成本 | 分别报告调查、工具、模型调用及资源耗用；预取与调查可以重叠。离线重构能读取整个输入，没有逐窗在线 TTD。 | 对应方法的 `resources.json`；Agent 另有 `tool_use.json`、`window_timings.json`。 |
+
+例如攻击在 18:30 开始，第 5 窗 17:45 的版本只命中共享节点，仍可贡献最终节点覆盖；若到 18:45 才首次提交带合格证据的版本，事件时间 TTD 为 900 秒。18:30 窗末端等于起点本身不足以证明检出，因为该窗释放的事件均早于 18:30。若没有合格版本，静态覆盖仍可能为真。只有输出逐窗正式告警且保存当时证据的调查系统才能填入同一事件时间列。该指标衡量数据可见边界，不测机器耗时，也不证明证据边本身是已标注恶意边。
+
+流式 baseline 的旧字段 `per_attack_ttd[].ttd_seconds` 仅在最终有效告警的持续命中版本中寻找首报。跨系统新表应读上述共同的 `event_time_detection.ttd_seconds`。旧实验指标按对应历史源码解释；缺少新字段的旧文件不应填作零。攻击级汇总时同时列出分母和未检出数，避免只比较已命中的延迟。静态覆盖依据可参照 [ORTHRUS 原论文](https://www.usenix.org/system/files/usenixsecurity25-jiang-baoxiang.pdf) 和 [PIDSMaker 指标说明](https://ubc-provenance.github.io/PIDSMaker/guide/evaluation/)。
 
 ## 已接入 detector
 

@@ -100,6 +100,8 @@ APTDetectionAgent/outputs/<datasets_name>/
         └── agent/               最终运行信息及执行设备
 ```
 
+事件时间 TTD、调查工作 TTD、静态覆盖及各方法结果目录统一见[评估比较协议](comparisons.md#评估结果的含义与位置)。
+
 `run_agent.sh` 的 `--datasets_name`、`--prepare_path` 和 `--exp_name` 必填。`prepare_path` 只填写准备目录名，例如 `26112802`；图和 detector 产物从 `outputs/<datasets_name>/26112802/` 读取，不会在 Agent 目录下重新训练。
 
 系统 baseline 调查位于同级的 `outputs/<dataset>/baselines/<exp_name>/`，内部仍使用 `artifacts/results/predictions/logs/traces/runtime/<method>` 分类；训练保持原准备实验布局。模型调用保存在 `traces/<method>/calls/win-*/call-*.json`，最终报告和结构化结果位于 `predictions/<method>/`，独立指标和 TP/FP/FN 清单位于 `results/<method>/`。详细配置、调用链和差异见 [comparisons.md](comparisons.md)。

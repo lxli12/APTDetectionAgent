@@ -168,7 +168,7 @@ ms-swift支持vLLM推理／部署与RL；项目已有独立rollout链，但普�
 | `runtime/agent/run.json` | 最终调查状态及检测器缓存来源 |
 | `results/agent/window_timings.json` | 窗口调查及累计时钟、告警实际输出 UTC、前置工作与等待，窗口边界及收尾保存 |
 | `results/agent/node_comparison.json` | 首次发布与最终有效节点并集、TP/FP/FN 清单及指标，逐告警首次/最终版本时间；首次正确检出引用 per_attack.json |
-| `results/agent/per_attack.json` | 首次正确告警和 Agent 调查 TTD，最终节点覆盖另按最终有效告警计算 |
+| `results/agent/per_attack.json` | 首次有效告警的事件时间 TTD、Agent 调查工作 TTD 及最终静态节点覆盖，见[评估比较协议](docs/comparisons.md#评估结果的含义与位置) |
 | `results/<方法>/resources.json` | 实际资源统计，按方法保存 |
 
 通过`run_agent.sh inspect <文件> --view messages`可展开输入消息；原始产物仍保留准确字段与引用。终端按配置时区显示简洁进度，数据事件边界始终UTC。Agent 不再生成最终 report.md 或单体 investigation.json；告警文件直接保存 Agent 提交的判断与理由，不自动合并不同告警。
