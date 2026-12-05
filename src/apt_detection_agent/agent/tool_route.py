@@ -19,7 +19,7 @@ INFORMATION_NEED = {
     "type": "string",
     "minLength": 1,
     "pattern": r"\S",
-    "description": "The investigation information needed from these candidate results. State the behaviors, relationships, context and counterexamples to retain. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
+    "description": "State the specific question and the evidence that would resolve it. Describe verified entity attributes and label uncertain roles as hypotheses. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
 }
 COMPLETED = {
     "type": "object",
@@ -99,9 +99,11 @@ def route_specs(specs):
         description = spec.description
         if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
-            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. These are distinct actions; do not treat partial or empty delivery as complete coverage."
+            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Use source_page, selected_count and reading_progress to decide what remains unresolved. For resume_selection (this page), source_continuation (next source page) or raw_read (unfiltered page), call the indicated tool with only the fields inside its arguments. These are distinct actions; do not treat partial or empty delivery as complete coverage."
         if spec.name == "read_records":
             description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. To read an original result page, pass only result_ref from raw_read. To continue it, pass only page_token from next_page_token. To select one known card, pass record_ids with its complete ID."
+        if spec.name == "query_entity_events":
+            description += ' Initial events/neighbors: supply operation, node_uuid and information_need. For a continuation, submit only {"page_token":"<returned cursor>"}.'
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
     return result
 

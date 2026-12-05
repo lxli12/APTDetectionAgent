@@ -195,20 +195,52 @@ def public_validation_error(exc, prefix=("action", "arguments")):
             branches = exc.schema.get("oneOf", [])
             discriminator = exc.schema.get("discriminator", {})
             tag = discriminator.get("propertyName")
-            reference = discriminator.get("mapping", {}).get(exc.instance.get(tag))
-            selected = next(
-                (
-                    i
-                    for i, branch in enumerate(branches)
-                    if (reference is not None and branch.get("$ref") == reference)
-                    or any(
-                        key in exc.instance and branch.get("properties", {}).get(key, {}).get("const") == exc.instance[key]
-                        for key in ("tool_name", "operation")
+            tag_value = exc.instance.get(tag)
+            reference = discriminator.get("mapping", {}).get(tag_value) if isinstance(tag_value, str) else None
+            path = _field_path([*prefix, *exc.absolute_path])
+            token = exc.instance.get("page_token")
+            if "page_token" in exc.instance and len(exc.instance) > 1 and any(
+                b.get("required") == ["page_token"] and set(b.get("properties", {})) == {"page_token"} for b in branches
+            ):
+                cursor = token if isinstance(token, str) and re.fullmatch(r"Q[0-9]{6,12}:[0-9]{1,16}", token) else "<returned cursor>"
+                example = f'{{"page_token":"{cursor}"}}'
+                return FeedbackText("INVALID_ARGUMENT", f"field '{path}': to continue, pass only {example} using the returned cursor. For a new query, omit page_token.", path)
+            matches = []
+            for index, branch in enumerate(branches):
+                if reference is not None and branch.get("$ref") == reference:
+                    matches = [index]
+                    break
+                for key in ("tool_name", "operation"):
+                    rule = branch.get("properties", {}).get(key, {})
+                    values = rule.get("enum", [])
+                    if key in exc.instance and (("const" in rule and exc.instance[key] == rule["const"]) or exc.instance[key] in values):
+                        matches.append(index)
+                        break
+            if len(matches) != 1:
+                forms = [b.get("properties", {}).get("operation", {}) for b in branches]
+                if forms and all("const" in form for form in forms):
+                    choices = ", ".join(
+                        str(form["const"]) + " (" + ", ".join(k for k in b["required"] if k != "operation") + ")" for form, b in zip(forms, branches)
                     )
-                ),
-                None,
-            )
-            error = next((e for e in exc.context if e.schema_path and e.schema_path[0] == selected), None)
+                    declared = {key for b in branches for key in b.get("properties", {})}
+                    extra = ", ".join(repr(_field_path([k])) for k in sorted(exc.instance.keys() - declared))
+                    correction = f"Remove undeclared {extra}. " if extra else ""
+                    return FeedbackText("INVALID_ARGUMENT", f"field '{path}': {correction}Pass operation directly with its required fields: {choices}.", path)
+                break
+            errors = [e for e in exc.context if e.schema_path and e.schema_path[0] == matches[0]]
+            direct = [e for e in errors if not e.path and e.validator in {"required", "additionalProperties"}]
+            if direct:
+                parts = []
+                schema = direct[0].schema
+                missing = [k for k in schema.get("required", []) if k not in exc.instance]
+                extra = sorted(set(exc.instance) - set(schema.get("properties", {})))
+                if missing:
+                    parts.append("supply required " + ", ".join(repr(k) for k in missing))
+                if extra and any(e.validator == "additionalProperties" for e in direct):
+                    parts.append("remove undeclared " + ", ".join(repr(_field_path([k])) for k in extra))
+                if parts:
+                    return FeedbackText("INVALID_ARGUMENT", f"field '{path}': " + " and ".join(parts) + ". Pass these parameters directly.", path)
+            error = next(iter(errors), None)
             if error is None:
                 break
             exc = error
