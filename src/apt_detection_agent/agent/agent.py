@@ -23,7 +23,7 @@ from apt_detection_agent.environment.tools.registry import ToolRegistry
 from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings, summary_target_tokens
 from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error
 from apt_detection_agent.utils.runtime import ResourceMeter
-from apt_detection_agent.utils.storage import canonical, digest, durable_json, utc_time
+from apt_detection_agent.utils.storage import digest, durable_json, utc_time
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -232,10 +232,9 @@ class APTDetectionAgent:
                 return
         if (
             not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and self._history_needs_compaction(context)
+            and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
             while self._summarize_context(run):
-                before_sections = self._section_sizes(context)
                 before_tokens = context["serialized_token_count"]
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
@@ -246,7 +245,7 @@ class APTDetectionAgent:
                     self._update_window_timing(run)
                     env.stop("context_budget", "token")
                     return
-                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"], before_sections, self._section_sizes(context))
+                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
                 if context["serialized_token_count"] <= self.builder.token_budget * self.builder.compaction["target_ratio"]:
                     break
                 if context["serialized_token_count"] >= before_tokens:
@@ -337,8 +336,6 @@ class APTDetectionAgent:
         if policy_seconds is None:
             policy_seconds = time.perf_counter() - policy_started
         alert_versions = memory.alert_history[alert_offset:]
-        if result and result.status == "ok" and alert_versions:
-            result.payload["alert_changes"] = [{key: row[key] for key in ("alert_id", "case_id", "version")} for row in alert_versions]
         self._ingest_result(run, result, parent)
         memory.record_query(
             decision,
@@ -354,44 +351,16 @@ class APTDetectionAgent:
             run.compaction_seconds - compaction_before, alert_versions,
         )
 
-    def _history_needs_compaction(self, context):
-        """材料分页完成后，只在历史使最终请求跨过软阈值时启动主动摘要。"""
-        trigger = self.builder.token_budget * self.builder.compaction["trigger_ratio"]
-        if context["serialized_token_count"] < trigger:
-            return False
-        messages = list(context["messages"])
-        body = json.loads(messages[-1]["content"])
-        body["history"] = {"summaries": [], "recent_decisions": []}
-        messages[-1] = {**messages[-1], "content": json.dumps(body, ensure_ascii=False, separators=(",", ":"))}
-        if self.builder.message_counter:
-            without_history = self.builder.message_counter(messages, tools=context["tools"])
-        else:
-            without_history = self.builder.count(canonical({"messages": messages, "tools": context["tools"]}))
-        return without_history < trigger
-
-    def _section_sizes(self, context):
-        """仅在发生压缩时测量已序列化输入区段，区段估计不含消息包装。"""
-        body = json.loads(context["messages"][-1]["content"])
-        history = body.get("history", {})
-        parts = {"actions": history.get("recent_decisions"), "summaries": history.get("summaries"),
-                 "investigation": body.get("investigation"), "observation": body.get("observation")}
-        sections = {key: self.builder.count(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) for key, value in parts.items()}
-        displayed = context["display_receipt"]["records"]
-        members = {(record_id, field, member) for record_id, card in displayed.items()
-                   for field in ("edge_ids", "node_uuids") for member in card[field]}
-        return sections, members
-
-    def _record_compaction_effect(self, run, before_tokens, after_tokens, before_sections=None, after_sections=None):
+    def _record_compaction_effect(self, run, before_tokens, after_tokens):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""
         released = before_tokens - after_tokens
-        effect = {"before_tokens": before_tokens, "after_tokens": after_tokens, "released_tokens": released}
-        if before_sections is not None and after_sections is not None:
-            effect.update(before_sections=before_sections[0], after_sections=after_sections[0],
-                          newly_displayed_members=len(after_sections[1] - before_sections[1]))
-        run.recorder.append("context_compaction_effect", effect)
+        run.recorder.append(
+            "context_compaction_effect",
+            {"before_tokens": before_tokens, "after_tokens": after_tokens, "released_tokens": released},
+        )
         logger.info(
-            "窗口%s｜压缩后重建调查上下文｜输入 token=%s → %s｜变化=%+d",
-            self.env.replay.sequence, before_tokens, after_tokens, -released,
+            "窗口%s｜压缩后重建调查上下文｜输入 token=%s → %s｜减少=%s",
+            self.env.replay.sequence, before_tokens, after_tokens, released,
         )
 
     def _summarize_context(self, run):

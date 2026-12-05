@@ -87,7 +87,6 @@ def anomaly_view(env, raw, offset, limit):
     next_offset = offset + limit if offset + limit < total else None
     return {
         **{k: v for k, v in raw.items() if k not in {"raw_refs", "query_id", "artifact_hash", "query_hash"}},
-        **({"scored_node_uuids": raw["node_uuids"]} if raw["granularity"] == "node" else {}),
         "node_uuids": nodes,
         "edge_ids": [e["event_id"] for e in edges],
         "entities": [env.adapter.node(n, visible).model_dump() for n in nodes],

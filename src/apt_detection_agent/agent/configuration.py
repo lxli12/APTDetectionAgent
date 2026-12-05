@@ -22,6 +22,7 @@ class MiniAgentConfig(BaseModel):
     @field_validator("context")
     @classmethod
     def selection_context(cls, value):
+        """派生筛选角色的独立上下文预算，并关闭思考模板。"""
         defaults = agent_defaults()["mini_agent_defaults"]
         context = context_settings({"context_window_tokens": defaults["context_window_tokens"], "output_ratio": defaults["output_ratio"], **value})
         context["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = False

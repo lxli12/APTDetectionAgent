@@ -160,6 +160,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
         "context_window_tokens",
         "output_ratio",
         "input_fill_ratio",
+        "estimate_bytes_per_token",
         "max_input_tokens",
         "max_output_tokens",
         "model_info",
@@ -294,6 +295,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
     resolved = {
         "context_window": capacity,
         "input_fill_ratio": options["input_fill_ratio"],
+        "estimate_bytes_per_token": options["estimate_bytes_per_token"],
         "max_input_tokens": input_limit,
         "max_output_tokens": output,
         "safety_margin_tokens": margin,

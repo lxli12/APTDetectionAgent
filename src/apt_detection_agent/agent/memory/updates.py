@@ -104,11 +104,6 @@ def update_investigation(memory, case, operation, a, env):
                 note["sources"],
                 evidence=(note["judgment"] == "malicious" and note["status"] == "supported"),
             )
-            cards = [memory.evidence.get(ref["record_id"]) or memory.anomalies.get(ref["record_id"], {}) for ref in note["sources"]]
-            for field, aggregate in (("event_time_min", min), ("event_time_max", max)):
-                times = [card[field] for card in cards if card and card.get(field) is not None]
-                if times:
-                    note[field] = aggregate(times)
             memory.notes[nid] = note
     elif operation in {"task", "revise_task"}:
         tid = a.get("task_id", case.get("current_task_id")) if operation == "revise_task" else None
@@ -168,18 +163,10 @@ def update_investigation(memory, case, operation, a, env):
             links.append({"related_case_id": right["case_id"], "reason": a["reason"], "sources": a["sources"]})
 
 
-def resolve_alert_id(alerts, cid):
-    """省略目标时要求所属案件具有唯一有效告警，并提供可选编号。"""
-    active = [key for key, row in alerts.items() if row["case_id"] == cid and row["status"] == "active"]
-    if len(active) != 1:
-        raise PublicValidationError(f"INVALID_REFERENCE: select an active alert_id in {cid}: {active}")
-    return active[0]
-
-
 def update_alert(memory, case, operation, a, env):
-    """核对逐节点原始依据，发布、修改或撤回告警并更新案件判断。"""
+    """将增量修改合成完整告警版本，沿用案件状态和原始依据规则。"""
     cid, now = case["case_id"], env.visible_until
-    aid = f"ALERT-{len(memory.alerts) + 1:06}" if operation == "publish" else a.get("alert_id") or resolve_alert_id(memory.alerts, cid)
+    aid = a.get("alert_id") or f"ALERT-{len(memory.alerts) + 1:06}"
     prior = memory.alerts.get(aid)
     if operation != "publish" and (not prior or prior["case_id"] != cid or prior["status"] != "active"):
         raise PublicValidationError("invalid_alert_transition")
@@ -231,12 +218,14 @@ def update_alert(memory, case, operation, a, env):
         alert["nodes"] = a["nodes"]
         if operation == "update":
             alert["changes"] = {key: a[key] for key in ("add_nodes", "edit_nodes", "remove_nodes") if key in a}
+    if operation == "publish" and "report_number" not in case:
+        case["report_number"] = 1 + max((c.get("report_number", 0) for c in memory.cases.values()), default=0)
     memory.alerts[aid] = alert
     memory.alert_history.append(deepcopy(alert))
+    case["status"] = "alerted" if operation != "retract" else "investigating"
     case["provisional_malicious_nodes"] = sorted(
         {n for x in memory.alerts.values() if x["case_id"] == cid and x["status"] == "active" for n in x["predicted_malicious_nodes"]}
     )
-    case["status"] = "alerted" if case["provisional_malicious_nodes"] else "investigating"
 
 
 def create_case(memory, env, a, now, evidence, anomalies, cid):

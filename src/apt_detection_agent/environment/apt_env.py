@@ -953,6 +953,13 @@ class APTStreamEnv:
         """校验工具名称、参数及当前执行条件。"""
         self.registry.validate(call)
         a = call.arguments
+        if a.get("relation_types"):
+            allowed = self.adapter.relations
+            if not set(a["relation_types"]) <= set(allowed):
+                raise PublicValidationError(
+                    "INVALID_ARGUMENT: use exact recorded relation names from environment.schema.relations; allowed values: " + ", ".join(allowed),
+                    field="action.arguments.relation_types",
+                )
         if call.tool_name == "query_detector" and self.agent_detectors is not None and a["detector_id"] not in self.agent_detectors:
             raise PublicValidationError("INVALID_ARGUMENT: choose detector_id from this experiment: " + ", ".join(self.agent_detectors))
         if a.get("page_token") and call.tool_name != "read_memory":

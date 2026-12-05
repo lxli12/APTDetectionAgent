@@ -1,5 +1,9 @@
 # Context、Memory、推理缓存与反馈调整方案
 
+当前调查行为恢复为 35B `26120302` 对应的 `382748d`。保留的例外仅为当前四个 detector（velox、orthrus、nodlink、magic）、各类型从 1 开始的连续编号、增量 Alert 修改、mini-agent 英文澄清模板，以及取消最终 report 的一句输出说明。实验目录、Alert 版本写盘、计时与独立评估使用最新版；取消调查续跑检查点。 此后经确认增加上下文装配复用和估算选页；固定页消息语义及摘要触发公式保留，具体边界见 memory.md。
+
+本文保留历史方案讨论；当前实际调查接口以 [tools.md](tools.md) 和 [memory.md](memory.md) 为准。后续 supporting_alert_ids、read_memory.alert、pending_reads 及新版摘要方案均不作为当前接口；Alert 增量修改为已确认恢复的例外。
+
 现行运行方式（2026-12-04）：调查从第1窗建立，记忆、摘要、分页和筛选进度在同一进程内延续。窗口统计在边界和收尾保存；进程中断后从头重跑。检测器窗口缓存和 SFT/RL 模型训练 checkpoint 保留。命令见 [README](../README.md)。
 
 当前执行配置按 `configs/agent.yaml` 冻结。主调查的输出比例为 20%，输入装入目标由 `context.input_fill_ratio` 独立设置为 80%；mini-agent 输出比例为 10%，关闭 thinking。历史摘要使用自己的输出额度与重试配置。本文早期方案中的算例保留作设计记录，当前生命周期与参数见 [调查记忆](memory.md) 和 [工具合同](tools.md)。

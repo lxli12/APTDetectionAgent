@@ -41,7 +41,6 @@ class MemoryController:
         self.summaries = {}
         self.query_pages = {}
         self.page_keys = {}
-        self.pending_reads = {}
         self.presented_pages = {}
         self.notes = {}
         self.tasks = {}
@@ -171,11 +170,6 @@ class MemoryController:
         """校验运行身份与当前合同，恢复状态并重建版本和触发索引。"""
         if data["run_id"] != self.run_id or data["partition"] != self.partition:
             raise ValueError("cross-run memory restore")
-        if "pending_reads" not in data:
-            self.pending_reads = {}
-            for query in data["queries"]:
-                self._track_read(query)
-            data = {**data, "pending_reads": self.pending_reads}
         if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads", "_search"}) | {"trigger_records"}:
             raise ValueError("memory snapshot fields differ from the current contract")
         views = rebuild_views(data["investigation_records"])
@@ -249,6 +243,7 @@ class MemoryController:
         return [
             {
                 "case_id": cid,
+                "report_number": self.cases[cid].get("report_number"),
                 "question": self.cases[cid]["question"],
                 "status": self.cases[cid]["status"],
                 "shared_entities": shared,
@@ -327,7 +322,6 @@ class MemoryController:
             self.queries[-1]["context_path"] = receipt["context_path"]
         if self.queries and receipt["limit"] is not None:
             self.queries[-1].update(display_limit=receipt["limit"], display_page=receipt["page"])
-            self._track_read(self.queries[-1])
         self.presented_pages.update(receipt["pages"])
         self.presented_records.update(receipt["records"])
         self.material_views.update(copy.deepcopy(receipt.get("material_views", {})))
@@ -375,7 +369,6 @@ class MemoryController:
                 "resolved_action": (decision.action.model_dump() if decision else None),
                 "error": result.error if result else None,
                 "feedback": result.feedback if result else None,
-                "content_hash": digest(result.payload.get("records", [])) if result and result.tool_name == "read_records" else None,
                 "card_refs": (
                     (
                         result.evidence_card_ids
@@ -389,27 +382,6 @@ class MemoryController:
                 "visible_until_exclusive": visible_until,
             }
         )
-
-        self._track_read(self.queries[-1])
-
-    def _track_read(self, query):
-        """保存尚可继续的冻结页入口，成功续读后移除已消费的入口。"""
-        if query.get("status") != "ok":
-            return
-        args = query.get("arguments") or {}
-        token = args.get("page_token")
-        if token:
-            self.pending_reads.pop(token, None)
-        page = query.get("display_page") or query.get("page") or {}
-        progress = query.get("selection_progress") or {}
-        actions = [progress.get("resume_selection"), progress.get("source_continuation")]
-        if page.get("next_page_token"):
-            actions.append({"tool_name": page.get("continuation_tool") or query["tool"],
-                            "arguments": {"page_token": page["next_page_token"]}})
-        for action in filter(None, actions):
-            token = action["arguments"]["page_token"]
-            self.pending_reads[token] = {"read": action, "case_id": query.get("case_id"),
-                                         "visible_until_exclusive": query.get("visible_until_exclusive")}
 
     def save_summary(self, row, end):
         """替换活动累计摘要及覆盖位置，历史版本仍留在调用产物中。"""

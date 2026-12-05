@@ -100,6 +100,8 @@ defaults:
     output_ratio: 0.20
     # 主调查按完整输入装入材料的软目标，独立于摘要触发比例。
     input_fill_ratio: 0.80
+    # 只用于快速选择展示页的字节/token估算；正式输入仍由官方模板精确计数。
+    estimate_bytes_per_token: 4.0
     # 显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null
     # 上下文容量预留 token 数，用于吸收模板及估算误差。

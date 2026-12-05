@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import csv
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import textwrap
 from zoneinfo import ZoneInfo
@@ -15,6 +16,7 @@ import numpy as np
 import networkx as nx
 from matplotlib import pyplot as plt
 from matplotlib.collections import EllipseCollection, LineCollection
+from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyArrowPatch
 from sklearn.manifold import TSNE
@@ -39,7 +41,11 @@ NODE_MARKERS = {"benign": 3.0, "malicious": 96.0}
 NODE_LAYOUT = {"padding": 0.03, "band_gap": 0.025, "minimum_weight_fraction": 0.06}
 GRAPH_STYLE = {"edge_color": "#899AA5", "edge_alpha": 0.45, "edge_width": 0.55, "arrow_width": 0.0012}
 GRAPH_MARKERS = {**NODE_MARKERS, "benign": 8.0}
-TIMELINE_STYLE = {"column_width": 4.6, "row_height": 0.55, "minimum_height": 5.5, "node_size": 56, "malicious_size": 115}
+TIMELINE_STYLE = {"column_width": 7.6, "row_height": 1.0, "minimum_height": 9,
+                  "node_size": 110, "malicious_size": 190, "node_font": 14, "edge_font": 13}
+ACTIVITY_CODES = {"EVENT_OPEN": "O", "EVENT_READ": "R", "EVENT_WRITE": "W", "EVENT_EXECUTE": "X",
+                  "EVENT_CLONE": "C", "EVENT_CONNECT": "N", "EVENT_SENDTO": "S", "EVENT_RECVFROM": "V",
+                  "EVENT_SENDMSG": "SM", "EVENT_RECVMSG": "VM"}
 
 
 def main(argv=None):
@@ -60,6 +66,9 @@ def main(argv=None):
     timeline = commands.add_parser("attack-timeline", parents=[common], help="Show one labelled attack across dashed window sections")
     timeline.add_argument("--attack", required=True, help="Exact campaign_id from labels-manifest.json")
     timeline.add_argument("--include-neighbors", action="store_true", help="Also show observed one-hop neighbors of labelled attack nodes")
+    timeline.add_argument("--max-nodes", type=int, default=24, help="Overview cap by distinct connectivity; 0 keeps all nodes")
+    timeline.add_argument("--node-uuids", nargs="+", help="Explicit observed UUIDs for a curated overview; overrides --max-nodes")
+    timeline.add_argument("--layout-json", type=Path, help="Figure layout: positions, shared_nodes, label_offsets, curves, figsize and ylim")
     tsne = commands.add_parser("window-tsne", parents=[common], help="Plot each window's graph features with t-SNE")
     tsne.add_argument("--perplexity", type=float, default=30.0)
     tsne.add_argument("--max-iter", type=int, default=1000)
@@ -154,6 +163,32 @@ def plot_window_graph(args):
     return output
 
 
+def plot_attack_timeline(args):
+    """提取一个标注攻击的实际活动，以虚线分窗并保留同一实体的跨窗对应。"""
+    experiment, bounds = load_plot_windows(args)
+    attacks, _ = load_ground_truth(project_paths()["data"]["metadata"], args.datasets_name)
+    truth = set().union(*attacks.values())
+    anomalous = load_node_predictions(experiment, bounds, args.detector_name)
+    seeds = attacks[args.attack]
+    payload = read_attack_timeline(args.datasets_name, bounds, seeds, args.include_neighbors)
+    payload.update({"dataset": args.datasets_name, "attack": args.attack, "detector": args.detector_name,
+                    "include_neighbors": args.include_neighbors, "attack_nodes": sorted(seeds)})
+    for uuid, node in payload["nodes"].items():
+        node["malicious"] = uuid in truth
+    for window in payload["windows"]:
+        window["anomalous"] = sorted(set(window["nodes"]) & anomalous[window["number"]])
+    select_timeline_nodes(payload, args.max_nodes, args.node_uuids)
+    if args.layout_json is not None:
+        payload["layout"] = json.loads(args.layout_json.read_text())
+    output = figure_directory(experiment, args) / Path(args.attack).stem.removeprefix("node_")
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "attack-timeline.json").write_text(json.dumps(payload, indent=2))
+    draw_attack_timeline(payload, output / "attack-timeline.pdf")
+    print(f"attack: {len(payload['nodes'])}/{payload['selection']['available_nodes']} selected in-scope nodes, "
+          f"{sum(len(window['relations']) for window in payload['windows'])} window relations", flush=True)
+    return output
+
+
 def plot_window_tsne(args):
     """逐窗降维全部活动节点的图特征，仅在绘图时使用标签与异常成员。"""
     experiment, bounds, truth, anomalous = load_plot_inputs(args)
@@ -215,9 +250,15 @@ def load_plot_windows(args):
 def load_plot_inputs(args):
     """一次读取发布窗口、评价标签及异常成员，不重新推理或改变检测器状态。"""
     experiment, bounds = load_plot_windows(args)
-    prediction = experiment / "predictions" / args.detector_name
     attacks, _ = load_ground_truth(project_paths()["data"]["metadata"], args.datasets_name)
     truth = set().union(*attacks.values())
+    anomalous = load_node_predictions(experiment, bounds, args.detector_name)
+    return experiment, bounds, truth, anomalous
+
+
+def load_node_predictions(experiment, bounds, detector_name):
+    """仅读取所选窗口已有的节点级异常分片，供各类离线图复用。"""
+    prediction = experiment / "predictions" / detector_name
     artifact = json.loads((prediction / "scores.json").read_text())
     artifact["score_root"] = str(prediction / "windows")
     selected_ids = {f"{number:06d}" for number, _, _ in bounds}
@@ -228,7 +269,7 @@ def load_plot_inputs(args):
         for row in iter_visible_rows({**artifact, "shards": [shard]}, 2**63 - 1):
             if row["is_anomalous"]:
                 anomalous[number].update(row["node_uuids"])
-    return experiment, bounds, truth, anomalous
+    return anomalous
 
 
 def figure_directory(experiment, args):
@@ -295,8 +336,46 @@ def read_provenance_graphs(connection, bounds):
     return result
 
 
+def read_attack_timeline(dataset, bounds, seeds, include_neighbors):
+    """批量读取攻击节点的真实事件、节点属性与窗口内关系次数，不补造跨窗边。"""
+    raw_seeds = [uuid.removeprefix("node:") for uuid in sorted(seeds)]
+    with graph_input(dataset, bounds, node_attributes=True) as (connection, prefix, params):
+        connection._db.execute("CREATE TABLE attack_seeds AS SELECT unnest(?) AS uuid", [raw_seeds])
+        connection._db.execute(
+            "CREATE TABLE attack_events AS " + prefix + " SELECT * FROM selected "
+            "WHERE src IN (SELECT uuid FROM attack_seeds) OR dst IN (SELECT uuid FROM attack_seeds)", params
+        )
+        member_filter = "" if include_neighbors else " WHERE uuid IN (SELECT uuid FROM attack_seeds)"
+        connection._db.execute(
+            "CREATE TABLE attack_members AS SELECT DISTINCT number,uuid FROM ("
+            "SELECT number,src AS uuid FROM attack_events UNION SELECT number,dst AS uuid FROM attack_events)" + member_filter
+        )
+        nodes = {}
+        with connection.execute(
+            "SELECT node_uuid,kind,attrs FROM plot_nodes WHERE node_uuid IN (SELECT uuid FROM attack_members) ORDER BY node_uuid"
+        ) as cursor:
+            for uuid, kind, attrs in cursor:
+                nodes["node:" + uuid] = {"kind": kind, "attrs": json.loads(attrs)}
+        windows = {number: {"number": number, "start_ns": start, "end_ns": end, "nodes": [], "relations": []}
+                   for number, start, end in bounds}
+        with connection.execute("SELECT number,uuid FROM attack_members ORDER BY number,uuid") as cursor:
+            for number, uuid in cursor:
+                windows[number]["nodes"].append("node:" + uuid)
+        relation_filter = "" if include_neighbors else (
+            " WHERE src IN (SELECT uuid FROM attack_seeds) AND dst IN (SELECT uuid FROM attack_seeds)"
+        )
+        with connection.execute(
+            "SELECT number,src,dst,operation,count(*),min(event_ns),max(event_ns) FROM attack_events" + relation_filter +
+            " GROUP BY number,src,dst,operation ORDER BY number,min(event_ns),src,dst,operation"
+        ) as cursor:
+            for number, src, dst, relation, count, first_ns, last_ns in cursor:
+                windows[number]["relations"].append({"src": "node:" + src, "dst": "node:" + dst,
+                    "relation": relation, "count": count, "first_ns": first_ns, "last_ns": last_ns})
+    return {"nodes": nodes, "windows": list(windows.values())}
+
+
 @contextmanager
-def graph_input(dataset, bounds):
+def graph_input(dataset, bounds, *, node_attributes=False):
     """共用回放筛选和原始索引映射，在内存连接内准备所选窗口的图查询。"""
     calendar = SourceCalendar.for_partition(dataset)
     days = " OR ".join(DatasetAdapter.SOURCE_DAY_SQL for _ in calendar.intervals)
@@ -315,9 +394,8 @@ def graph_input(dataset, bounds):
     params = [value for bound in bounds for value in bound]
     params += [list(source_relations(dataset)), *[value for interval in calendar.intervals for value in interval]]
     with ParquetConnection(dataset_dir(dataset)) as connection:
-        connection._db.execute(
-            f"CREATE TABLE plot_nodes AS SELECT index_id::VARCHAR AS index_id, node_uuid, kind FROM ({DatasetAdapter.NODE_SQL})"
-        )
+        attributes = ", attrs" if node_attributes else ""
+        connection._db.execute(f"CREATE TABLE plot_nodes AS SELECT index_id::VARCHAR AS index_id, node_uuid, kind{attributes} FROM ({DatasetAdapter.NODE_SQL})")
         yield connection, sql, params
 
 
@@ -418,6 +496,222 @@ def draw_provenance_graph(graph, uuids, coordinates, malicious, flagged, counts,
         fig.text(0.025, 0.006, "Gray arrows show observed connectivity; circles show self-loops. Colours and halos classify nodes, not individual events.", fontsize=8, color="#70808B")
         fig.savefig(output / f"win-{counts['window']:06d}.pdf", dpi=300, bbox_inches="tight", pad_inches=0.04)
         plt.close(fig)
+
+
+def select_timeline_nodes(payload, max_nodes, node_uuids=None):
+    """按不同邻居数、事件次数和 UUID 稳定排序生成概览，明确记录省略规模。"""
+    graph = nx.Graph()
+    graph.add_nodes_from(payload["nodes"])
+    totals = dict.fromkeys(graph, 0)
+    for window in payload["windows"]:
+        for edge in window["relations"]:
+            graph.add_edge(edge["src"], edge["dst"])
+            totals[edge["src"]] += edge["count"]
+            totals[edge["dst"]] += edge["count"]
+    ranked = sorted(graph, key=lambda uuid: (-len(graph[uuid]), -totals[uuid], uuid))
+    selected = set(graph) & set(node_uuids) if node_uuids is not None else set(ranked[:max_nodes] if max_nodes else ranked)
+    payload["selection"] = {"available_nodes": len(graph), "displayed_nodes": len(selected),
+                            "max_nodes": None if node_uuids is not None else max_nodes,
+                            "rule": "explicit UUID selection" if node_uuids is not None else
+                            "distinct-neighbor degree descending, event count descending, UUID ascending"}
+    payload["nodes"] = {uuid: node for uuid, node in payload["nodes"].items() if uuid in selected}
+    for window in payload["windows"]:
+        window["available_nodes"] = len(window["nodes"])
+        window["available_relations"] = len(window["relations"])
+        window["nodes"] = [uuid for uuid in window["nodes"] if uuid in selected]
+        window["anomalous"] = [uuid for uuid in window["anomalous"] if uuid in selected]
+        window["relations"] = [edge for edge in window["relations"] if edge["src"] in selected and edge["dst"] in selected]
+
+
+def timeline_node_label(index, node):
+    """从真实属性生成紧凑节点名称，显示编号对应完整 JSON 属性。"""
+    attrs = node["attrs"]
+    if node["kind"] == "netflow":
+        name = f"{attrs['dst_addr']}:{attrs['dst_port']}"
+    else:
+        name = attrs.get("path") or attrs.get("cmd") or node["kind"]
+        name = str(name)
+        if node["kind"] == "subject":
+            name = Path(name).name
+    if node["kind"] == "file" and len(name) > 28:
+        name = Path(name).name
+    lines = textwrap.wrap(name, width=28, break_long_words=True, break_on_hyphens=False)
+    display = "\n".join(lines[:3])
+    if len(lines) > 3:
+        display += "..."
+    return f"{display}\n(n{index})"
+
+
+def draw_attack_timeline(payload, destination):
+    """展开真实窗口活动链，共享实体可在分隔线处合并绘制而不补造事件。"""
+    windows, nodes = payload["windows"], payload["nodes"]
+    graph = nx.Graph()
+    graph.add_nodes_from(sorted(nodes))
+    for window in windows:
+        graph.add_edges_from((edge["src"], edge["dst"]) for edge in window["relations"])
+    order = list(nx.dfs_preorder_nodes(graph))
+    ranks = {uuid: index for index, uuid in enumerate(order)}
+    indices = {uuid: index for index, uuid in enumerate(sorted(nodes), 1)}
+    rows = max((math.ceil(len(window["nodes"]) / 2) for window in windows), default=1)
+    height = max(TIMELINE_STYLE["minimum_height"], rows * TIMELINE_STYLE["row_height"] + 2)
+    width = TIMELINE_STYLE["column_width"] * len(windows)
+    layout = payload.get("layout", {})
+    style = {**TIMELINE_STYLE, **layout.get("style", {})}
+    width, height = layout.get("figsize", [width, height])
+    shared = set(layout.get("shared_nodes", []))
+    identity_nodes = set(layout["identity_nodes"]) if "identity_nodes" in layout else None
+    compact = layout.get("compact", False)
+    with plt.rc_context(FIGURE_STYLE):
+        fig, ax = plt.subplots(figsize=(width, height))
+        fig.subplots_adjust(left=0.02 if compact else 0.035, right=0.98 if compact else 0.965,
+                            top=1 - (0.6 if compact else 1.5) / height, bottom=(1.05 if compact else 2.0) / height)
+        ax.set(xlim=layout.get("xlim", [0, len(windows)]), ylim=layout.get("ylim", [-0.65, rows - 0.45]), aspect="auto")
+        ax.set_axis_off()
+        for segment in layout.get("separators", []):
+            segment = np.asarray(segment)
+            ax.plot(segment[:, 0], segment[:, 1], color="#798894", linestyle=(0, (5, 5)), linewidth=1, zorder=0)
+        positions, previous = {}, {}
+        edge_labels, node_labels = [], []
+        drawn_shared = set()
+        drawn_identity = False
+        for column, window in enumerate(windows):
+            active = sorted(window["nodes"], key=ranks.__getitem__)
+            for index, uuid in enumerate(active):
+                positions[column, uuid] = (column + (0.23 if index % 2 == 0 else 0.73), rows - 1 - index // 2)
+            for uuid, position in layout.get("positions", {}).get(str(window["number"]), {}).items():
+                positions[column, uuid] = tuple(position)
+        for column, window in enumerate(windows):
+            for uuid in window["nodes"]:
+                here = positions[column, uuid]
+                identity = identity_nodes is None or uuid in identity_nodes
+                if uuid in previous and uuid not in shared and identity and layout.get("identity_links", True):
+                    previous_number, previous_position = previous[uuid]
+                    route_key = f"{previous_number}|{window['number']}|{uuid}"
+                    route = np.asarray([previous_position, *layout.get("identity_routes", {}).get(route_key, []), here])
+                    ax.plot(route[:, 0], route[:, 1],
+                            linestyle=(0, (4, 3)), color="#6589A5", alpha=0.9, linewidth=1.7, zorder=0)
+                    drawn_identity = True
+                previous[uuid] = (window["number"], here)
+            if column and "separators" not in layout:
+                ax.axvline(column, color="#798894", linestyle=(0, (5, 5)), linewidth=1, zorder=0)
+            start = datetime.fromtimestamp(window["start_ns"] / 1e9, ZoneInfo("US/Eastern"))
+            end = datetime.fromtimestamp(window["end_ns"] / 1e9, ZoneInfo("US/Eastern"))
+            header = layout.get("header_positions", {}).get(str(window["number"]))
+            ax.text(*(header if header is not None else [column + 0.5, 1.035]),
+                    f"Window {window['number']:03d} | {start:%Y-%m-%d}\n{start:%H:%M} - {end:%H:%M %Z}",
+                    transform=ax.transData if header is not None else ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=15)
+            pairs = {}
+            for edge in window["relations"]:
+                pairs.setdefault((edge["src"], edge["dst"]), []).append(edge)
+            for (src, dst), edges in pairs.items():
+                origin, target = positions[column, src], positions[column, dst]
+                curve = 0.12 if (dst, src) in pairs else 0
+                curve = layout.get("curves", {}).get(str(window["number"]), {}).get(src + "|" + dst, curve)
+                if src == dst:
+                    target = (origin[0] + 0.055, origin[1] + 0.07)
+                    curve = 2.8
+                arrow = FancyArrowPatch(origin, target, arrowstyle="-|>", connectionstyle=f"arc3,rad={curve}",
+                                        mutation_scale=15, shrinkA=10, shrinkB=10, color="#52636D", linewidth=1.2, alpha=0.9, zorder=1)
+                ax.add_patch(arrow)
+                label = "/".join(ACTIVITY_CODES.get(edge["relation"], edge["relation"].removeprefix("EVENT_")) for edge in edges)
+                total = sum(edge["count"] for edge in edges)
+                if total > 1:
+                    label += f" x{total}"
+                if src in shared and dst in shared:
+                    label = f"{window['number']}: {label}"
+                segment = next(segment for segment, _ in arrow.get_path().iter_bezier() if segment.degree == 2)
+                section_origin = layout.get("section_origins", {}).get(str(window["number"]), column)
+                edge_labels.append((section_origin, segment, label))
+            for uuid in window["nodes"]:
+                if uuid in drawn_shared:
+                    continue
+                x, y = positions[column, uuid]
+                node = nodes[uuid]
+                malicious = node["malicious"]
+                flagged = any(uuid in item["anomalous"] for item in windows) if uuid in shared else uuid in window["anomalous"]
+                if flagged:
+                    ax.scatter([x], [y], s=style.get("halo_size", 470), color=COLORS["halo"], alpha=0.5, linewidths=0, zorder=2)
+                tracked = identity_nodes is not None and uuid in identity_nodes
+                ax.scatter([x], [y], s=style["malicious_size"] if malicious else style["node_size"],
+                           marker="^" if malicious else "o", color=COLORS["malicious"] if malicious else COLORS["benign"],
+                           edgecolors="#6589A5" if tracked else "#394C58", linewidths=1.8 if tracked else 0.8, zorder=3)
+                node_labels.append(ax.annotate(
+                    timeline_node_label(indices[uuid], node), (x, y),
+                    xytext=layout.get("label_offsets", {}).get(uuid, [0, -13]), textcoords="offset points",
+                    ha="center", va="top", fontsize=style["node_font"], color=COLORS["ink"],
+                    bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.8, "pad": 0.25}, zorder=5))
+                if uuid in shared:
+                    drawn_shared.add(uuid)
+        place_timeline_edge_labels(fig, ax, edge_labels, node_labels, list(positions.values()), style["edge_font"])
+        title = Path(payload["attack"]).stem.removeprefix("node_").replace("_", " ")
+        fig.suptitle(f"{payload['dataset'].upper()}  |  {title}", x=0.035, ha="left", y=0.985, fontsize=18)
+        handles = [Line2D([], [], marker="^", linestyle="none", color=COLORS["malicious"], label="Ground-truth malicious"),
+                   Line2D([], [], marker="o", linestyle="none", color=COLORS["benign"], label="Benign (evaluation labels)"),
+                   Line2D([], [], marker="o", linestyle="none", color=COLORS["halo"], label="NODLINK anomalous node"),
+                   Line2D([], [], color="#697982", label="Observed directed activity"),
+                   Line2D([], [], color="#6589A5", linestyle="--", linewidth=1.7, label="Same UUID across windows (not an event)")]
+        if not drawn_identity:
+            handles = handles[:-1]
+        fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, (0.67 if compact else 1.33) / height),
+                   ncol=len(handles) if compact else (2 if len(windows) < 3 else 4), frameon=False, fontsize=12)
+        codes = "O open   R read   W write   X execute   C clone   N connect   S sendto   V recvfrom   SM sendmsg   VM recvmsg; xN = combined event count"
+        fig.text(0.02 if compact else 0.035, (0.42 if compact else 0.95) / height,
+                 textwrap.fill(codes, width=int(width * 9)), fontsize=11 if compact else 12, color=COLORS["ink"])
+        selection = payload["selection"]
+        strategy = "explicit UUID selection" if selection["rule"] == "explicit UUID selection" else "connectivity, then event count"
+        caption = (f"Overview: {selection['displayed_nodes']} / {selection['available_nodes']} in-scope nodes; {strategy}. "
+                   "Only observed edges between displayed endpoints are drawn. Dashed vertical lines separate windows. "
+                   "Within-window positions are layout only. Repeated n-identifiers denote the same UUID; dotted links are not events. "
+                   "Network labels show destinations. Counts combine repeated activities; colours classify nodes, not activities.")
+        if shared:
+            caption = (f"Selected overview: {selection['displayed_nodes']} nodes. Shared files on the divider are the same UUIDs observed in both windows, drawn once. "
+                       "Shared files do not establish process-to-process attack causality. Green means outside the malicious label set. "
+                       "Halos flag nodes, not activities. Layout inside a window does not encode event order; network labels show destinations.")
+        elif not layout.get("identity_links", True):
+            caption = (f"Selected overview: {selection['displayed_nodes']} / {selection['available_nodes']} nodes. "
+                       "Read windows in ascending number. Repeated n-identifiers are the same UUID. "
+                       "Green with a yellow halo means a false alarm under the evaluation labels. Only observed one-hop attack-context activities are shown; "
+                       "node labels and shared libraries do not establish that each activity is malicious. Network labels show destinations.")
+        if compact:
+            caption = (f"Selected overview: {selection['displayed_nodes']} nodes. Blue dashed links / outlines identify the same UUID; they are not activities. "
+                       + layout.get("continuity_note", "") + " "
+                       "Green + yellow halo = false alarm under evaluation labels. Merged-node halos mean flagged in at least one window. "
+                       "Arrows are observed activities; layout is not exact event time.")
+        fig.text(0.02 if compact else 0.035, (0.04 if compact else 0.18) / height,
+                 textwrap.fill(caption, width=int(width * (14 if compact else 11))), fontsize=9.5 if compact else 11, va="bottom", color="#70808B")
+        fig.savefig(destination, bbox_inches="tight", pad_inches=0.06)
+        plt.close(fig)
+
+
+def place_timeline_edge_labels(fig, ax, labels, node_labels, positions, font_size):
+    """在曲线附近选择低重叠标签位置，必要时用细引线对应实际活动边。"""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    boxes = [label.get_window_extent(renderer).expanded(1.06, 1.08).extents for label in node_labels]
+    for position in positions:
+        x, y = ax.transData.transform(position)
+        boxes.append(np.array([x - 9, y - 9, x + 9, y + 9]))
+    offsets = np.array([(0, 0), (0, 12), (0, -12), (0, 24), (0, -24), (18, 0), (-18, 0), (0, 36), (0, -36)])
+    for column, segment, label in labels:
+        width, height, _ = renderer.get_text_width_height_descent(label, FontProperties(size=font_size), False)
+        half = np.array([width / 2 + 4, height / 2 + 4])
+        anchors = ax.transData.transform(segment(np.array([0.5, 0.3, 0.7, 0.2, 0.8])))
+        candidates = (anchors[:, None, :] + offsets[None, :, :]).reshape(-1, 2)
+        left = ax.transData.transform((column + 0.02, 0))[0] + half[0]
+        right = ax.transData.transform((column + 0.98, 0))[0] - half[0]
+        candidates[:, 0] = np.clip(candidates[:, 0], left, right)
+        rectangles = np.column_stack((candidates - half, candidates + half))
+        obstacles = np.asarray(boxes).reshape(-1, 4)
+        overlap = np.maximum(0, np.minimum(rectangles[:, None, 2:], obstacles[None, :, 2:]) -
+                             np.maximum(rectangles[:, None, :2], obstacles[None, :, :2])).prod(axis=2).sum(axis=1)
+        distances = ((candidates - anchors[0]) ** 2).sum(axis=1)
+        best = int(np.argmin(overlap * 10000 + distances))
+        boxes.append(rectangles[best])
+        point = ax.transData.inverted().transform(candidates[best])
+        anchor = ax.transData.inverted().transform(anchors[best // len(offsets)])
+        ax.annotate(label, anchor, xytext=point, textcoords="data", fontsize=font_size, ha="center", va="center", color="#425764",
+                    bbox={"boxstyle": "round,pad=0.12", "facecolor": "white", "edgecolor": "none", "alpha": 0.96},
+                    arrowprops={"arrowstyle": "-", "color": "#899AA5", "linewidth": 0.4}, zorder=4)
 
 
 def draw_node_marks(ax, coordinates, malicious, flagged, sizes):

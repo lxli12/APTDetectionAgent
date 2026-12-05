@@ -1,6 +1,6 @@
 # 仓库结构与产物职责
 
-更新日期：2026-12-04。执行步骤见 [开发与实验流程](development.md)，算法边界见 [Detector 协议](detector-experiment-protocol.md)。
+更新日期：2026-12-05。执行步骤见 [开发与实验流程](development.md)，算法边界见 [Detector 协议](detector-experiment-protocol.md)。
 
 ## mini-agent角色目录
 
@@ -33,7 +33,7 @@
 | `learning/` | 模型轨迹采样、样本筛选、ms-swift 原生训练入口与 rollout/DEC 扩展。 |
 | `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
 | `utils/` | 配置路径、原子发布、存储、日志和资源统计。 |
-| `utils/pics.py` | 实验与论文离线可视化；`window-graph` 绘制真实溯源连接及节点状态，`window-nodes` 仅展示节点存在，`window-tsne` 为可选降维图。均复用标签和 NODLINK 异常结果并导出 PDF。使用方式见 [开发与实验流程](development.md#实验与论文可视化)。 |
+| `utils/pics.py` | 实验与论文离线可视化；`attack-timeline` 绘制单次攻击的分窗子图，`window-graph` 绘制真实溯源连接及节点状态，`window-nodes` 仅展示节点存在，`window-tsne` 为可选降维图。均复用标签和 NODLINK 异常结果并导出 PDF。使用方式见 [开发与实验流程](development.md#实验与论文可视化)。 |
 | `apt_detection_agent/prompts/` | `system.txt` 与 `history_compaction.txt` 提示词。 |
 
 表内省略了发布目录 `src/`；Python 模块还省略公共前缀 `apt_detection_agent/`。`baseline/` 只保留本地上游参考，正常训练和推理不依赖它；授权与固定来源见 `THIRD_PARTY_NOTICES.md`。
@@ -58,6 +58,10 @@
 APTDetectionAgent/outputs/<datasets_name>/
 ├── pics/                        离线实验分析和论文可视化，不参与模型运行
 │   └── <prepare_path>/<detector>/
+│       ├── attack-timeline/<start>-<count>/<attack>/
+│       │   ├── attack-timeline.pdf       虚线分窗的真实攻击子图，支持共享实体和连续紧凑排版
+│       │   ├── attack-timeline.json      UUID、完整属性、逐窗状态、关系时间及实际排版参数
+│       │   └── timeline-layout.json      定制示例的排版参数，可通过 --layout-json 复用
 │       ├── window-graph/<start>-<count>/
 │       │   ├── win-000008.pdf             完整窗口的真实有向连接与节点状态
 │       │   ├── win-000008-nodes.csv       节点编号、UUID、类型、坐标和状态

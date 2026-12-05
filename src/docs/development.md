@@ -18,7 +18,48 @@ bash scripts/data_process.sh --datasets_name theia_e3 --exp_name 26112802
 
 ## 实验与论文可视化
 
-`apt_detection_agent/utils/pics.py` 集中维护实验分析和论文所需的离线绘图逻辑，通过子命令区分图种类。`window-graph` 绘制真实溯源连接，`window-nodes` 仅展示节点存在及状态，`window-tsne` 为可选降维图。均复用处理好的 Parquet 图、独立评价标签及 NODLINK 原生异常结果，不重新运行 detector，不接入训练、推理或 Agent 调查热路径。使用项目已有 NetworkX、scikit-learn 和 Matplotlib，未新增或升级服务器依赖。
+`apt_detection_agent/utils/pics.py` 集中维护实验分析和论文所需的离线绘图逻辑，通过子命令区分图种类。`attack-timeline` 绘制一个攻击的分窗时间线，`window-graph` 绘制真实溯源连接，`window-nodes` 仅展示节点存在及状态，`window-tsne` 为可选降维图。均复用处理好的 Parquet 图、独立评价标签及 NODLINK 原生异常结果，不重新运行 detector，不接入训练、推理或 Agent 调查热路径。使用项目已有 NetworkX、scikit-learn 和 Matplotlib，未新增或升级服务器依赖。
+
+### 单次攻击的分窗溯源图
+
+```bash
+python -m apt_detection_agent.utils.pics attack-timeline \
+  --datasets_name theia_e3 --prepare_path 26112802 \
+  --attack E3-THEIA/node_Firefox_Backdoor_Drakon_In_Memory.csv \
+  --start-window 9 --window-count 2 --include-neighbors --max-nodes 24
+```
+
+`--attack` 使用既有标签清单的完整 `campaign_id`。先在共享事件筛选和原始 UUID 映射上提取涉及该攻击标注节点的实际事件；默认只展示在所选窗口活动的攻击标注节点及它们之间的连接，`--include-neighbors` 扩展为实际一跳上下文，不扩展到邻居与邻居之间的其他事件。未显式指定时间范围时仍使用第 8–12 窗，示例取该攻击的第 9、10 窗。
+
+各窗口按真实时间从左到右排列，竖虚线分隔；窗口内部位置仅为排版，不表达精确时间。同一 UUID 每窗最多画一次，编号跨窗一致；蓝色虚线表示同一实体再次出现，绝不是补造的事件。实线箭头保留事件端点方向，相同窗口和有向端点的多种活动共用箭头，标签列出操作类型，`xN` 为这些活动次数之和。红色大三角表示评价标签中的恶意节点；绿色为未标为恶意的上下文，不能据此断言其每次活动均正常；黄色光晕为 NODLINK 对节点的异常预测，不是活动级判断。进程显示可执行文件短名，网络节点显示真实目的地址和端口；完整路径、双端地址及 UUID 保存于 JSON。
+
+用户允许精简概览后，入口默认最多展示 24 个节点，按子图不同邻居数、涉及事件次数、UUID 顺序排序；`--max-nodes 0` 保留全部。该规则只用于展示，不能解释为攻击重要性、检测评分或完整攻击恢复。`--node-uuids node:... node:...` 可明确选择已观察到的节点，覆盖数量上限；不推断缺失边，也不为连通性补边。图注与 JSON 保留选择规则、选择前规模及各窗省略前的规模。
+
+排版使用 14 点节点名称、13 点活动标签；边上使用图例定义的短码（O/R/W/X/C/N/S/V，以及 SM/VM），减少长单词遮挡。节点编号对应完整 UUID，同名进程或相同目的 IP 不会被自动合并。双向活动用分离曲线，节点文字和边文字使用独立位置。
+
+`--layout-json <path>` 可加载图形排版参数，并将实际使用的参数写入产物 JSON。`positions` 按窗口编号字符串映射 UUID 到全局 `[x,y]` 坐标，横轴每个窗口占一单位；`figsize` 控制英寸宽高，`ylim` 控制纵向范围，`label_offsets` 为 UUID 对应的文字点数偏移，`curves` 按窗口及 `src_uuid|dst_uuid` 指定弧度。`shared_nodes` 明确列出需要共用位置的真实 UUID，可将同一实体放在分隔线上，只画一个节点；两窗原有活动分别连接到该实体，不额外增加跨窗活动。共享节点的黄色光晕表示至少一个展示窗口被判异常；完整逐窗状态仍在 JSON。此参数只改变图形排版，不影响事件筛选、标签、评分或关系计数。
+
+多窗可用同一排版入口组成 2×2 图：`xlim` 指定横向范围，`header_positions` 按窗口编号设置标题坐标，`separators` 保存各条虚线的折线坐标，`section_origins` 设置各窗横向起点以约束边标签位置。`identity_links: false` 隐藏容易交叉的跨窗实体对应线，保留相同 UUID 的一致编号；不隐藏或改造窗内已选关系。`style` 可覆盖 `node_font`、`edge_font`、`node_size`、`malicious_size`，用于保持多窗大图可读；四窗示例采用 16 点节点文字、14 点边文字。
+
+连续紧凑排版可设置 `compact: true`，压缩标题和页脚占用；`style.halo_size` 随节点尺寸调整光晕。`identity_nodes` 可明确选择需要蓝色描边及虚线对应的 UUID，避免所有背景节点跨窗连线；`identity_routes` 按 `前窗编号|后窗编号|UUID` 设置身份对应线的中间折点，起终点始终来自该 UUID 的实际图形位置。`continuity_note` 保存经过数据核对的图注说明。边界合并的两个端点之间若在多窗发生活动，边标签附窗口编号，保留各窗原始次数；合并节点光晕表示至少一个相邻窗判异常，逐窗状态不变。
+
+输出为 `outputs/theia_e3/pics/26112802/nodlink/attack-timeline/<start>-<count>/Firefox_Backdoor_Drakon_In_Memory/attack-timeline.pdf`，另存 `attack-timeline.json`，包含选中节点的真实属性、窗口边界、状态、关系类型、次数及首末事件时间，供复核和重绘。只有 PDF 图形产物，不额外保存 PNG。
+
+2026-12-05 经用户允许，仅将攻击当天（2018-04-10）的 Parquet、节点表及窗口清单复制到本机临时目录，未修改服务器数据或环境。本地真实数据提取显示：第 8–12 窗覆盖该攻击全部 58 个标注节点；打开一跳上下文后为 1,982 个节点。第 9、10 窗实际一跳范围合计 1,675 个不同节点，共享 374 个 UUID；其中 2 个属于当前攻击标注，按全部攻击标签的并集为 3 个恶意、371 个未标恶意。共有实体不等同于跨窗攻击因果链，不能将不同 UUID 的 Firefox 或相同目的 IP 的不同连接直接合并。
+
+当前清晰版概览选取 15 个 UUID，其中 12 个标为恶意、3 个未标恶意，按真实活动展开 Firefox、clean、profile 和网络端点；共同访问的 `libpthread-2.15.so`、`libc-2.15.so`、`/dev/urandom` 在分隔线上各画一次。`/etc/ld.so.cache` 属于另一攻击的恶意标签，未用于绿色示例。NODLINK 标记复用此前该实验导出的真实窗口节点 CSV。使用 `DatasetAdapter` 原有读取接口独立核对选中端点之间全部事件的方向、关系、次数、首末时间和节点属性，第 9、10 窗分别为 18、23 次活动；真实数据 CLI 与选取图一致，并完成 PDF 渲染检查。精简图不代表完整攻击、所有上下文或检测效果结论。
+
+### THEIA E3 的四窗 Browser Extension 攻击示例
+
+攻击标识为 `E3-THEIA/node_Browser_Extension_Drakon_Dropper.csv`，标签时段为 2018-04-12 12:40–13:30 EDT。实验 `26112802` 对应第 97–100 窗，完整窗口为 12:30–13:30。经用户另行允许，只读复制了当天 Parquet 和这四窗的现有 NODLINK 评分；沿用已有节点表，不修改服务器数据或环境，也不重跑 detector。
+
+真实事件提取覆盖全部 61 个攻击标注 UUID。四窗攻击标注节点数分别为 13、25、26、6；在本攻击的一跳上下文内，原生 `is_anomalous` 为真且不属于全部攻击标签并集的节点分别为 33、15、182、3，不能把这些数当成全数据集误报总数或误报率。
+
+保留的 2×2 初版选取 38 个不同 UUID，包含 21 个不同的真实误报节点；四窗误报图形分别为 6、6、7、3，同一 fluxbox UUID 跨两窗重复出现。按第 97、98、99、100 窗阅读。重复的 pass_mgr 文件、passwordfile.dat、dash、gtcache 和网络连接使用一致编号；不能根据相同程序名或目的 IP 推断为同一实体，也不将普通共享库访问解释为跨窗攻击因果证据。`/etc/ld.so.cache` 在现有评价标签中为恶意，红色只表达该节点标签，不表示每次读取都恶意。
+
+产物位于 `outputs/theia_e3/pics/26112802/nodlink/attack-timeline/000097-004/Browser_Extension_Drakon_Dropper/`，包含 `attack-timeline.pdf`、带完整状态的 `attack-timeline.json` 和可供 `--layout-json` 复用的 `timeline-layout.json`。本地通过原有 `DatasetAdapter` 独立核对一跳范围内选中端点间的全部关系方向、次数、首末时间与节点属性，四窗分别对应 267、79、120、102 次活动。误报逐项使用复制的原生评分和现有评价标签核对，未重算阈值。命令行验证使用真实事件与原生节点评分字段，仅省略绘图不消费的共享输入边索引装载；已验证旧两窗排版继续工作，完成 PDF 渲染检查。这些是绘图与读取验证，不是新 detector 实验结果。
+
+连续紧凑版位于上述目录的 `continuous/`，仍保留 21 个不同误报节点，将一个重复的 Firefox 示例省略后显示 37 个不同 UUID。四窗从左到右排列，共同文件和进程在边界附近合并显示；节点面积放大，画布由 20×20.5 英寸调整为 22×10 英寸，文字保持 16/14 点。相邻窗的一跳子图分别共享 9、6、1 个 UUID；攻击标注节点分别为 4、4、1 个。第 97→98 窗共享 pass_mgr、passwordfile.dat 等；第 98→99 窗共享 dash、gtcache 进程及同一网络连接；第 99→100 窗只共享 ld.so.cache。蓝色对应线和节点描边表达实体身份，不能将最后这个公共库文件解释为直接攻击因果链。紧凑版经原有读取接口和真实数据 CLI 核对，四窗显示的活动次数分别为 260、79、120、102，旧两窗排版仍可绘制。
 
 ### 窗口溯源图（真实节点与有向事件连接）
 
@@ -1076,10 +1117,60 @@ Trace 事件先在内存中累积；每个决策在 decision_end、每个摘要�
 
 以上为人工数据和脚本模型的流程验证，不是 35B/27B 或真实 detector 的效果与速度实验。另通过 26 项针对性回归，覆盖首次/最终并集、重复 UUID、总体外标签、撤回、同批中间版本、缺失时间、TTD、连续编号及 Trace 单次写盘。模拟脚本和产物留在 /tmp，不新增公开测试脚本。真实 GPU 模型与生产数据实验仍待授权运行，不以模拟指标代替论文实验结论。
 
-## 调查用途与参与实体合同验证（2026-12-05）
 
-本轮只修改四个默认 detector 的 spec.description、system prompt 和工具描述字符串，复用既有查询、Note/Task、分页及 Alert 版本流程。字符串归一化后的 tool_route.py 与 registry.py AST 与改前一致；四个 detector 配置除 description 外完全一致，未调整模型、阈值、数据或校验逻辑。重复案件的结案约束保留，另项讨论。
+## 2026-12-05：恢复 26120302 调查行为
 
-使用现有 .venv-core 检查解释器执行隔离模拟，未改正式 .venv 或服务器。真实 AgentRunner、APTDetectionAgent、ContextBuilder、ActionValidator、MemoryController、Trace、独立评估及训练读取入口参与三窗口19步闭环，确认四个能力描述和新工具说明进入模型请求；通过既有续页取得后续进程、通信和输出文件，沿同一 Case/Alert 提交三个版本；普通分数的参与实体依据原始事件进入告警，背景实体保留在证据中；ready任务在续读与提交后done，未来任务保持waiting。输出还原105条Trace事件。独立真实ToolRoute闭环验证四个候选中选择三个（含反证）、原文投影、未筛选回读及单次调用落盘。
+当前调查行为恢复为 35B `26120302` 对应的 `382748d`。保留的例外仅为当前四个 detector（velox、orthrus、nodlink、magic）、各类型从 1 开始的连续编号、增量 Alert 修改、mini-agent 英文澄清模板，以及取消最终 report 的一句输出说明。实验目录、Alert 版本写盘、计时与独立评估使用最新版；取消调查续跑检查点。 此后经确认增加上下文装配复用和估算选页；固定页消息语义及摘要触发公式保留，具体边界见 memory.md。
 
-另外重跑跨窗修订/撤回和无告警两组完整流程模拟，以及26项既有计时、版本、范围、编号和Trace回归；全部通过，全部Python源码编译及git diff --check通过。临时脚本及人工产物位于/tmp/apt-purpose-simulation和/tmp/apt-purpose-mini-simulation等隔离目录，不加入公开源码。模型响应、数据源和detector评分为可控替身；这些结果验证消息传递、协议兼容与提交流程，不能证明真实模型的覆盖率、误报率或关联能力改善。
+调查输出为 `predictions/agent/investigation/alert_history/<alert_id>/version-000001.json` 等完整版本，最高版本表示该 Alert 当前状态；收尾保存 `cases.json`。不生成 `report.md`、`alerts.json` 或单体 `investigation.json`。每次发布、修订或撤回均保存版本，原 Alert ID 与版本不由程序合并。
+
+主、mini-agent 不保存调查恢复检查点；中断后从头调查。事务预演和失败回滚的内存 snapshot/restore、同进程分页、筛选进度和摘要继续保留。Trace 每个完成调用写一次，不随每条事件重写。
+
+`results/agent/node_comparison.json` 比较各 Alert 首次正式发布版本节点并集与最终 active 节点并集，分别给出节点清单及 TP、FP、FN、Precision、Recall、F1。`per_attack.json` 保存官方攻击时间、首次正确检出及 Agent 工作 TTD；`window_timings.json` 分离 Agent 调查、前置准备与跨窗等待。缺失时间标记不可用，不使用数据窗口差替代。计时与标签只进入实验记录和独立评价，不注入模型上下文。
+
+恢复基线证据：本地保存的旧服务器源码中 agent、prompts、environment、configs 与提交 382748d 一致；26120302 首轮实际 Trace 的 system prompt 与该提交一致。只在本地调整，不修改历史实验产物或服务器。
+
+新增实验改动与调查行为分开验证：以确定策略和合成数据比较历史版与恢复版的真实 messages/tools、反馈和领域状态；另外完整执行发布、修订、撤回、跨窗、无告警与独立评估。此验证不能证明真实模型将重现 1215 轮完成或恢复检测质量；须经重新运行确认。
+
+用户另行确认：保留当前四 detector 与连续编号，mini-agent 静态澄清模板全英文；同时修复非法 relation_types 的参数反馈。输入校验以当前 adapter.relations 为唯一数据源，不维护第二份词表，不自动改写值。
+
+本次恢复验证（本地合成，不代表真实 35B/27B 性能）：
+
+- 历史 382748d 与恢复版同一固定策略：三个窗口均 13 次决策完成；mini-agent 部分失败后续读均 9 次决策完成；另执行实际摘要调用并继续调查，两版均 13 次决策完成。
+- 归一化获批编号及派生触发 ID、实验目录、实测工具耗时、工具合同指纹、已批准的产物说明及关系参数说明后，以上三组真实 messages/tools 均无差异。未归一化或隐藏调查内容、证据、反馈或状态字段。
+- AST 对照确认 Context、Memory、检索、异常展示及旧反馈实现恢复原版；编号之外的案件/告警状态规则恢复原版；主调查与摘要运行逻辑恢复原版。实验记录、取消续跑及关系参数修复单独列为差异。
+- 最新产物闭环覆盖三窗口 12 次决策的发布/完整节点集更新/撤回，及三窗口无告警；独立生成 node_comparison、per_attack、metrics，确认 Agent 工作 TTD 和缺失时间口径。
+- 真实 APTStreamEnv 四种关系过滤入口：错误值均返回字段明确的 INVALID_ARGUMENT，下一轮收到反馈后改用允许值成功查询，并完成三个窗口。没有把非法参数当成运行故障。
+- 23 项产物、节点并集和计时回归通过；英文 mini-agent 格式纠正及原文回读通过；111 个模块的本地静态导入与全仓库 Python 文档字符串扫描通过。
+
+辅助脚本和合成产物仅在 /tmp，不加入公开源码。未修改服务器、未上传或重新启动真实模型；当前保留 MAGIC 替代旧组合中的 OCR-APT，连续编号也为明确例外，因此不能承诺新实验逐轮复制旧模型输出或 1215 轮完成。
+
+### 恢复增量 Alert 修改
+
+在恢复 26120302 调查逻辑的基础上，用户另行要求恢复 add_nodes/edit_nodes/remove_nodes 和 summary 局部修改；update/retract 仍显式指定 alert_id。程序合成完整版本保存，未修改节点不丢失；原案件状态/焦点、结案规则、上下文与摘要逻辑不变。此前“完整节点集更新”的验证记录属于恢复时的阶段状态，现由本节增量合同取代。
+
+增量恢复验证：真实 Agent/Context/Validator/Memory/Trace 执行三个窗口，模型 schema 仅提供增量 update 字段；混合 add/edit/remove、仅改 summary、advance_time 内嵌更新及撤回生成连续五个完整版本，六种无效修改均拒绝并回滚。另通过三窗口十二步版本/评估闭环与无告警闭环，23 项计时和节点并集回归通过。本次未修改上下文装配。
+
+## 2026-12-05：按官方实现优化上下文装配
+
+| 官方来源与固定版本 | 阅读的前后逻辑 | 本项目复用与限制 |
+|---|---|---|
+| [OpenAI Codex history.rs，443bf281](https://github.com/openai/codex/blob/443bf281ecd6191f515a00c9a6f4a9943b463c6a/codex-rs/core/src/context_manager/history.rs#L1290-L1388)；[context_window.rs](https://github.com/openai/codex/blob/443bf281ecd6191f515a00c9a6f4a9943b463c6a/codex-rs/core/src/session/context_window.rs) | update_token_info 保存用量覆盖位置，items_since_last_usage/estimated_tokens_since_last_usage 处理未覆盖尾部，get_total_token_usage 被窗口预算状态消费；重置边界与全量估算另有路径。 | 借鉴覆盖边界和新增尾部处理。项目每轮替换最新结果、重写案件视图，因此不直接套用上次服务端 token 数加新增消息的公式。 |
+| [LangChain Deep Agents summarization.py，7053b25f](https://github.com/langchain-ai/deepagents/blob/7053b25f9e6caa3665de8b0b1b8d5f75b5da59ef/libs/deepagents/deepagents/middleware/summarization.py#L1642-L1748) | wrap_model_call 先恢复有效消息，计数一次供截断和摘要判断共用；内容修改后重计；随后调用模型，真实上下文溢出进入预算处理、摘要与重试。_apply_event_to_messages 用摘要边界加尾部恢复有效视图。 | 借鉴普通路径共享计数及有效视图复用；保留项目现有摘要、EV/ANOM 原文定位和失败处理，不复制其卸载文件、工具或新消息格式。 |
+| [OpenCode compaction.ts，d2992c56](https://github.com/anomalyco/opencode/blob/d2992c5617a1420d0100799348198fba94bb9eb0/packages/core/src/session/compaction.ts#L1173-L1251) | estimatePrompt 找有效用量锚点并估算未计入尾部；hasMeasuredPrompt/measuredPrompt 限定供应商、模型与运行设置；估算用于压缩触发，真实溢出另走失败处理。 | 借鉴估算与真实容量确认分工；不直接搬入后台压缩或服务端原生压缩。 |
+| [Hugging Face smolagents agents.py，628ee5c0](https://github.com/huggingface/smolagents/blob/628ee5c0cba8f778d2032a16a050d72d174b88ac/src/smolagents/agents.py#L760-L772) | write_memory_to_messages 从正式 memory.steps 逐条生成消息，调查与 planning 调用消费这些消息。 | 该实现仍遍历历史，不将其描述为零遍历方案；本次不接入或替换框架。 |
+
+具体实现与用户确认的软/硬目标取舍见 memory.md。使用当前工作区保留的增量 Alert 与参数纠错功能，未修改远程源码或环境。固定页 1、2、10、100 的真实模型消息、工具声明、精确计数和展示回执与改前一致；自适应选页方式属于已批准变化，不声称整个自适应轨迹逐轮相同。
+
+本轮验证记录：
+
+- 历史投影与改前逐字段一致，覆盖追加、末条展示更新、摘要覆盖、同边界重压、Memory/queries 替换、回滚缩短、禁用历史与空历史。1000 条历史初次投影 1000 条，未变化的再次调用只刷新末条，追加后只处理新变动尾部。
+- 固定页大小 1/2/10/100，改前与改后的真实 messages/tools、展示回执、字段集合和正式计数结果一致；估算预览不调用完整 formatter 或正式计数器，Memory 与环境快照不变。
+- 相同离线合成状态含 1000 条历史：最大页能装下时改前/后均完整格式化和计数各 1 次；增加长材料使最大页超目标时，改前各 11 次、改后各 1 次。此处替换了 tokenizer 计数接口，只验证正式调用次数，不能作为真实 tokenizer/GPU 耗时或 35B 性能结论。旧循环从最大页开始，不能把所有长历史轮次描述为 11 次。
+- 软目标以上、硬上限以下的页（包括自动单成员页）直接接受，before_fragment_tokens 保持精确值，原摘要触发公式未改。真实硬超限才能缩页；大历史冻结后通过实际 read_records 回读分片，返回 next_read，未错误登记证据已读覆盖。
+- 配置从 agent.yaml 经 context_settings/factory/resolved model_context 到 Builder 和估算选页存在实际消费者；工具集合变化后重新派生，未变化的已编译合同和工具声明复用。
+- 跨三窗口的增量 Alert、独立评价、无告警、mini-agent 英文纠正/原文回读、非法 relation_types 纠正和 23 项产物/TTD 回归通过。领域 Memory、调查循环、prompt、工具执行、Trace 和计时模块与本轮修改前一致。
+
+只使用已有本地环境和 /tmp 隔离辅助文件；未增加公开检查脚本或修改服务器。正常路径消除重复完整装配，显式分片与真实溢出处理仍可能重计；最终活跃消息的全局去重和序列化仍有一次线性成本。
+
+最终候选复用进一步核对：最大估算候选被选中时直接进入最终格式化，不再次装配同一材料。严重低估场景实际触发多次候选硬超限并成功缩页，丢弃候选不提交页覆盖；固定页输入对照和完整调查回归在拆分装配/计数职责后重新通过。

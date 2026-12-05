@@ -1,5 +1,9 @@
 # tool_route：需求驱动的材料筛选与上下文生命周期方案
 
+当前调查行为恢复为 35B `26120302` 对应的 `382748d`。保留的例外仅为当前四个 detector（velox、orthrus、nodlink、magic）、各类型从 1 开始的连续编号、增量 Alert 修改、mini-agent 英文澄清模板，以及取消最终 report 的一句输出说明。实验目录、Alert 版本写盘、计时与独立评估使用最新版；取消调查续跑检查点。 此后经确认增加上下文装配复用和估算选页；固定页消息语义及摘要触发公式保留，具体边界见 memory.md。
+
+本文保留历史方案讨论；当前实际调查接口以 [tools.md](tools.md) 和 [memory.md](memory.md) 为准。后续 supporting_alert_ids、read_memory.alert、pending_reads 及新版摘要方案均不作为当前接口；Alert 增量修改为已确认恢复的例外。
+
 现行运行方式（2026-12-04）：调查从第1窗建立，记忆、摘要、分页和筛选进度在同一进程内延续。窗口统计在边界和收尾保存；进程中断后从头重跑。检测器窗口缓存和 SFT/RL 模型训练 checkpoint 保留。命令见 [README](../README.md)。
 
 状态：已接入本地实现，生命周期、轨迹及同进程续读验证边界见第14节；未部署服务器。更新：2026-12-04。真实模型/GPU与完整调查验证另行记录。
@@ -112,7 +116,7 @@ context展示 → 主Agent判断 → 按需提交memory或继续查询
 {"status": "completed", "selected_indices": [1, 4, 7]}
 ```
 
-需要澄清时返回 `{"status":"needs_clarification","issue":"需求片段：…；当前材料：…；具体障碍：…"}`，第一段精确摘自 information_need。合法澄清交主 Agent 核对；格式或下标错误由 mini 内部纠正。可判断且没有匹配时，completed 的数组为空。
+需要澄清时返回 `{"status":"needs_clarification","issue":"Requirement excerpt: …; Available material: …; Specific obstacle: …"}`，第一段精确摘自 information_need。合法澄清交主 Agent 核对；格式或下标错误由 mini 内部纠正。可判断且没有匹配时，completed 的数组为空。
 
 上述数字仅为示例，不是稳定记录ID，也不出现在主Agent返回中。批次引用和索引映射由程序绑定。结果解析只处理本次有界输出；不为原数据新增逐节点/逐事件的重复检查或完整性扫描。越界或格式错误走明确纠正/失败流程，不能静默当成无匹配。
 
@@ -364,3 +368,5 @@ SFT使用主Agent当时真实输入，mini-agent请求不作为主Agent生成目
 筛选页内成功批次保留索引和processed进度。后续批次失败时仍交付已选原文，标记selection_complete=false；resume_selection或结果页next_page_token恢复当前页，source_continuation进入下一查询页，raw_read回读已取得的原文。这三个入口不能混用。selection_progress保留在路由进程内；同进程续读当前页不重新筛选成功批次，进程结束后不支持恢复。原始查询的下一页不因本页mini-agent完成而自动读取。
 
 请求过长时分别检查空候选请求和单候选请求。前者提示缩短需求或查询范围，后者标出冻结来源页中无法完整筛选的候选位置，交主 Agent 通过 `raw_read` 核对。已完成批次继续有效。格式纠正优先附加错误说明，装不下附加消息时使用原系统模板中的格式要求重新尝试，重试次数沿用既有配置。
+
+主 Agent 上下文装配已采用估算选页和最终精确计数，工具合同与历史前缀复用，详见 memory.md。该改动不自动覆盖本方案中 ToolRoute 的 mini-agent 候选块合并计数，后者保持原实现。

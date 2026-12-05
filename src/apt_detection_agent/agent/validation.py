@@ -9,7 +9,6 @@ import jsonschema
 from apt_detection_agent.agent.interface import InternalDecisionEnvelope
 from apt_detection_agent.detectors.inference import BASELINE_FEATURES
 from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, public_validation_error, utc_ns
-from apt_detection_agent.agent.memory.updates import resolve_alert_id
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, restore_page_arguments
 
 
@@ -95,13 +94,7 @@ class ActionValidator:
         # 续页恢复原查询参数，不能把上一页的时间范围重解释为当前窗口。
         continuation = set(args) == {"page_token"}
         if continuation:
-            token = args["page_token"]
-            identity = token.split(":", 1)[0]
-            pages = memory.query_pages if identity.startswith("M") else env.page_queries
-            owner = "read_memory" if identity.startswith("M") and identity in pages else pages.get(identity, {}).get("tool_name")
-            if owner and owner != name:
-                raise PublicValidationError(f"INVALID_ARGUMENT: this page belongs to '{owner}'. Call '{owner}' with " + json.dumps(args))
-            args = restore_page_arguments(args, pages)
+            args = restore_page_arguments(args, memory.query_pages if name == "read_memory" else env.page_queries)
             action["arguments"] = args
         focus = context.get("focus_case_id")
         if memory is not None:
@@ -133,8 +126,6 @@ class ActionValidator:
             if not task_id:
                 raise PublicValidationError("INVALID_ARGUMENT: no focused ready task; use 'read_memory' with {\"operation\":\"tasks\"} to select a task_id.")
             args["task_id"] = task_id
-        if name == "manage_alert" and args["operation"] != "publish" and "alert_id" not in args:
-            args["alert_id"] = resolve_alert_id(memory.alerts, focus)
         operations = []
         if name in MEMORY_TOOLS:
             operations = [{"op": name, "arguments": {"case_id": focus, "operation": args["operation"], "data": args}}]

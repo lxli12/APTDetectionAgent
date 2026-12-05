@@ -1,4 +1,4 @@
-"""按工具操作调度临时mini-agent，投影原文并维护同进程材料定位。"""
+"""按工具操作调度临时mini-agent，投影原文并维护可恢复材料定位。"""
 
 from copy import deepcopy
 import json
@@ -19,7 +19,7 @@ INFORMATION_NEED = {
     "type": "string",
     "minLength": 1,
     "pattern": r"\S",
-    "description": "State the specific investigation question and the observations needed to resolve it: participant roles, execution or descendant links, file use, communication, context and counterexamples. This guides which original candidates to retain within the hard query scope. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation. Establish attack participation from retained evidence during investigation.",
+    "description": "The investigation information needed from these candidate results. State the behaviors, relationships, context and counterexamples to retain. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
 }
 COMPLETED = {
     "type": "object",
@@ -27,7 +27,7 @@ COMPLETED = {
     "required": ["status", "selected_indices"],
     "additionalProperties": False,
 }
-ISSUE_PARTS = ("需求片段：", "；当前材料：", "；具体障碍：")
+ISSUE_PARTS = ("Requirement excerpt: ", "; Available material: ", "; Specific obstacle: ")
 CLARIFICATION = {
     "type": "object",
     "properties": {"status": {"const": "needs_clarification"}, "issue": {"type": "string", "minLength": 1}},
@@ -37,6 +37,7 @@ CLARIFICATION = {
 
 
 def valid_issue(issue, need):
+    """核对澄清结构和来自当前需求的原文摘录。"""
     if not isinstance(issue, str) or not issue.startswith(ISSUE_PARTS[0]):
         return False
     quote, separator, remainder = issue[len(ISSUE_PARTS[0]):].partition(ISSUE_PARTS[1])
@@ -98,7 +99,7 @@ def route_specs(specs):
         description = spec.description
         if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
-            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. Choose the entry matching the unread information: resume_selection for remaining selection work, source_continuation for the next original-source page, and the displayed result continuation for further delivery. selection_complete describes the current candidate page; source_complete describes the original source. Preserve remaining investigation branches in existing notes/tasks."
+            description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Check selection_complete and reading_progress; use resume_selection to resume the same source page, source_continuation to request the next source page, and raw_read to inspect unfiltered content. These are distinct actions; do not treat partial or empty delivery as complete coverage."
         if spec.name == "read_records":
             description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. To read an original result page, pass only result_ref from raw_read. To continue it, pass only page_token from next_page_token. To select one known card, pass record_ids with its complete ID."
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))

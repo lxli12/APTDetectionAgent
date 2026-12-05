@@ -1,12 +1,10 @@
 # 方法定义、原生超参数与已确认的 benign 划分适配。
 spec:
   template_id: orthrus
-  description: Scores interactions using observed temporal-neighborhood context and
-    assigns each entity its highest incident edge loss in the window. Leads identify
-    the scored entity and the original interaction responsible for its score. Use
-    this entity perspective to investigate preceding and subsequent activity, partners
-    and connections to existing findings. Scores above the frozen benign validation
-    maximum identify leads; reconstruct the entity's actual role from original events.
+  description: Finds entity deviations from native temporal-neighborhood edge losses,
+    taking the highest incident edge score per entity in a window. Selected entities
+    exceed the frozen benign validation maximum. Supporting event references are observed
+    interactions, not complete attack paths.
   feature_view: temporal_neighborhood
   anomaly_view: temporal_neighborhood
   output_granularity: node
