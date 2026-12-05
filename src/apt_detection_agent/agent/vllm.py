@@ -215,14 +215,14 @@ class VLLMPolicy(APIClient):
         raise TimeoutError(f"STARTUP_ERROR: vLLM did not become ready within {self.settings.startup_timeout_seconds} seconds; inspect {self.log_path}.")
 
     def reset(self, task):
-        """开始新调查时重置请求种子序号。"""
+        """开始新调查时重置调用记录的请求序号。"""
         super().reset(task)
         self.request_index = 0
 
     def act(self, context):
         """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""
         self.last_raw_response = None
-        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + self.request_index, self.stop_token_ids)
+        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED, self.stop_token_ids)
         self.request_index += 1
         request = urllib.request.Request(
             self.base_url + "/chat/completions",

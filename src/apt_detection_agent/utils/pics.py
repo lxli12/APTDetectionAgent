@@ -92,7 +92,7 @@ def plot_window_nodes(args):
     counts = []
     for number, start, end in bounds:
         uuids = nodes[number]
-        coordinates, malicious, flagged = layout_window_nodes(uuids, truth, anomalous[number], number)
+        coordinates, malicious, flagged = layout_window_nodes(uuids, truth, anomalous[number])
         counts.append({"window": number, "start_ns": start, "end_ns": end,
                        **node_status_counts(uuids, malicious, flagged, anomalous[number])})
         draw_window_nodes(coordinates, malicious, flagged, number, start, end, args.datasets_name, args.detector_name, output)
@@ -126,7 +126,7 @@ def plot_window_graph(args):
             graph = graphs[number]
             uuids = sorted(graph)
             print(f"win-{number:06d}: laying out {len(uuids)} nodes, {graph.number_of_edges()} typed relations", flush=True)
-            positions = nx.spring_layout(nx.Graph(graph), iterations=args.layout_iterations, weight=None, seed=SEED + number)
+            positions = nx.spring_layout(nx.Graph(graph), iterations=args.layout_iterations, weight=None, seed=SEED)
             coordinates = np.asarray([positions[uuid] for uuid in uuids], dtype=np.float64).reshape(-1, 2)
             malicious = np.asarray([uuid in truth for uuid in uuids], dtype=bool)
             flagged = np.asarray([uuid in anomalous[number] for uuid in uuids], dtype=bool)
@@ -409,7 +409,7 @@ def node_status_counts(uuids, malicious, flagged, anomalous):
     }
 
 
-def layout_window_nodes(uuids, truth, anomalous, number):
+def layout_window_nodes(uuids, truth, anomalous):
     """按标签和异常状态分带生成固定排版坐标，不表达时间、相似度或数量比例。"""
     malicious = np.asarray([uuid in truth for uuid in uuids], dtype=bool)
     flagged = np.asarray([uuid in anomalous for uuid in uuids], dtype=bool)
@@ -419,7 +419,7 @@ def layout_window_nodes(uuids, truth, anomalous, number):
     padding, gap = NODE_LAYOUT["padding"], NODE_LAYOUT["band_gap"]
     heights = weights * (1 - 2 * padding - 3 * gap) / max(float(weights.sum()), 1.0)
     coordinates = np.empty((len(uuids), 2), dtype=np.float64)
-    rng = np.random.default_rng(SEED + number)
+    rng = np.random.default_rng(SEED)
     bottom = padding
     for group, height in enumerate(heights):
         members = np.flatnonzero(groups == group)
