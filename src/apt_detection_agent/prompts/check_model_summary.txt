@@ -1,0 +1,1 @@
+Return only a JSON object with a nonempty 'summary' string.

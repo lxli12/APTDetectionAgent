@@ -88,6 +88,7 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini
             validator=ActionValidator(),
             ablations=config.get("ablations"),
             memory_config=options,
+            alert_review=config.get("alert_review"),
             model_name=config.get("model_name"),
         )
         cleanup.pop_all()
@@ -97,7 +98,7 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini
 def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
     """装配明确启用的mini-agent，兼容服务复用且独立派生请求预算。"""
     mini = config.get("mini_agent")
-    if not mini:
+    if not mini or ablation_settings(config.get("ablations"))["no_mini_agent"]:
         return None
     if mini["policy"].get("wire_model", "").lower().startswith("glm-5.3"):
         raise ValueError("Mini-agent selection requires a model that supports disabling thinking.")
@@ -120,10 +121,12 @@ def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
             reported_model=service["served_model"],
             api_key_env="",
             max_tokens=child_builder.model_context["max_output_tokens"],
+            temperature=options.get("temperature", agent_defaults()["generation"]["temperature"]),
+            non_thinking_generation_options=options.get("non_thinking_generation_options"),
             request_timeout_seconds=options["vllm"]["request_timeout_seconds"],
             supports_seed=True,
             summary_response_mode="json_schema",
-            generation_options={"chat_template_kwargs": child_builder.model_context["chat_template_kwargs"], "stop_token_ids": service["stop_token_ids"], "ignore_eos": False},
+            generation_options={**options.get("generation_options", {}), "chat_template_kwargs": child_builder.model_context["chat_template_kwargs"], "stop_token_ids": service["stop_token_ids"], "ignore_eos": False},
         )
         shared = False
     elif shared:
@@ -294,6 +297,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
     resolved = {
         "context_window": capacity,
+        "constrained_tools": model is not None and policy_config.get("backend") == "vllm",
         "input_fill_ratio": options["input_fill_ratio"],
         "estimate_bytes_per_token": options["estimate_bytes_per_token"],
         "max_input_tokens": input_limit,

@@ -1,0 +1,1 @@
+Return only candidate_index values from this batch as JSON integers, without duplicates. Strings, booleans, source-page positions and source totals are not candidate indices. Return completed with an empty selected_indices array if none match.

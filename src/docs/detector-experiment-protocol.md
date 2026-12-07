@@ -1,7 +1,5 @@
 # Detector 实验边界
 
-所有 detector 与系统 baseline 的共同要求和逐方法对齐差异统一记录在 [comparisons.md](comparisons.md)；后续每次新增或修改方法都必须同步更新该文档。
-
 2026-11-29。实验边界、主方案及 15 分钟窗口要求已确认。代码按统一训练入口实现；真实数据联合运行与硬件吞吐仍需验证。
 
 ## 已确认原则
@@ -23,7 +21,6 @@
 | OCR-APT | 按类型独立训练固定末轮，benign validation 按类型 Q99.9。 | detectors/training.py::OCRAPTTrainer、models/ocr_apt.py |
 | FLASH | 统一采用官方 THEIA 参数，保留 20 个连续快照；任一快照类型正确且置信度 >0.53 即正常。正常验证只统计固定门槛结果，不重拟合阈值。 | detectors/training.py::train_flash、features/flash.py、models/flash.py |
 | MAGIC | 官方实体模型 50 轮固定末轮；正常 train 嵌入构建 kNN 参照，正常 validation 最大分数为阈值。 | detectors/training.py::train_magic、features/magic.py、models/magic.py |
-| ProvFusion | 双 GMAE 与因果 MLP 各自固定末轮；完整正常 validation 对齐三路节点窗口分数，冻结经验分布和七路规则，票数 ≥4。 | detectors/training.py::train_provfusion、features/provfusion.py、models/provfusion.py |
 
 固定上游版本、授权和方法适配见 THIRD_PARTY_NOTICES.md。训练和冻结推理不导入 baseline/。
 
@@ -33,7 +30,7 @@ FLASH 使用同一训练和测试入口的 `--detector_name flash`。Agent 默�
 
 MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择，直接使用现有 `data_process.sh` 的固定划分与图存储。三类节点和关系采用共享词表，单窗有向端点对保留首边；不会再次调整共享事件方向。训练保留官方实体模型与优化参数，逐窗图更新，选定固定末轮；参照包含全部正常训练节点窗口嵌入，不截断或去重。CADETS E3 的 k=200，其余注册分区默认 k=10。标准化与正常 kNN 均距只从 train 拟合；validation 最大分数冻结后，测试用严格 `score > threshold` 判断。原码按攻击召回选阈值和 PIDSMaker 按测试分数均值选阈值都不进入本流程。
 
-`artifacts/magic/features/train/`、`features/validation/` 保存类型图；`model/weights.pt` 保存末轮网络，`model/state/knn-reference.npz` 唯一保存训练参照、均值、标准差及正常均距，`calibration.json` 保存阈值。实际算法配置、训练选模、资源开销和评估结果沿用 `results/magic/`；进度与训练损失在 `logs/magic/`。独立测试复用统一窗口回放、评分流和 TP/FP/FN 导出。续算状态只保存窗口位置，不重复保存训练参照。MAGIC 也是 Agent 的默认检测器，使用 `query_detector` 查询。可选范围与两种查询方式见 tools.md。
+`artifacts/magic/features/train/`、`features/validation/` 保存类型图；`model/weights.pt` 保存末轮网络，`model/state/knn-reference.npz` 唯一保存训练参照、均值、标准差及正常均距，`calibration.json` 保存阈值。实际算法配置、训练选模、资源开销和评估结果沿用 `results/magic/`；进度与训练损失在 `logs/magic/`。独立测试复用统一窗口回放、评分流和 TP/FP/FN 导出。续算状态只保存窗口位置，不重复保存训练参照。MAGIC 与 FLASH 的 Agent 默认选择、工具及提示词接入方式本次保持现状。
 
 边注意力已适配为 PyTorch 张量计算，未添加 DGL 依赖。保留官方实际未启用归一化层的行为，负边由已有 PyG 均匀采样；不宣称与 DGL 的随机序列逐位一致。针对短窗口，至少掩码一个节点，正边采样数量不超过图中实际边数。标准差与参照均距的数值下限沿用 PIDSMaker 的退化嵌入处理，细节记录于 THIRD_PARTY_NOTICES.md；这些属于模型数值运算，不添加逐记录审计或校验。
 
@@ -69,7 +66,7 @@ MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择�
 ## 统一执行与测量口径
 --datasets_name 选择具体数据集，不将研究划分作为检测器训练门禁。每个数据集训练仅开放 benign train/val；测试日期由环境日历独立读取。preprocessing/featurization.py 不导出测试特征，detectors/features/ 保留四方法的特征计算。训练与校准生成冻结资源后停止。
 
-独立测试和 Agent 共用完整十五分钟回放及冻结窗口推理实现；独立测试每次通过 `--detector_name`、`--gpu` 指定一个方法，Agent 仍按配置并发四路。测试结束后加载标签，复用 metrics.py 报告固定节点总体上的混淆矩阵、Precision/Recall/F1/MCC、逐攻击节点覆盖和命中。独立 detector 的时延是首个攻击开始后的异常窗口发布差；项目 Agent 使用首次正确告警的累计调查工作时间，具体边界见[架构说明](architecture.md)，两种时间不能直接比较。未检出延迟为 null；没有边标签或完整攻击链标注时，不宣称能够计算边级攻击效果或完整链恢复指标。
+独立测试和 Agent 共用完整十五分钟回放及冻结窗口推理实现；独立测试每次通过 `--detector_name`、`--gpu` 指定一个方法，Agent 仍按配置并发四路。测试结束后加载标签，复用 metrics.py 报告固定节点总体上的混淆矩阵、Precision/Recall/F1/MCC、逐攻击节点覆盖和命中、首个攻击开始后的异常窗口发布延迟。未检出延迟为 null；没有边标签或完整攻击链标注时，不宣称能够计算边级攻击效果或完整链恢复指标。
 
 `results/shared/resources.json` 记录共享准备入口首次调用开销；各方法 `resources.json` 将方法预处理与训练校准开销分开。已有产物复用开销不能冒充原始构建成本。CPU RSS 为 50 ms 采样峰值，训练 CUDA 为当前阶段 PyTorch 峰值；独立测试报告模型装载、完整窗口推理、总流程耗时、超出 900 秒的窗口数及进程资源峰值。窗口语义通过不代表双 A800 实时吞吐已经达标，真实硬件性能仍需实测。
 
@@ -80,6 +77,12 @@ MAGIC 同样通过训练和独立测试入口的 `--detector_name magic` 选择�
 OCR-APT 在 Agent 环境中只执行冻结特征变换、分类型模型评分、阈值判断和异常子图提取，按 15 分钟窗口向工具发布异常线索与原始事件引用。原方法的 LLM 攻击重构、攻击叙事和调查报告生成均不进入该 detector 调用链。攻击调查、证据判断与告警由外层 Agent 完成。
 
 当前代码链路为 detectors/native.py 的 OCRRuntime → inference.py 的 ocr_scores / ocr_score_rows → models/ocr_subgraphs.py 的 score_window_subgraphs。子图关联、扩展和去重属于图处理，可保留；它们与 LLM 攻击重构分别处理。该边界不应设计成可开启 LLM 的配置开关。
+
+## 节点清单与时延输出
+
+`results/<method>/true-positive-nodes.csv` 按用户约定只保存 TP（正确检出的攻击节点），不是全部预测阳性节点；`false-positive-nodes.csv` 保存 FP，`false-negative-nodes.csv` 保存 FN。三份清单均按 UUID 跨窗口去重，表头为 `node_uuid`，由现有预测集合与评估范围内标签集合直接求交差集，`metrics.json` 只保存路径引用。图外真实标签仍由 evaluation_scope 单独报告，不算作本次 FN。
+
+攻击时延为 `(first_hit.window_end_ns - official_attack_start_ns) / 1e9`。first_hit 是首张包含该攻击任一标注节点、且发布时间不早于攻击起点的异常卡所在发布窗末。该口径按事件时间计算，不包含墙钟推理/排队耗时，也不要求卡内被评分事件本身晚于攻击开始；不能将它描述为严格的首个攻击事件告警时延。未命中为 null。
 
 ## ProvFusion 统一协议适配
 
@@ -103,8 +106,7 @@ Word2Vec 和分词复用 ORTHRUS 的同源实现，只用 benign train 拟合：
 
 环境采用现有 PyTorch/PyG/Gensim，不新增 DGL、Faiss 或二进制扩展；消息传递用张量算子表达作者公式，KNN 使用分块精确 top-k。2026-12-04 只读核对学校服务器项目环境为 Python3.11.18、Torch2.10.0+cu128、PyG2.8.1、NumPy2.2.6、Gensim4.4.0、glibc2.31，未装 DGL/Faiss。容器默认 nvcc 为12.1，这不代表项目专用12.8工具链不存在。检查过程中未安装依赖、未上传代码、未训练；不以包导入成功宣称 CUDA 实现、真实数据效果或900秒吞吐已验证。新增 DGL 依赖并未被禁止，但匹配当前版本的 DGL CUDA 安装与算子执行仍需独立验证。
 
-## 节点清单与时延输出
 
-`results/<method>/true-positive-nodes.csv` 按用户约定只保存 TP（正确检出的攻击节点），不是全部预测阳性节点；`false-positive-nodes.csv` 保存 FP，`false-negative-nodes.csv` 保存 FN。三份清单均按 UUID 跨窗口去重，表头为 `node_uuid`，由现有预测集合与评估范围内标签集合直接求交差集，`metrics.json` 只保存路径引用。图外真实标签仍由 evaluation_scope 单独报告，不算作本次 FN。
+## 共享测试评价总体
 
-攻击时延为 `(first_hit.window_end_ns - official_attack_start_ns) / 1e9`。first_hit 是首张包含该攻击任一标注节点、且发布时间不早于攻击起点的异常卡所在发布窗末。该口径按事件时间计算，不包含墙钟推理/排队耗时，也不要求卡内被评分事件本身晚于攻击开始；不能将它描述为严格的首个攻击事件告警时延。未命中为 null。
+所有 detector 的独立评价和系统／Agent 评价统一读取共享准备目录的 `artifacts/shared/universe.json`，由完整测试范围有效事件的两端原始 UUID 去重得到。独立 detector 不再用本次回放的内存节点集合选择评价总体。该文件只服务独立评价，不进入特征拟合、训练、阈值选择或模型上下文。`data_process.sh --universe-only` 可为已有实验只补此文件，`eval_det_base.sh --evaluate-only` 可用现有评分重算评价，不需要重新训练、校准或测试推理。共享路径缺失时明确报错，不回退到方法专属文件。对齐记录见 [comparisons.md](comparisons.md)。

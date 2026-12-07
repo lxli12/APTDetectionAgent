@@ -23,7 +23,7 @@ from apt_detection_agent.detectors.inference import validate_reference
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends, load_public_registry
 from apt_detection_agent.environment.event_store import DetectorWindowStore
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, is_contract_error, public_validation_error, action_feedback
-from apt_detection_agent.environment.tools.interface import ToolCall, ToolResult, parse_page_token
+from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall, ToolResult, parse_page_token
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar, Visibility, task_inputs, verify_timing_evidence
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
@@ -58,9 +58,8 @@ def build_environment(config, task=None, *, detector_gpu=None):
         profile_path = config.get("normal_profiles")
         profiles = read_json(profile_path) if profile_path else {}
         env = APTStreamEnv(
-            adapter, manager, profiles, registry=default_registry(task.tool_limits), prefetch=execution.get("detector_prefetch", True)
+            adapter, manager, profiles, registry=default_registry(task.tool_limits, task.partition), prefetch=execution.get("detector_prefetch", True)
         )
-        env.agent_detectors = tuple(config.get("agent_detectors", artifacts))
         if task.resource_hashes.get("tool_registry") != env.registry.hash:
             raise ValueError("task must pin the actual tool registry hash")
         expected = task.resource_hashes.get("detector_registry")
@@ -72,24 +71,14 @@ def build_environment(config, task=None, *, detector_gpu=None):
         raise
 
 
-def select_agent_detectors(environment, selected):
-    """从已经准备的检测器中冻结本次工具可查询的名单。"""
-    if selected is None:
-        return
-    deployed = environment["detector_artifacts"]
-    if not selected or len(set(selected)) != len(selected) or set(selected) - deployed.keys():
-        raise ValueError(f"--detectors requires unique deployed IDs; available: {', '.join(deployed)}")
-    environment["agent_detectors"] = list(selected)
-
-
 def prepare_agent_environment(
-    settings, job, *, window_count=None, reuse_detectors_from=None, detector_gpu=None, detector_python=None
+    settings, job, *, start_window=1, window_count=None, reuse_detectors_from=None, detector_gpu=None, detector_python=None
 ):
     """解析冻结运行资源并生成可执行的任务与环境配置。"""
     if reuse_detectors_from:
         if detector_gpu is not None or detector_python is not None:
             raise ValueError("cached investigations do not launch detectors; omit --detector-gpu and --detector-python")
-        return prepare_cached_investigation(settings, reuse_detectors_from, window_count)
+        return prepare_cached_investigation(settings, reuse_detectors_from, window_count, start_window)
     partition = settings["partition"]
     artifacts, descriptors, templates = {}, {}, {}
     runtime = load_yaml(resource_root() / "configs/execution.yaml")["detector_inference"]
@@ -159,11 +148,12 @@ def prepare_agent_environment(
         tool_limits=settings["tool_limits"],
         tool_execution=settings["tool_execution"],
         resource_hashes={},
+        start_window=start_window,
         window_count=window_count,
     )
     task.resource_hashes.update(
         detector_registry=digest(templates),
-        tool_registry=default_registry(task.tool_limits).hash,
+        tool_registry=default_registry(task.tool_limits, task.partition).hash,
     )
     if settings["normal_profiles"]:
         validate_reference(read_json(settings["normal_profiles"]), partition)
@@ -184,7 +174,7 @@ def prepare_agent_environment(
         "environment": env,
         **{
             k: settings[k]
-            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations", "mini_agent")
+            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations", "mini_agent", "alert_review")
             if k in settings
         },
     }
@@ -196,29 +186,29 @@ def prepare_agent_environment(
     return task
 
 
-def prepare_cached_investigation(settings, source_run, window_count):
-    """复用既有检测器线索，从第一个窗口开始建立全新调查。"""
+def prepare_cached_investigation(settings, source_run, window_count, start_window=1):
+    """复用既有检测器线索，从指定窗口开始建立空记忆调查。"""
     source_run = Path(source_run).resolve()
     previous = load_yaml(MethodPaths(source_run, "agent").results / "config.yaml")
     if (previous["task"]["partition"], previous["prepare_path"]) != (settings["partition"], settings["prepare_path"]):
         raise ValueError("source investigation uses a different dataset or prepare_path")
     cache_root = previous["environment"]["execution"].get("cache_root") or str(source_run / "runtime/environment/windows")
     latest = read_json(Path(cache_root) / "latest.json")["sequence"]
-    if window_count is not None and window_count > latest:
+    cache_start = read_json(Path(cache_root) / "identity.json")["task"].get("start_window", 1)
+    if start_window < cache_start or start_window + (window_count or 1) - 1 > latest:
         raise ValueError("requested windows exceed the saved detector clues")
     task = EpisodeTask.model_validate(
         {
             **previous["task"],
-            "resource_hashes": {**previous["task"]["resource_hashes"], "tool_registry": default_registry(previous["task"]["tool_limits"]).hash},
+            "resource_hashes": {**previous["task"]["resource_hashes"], "tool_registry": default_registry(previous["task"]["tool_limits"], previous["task"]["partition"]).hash},
             "run_id": settings["run_id"],
-            "episode_id": f"{source_run}#windows/1+{window_count or 'all'}",
-            "start_window": 1,
+            "episode_id": f"{source_run}#windows/{start_window}+{window_count or 'all'}",
+            "start_window": start_window,
             "window_count": window_count,
             "budgets": settings["budgets"],
         }
     )
     environment = cached_environment(previous["environment"], task.model_dump(), cache_root)
-    select_agent_detectors(environment, settings.get("explicit_detectors"))
     destination = MethodPaths(agent_root(task.partition, settings["exp_name"]), "agent").results / "config.yaml"
     if destination.resolve().is_relative_to(source_run):
         raise ValueError("continuation must use a new experiment directory")
@@ -228,7 +218,7 @@ def prepare_cached_investigation(settings, source_run, window_count):
         "environment": environment,
         "task_family_id": previous.get("task_family_id") or str(source_run.resolve()),
         "evaluation": previous["evaluation"],
-        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent")},
+        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent", "alert_review")},
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
@@ -300,7 +290,7 @@ def execution_resources(config, task):
     return execution, templates, artifacts, descriptors
 
 
-def data_preflight(env, task, universe_output=None):
+def data_preflight(env, task):
     """扫描任务来源范围，核对事件顺序、端点及检测器输入关联。"""
 
     if not env.adapter.production:
@@ -341,8 +331,6 @@ def data_preflight(env, task, universe_output=None):
                 raise ValueError("detector lineage or availability is invalid")
     if not env.detectors.artifacts:
         raise ValueError("prepared detector artifacts are required")
-    if universe_output is not None:
-        atomic_json(universe_output, sorted(nodes))
     return {
         "ok": True,
         "production_data": True,
@@ -388,14 +376,18 @@ class TimeGatedReplayEngine:
                 break
         else:
             raise ValueError("episode contains no replayable events")
-        self.window_start = self.window_end = self.windows[0][0]
+        start_window = getattr(task, "start_window", 1)
+        if start_window + (getattr(task, "window_count", None) or 1) - 1 > len(self.windows):
+            raise ValueError(f"requested window range exceeds {len(self.windows)} replay windows")
+        self.history_start = self.windows[start_window - 1][0]
+        self.window_start = self.window_end = self.history_start
         self.visible = Visibility(self.window_start)
         self.nodes = set()
         self.node_count = 0
         self.edge_count = 0
         self.batch = []
         self.done = False
-        self.sequence = 0
+        self.sequence = start_window - 1
 
     def advance(self):
         """读完并验证当前完整窗口后提交时间边界和事件清单。"""
@@ -478,8 +470,13 @@ class WindowPipeline:
             identity = read_json(Path(root) / "identity.json")
         else:
             identity = self.identity(env.task, self.runtime)
-        self.store = DetectorWindowStore(root, identity)
-        self.pool = None if self.cache_only else ThreadPoolExecutor(max_workers=1, thread_name_prefix="detector-window")
+        self.rebase_counts = self.cache_only and env.task.start_window != identity["task"].get("start_window", 1)
+        self.store = DetectorWindowStore(root, identity, history_start=self.replay.history_start if self.rebase_counts else None)
+        if self.cache_only:
+            last = env.task.start_window + env.task.window_count - 1 if env.task.window_count else len(self.replay.windows)
+            if env.task.start_window < identity["task"].get("start_window", 1) or last > (self.store.latest or {}).get("sequence", 0):
+                raise ValueError("requested range exceeds detector cache; specify an available --start-window and --window-count")
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="detector-window")
         self.future = None
         self.requested = None
         self.stopped = False
@@ -490,7 +487,7 @@ class WindowPipeline:
             if saved:
                 self.runtime.restore(saved["detector"])
                 self.replay.restore(saved["replay"])
-                for index in range(1, self.store.latest["sequence"] + 1):
+                for index in range(env.task.start_window, self.store.latest["sequence"] + 1):
                     self.replay.nodes.update(self.store.window(index)["new_node_ids"])
             else:
                 self.runtime.reset()
@@ -502,16 +499,14 @@ class WindowPipeline:
 
     def advance(self, sequence):
         """按序请求一个尚未提交的窗口，避免重复预计算。"""
-        if self.cache_only:
-            return
-        if sequence > len(self.replay.windows) or (self.store.latest and sequence <= self.store.latest["sequence"]):
+        if sequence > len(self.replay.windows):
             return
         if self.requested == sequence:
             return
         if self.future is not None:
             self.future.result()
         self.requested = sequence
-        self.future = self.pool.submit(self._compute)
+        self.future = self.pool.submit(self._prepare, sequence)
 
     def take(self, sequence):
         """等待目标窗口完成，返回该窗口独立的公开回放与评分视图。"""
@@ -520,27 +515,20 @@ class WindowPipeline:
         self.advance(sequence)
         wait_started_at = utc_time(time.time_ns())
         wait_started = time.perf_counter()
-        preparation = self.future.result() if self.requested == sequence else None
+        window, view, discovery, preparation = self.future.result()
         preparation_wait_ms = (time.perf_counter() - wait_started) * 1000 if self.requested == sequence else 0.0
         wait_completed_at = utc_time(time.time_ns())
-        began = time.perf_counter()
-        read_started_at = utc_time(time.time_ns())
-        window = self.store.window(sequence)
+        manifest = self.replay.advance() if self.rebase_counts else window["manifest"]
         replay = copy.copy(self.replay)
         replay.nodes = set()
         if sequence != self.replay.sequence:
             replay.restore(window["replay"])
-        view = copy.copy(self.runtime)
-        view.end = replay.window_end
-        view.rows = window["scores"]
-        view.score_store = self.store
-        view.backends = {}
-        telemetry = {**window["telemetry"], "preparation_wait_ms": preparation_wait_ms,
+        telemetry = {**window["telemetry"], "discovery": discovery, "preparation_wait_ms": preparation_wait_ms,
                      "preparation_wait_started_at_utc": wait_started_at, "preparation_wait_completed_at_utc": wait_completed_at}
         if preparation is not None:
             telemetry = {**telemetry, "preparation": preparation}
         if self.cache_only:
-            cache_seconds = time.perf_counter() - began
+            cache_seconds = preparation["cache_read_seconds"]
             telemetry = {
                 **telemetry,
                 "profile": "warm_cached",
@@ -551,10 +539,9 @@ class WindowPipeline:
                 "detectors": [],
                 "cache_read_ms": cache_seconds * 1000,
                 "cache_source": str(self.store.root),
-                "preparation": {"started_at_utc": read_started_at, "completed_at_utc": utc_time(time.time_ns()),
-                                "cache_read_seconds": cache_seconds, "total_seconds": cache_seconds},
+                "preparation": preparation,
             }
-        return window["manifest"], replay, view, telemetry
+        return manifest, replay, view, telemetry
 
     def close(self):
         """等待后台任务结束并关闭窗口存储。"""
@@ -562,6 +549,29 @@ class WindowPipeline:
             self.pool.shutdown(wait=True, cancel_futures=True)
         self.stopped = True
         self.store.close()
+
+    def _prepare(self, sequence):
+        """后台准备独立评分视图，只在 take 取走后向调查公开。"""
+        preparation = None
+        if not self.cache_only and sequence > (self.store.latest or {}).get("sequence", 0):
+            preparation = self._compute()
+        started_at = utc_time(time.time_ns())
+        began = time.perf_counter()
+        window = self.store.window(sequence)
+        manifest = window["manifest"]
+        view = copy.copy(self.runtime)
+        view.end = manifest["window_end"]
+        view.rows = window["scores"]
+        view.score_store = self.store
+        view.backends = {}
+        cache_read_seconds = time.perf_counter() - began
+        discovery = view.prepare_discovery(manifest["window_start"], view.end, self.store.history_start)
+        elapsed = time.perf_counter() - began
+        if preparation is None:
+            preparation = {"started_at_utc": started_at, "total_seconds": 0.0}
+        preparation.update(completed_at_utc=utc_time(time.time_ns()), cache_read_seconds=cache_read_seconds,
+                           candidate_cache_seconds=elapsed - cache_read_seconds, total_seconds=preparation["total_seconds"] + elapsed)
+        return window, view, discovery, preparation
 
     def _compute(self):
         """读取下一窗口并完成四路评分，再原子保存结果与恢复状态。"""
@@ -592,7 +602,6 @@ class WindowPipeline:
 class APTStreamEnv:
     """协调时间门控、四路检测器、调查工具、预算和可恢复状态。"""
 
-    agent_detectors: tuple[str, ...] | None = None
 
     def __init__(self, adapter, detectors, profiles=None, registry=None, *, prefetch=True):
         """注入回放、检测器与工具依赖，初始化环境状态容器。"""
@@ -633,8 +642,8 @@ class APTStreamEnv:
             source = self.profiles["source"]
             if source["snapshot_id"] != self.adapter.snapshot_id:
                 raise ValueError("normal reference snapshot differs from runtime")
-        self.registry = self._custom_registry or default_registry(task.tool_limits)
-        if self._custom_registry and self._custom_registry.hash != default_registry(task.tool_limits).hash:
+        self.registry = self._custom_registry or default_registry(task.tool_limits, task.partition)
+        if self._custom_registry and self._custom_registry.hash != default_registry(task.tool_limits, task.partition).hash:
             raise ValueError("tool registry differs from frozen task limits")
         if self.adapter.production and task.resource_hashes.get("tool_registry") != self.registry.hash:
             raise ValueError("production task must pin tool registry hash")
@@ -652,6 +661,7 @@ class APTStreamEnv:
         self.categories = {k: 0 for k in ["detector", "provenance", "memory_read", "control"]}
         self.page_keys = {}
         self.page_queries = {}
+        self.overview_groups = {}
         self.version = 0
         self.done = False
         self.reason = None
@@ -665,22 +675,14 @@ class APTStreamEnv:
         self._advance_window()
         return self.observe()
 
-    @property
-    def detector_processing(self):
-        """按调查可查询范围展示已发布的检测器状态。"""
-        rows = self.detector_window_timings[-1].get("processing", {}) if self.detector_window_timings else {}
-        return rows if self.agent_detectors is None else {key: rows[key] for key in self.agent_detectors if key in rows}
-
     def observe(self):
         """返回当前公开窗口、处理状态和剩余预算。"""
-        catalog = self.detectors.capabilities()
-        if self.agent_detectors is not None:
-            catalog = [row for row in catalog if row["detector_id"] in self.agent_detectors]
         return {
             "disabled_components": [name for name, disabled in self.ablations.items() if disabled],
             "available_tools": [name for name, spec in self.registry.specs.items()],
-            "catalog": catalog,
+            "catalog": self.detectors.capabilities(),
             "schema": {
+                "normal_reference_available": bool(self.profiles.get("profile")),
                 "node_types": ["subject", "file", "netflow"],
                 # 公开适配器实际返回的字段及其证据含义，供策略确定查询范围。
                 "node_attributes": {
@@ -697,16 +699,18 @@ class APTStreamEnv:
                     "source_row_key": "Source table row identifier",
                 },
                 "evidence_scope": "Entity attributes and timestamped audit operations within the released time prefix",
+                "unavailable_observations": ["file_contents", "network_payload", "external_reputation"],
                 "relations": list(getattr(self.adapter, "relations", ())),
                 "os": [self.task.platform] if self.task.platform else [],
             },
             "tool_limits": self.task.tool_limits,
-            "history_start_ns": self.replay.windows[0][0],
+            "history_start_ns": self.replay.history_start,
             "run_id": self.task.run_id,
             "partition": self.task.partition,
             "visible_until_exclusive": self.replay.visible.event_ns,
             "window": self.manifest,
-            "detector_processing": self.detector_processing,
+            "detector_overview": (self.detector_window_timings[-1].get("discovery", {}) if self.detector_window_timings else {}),
+            "detector_processing": (self.detector_window_timings[-1].get("processing", {}) if self.detector_window_timings else {}),
             "done": self.done,
             "termination_reason": self.reason,
             "last_result": self.last_result.model_dump() if self.last_result else None,
@@ -716,13 +720,17 @@ class APTStreamEnv:
         """执行一次工具动作，提交结果与用量，失败时恢复事务状态。"""
         if self.done:
             raise ValueError("run has ended")
-        raw = call.model_dump() if hasattr(call, "model_dump") else call
-        try:
-            call = ToolCall.model_validate(raw)
-        except Exception as exc:
-            if is_contract_error(exc):
-                return self.reject(raw, public_validation_error(exc))
-            raise
+        if isinstance(call, PreparedToolCall):
+            call, raw = call.action, call.requested_action
+        else:
+            raw = call.model_dump() if hasattr(call, "model_dump") else call
+            try:
+                call = ToolCall.model_validate(raw)
+                self.validate(call, raw)
+            except Exception as exc:
+                if is_contract_error(exc):
+                    return self.reject(raw, public_validation_error(exc))
+                raise
         call_id = None
         before = self.version
         started = time.perf_counter()
@@ -731,10 +739,8 @@ class APTStreamEnv:
         # 先验证推进请求，窗口只由驱动器在 Agent 提交后开放。
         changes_window = False
         executed = False
-        execution_phase = "request"
+        execution_phase = "preparation"
         try:
-            self.validate(call)
-            execution_phase = "preparation"
             changes_window = name == "advance_time"
             pending_before = self.pending_advance
             manifest_before = copy.deepcopy(self.manifest)
@@ -780,12 +786,11 @@ class APTStreamEnv:
             self.version += 1
             if category in ("provenance", "detector"):
                 self.successful_queries += 1
-                if not nodes and not edges:
+                if not nodes and not edges and not payload.get("distribution") and not payload.get("overview"):
                     self.empty_queries += 1
         except Exception as exc:
-            if execution_phase == "request" and is_contract_error(exc):
-                return self.reject(raw, public_validation_error(exc))
-            logging.getLogger("apt_detection_agent.environment").exception("Tool %s failed during %s", name, execution_phase)
+            if execution_phase == "result" or not is_contract_error(exc):
+                logging.getLogger("apt_detection_agent.environment").exception("Tool %s failed during %s", name, execution_phase)
             if changes_window and executed:
                 self.pending_advance = pending_before
                 self.manifest = manifest_before
@@ -793,7 +798,7 @@ class APTStreamEnv:
             if execution_phase == "result":
                 status, error = "tool_error", "RUNTIME_ERROR: tool returned a result outside its output contract, inspect the tool implementation before retrying."
             elif isinstance(exc, FileNotFoundError):
-                status, error = "not_ready", "UNAVAILABLE: required tool resource is not ready, use the currently available tools or wait for the resource."
+                status, error = "not_ready", "UNAVAILABLE: required tool resource is not ready; Choose an available tool or wait for the required resource."
             elif is_contract_error(exc):
                 status, error = "invalid", public_validation_error(exc)
             elif name == "advance_time":
@@ -932,7 +937,7 @@ class APTStreamEnv:
         if kind:
             self.exhaustion[kind] = True
 
-    def reject(self, intended=None, error="INVALID_ARGUMENT: invalid decision, follow the supplied decision schema."):
+    def reject(self, intended=None, error="INVALID_ARGUMENT: invalid decision; Submit one call matching the supplied tool schema."):
         """记录未执行的决策拒绝，不扣工具预算或伪造调用编号。"""
         self.invalid_streak += 1
         feedback = action_feedback(error, intended, self.replay.visible.event_ns)
@@ -949,31 +954,24 @@ class APTStreamEnv:
         )
         return self.observe()
 
-    def validate(self, call):
+    def validate(self, call, requested_action=None):
         """校验工具名称、参数及当前执行条件。"""
         self.registry.validate(call)
         a = call.arguments
-        if a.get("relation_types"):
-            allowed = self.adapter.relations
-            if not set(a["relation_types"]) <= set(allowed):
-                raise PublicValidationError(
-                    "INVALID_ARGUMENT: use exact recorded relation names from environment.schema.relations; allowed values: " + ", ".join(allowed),
-                    field="action.arguments.relation_types",
-                )
-        if call.tool_name == "query_detector" and self.agent_detectors is not None and a["detector_id"] not in self.agent_detectors:
-            raise PublicValidationError("INVALID_ARGUMENT: choose detector_id from this experiment: " + ", ".join(self.agent_detectors))
         if a.get("page_token") and call.tool_name != "read_memory":
             self._page_token(a, tool_name=call.tool_name)
         now = self.replay.visible.event_ns
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
             raise ContractError("event_not_observed")
         if "record_ids" in a and not set(a["record_ids"]) <= (self.evidence.keys() | self.anomalies.keys()):
-            raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must contain 'ANOM' or 'EV' record IDs, use 'read_audit_events' with 'event_ids' for observed edges or 'next_page_token' to continue a record page.")
+            raise PublicValidationError("INVALID_REFERENCE: \"record_ids\" must contain \"ANOM\" or \"EV\" record IDs; Use \"read_audit_events\" with \"event_ids\" for observed edges or \"next_page_token\" to continue a record page.")
         tr = a.get("time_range")
-        if tr and (tr["start"] >= tr["end"] or tr["end"] > now or tr["start"] < self.task.start_ns):
+        if tr and (tr["start"] >= tr["end"] or tr["end"] > now or tr["start"] < self.replay.history_start):
             raise ContractError("invalid_visible_time_range")
         if "node_uuid" in a and a["node_uuid"] not in self.observed_nodes:
             raise ContractError("node_not_observed")
+
+        return PreparedToolCall(call, call.model_dump() if requested_action is None else requested_action)
 
     def execute_query(self, call, call_id, executor):
         """使用分页查询冻结的可见边界执行工具，结束后恢复当前窗口边界。"""
@@ -995,7 +993,6 @@ class APTStreamEnv:
         """生成受长度限制的证据展示页，保留完整原始记录。"""
         if type(limit) is not int or limit < 1:
             raise ValueError("presentation limit must be a positive integer")
-        self.validate(ToolCall(**action))
         shown = copy.deepcopy(result)
         result_field = "scores" if "scores" in shown.get("payload", {}) else "records"
         records = shown.get("payload", {}).get(result_field, [])
@@ -1007,6 +1004,22 @@ class APTStreamEnv:
 
         def project(env, call, call_id):
             """裁剪当前展示页并为剩余证据生成继续读取游标。"""
+            if page.get("result_ref") in env.overview_groups:
+                distribution = shown.get("payload", {}).get("distribution")
+                count = len(distribution) if distribution is not None else len(records[0]["observation"]["neighbors"]) if records else 0
+                if count > limit:
+                    if distribution is not None:
+                        shown["payload"]["distribution"] = distribution[:limit]
+                    else:
+                        records[0] = evidence_view(records[0], 0, limit)
+                    end = page["start"] - 1 + limit
+                    source = env.overview_groups[page["result_ref"]]
+                    env.query_visible = Visibility(source["visible_until"])
+                    env.query_sequence = source["sequence"]
+                    cursor = env._page_token({"result_ref": page["result_ref"]}, end, "read_records")
+                    page.update(end=end, truncated=True, next_page_token=cursor, continuation_tool="read_records",
+                                next_read={"tool_name": "read_records", "arguments": {"page_token": cursor}})
+                return shown
             if getattr(env, "tool_route", None) and shown.get("payload", {}).get("selection"):
                 return env.tool_route.present(env, shown, limit, action)
             if name == "read_records" and "node_uuid" in arguments:
@@ -1066,7 +1079,7 @@ class APTStreamEnv:
         self.manifest, self.replay, self.detectors, telemetry = prepared
         self.window_started_monotonic = time.perf_counter()
         self.detector_window_timings.append({**telemetry, "publication_wait_ms": (self.window_started_monotonic - started) * 1000})
-        if self.prefetch:
+        if self.prefetch and (self.task.window_count is None or self.replay.sequence < self.task.start_window + self.task.window_count - 1):
             self._window_pipeline.advance(self.replay.sequence + 1)
 
     def _stop_prefetch(self):

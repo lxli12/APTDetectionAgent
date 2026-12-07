@@ -5,7 +5,6 @@ import sys
 
 # 按命令加载所属模块；总帮助不加载模型与数据处理依赖。
 COMMANDS = {
-    "export-universe": ("apt_detection_agent.evaluation.labels", "universe_main"),
     "agent": ("apt_detection_agent.agent.commands", "app"),
     "export-trace": ("apt_detection_agent.agent.commands", "export_app"),
     "evaluate-detectors": ("apt_detection_agent.evaluation.eval_det_base", "main"),

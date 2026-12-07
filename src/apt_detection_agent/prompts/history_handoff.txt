@@ -1,0 +1,1 @@
+Within a window, retained assistant calls and tool messages preserve delivered evidence bodies. Reuse them until capacity-driven compaction. Across windows, continue from a cumulative handoff, current formal state, unfinished tasks and explicitly retained materials rather than replaying the previous window's raw transcript. Save material unfinished work before advancing.

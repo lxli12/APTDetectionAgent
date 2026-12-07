@@ -91,7 +91,8 @@ class MemoryIndex:
                     nodes.update(value["predicted_malicious_nodes"])
                 if kind == "notes" and value.get("status") == "supported":
                     for ref in value.get("sources", []):
-                        nodes.update(memory.presented_members.get(ref["record_id"], {}).get("node_uuids", []))
+                        if "record_id" in ref:
+                            nodes.update(memory.presented_members.get(ref["record_id"], {}).get("node_uuids", []))
         self.db.execute("DELETE FROM entities WHERE case_id=?", (cid,))
         self.db.executemany("INSERT INTO entities VALUES (?,?)", ((n, cid) for n in nodes))
 
@@ -151,7 +152,7 @@ def read_memory(self, arguments, size=None):
     if "fragment_ref" in arguments:
         text, _ = fragment_text(self, arguments)
         return {"records": [], "fragment": {"total": len(text), **arguments}}
-    arguments = restore_page_arguments(arguments, self.query_pages)
+    arguments = restore_page_arguments(arguments, self.query_pages, "read_memory")
     offset = 0
     if arguments.get("page_token"):
         try:
@@ -169,6 +170,13 @@ def read_memory(self, arguments, size=None):
     if arguments["operation"] == "cases":
         rows = [case_view(c) for c in self.cases.values() if not c["status"].startswith("closed_")]
         result = {}
+    elif arguments["operation"] == "query_receipt":
+        index = self._query_receipts.get(arguments["query_ref"])
+        if index is None:
+            raise PublicValidationError("source_not_loaded: choose a displayed successful query")
+        query = self.queries[index]
+        rows = [{"query_ref": query["call_id"], "action": query["resolved_action"], "messages": query["public_messages"]}]
+        result = {}
     elif arguments["operation"] == "detector_queries":
         rows = self.detector_queries()
         result = {}
@@ -179,7 +187,7 @@ def read_memory(self, arguments, size=None):
         rows = []
         for key in keys:
             if key not in retained:
-                raise PublicValidationError("INVALID_REFERENCE: 'record_ids' must identify materials retained in this case, read the case material directory first.")
+                raise PublicValidationError("INVALID_REFERENCE: \"record_ids\" must identify materials retained in this case; Read the case material directory and resubmit its retained \"record_ids\".")
             rows.extend({**copy.deepcopy(page["record"]), "retention": {k: page[k] for k in ("task_id", "reason", "member") if k in page}} for page in retained[key].values())
         result = {"case_id": case["case_id"]}
     elif arguments["operation"] == "tasks":
@@ -280,5 +288,5 @@ def fragment_text(memory, args):
         if type(offset) is not int or not 0 <= offset < len(text):
             raise ValueError()
     except (KeyError, IndexError, ValueError, TypeError):
-        raise PublicValidationError("INVALID_REFERENCE: copy the returned fragment_ref; path uses JSON object keys or zero-based array indices, offset must be inside the serialized field.") from None
+        raise PublicValidationError("INVALID_REFERENCE: fragment location is invalid; Copy the returned \"fragment_ref\", use JSON keys or zero-based indices in \"path\", and choose an \"offset\" inside the serialized field.") from None
     return text, saved

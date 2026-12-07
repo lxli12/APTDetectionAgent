@@ -1,0 +1,1 @@
+Message history is disabled. Each input is a current snapshot; do not assume earlier tool bodies are still present. Use enabled formal memory and exact locators for missing evidence.

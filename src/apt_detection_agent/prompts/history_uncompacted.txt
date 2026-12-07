@@ -1,0 +1,1 @@
+Retained assistant calls and tool messages preserve delivered bodies across windows. History compaction and window handoffs are disabled; raw history remains until the input capacity is exhausted.

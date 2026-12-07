@@ -2,6 +2,8 @@
 
 面向流式溯源数据的证据驱动APT调查Agent，包含可复用检测器、调查记忆、SFT轨迹采集和DEC-GRPO决策信用训练。
 
+本目录在 `src_26120302` 基线上实现连续工具历史，并按确认方案加入窗口交接、按记录状态增量、告警与笔记部分更新及告警批量复核；详见[实施记录](docs/context-memory-plan.md)。本轮新增改动尚未上传服务器，未完成真实模型或完整训练验证。
+
 论文链接待公开。源码检查、依赖安装或小样本运行，不等于完整实验复现或检测效果已验证。
 
 ## 目录与运行环境
@@ -38,10 +40,6 @@ bash scripts/eval_det_base.sh \
 
 `--gpu`表示服务器物理卡号，运行进程内部映射为逻辑卡号。一次入口只装载指定方法；其他方法使用其实际注册名称分别运行。共享数据与图复用；训练与测试推理分开，训练入口不计算测试标签指标。
 
-ProvFusion 使用同一入口的 `--detector_name provfusion`，参数见 `configs/detectors/provfusion.yaml`。它沿用现有 PyTorch/PyG/Gensim 环境，不需安装 DGL 或 Faiss；十五分钟图、完整正常验证校准与作者代码差异见[适配协议](docs/detector-experiment-protocol.md#provfusion-统一协议适配)。注册该方法不会自动改变 Agent 默认四路检测器。
-
-系统 baseline 统一使用 `bash scripts/eval_base_llm.sh --baseline provseek|ocr_apt|provagent --datasets_name ... --prepare_path ... --exp_name ... --llm-model ... --protocol streaming|offline`，默认无标签运行结束后独立评价。ProvSeek 支持 CTI 开/关；OCR-APT 复用已有 detector 并提供完整 LLM 后处理；ProvAgent 根据论文重实现，非作者源码复现。训练、环境、目录和完整命令见[比较协议](docs/comparisons.md)。以后每次新增 detector 或 baseline 均须更新该文档。
-
 流水线可直接执行：
 
 ```bash
@@ -53,7 +51,7 @@ bash scripts/pre_pipeline.sh \
 
 检测器协议与评估口径见[检测器实验协议](docs/detector-experiment-protocol.md)。
 
-## Agent准备与执行
+## Agent准备、执行与恢复
 
 共享检测器产物保存在`outputs/<数据集>/<prepare_path>/`；调查独立保存在`outputs/<数据集>/agent/<exp_name>/`。`prepare_path`是必填目录名。
 
@@ -99,9 +97,7 @@ bash scripts/run_agent.sh run \
 
 Agent协调进程不暴露GPU，vLLM及工作进程仅可见LLM卡。每个实验管理自己的服务，正常退出、Ctrl-C、SIGTERM及装配失败会清理本次服务进程组；SIGKILL无法执行清理。详细服务输出写入实验目录的`logs/vllm.log`，终端定期显示启动等待进度。服务容量、chunked prefill、混合前缀缓存与显存比例见[部署细节](docs/context-memory-plan.md#14-普通agent的vllm后端)。本地接口验证通过不代表A800上256K或CUDA扩展已经验证。
 
-新调查从第1窗开始，不保存 Agent 或 mini-agent 调查检查点，不支持 `--resume`、`--source-run` 和 `--from-window`。进程中断后从头运行；若需保留失败现场，使用新实验名，避免同名重跑重置不完整产物。已经完成且配置与设备匹配的结果仍可复用。
-
-可用 `prepare --window-count N` 只调查前 N 窗；`--reuse-detectors-from <实验目录>` 仅复用检测器线索缓存，从空调查开始，不继承案件或记忆。跨窗口调查状态、分页与历史摘要在同一进程内持续保留。窗口计时在窗口边界和收尾保存；正常收尾保存案件最终状态及资源汇总。每次成功提交即保存完整告警版本；强制中断只保留已经落盘的 trace、告警和窗口统计；未结束的调用不保证保存。
+本副本以 35B 实验 `26120302` 对应的提交 `382748de` 为基础。调查默认从第 1 窗以空记忆开始。在 prepare 时传 `--start-window 8 --window-count 4` 即只跑原编号第 8 至 11 窗。新实验使用独立的 `--exp_name`，可用 `--reuse-detectors-from` 复用已准备的检测器线索。主调查和摘要共用同一 vLLM 请求序号，独立 mini-agent 使用自己的序号。每个实例自 0 起按 `42 + request_index` 发送请求。
 
 新结论参数与新消融字段是工具合同变更：旧格式／混合版本实验使用独立归档的精确历史源码读取和恢复，不把新源码直接覆盖旧实验后承诺原地恢复。服务器同步不热改正在运行的任务。
 
@@ -138,7 +134,7 @@ bash scripts/run_agent.sh prepare \
 
 工作区每轮按当前案件、发现、反证、待办与新观察整理，正文去重不等待摘要阈值。输入达到调查预算80%才按需调用历史摘要，目标降到50%。历史摘要与尚未覆盖的操作历史按决策区间互补，原始记录不删除。
 
-摘要使用专用prompt及所选历史、必要memory、实际工具观察；正文过长时将上一份摘要交回模型缩短。默认总共3次调用（首次＋重试2次），不可用则停止。没有自动省略历史或静默删除旧摘要的降级；必要输入仍超限时保存轨迹和终止结果并停止。详细流程见[Context与Memory说明](docs/context-memory-plan.md)。
+摘要使用专用prompt及所选历史、必要memory、实际工具观察；正文过长时将上一份摘要交回模型缩短。默认总共3次调用（首次＋重试2次），不可用则停止。没有自动省略历史或静默删除旧摘要的降级；必要输入仍超限时保留断点并停止。详细流程见[Context与Memory说明](docs/context-memory-plan.md)。
 
 ## SFT、RL与vLLM
 
@@ -151,7 +147,7 @@ bash scripts/train_rl.sh \
   --datasets_name theia_e3 --exp_name rl_v1 --train-gpus 6
 ```
 
-学习依赖、轨迹审阅、划分、训练恢复与奖励公式见[SFT／RL说明](docs/sft-rl.md)。SFT与RL复用统一消息转换和容量规则，模型训练检查点与训练恢复继续保留；RL rollout的摘要使用独立额度和off模板，摘要响应不混入调查决策训练目标。检测器缓存、训练进程和rollout服务职责分开。
+学习依赖、轨迹审阅、划分、训练恢复与奖励公式见[SFT／RL说明](docs/sft-rl.md)。SFT与RL复用统一消息转换和容量规则；RL rollout的摘要使用独立额度和off模板，摘要响应不混入调查决策训练目标。检测器缓存、训练进程和rollout服务职责分开。
 
 ms-swift支持vLLM推理／部署与RL；项目已有独立rollout链，但普通Agent不会自动切换后端。Qwen混合注意力前缀复用需要KV与循环状态在同一位置可恢复，不能任意拼接缓存。先核对固定版本、驱动、CUDA及实际扩展，不擅自升级服务器环境或照搬其他GPU配置。
 
@@ -161,18 +157,20 @@ ms-swift支持vLLM推理／部署与RL；项目已有独立rollout链，但普�
 |---|---|
 | `results/<方法>/config.yaml` | 冻结配置 |
 | `artifacts/<方法>/` | 模型、部署、校准等资源 |
-| `predictions/<方法>/` | 检测评分或系统 baseline 调查产物 |
-| `predictions/agent/investigation/alert_history/<alert_id>/version-000001.json` | 按告警和版本保存完整内容；最大版本即当前状态，提交后即可查看 |
-| `predictions/agent/investigation/cases.json` | 案件最终工作状态，与告警分开 |
-| `traces/agent/calls/win-*/call-*.json` | 每次已结束调用的真实输入、原始响应、反馈及耗时；单次写出，摘要也独立记录 |
-| `runtime/agent/run.json` | 最终调查状态及检测器缓存来源 |
-| `results/agent/window_timings.json` | 窗口调查及累计时钟、告警实际输出 UTC、前置工作与等待，窗口边界及收尾保存 |
-| `results/agent/node_comparison.json` | 首次发布与最终有效节点并集、TP/FP/FN 清单及指标，逐告警首次/最终版本时间；首次正确检出引用 per_attack.json |
-| `results/agent/per_attack.json` | 首次有效告警的事件时间 TTD、Agent 调查工作 TTD 及最终静态节点覆盖，见[评估比较协议](docs/comparisons.md#评估结果的含义与位置) |
+| `predictions/<方法>/` | 检测评分或调查报告与告警 |
+| `traces/agent/calls/win-*/call-*.json` | 每次真实输入、原始响应、反馈及耗时；摘要调用也单独记录 |
+| `predictions/agent/investigation/` | 最终案件与逐版本告警 |
+| `results/agent/` | 节点比较、攻击覆盖、两种 TTD、窗口计时与工具用量，见[产物说明](docs/repository-layout.md) |
 | `results/<方法>/resources.json` | 实际资源统计，按方法保存 |
 
-通过`run_agent.sh inspect <文件> --view messages`可展开输入消息；原始产物仍保留准确字段与引用。终端按配置时区显示简洁进度，数据事件边界始终UTC。Agent 不再生成最终 report.md 或单体 investigation.json；告警文件直接保存 Agent 提交的判断与理由，不自动合并不同告警。
+通过`run_agent.sh inspect <文件> --view messages`可展开输入消息；原始产物仍保留准确字段与引用。终端按配置时区显示简洁进度，数据事件边界始终UTC。报告来自实际提交的案件、结论和告警，不把LLM叙述当成检测结果。
 
 工具与分页合同见[tools.md](docs/tools.md)，架构与职责见[architecture.md](docs/architecture.md)，目录说明见[repository-layout.md](docs/repository-layout.md)。标签独立用于评估；分析必须区分进度尚未到攻击时间、未报警、误报及未完成实验，不能编造检测结论。
 
 调查prompt参考了[SWE-agent的任务配置](https://github.com/SWE-agent/SWE-agent/blob/main/config/default.yaml)和[Agentless的提示组织](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/repair.py)；本项目的APT证据规则和工具合同独立维护，这些来源不证明本项目检测效果。
+
+## 统一评价总体与 baseline 合入
+
+共享准备默认生成完整测试 UUID 列表 `artifacts/shared/universe.json`，Agent、detector 和系统 baseline 的独立评价均读取它。已有准备／训练产物只需用 `scripts/data_process.sh --universe-only` 补缺失总体；已有总体直接复用，不重训。detector 的 `scripts/eval_det_base.sh --evaluate-only` 只重算保存评分的效果指标，不需要 GPU、不重复推理。
+
+本目录已合入 `src_27b_26120504` 的 ProvSeek、ProvAgent、OCR-APT 完整系统及 ProvFusion detector；保留本目录 Agent 实现。baseline 权重统一保存在原 `prepare_path`，训练不支持独立 `exp_name`；调查仍使用独立实验名。操作见 [开发流程](docs/development.md)，机制、权限、适配和验证边界见 [比较协议](docs/comparisons.md)。本地验证不代表完整服务器实验。

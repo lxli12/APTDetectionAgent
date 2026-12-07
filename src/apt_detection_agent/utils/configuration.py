@@ -29,7 +29,7 @@ CUDA_BOUND_ENV = "APT_CUDA_BOUND"
 
 ABLATION_FLAGS = (
     "no_note_memory", "no_task_memory", "no_memory_retrieval", "no_event_wakeup",
-    "no_case_context", "no_alert_context", "no_context_deduplication", "no_action_history", "no_history_compaction", "no_detector",
+    "no_case_context", "no_alert_context", "no_context_deduplication", "no_action_history", "no_history_compaction", "no_detector", "no_mini_agent", "no_alert_review",
 )
 
 
@@ -41,8 +41,10 @@ def ablation_settings(values=None):
     return {name: values.get(name, False) for name in ABLATION_FLAGS}
 
 
-def select_ablations(settings, selected):
+def select_ablations(settings, selected, resume=False):
     """组合多个独立no开关，并在新实验首次运行前冻结。"""
+    if resume and selected:
+        raise ValueError("UNAVAILABLE: --resume preserves frozen ablations; omit --ablation.")
     if selected:
         settings["ablations"] = ablation_settings({**settings.get("ablations", {}), **dict.fromkeys(selected, True)})
     return settings
@@ -110,7 +112,7 @@ def agent_cuda_roles(config, llm_gpu, detector_gpu, *, model_only=False, mini_ag
     local = config["policy"].get("kind", "api") == "local"
     native = not model_only and config["environment"]["execution"]["profile"] == "cold_integrated"
     devices = []
-    mini = config.get("mini_agent")
+    mini = None if ablation_settings(config.get("ablations"))["no_mini_agent"] else config.get("mini_agent")
     for name, policy, gpu in (("llm", config["policy"], llm_gpu), ("mini-agent", mini["policy"] if mini else {}, mini_agent_gpu)):
         if policy.get("kind") == "local":
             devices.extend(local_model_devices(policy, gpu))
@@ -183,7 +185,7 @@ def bootstrap_cuda_environment():
     help_only = any(value in {"-h", "--help"} for value in argv)
     if not help_only and action in {"agent", "agent-jobs"} and (action == "agent" or (argv and argv[0] in {"run", "check-model", "serve-model"})):
         paths = args.config if action == "agent" else [MethodPaths(agent_root(args.datasets_name, args.exp_name), "agent").results / "config.yaml"]
-        config = load_configuration(paths, args.overrides)
+        config = select_ablations(load_configuration(paths, args.overrides), getattr(args, "ablation", ()) or ())
         if requested:
             raise ValueError("Agent roles require separate --llm-gpu and --detector-gpu, not --gpu")
         if action == "agent-jobs" and argv[0] == "serve-model":
@@ -435,6 +437,11 @@ def experiment_root(dataset, exp_name):
         if not value or value in {".", ".."} or Path(value).name != value or "\\" in value:
             raise ValueError("dataset and exp_name must be nonempty directory names")
     return project_paths()["outputs"] / dataset / exp_name
+
+
+def evaluation_universe_path(dataset, prepare_path):
+    """从共享准备目录派生唯一的完整测试评价节点文件。"""
+    return MethodPaths(experiment_root(dataset, prepare_path), "shared").artifacts / "universe.json"
 
 
 def agent_root(dataset, exp_name):

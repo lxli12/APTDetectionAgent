@@ -7,10 +7,10 @@ import sys
 
 from apt_detection_agent.agent.trace import read_alert_history
 from apt_detection_agent.evaluation.eval_agent import read_completed_run, report_main, write_agent_evaluation
-from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.labels import load_ground_truth, load_evaluation_universe
 from apt_detection_agent.evaluation.metrics import evaluate_node_submission, evaluate_run, summarize_usage
 from apt_detection_agent.learning.reward import training_signals
-from apt_detection_agent.utils.configuration import MethodPaths, TEST_PARTITIONS, experiment_root, agent_root
+from apt_detection_agent.utils.configuration import MethodPaths, TEST_PARTITIONS, experiment_root, agent_root, evaluation_universe_path
 from apt_detection_agent.utils.storage import atomic_json, digest, file_hash, require_test_inputs
 
 
@@ -21,7 +21,7 @@ def evaluate_main():
     parser.add_argument("--datasets_name", required=True)
     parser.add_argument("--exp_name", required=True)
     parser.add_argument("--method", required=True)
-    parser.add_argument("--universe", type=Path, required=True, help="JSON unique source node:UUID array")
+    parser.add_argument("--prepare_path", required=True, help="共享准备目录名，统一读取其中的测试评价总体")
     parser.add_argument("--submission", type=Path, help="JSON active alert array or baseline node array")
     parser.add_argument("--run", type=Path, help="Completed Agent-Train run; output post-rollout scalar training signals")
     parser.add_argument("--alert-history", type=Path, help="Agent alert_history directory; other systems use complete versioned alert JSONL")
@@ -51,7 +51,7 @@ def evaluate_main():
 
         freeze_hash = require_test_inputs(args.frozen_inventory)
     attacks, starts = load_ground_truth(args.upstream, partition, manifest)
-    universe = json.loads(args.universe.read_text())
+    universe = load_evaluation_universe(partition, args.prepare_path)
     submission = json.loads(args.submission.read_text()) if args.submission else None
     usage = json.loads(args.usage.read_text()) if args.usage else {}
     if not run:
@@ -83,7 +83,7 @@ def evaluate_main():
             "node_only": args.node_only,
             "freeze_hash": freeze_hash,
             "ground_truth_manifest_hash": digest(manifest),
-            "universe_hash": file_hash(args.universe),
+            "universe_hash": file_hash(evaluation_universe_path(partition, args.prepare_path)),
             "submission_hash": file_hash(args.submission),
         }
     destination = MethodPaths((agent_root if args.method == "agent" else experiment_root)(partition, args.exp_name), args.method).results

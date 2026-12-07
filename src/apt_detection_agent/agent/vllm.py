@@ -1,4 +1,4 @@
-"""管理普通Agent专属的本机vLLM服务、流式生成和进程内请求序号。"""
+"""管理普通Agent专属的本机vLLM服务、流式生成和请求序号恢复。"""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -106,6 +106,8 @@ class VLLMPolicy(APIClient):
             api_key_env="",
             max_tokens=output_limit,
             temperature=options.get("temperature", agent_defaults()["generation"]["temperature"]),
+            generation_options=options.get("generation_options"),
+            non_thinking_generation_options=options.get("non_thinking_generation_options"),
             request_timeout_seconds=self.settings.request_timeout_seconds,
             request_timeout_limit_seconds=self.settings.request_timeout_seconds,
             retry_limit=0,
@@ -120,6 +122,8 @@ class VLLMPolicy(APIClient):
             "context_window": self.capacity,
             "chat_template_kwargs": self.template_kwargs,
             "temperature": self.temperature,
+            "generation_options": self.generation_options,
+            "non_thinking_generation_options": self.non_thinking_generation_options,
             "max_tokens": self.max_tokens,
             "stop_token_ids": self.stop_token_ids,
         }
@@ -215,14 +219,24 @@ class VLLMPolicy(APIClient):
         raise TimeoutError(f"STARTUP_ERROR: vLLM did not become ready within {self.settings.startup_timeout_seconds} seconds; inspect {self.log_path}.")
 
     def reset(self, task):
-        """开始新调查时重置调用记录的请求序号。"""
+        """开始新调查时重置请求序号，恢复另由检查点设置。"""
         super().reset(task)
         self.request_index = 0
+
+    def snapshot(self):
+        """只保存下次请求种子序号，不将KV缓存当成调查状态。"""
+        return {"backend": "vllm", "request_index": self.request_index}
+
+    def restore(self, state, events):
+        """恢复vLLM请求序号，只接受同后端的请求序号。"""
+        if not isinstance(state, dict) or state.get("backend") != "vllm":
+            raise ValueError("UNAVAILABLE: checkpoint is not a vLLM policy snapshot.")
+        self.request_index = state["request_index"]
 
     def act(self, context):
         """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""
         self.last_raw_response = None
-        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED, self.stop_token_ids)
+        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + self.request_index, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
         self.request_index += 1
         request = urllib.request.Request(
             self.base_url + "/chat/completions",

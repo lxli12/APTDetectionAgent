@@ -100,9 +100,6 @@ class ToolExecution(Contract):
     model_config = ConfigDict(extra="forbid", validate_assignment=True, strict=True)
 
     replay_events_per_read: int = Field(default_factory=lambda: agent_defaults()["tool_execution"]["replay_events_per_read"], gt=0)
-    neighbor_query_events_per_read: int = Field(
-        default_factory=lambda: agent_defaults()["tool_execution"]["neighbor_query_events_per_read"], gt=0
-    )
     neighbor_event_example_limit: int = Field(
         default_factory=lambda: agent_defaults()["tool_execution"]["neighbor_event_example_limit"], gt=0
     )
@@ -114,7 +111,7 @@ def default_tool_limits():
 
 
 class EpisodeTask(Contract):
-    """声明从第1窗开始调查的数据范围、冻结资源和预算。"""
+    """声明从指定原始窗口开始调查的数据范围、冻结资源和预算。"""
 
     run_id: str
     # 相同调查输入与窗口范围的采样共用任务标识，每次实际运行另有 run_id。
@@ -133,8 +130,7 @@ class EpisodeTask(Contract):
     frozen_config_hash: str | None = None
     frozen_inventory_path: str | None = None
     public_freeze_receipt: str | None = None
-    # 调查从第1窗开始，可限定前 window_count 窗。
-    start_window: Literal[1] = 1
+    start_window: int = Field(default=1, ge=1)
     window_count: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")

@@ -15,7 +15,7 @@ defaults:
     # 交互终端进度刷新间隔，单位秒。
     terminal_refresh_seconds: 0.5
   # 运行时启用的检测器，名称与注册表和产物目录一致，不维护重复别名。
-  detectors: [velox, orthrus, nodlink, magic]
+  detectors: [velox, orthrus, ocr_apt, nodlink]
   # 显式指定方法名到 deployment.json 的映射；空值读取命令行 prepare_path 指定的准备实验。
   detector_artifacts: {}
   # 是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
@@ -25,8 +25,6 @@ defaults:
   tool_execution:
     # replay_events_per_read：窗口回放每次从 Parquet 读取的事件数；不改变 15 分钟数据窗口。
     replay_events_per_read: 10000
-    # 邻居聚合每次从 Parquet 读取的事件数；正整数；循环读完指定可见范围，不是给模型的返回条数。
-    neighbor_query_events_per_read: 1000
     # 每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
     neighbor_event_example_limit: 10
   generation:
@@ -45,9 +43,6 @@ defaults:
       entity_events_per_page: 10
       # neighbors_per_page：neighbors 操作每页返回的邻居实体数，不是底层扫描事件数。
       neighbors_per_page: 10
-    compare_normal_profile:
-      # 正常参考比较每页读取的出向事件数上限；续页累计统计，读完整个查询范围后才计算可比百分位。
-      profile_event_read_limit: 10
     search_observed_entities:
       # 属性搜索每页返回的匹配实体数。
       matched_entities_per_page: 10
@@ -66,20 +61,28 @@ defaults:
     retry_initial_delay_seconds: 5
     retry_max_delay_seconds: 30
     retry_backoff_factor: 2
+  alert_review:
+    # 首次发布、新增节点及理由或来源变化时，对整批提案复核；不进入事件读取热路径。
+    enabled: true
+    # 用户确认最多两次生成尝试；复核预算直接复用主调查预算。
+    retry_limit: 1
   context:
     # 历史摘要使用独立输入与输出额度；最新工具结果仍保留在调查观察中。
     compaction:
       keep_recent_decisions: 1
       trigger_ratio: 0.8
-      target_ratio: 0.4
+      # 相对于本批最初的旧摘要正文与新动作，成功摘要达到此比例即结束。
+      batch_target_ratio: 0.5
+      # 每次软阈值触发后的压缩轮数，包含首轮；同轮校验重试另计。
+      soft_round_limit: 3
       max_input_tokens: null
       max_output_tokens: null
       output_ratio: 0.05
       max_summary_tokens: null
       summary_target_ratio: 0.8
       summary_limit_ratio: 0.9
-      # 总共最多5次调用：首次1次，加长度或格式纠正重试最多4次。
-      retry_limit: 4
+      # 每轮最多4次调用：首次1次，加长度或格式纠正重试最多3次。
+      retry_limit: 3
       batch_shrink_factor: 2
     tokenizer:
       chat_template_kwargs:
@@ -95,12 +98,11 @@ defaults:
     context_window_tokens: 262144
     # 模型输入 token 上限；null 时由模型容量减去输出预算和安全余量计算。
     max_input_tokens: null
-    # 显式输出上限（含thinking）；null时按output_ratio派生，实际值写入本次冻结配置。
+    # 显式输出上限（含thinking）；null时按output_ratio派生，恢复时保留旧实验显式值。
     max_output_tokens: null
     output_ratio: 0.20
     # 主调查按完整输入装入材料的软目标，独立于摘要触发比例。
     input_fill_ratio: 0.80
-    # 只用于快速选择展示页的字节/token估算；正式输入仍由官方模板精确计数。
     estimate_bytes_per_token: 4.0
     # 显式模型容量信息；null 时从本地模型或 API 元数据读取，不能猜测容量。
     model_info: null

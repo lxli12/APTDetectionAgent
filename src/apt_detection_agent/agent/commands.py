@@ -14,7 +14,7 @@ import typer
 import yaml
 
 from apt_detection_agent.agent.configuration import freeze_runtime, load_runtime
-from apt_detection_agent.agent.context import load_prompt
+from apt_detection_agent.agent.model_adapter import load_prompt
 from apt_detection_agent.agent.experiments import ExperimentConfig, plan, resolve_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model, get_tool_route, get_context_builder
 from apt_detection_agent.agent.logging import attach_file_handler, configure_logging, detach_file_handler
@@ -22,7 +22,7 @@ from apt_detection_agent.agent.model_adapter import chat_messages, configure_thi
 from apt_detection_agent.agent.vllm import local_execution_policy, VLLMPolicy, load_vllm_resources
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import iter_artifact_records, prepare_agent_run, record_execution_devices
-from apt_detection_agent.environment.apt_env import prepare_agent_environment, select_agent_detectors
+from apt_detection_agent.environment.apt_env import prepare_agent_environment
 from apt_detection_agent.environment.event_store import export_readable
 from apt_detection_agent.environment.tools.registry import default_registry, model_tools, ToolRegistry
 from apt_detection_agent.agent.tool_route import route_specs
@@ -45,7 +45,6 @@ def run(
     llm_gpu: Annotated[list[int] | None, typer.Option("--llm-gpu", min=0, help="模型物理卡；Typer入口重复该选项，数量等于TP")] = None,
     mini_agent_gpu: Annotated[list[int] | None, typer.Option("--mini-agent-gpu", min=0, help="自管mini-agent物理卡；独立共享服务不传")] = None,
     detector_gpu: Annotated[int | None, typer.Option("--detector-gpu", min=0, help="原生检测器运行时必填的物理 GPU 编号")] = None,
-    detectors: Annotated[list[str] | None, typer.Option("--detectors", help="选择可查询检测器；此入口重复选项提供多个 ID")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set")] = None,
     thinking: Annotated[str | None, typer.Option("--thinking")] = None,
     reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort")] = None,
@@ -55,7 +54,6 @@ def run(
     config = resolve_root_paths(config)
     output = agent_root(datasets_name, exp_name)
     resolved = load_runtime(config, overrides or ())
-    select_agent_detectors(resolved.environment, detectors)
     selected = select_ablations(resolved.model_dump(mode="python"), ablation or ())
     resolved = type(resolved).model_validate(selected)
     if thinking is not None or reasoning_effort is not None:
@@ -145,10 +143,10 @@ def agent_setup_main(argv=None):
             sub.add_argument("--detector-config", type=Path, default=Path("configs/detectors.yaml"))
             sub.add_argument("--detector-python", type=Path, help="本次原生检测器的 Python；默认沿用 execution.yaml 或部署产物")
             sub.add_argument("--data-root", type=Path)
+            sub.add_argument("--start-window", type=int, default=1, help="从第 N 个实际窗口以空调查记忆开始")
             sub.add_argument("--window-count", type=int, help="连续调查 n 个实际回放窗口，不按自然日空档计数")
-            sub.add_argument("--reuse-detectors-from", type=Path, help="复用已有实验的 detector 线索，从第 1 窗建立新调查")
+            sub.add_argument("--reuse-detectors-from", type=Path, help="复用已有实验的 detector 线索，从指定起始窗建立新调查")
         if command in {"prepare", "run"}:
-            sub.add_argument("--detectors", nargs="+", action="extend", metavar="ID", help="prepare 选择要部署的方法，run 从已部署方法中选择 Agent 可查询的方法")
             sub.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS, help="关闭一个组件；重复该选项可同时关闭多个组件")
             sub.add_argument("--thinking", choices=("on", "off"))
             sub.add_argument("--reasoning-effort", choices=("low", "high", "max"))
@@ -170,6 +168,7 @@ def agent_setup_main(argv=None):
         task = prepare_agent_environment(
             settings,
             output / "runtime/environment",
+            start_window=args.start_window,
             window_count=args.window_count,
             reuse_detectors_from=args.reuse_detectors_from,
             detector_gpu=args.detector_gpu,
@@ -188,7 +187,6 @@ def agent_setup_main(argv=None):
         check_model(config, output, llm_gpu=args.llm_gpu, mini_agent_gpu=args.mini_agent_gpu)
     elif args.command == "run":
         resolved = load_runtime([saved], args.overrides)
-        select_agent_detectors(resolved.environment, args.detectors)
         settings = select_ablations(resolved.model_dump(mode="python"), args.ablation)
         resolved = type(resolved).model_validate(settings)
         if args.thinking is not None or args.reasoning_effort is not None:
@@ -216,9 +214,9 @@ def check_model(config, output, *, llm_gpu=None, mini_agent_gpu=None):
     route = None
     report = {"model_name": config["model_name"], "llm_gpu": llm_gpu, "checks": [], "passed": False}
     try:
-        registry = default_registry(config["task"]["tool_limits"]).for_investigation(ablation_settings(config.get("ablations")))
+        registry = default_registry(config["task"]["tool_limits"], config["task"]["partition"]).for_investigation(ablation_settings(config.get("ablations")))
         expected = {"action": {"tool_name": "read_audit_events", "arguments": {"exclude_dst_ports": [22, 443]}}}
-        if config.get("mini_agent"):
+        if config.get("mini_agent") and not ablation_settings(config.get("ablations"))["no_mini_agent"]:
             registry = ToolRegistry(route_specs(registry.specs.values()), registry.executors)
             expected["action"]["arguments"]["information_need"] = "Select relevant network interactions and their necessary context."
         requests = [
@@ -227,11 +225,11 @@ def check_model(config, output, *, llm_gpu=None, mini_agent_gpu=None):
                     "request": "This is a model preflight only. Make exactly the requested native tool call; no tool will execute.",
                     "requested_call": expected["action"],
                 }),
-                "tools": tool_definitions(model_tools(registry)),
+                "tools": tool_definitions(model_tools(registry), constrained=builder.model_context.get("constrained_tools", False)),
             },
             {
                 "purpose": "history_compaction",
-                "messages": chat_messages("Return only a JSON object with a nonempty 'summary' string.", {"history": "The audit lookup returned no events. No alert was published."}),
+                "messages": chat_messages(load_prompt("check_model_summary"), {"history": "The audit lookup returned no events. No alert was published."}),
                 "decision_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"], "additionalProperties": False},
                 "max_output_tokens": builder.compaction["max_output_tokens"],
             },

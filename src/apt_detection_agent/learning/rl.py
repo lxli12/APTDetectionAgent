@@ -6,6 +6,7 @@ from pathlib import Path
 
 import yaml
 
+from apt_detection_agent.agent.context import AlertReviewConfig
 from apt_detection_agent.environment.apt_env import cached_environment
 from apt_detection_agent.learning.commands import launch_swift, prepare_swift, run_training_cli, swift_arguments, training_paths
 from apt_detection_agent.utils.configuration import context_settings
@@ -36,6 +37,8 @@ def train(config):
     )
     target = paths.runtime / "episodes.jsonl"
     episodes = json.loads(Path(config["episode_manifest"]).read_text())
+    alert_review = AlertReviewConfig.model_validate(config.get("alert_review") or {}).model_dump()
+    config["alert_review"] = alert_review
     with target.open("w") as writer:
         for index, episode in enumerate(episodes, 1):
             if episode["task"]["partition"] != config["datasets_name"]:
@@ -44,6 +47,7 @@ def train(config):
                 raise ValueError("RL cannot use Agent-Test")
             runtime = deepcopy(episode)
             runtime["mini_agent"] = deepcopy(config.get("mini_agent"))
+            runtime["alert_review"] = deepcopy(alert_review)
             runtime["context"] = context_settings(config.get("context"))
             runtime["policy"] = {"kind": "local", "base_model_path": config["model_path"]}
             runtime["model_name"] = Path(config["model_path"]).name

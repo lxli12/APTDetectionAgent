@@ -13,6 +13,7 @@ from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_s
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.agent.experiments import model_settings, configure_mini_context, apply_setting_overrides
 from apt_detection_agent.agent.factory import get_model
+from apt_detection_agent.agent.context import AlertReviewConfig
 from apt_detection_agent.agent.vllm import local_execution_policy
 
 TRAINING_SCHEMA_VERSION = "2.0"
@@ -36,6 +37,7 @@ def run_training_cli(train, method):
     args = parser.parse_args()
     config = load_yaml(args.config)
     config.update(datasets_name=args.datasets_name, exp_name=args.exp_name, method=method, mode=args.mode)
+    config["alert_review"] = AlertReviewConfig.model_validate(config.get("alert_review") or {}).model_dump()
     config["mini_agent"] = None
     config["mini_agent_gpu"] = args.mini_agent_gpu
     if args.mini_agent_model:
@@ -89,7 +91,8 @@ def swift_arguments(config):
         "seed": SEED,
         "data_seed": SEED,
         "enable_thinking": template_kwargs["enable_thinking"],
-        "preserve_thinking": False,
+        # 真实用户轮次由统一适配层处理，Swift 不再把每次工具反馈当作思考清理边界。
+        "preserve_thinking": True,
         "max_length": context["context_window_tokens"],
         "max_new_tokens": context["max_output_tokens"],
         "split_dataset_ratio": 0,

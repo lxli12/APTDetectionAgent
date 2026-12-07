@@ -4,19 +4,37 @@ from __future__ import annotations
 
 import copy
 import json
-from functools import cache
 from math import isfinite
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apt_detection_agent.agent.interface import Formatter
-from apt_detection_agent.agent.model_adapter import chat_messages, tool_definitions
+from apt_detection_agent.agent.model_adapter import load_prompt, chat_messages, conversation_messages, tool_definitions
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
 from apt_detection_agent.environment.tools.interface import model_schema
 from apt_detection_agent.environment.tools.registry import model_tools
-from apt_detection_agent.utils.configuration import agent_defaults, resource_root, context_settings, context_budgets, ablation_settings, summary_target_tokens
+from apt_detection_agent.utils.configuration import agent_defaults, context_settings, context_budgets, ablation_settings, summary_target_tokens
 from apt_detection_agent.utils.storage import canonical, digest
+
+
+STATE_RECORD_KEYS = {"notes": "note_id", "alerts": "alert_id", "related_cases": "case_id", "open_questions": "task_id", "nodes": "node_uuid"}
+
+
+class AlertReviewConfig(BaseModel):
+    """冻结告警复核开关与用户批准的生成重试次数。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool = Field(default_factory=lambda: agent_defaults()["alert_review"]["enabled"])
+    retry_limit: int = Field(default_factory=lambda: agent_defaults()["alert_review"]["retry_limit"], ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def shared_budget(cls, value):
+        """读取旧冻结配置时移除已撤销的复核比例，预算统一由主调查提供。"""
+        if isinstance(value, dict) and "output_ratio" in value:
+            return {k: v for k, v in value.items() if k != "output_ratio"}
+        return value
 
 
 class CompactionConfig(BaseModel):
@@ -25,7 +43,8 @@ class CompactionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     keep_recent_decisions: int = Field(ge=0)
     trigger_ratio: float = Field(gt=0, le=1)
-    target_ratio: float = Field(gt=0, lt=1)
+    batch_target_ratio: float = Field(gt=0, lt=1)
+    soft_round_limit: int = Field(ge=1)
     output_ratio: float = Field(gt=0, lt=1)
     summary_target_ratio: float = Field(gt=0, lt=1)
     summary_limit_ratio: float = Field(gt=0, lt=1)
@@ -37,8 +56,8 @@ class CompactionConfig(BaseModel):
 
     @model_validator(mode="after")
     def budget_order(self):
-        """触发与目标形成滞回，正文不超过输出额度。"""
-        if self.target_ratio >= self.trigger_ratio or self.max_summary_tokens > self.max_output_tokens or self.summary_target_ratio >= self.summary_limit_ratio:
+        """校验正文长度和摘要输出额度的大小关系。"""
+        if self.max_summary_tokens > self.max_output_tokens or self.summary_target_ratio >= self.summary_limit_ratio:
             raise ValueError("invalid compaction budget order")
         return self
 
@@ -59,38 +78,42 @@ class JSONFormatter:
         """配置正文复用与记录去重；协议字段转换始终保留。"""
         self.deduplicate = deduplicate
 
-    def format(self, context: dict, system: str) -> list[dict]:
-        """投影模型字段，可消融正文去重而不改变消息协议。"""
-        body = deduplicate_records(model_view(reuse_memory_hits(context))) if self.deduplicate else model_view(context)
+    def format(self, context: dict, system: str, *, previous_state: dict | None = None) -> list[dict]:
+        """投影状态变化后对实际交付内容去重，保留唯一正文。"""
+        body = self.project(context, previous_state=previous_state)
+        body = deduplicate_records(reuse_memory_hits(body)) if self.deduplicate else body
+        return chat_messages(system, body)
+
+    def project(self, context: dict, *, previous_state: dict | None = None) -> dict:
+        """为分页预估与最终编码复用同一公开状态投影，不重复执行正文去重。"""
+        body = model_view(context)
         body = decision_view(body) if "investigation" in body else body
         if "investigation" in body:
             state = body["investigation"]
             body["investigation"] = {
                 k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials")
+                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews")
             }
             if "pages" in state:
                 body["investigation"]["pages"] = state["pages"]
-        return chat_messages(system, body)
-
-
-def compact_read_history(history):
-    """模型视图合并同案件、同冻结来源和同一页的成功读取，保留最后发生位置。"""
-    seen = {}
-    result = []
-    for item in reversed(history):
-        args = item.get("arguments") or {}
-        page = item.get("page") or {}
-        if item.get("tool") == "read_records" and item.get("status") == "ok" and args.get("result_ref") and page.get("unit") == "source_members":
-            key = (item.get("case_id"), args["result_ref"], page.get("start"), page.get("end"), page.get("total"))
-            if key in seen:
-                latest = seen[key]
-                latest["read_count"] = latest.get("read_count", 1) + 1
-                continue
-            item = dict(item)
-            seen[key] = item
-        result.append(item)
-    return result[::-1]
+            if previous_state is not None:
+                for group in ("environment", "scope", "investigation"):
+                    before = previous_state.get(group, {})
+                    current = body[group]
+                    changes = {}
+                    for key in dict.fromkeys([*current, *before]):
+                        value, old = current.get(key), before.get(key)
+                        if value == old:
+                            continue
+                        if group == "investigation" and key in STATE_RECORD_KEYS and isinstance(value, list) and isinstance(old, list):
+                            patch = record_delta(value, old, STATE_RECORD_KEYS[key])
+                            if patch["upsert"] or patch["remove"]:
+                                changes[key] = patch
+                        else:
+                            changes[key] = value
+                    body[group] = changes
+            body = {"state_mode": "delta" if previous_state is not None else "snapshot", **body}
+        return body
 
 
 def decision_view(body):
@@ -105,7 +128,7 @@ def decision_view(body):
             result["payload"][key] = state[key]
     investigation = {
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials")
+        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews")
     }
     page = result.get("page") or {}
     if page.get("newly_displayed_members") == 0 and page.get("start"):
@@ -119,9 +142,87 @@ def decision_view(body):
         "environment": body["environment"],
         "scope": {k: observed[k] for k in ("window", "visible_until_exclusive", "done", "loop_control") if k in observed},
         "investigation": investigation,
-        "history": {"summaries": state.get("history_summary", []), "recent_decisions": compact_read_history(state.get("history", []))},
         "observation": result,
     }
+
+
+def record_delta(current, previous, identity):
+    """按现有记录身份只交付变化字段，告警成员沿用同一增量形式。"""
+    before = {row[identity]: row for row in previous}
+    present = {row[identity] for row in current}
+    changed = []
+    for row in current:
+        key = row[identity]
+        old = before.get(key)
+        if old == row:
+            continue
+        if old is None:
+            changed.append(row)
+            continue
+        patch = {identity: key}
+        for field in dict.fromkeys([*row, *old]):
+            value, prior = row.get(field), old.get(field)
+            if value != prior:
+                patch[field] = record_delta(value, prior, "node_uuid") if field == "nodes" and isinstance(value, list) and isinstance(prior, list) else value
+        changed.append(patch)
+    return {"upsert": changed, "remove": [key for key in before if key not in present]}
+
+
+def apply_record_delta(previous, patch, identity):
+    """复原实际交付的记录增量，遗漏字段保留，显式空值移除字段。"""
+    rows = {row[identity]: copy.deepcopy(row) for row in previous}
+    for key in patch["remove"]:
+        rows.pop(key, None)
+    for item in patch["upsert"]:
+        row = rows.setdefault(item[identity], {})
+        for field, value in item.items():
+            if field == "nodes" and isinstance(value, dict) and "upsert" in value:
+                row[field] = apply_record_delta(row.get(field, []), value, "node_uuid")
+            elif value is None:
+                row.pop(field, None)
+            else:
+                row[field] = copy.deepcopy(value)
+    return list(rows.values())
+
+
+def apply_public_state(previous, delivered):
+    """缓存实际交付后的完整工作视图，不把未展示的后台正文写入缓存。"""
+    state = copy.deepcopy(previous) if delivered["state_mode"] == "delta" else {}
+    for group in ("environment", "scope", "investigation"):
+        view = state.setdefault(group, {})
+        for field, value in delivered[group].items():
+            if group == "investigation" and field in STATE_RECORD_KEYS and isinstance(value, dict) and "upsert" in value:
+                view[field] = apply_record_delta(view.get(field, []) if isinstance(view.get(field), list) else [], value, STATE_RECORD_KEYS[field])
+            else:
+                view[field] = copy.deepcopy(value)
+    return state
+
+
+def evidence_source_locators(delivered, pages):
+    """为本次真实交付正文生成轻量位置索引，不复制后台候选或历史正文。"""
+    result = []
+    observed = delivered.get("observation", {}).get("payload", {})
+    groups = []
+    rows = observed.get("records", [])
+    if isinstance(rows, list):
+        groups.extend((row, ["observation", "payload", "records", index]) for index, row in enumerate(rows))
+    materials = delivered.get("investigation", {}).get("materials", [])
+    if isinstance(materials, list):
+        groups.extend((row["record"], ["investigation", "materials", index, "record"]) for index, row in enumerate(materials) if "record" in row)
+    for row, path in groups:
+        if row.get("kind") in {"evidence", "anomaly"} and "observation" in row:
+            result.append({"record_id": row["record_id"], "signature": digest([row["record_id"], row["observation"]]), "path": path})
+    fragment = observed.get("fragment")
+    if isinstance(fragment, dict) and "json_text" in fragment:
+        records = pages[fragment["fragment_ref"]]["records"]
+        path = fragment.get("path", [])
+        if len(path) == 1 and type(path[0]) is int:
+            records = records[path[0]:path[0] + 1]
+        elif path:
+            records = []
+        for row in records:
+            result.append({"record_id": row["record_id"], "signature": digest(fragment), "path": ["observation", "payload", "fragment"]})
+    return result
 
 
 class ContextBuilder:
@@ -163,6 +264,7 @@ class ContextBuilder:
             raise ValueError("estimate_bytes_per_token must be finite and positive")
         self._history_cache = {}
         self._tool_cache = None
+        self.alert_review_enabled = AlertReviewConfig().enabled
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
@@ -176,128 +278,12 @@ class ContextBuilder:
         candidate = self._assemble_candidate(observation, memory, registry, result_presenter, page_limit, _prepared)
         if _estimate:
             body = candidate["body"]
-            variable = {
-                "environment": body["environment"],
-                "investigation": {k: v for k, v in body["investigation"].items() if k not in {"history", "history_summary"}},
-            }
-            variable_bytes = len(canonical(model_view(variable)).encode("utf-8"))
+            delta = bool(memory.public_state) and memory.initial_message is not None and not self.ablations["no_action_history"]
+            variable = self.formatter.project(body, previous_state=memory.public_state if delta else None)
+            variable_bytes = len(canonical(variable).encode("utf-8"))
             return {"fixed_tokens": _prepared["fixed_bytes"] / self.estimate_bytes_per_token,
                     "variable_tokens": variable_bytes / self.estimate_bytes_per_token, "candidate": candidate}
         return self._finish_candidate(candidate)
-
-    def build_compaction(self, observation, memory, registry, *, result_presenter=None, allow_summary_only=True):
-        """合并累计摘要与完整决策批次，只读取操作元数据和已保存调查状态。"""
-        original_covered = memory.summaries.get("history", {}).get("count", 0)
-        covered = original_covered
-        summaries = memory.summaries.get("history", {}).get("segments", [])
-        end = len(memory.queries) - self.compaction["keep_recent_decisions"]
-        if end <= covered and (not allow_summary_only or not any(row["text"] for row in summaries)):
-            return None
-        end = max(covered, end)
-        actions = history_view(memory, None, False, self._history_cache)["history"][covered - original_covered : end - original_covered]
-        count = len(actions)
-        while count or summaries:
-            batch = copy.deepcopy(actions[:count])
-            for item in batch:
-                item.pop("result_location", None)  # 与当前调用的相对位置不属于动作内容。
-            ids = {q.get("case_id") for q in batch} - {None}
-            ids.update(cid for row in summaries for cid in row["scope"]["case_ids"])
-            # 只读取本批操作直接涉及的状态，递归处理嵌套事务。
-            def identifiers(value):
-                """遍历本批操作中的字符串，供已有记录索引匹配。"""
-                if isinstance(value, str):
-                    yield value
-                elif isinstance(value, dict):
-                    for child in value.values():
-                        yield from identifiers(child)
-                elif isinstance(value, list):
-                    for child in value:
-                        yield from identifiers(child)
-
-            refs = set(identifiers(batch))
-            ids.update(refs.intersection(memory.cases))
-            retained = {}
-            referenced = []
-            for name in ("cases", "notes", "tasks", "alerts"):
-                table = getattr(memory, name)
-                for key in sorted(refs.intersection(table)):
-                    row = table[key]
-                    ids.add(row.get("case_id", key))
-                    if name == "cases":
-                        row = {k: row[k] for k in ("case_id", "question", "status") if k in row}
-                    elif name == "alerts":
-                        row = {k: row[k] for k in ("alert_id", "case_id", "status", "summary") if k in row}
-                    referenced.append((key, name, row))
-            bounds = []
-            for key in refs.intersection(memory.evidence) | refs.intersection(memory.anomalies):
-                card = memory.evidence.get(key) or memory.anomalies[key]
-                if card.get("event_time_min") is not None:
-                    bounds.append(card)
-            bounds.extend(row["scope"] for row in summaries if row["scope"].get("event_time_min") is not None)
-            context = self._compaction_input(
-                {
-                    "scope": {
-                        "event_time_min": min((r["event_time_min"] for r in bounds), default=None),
-                        "event_time_max": max((r["event_time_max"] for r in bounds), default=None),
-                        "first_decision_id": summaries[0]["scope"]["first_decision_id"] if summaries else batch[0]["decision_id"],
-                        "last_decision_id": batch[-1]["decision_id"] if batch else summaries[-1]["scope"]["last_decision_id"],
-                        "case_ids": sorted(ids),
-                        "visible_until_exclusive": observation["visible_until_exclusive"],
-                    },
-                    "retained_memory": retained,
-                    "relevant_summaries": [{"scope": row["scope"], "summary": row["text"]} for row in summaries],
-                    "actions": batch,
-                }
-            )
-            body = context["body"]
-            start = summaries[-1]["scope"].get("next_action_offset", 0) if summaries else 0
-            if start and count > 1:
-                count = 1
-                continue
-            if count == 1 and (start or context["serialized_token_count"] > self.compaction_input_limit):
-                text = canonical(model_view(batch[0]))
-                low, high, fitting = start + 1, len(text), None
-                while low <= high:
-                    stop = (low + high) // 2
-                    body["actions"] = [{"decision_id": batch[0]["decision_id"], "start": start, "end_exclusive": stop,
-                                        "total": len(text), "action_json_text": text[start:stop]}]
-                    body["scope"]["next_action_offset"] = stop if stop < len(text) else 0
-                    candidate = self._compaction_input(copy.deepcopy(body))
-                    if candidate["serialized_token_count"] <= self.compaction_input_limit:
-                        fitting, low = candidate, stop + 1
-                    else:
-                        high = stop - 1
-                if fitting is None:
-                    return None
-                context = fitting
-                if context["body"]["scope"]["next_action_offset"]:
-                    return context, covered, covered
-            if context["serialized_token_count"] <= self.compaction_input_limit:
-                # 当前状态逐项按完整请求实测装入，原记录可独立回读。
-                for key, name, row in sorted(referenced):
-                    enriched = copy.deepcopy(context["body"])
-                    enriched["retained_memory"].setdefault(name, []).append(row)
-                    candidate = self._compaction_input(enriched)
-                    if candidate["serialized_token_count"] <= self.compaction_input_limit:
-                        context = candidate
-                return context, covered + count, covered
-            if not count:
-                return None
-            count //= self.compaction["batch_shrink_factor"]
-        return None
-
-    @property
-    def compaction_input_limit(self):
-        """返回包含提示词与消息包装的摘要输入上限。"""
-        return self.compaction["max_input_tokens"]
-
-    def compaction_retry(self, context, error, response=None):
-        """长度错误重压上次摘要，格式错误保留原批次并附上纠正提示。"""
-        _, _, retry = load_prompt("history_compaction").partition("--- RETRY ---")
-        body = context["body"]
-        if error.startswith("LENGTH_LIMIT:") and isinstance(response, dict) and isinstance(response.get("summary"), str):
-            body = {"scope": body["scope"], "previous_summary": response["summary"]}
-        return self._compaction_input(body, retry.replace("{{error}}", error).strip())
 
     def _assemble_candidate(self, observation, memory, registry, result_presenter, page_limit, _prepared):
         """装配隔离候选及其页回执，不格式化或精确分词完整历史。"""
@@ -365,10 +351,16 @@ class ContextBuilder:
                 "history_start_ns": observation.get("history_start_ns"),
                 "schema": observation.get("schema", {}),
                 "detector_catalog": ([] if self.ablations["no_detector"] else observation.get("catalog", [])),
+                "detector_discovery": ({} if self.ablations["no_detector"] else detector_discovery(memory, observation)),
                 "detector_processing": ({} if self.ablations["no_detector"] else observation.get("detector_processing", {})),
             },
             "investigation": {
                 "observation": observation_view,
+                "pending_alert_reviews": [
+                    {"review_id": key, "status": value["status"],
+                     "read": value["read"], "case_ids": list(dict.fromkeys(p["case_id"] for p in value["proposals"]))}
+                    for key, value in memory.pending_alert_reviews.items()
+                ],
                 "focus_case": (
                     {
                         k: copy.deepcopy(case[k])
@@ -404,18 +396,9 @@ class ContextBuilder:
         }
         # 检测器导航与调查记忆共用冻结分页，只展示查询定位和重叠计数。
         if not self.ablations["no_detector"]:
-            queries = memory.detector_queries(now, cards)
-            body["investigation"]["detector_queries"] = queries
-            describe_detector_queries(body["environment"]["detector_processing"], observation.get("window") or {}, queries)
-        # 已摘要历史按范围选取，最新结果不重复展示。
-        history = _prepared["history"]
-        if last and history["history"]:
-            rows = list(history["history"])
-            rows[-1] = {**rows[-1], "page": copy.deepcopy(last.get("page", {}))}
-            history = {**history, "history": rows}
-        body["investigation"].update(history)
+            body["investigation"]["detector_queries"] = memory.detector_queries(now, cards)
         body["investigation"]["open_questions"] = [
-            {k: copy.deepcopy(t[k]) for k in ("task_id", "case_id", "question", "state", "wake", "wake_matches") if k in t}
+            {k: copy.deepcopy(t[k]) for k in ("task_id", "case_id", "question", "state", "reason", "hypothesis_ids", "wake", "wake_matches") if k in t}
             for t in memory.tasks.values()
             if t["state"] not in {"done", "cancelled"} and (not task or t["task_id"] != task["task_id"])
         ]
@@ -491,14 +474,27 @@ class ContextBuilder:
         needs_detector = _prepared["needs_detector"]
         now = observation["visible_until_exclusive"]
         window = observation.get("window") or {}
-        system = load_prompt("system")
+        system = self.system_prompt()
         # 超预算交回 Agent 压缩连续历史；不能先静默删除证据正文。
         # 只有本轮交付的页增加已读范围，历史页和来源页仅作导航。
         current_pages = body["investigation"].get("memory_pages", {})
         pending_pages = page_coverage(current_pages, persisted_memory.presented_pages)
         if last and last.get("page"):
             pending_pages.update(page_coverage(last["page"], persisted_memory.presented_pages))
-        messages = self.formatter.format(body, system)
+        delta = bool(memory.public_state) and memory.initial_message is not None and not self.ablations["no_action_history"]
+        public = json.loads(self.formatter.format(body, system, previous_state=memory.public_state if delta else None)[-1]["content"])
+        if memory.initial_message is None and latest_query and latest_query.get("tool") == "advance_time":
+            public["observation"].update(model_view({"status": latest_query["status"], "feedback": latest_query["feedback"], "window_transition": {"status": "opened", "previous": {"visible_until_exclusive": latest_query["visible_until_exclusive"]}, "current": {"visible_until_exclusive": now}}}))
+        current = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
+        previous = _prepared["history"]
+        messages, delivery = conversation_messages(
+            system,
+            None if self.ablations["no_action_history"] else memory.initial_message,
+            previous["messages"],
+            None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
+            current,
+            previous.get("history_summary", []),
+        )
         declared_tools = _prepared["declared_tools"]
         actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
         target = int(self.token_budget * self.input_fill_ratio)
@@ -513,7 +509,10 @@ class ContextBuilder:
 
             def measure():
                 """重新序列化实际消息并计入工具模板。"""
-                messages[-1]["content"] = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
+                content = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
+                feedback_messages = delivery[1:] if len(delivery) > 1 and delivery[0]["role"] == "user" else delivery
+                for message in feedback_messages:
+                    message["content"] = content
                 return self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
 
             if reading:
@@ -538,7 +537,7 @@ class ContextBuilder:
                 value = parent[key]
                 if value:
                     slots.append((len(canonical(value)), parent, key))
-            for group in (public["environment"], public["scope"], public["investigation"], public["history"], observed, payload):
+            for group in (public["environment"], public["scope"], public["investigation"], observed, payload):
                 for key, value in group.items():
                     if key in {"payload", "fragment"}:
                         continue
@@ -616,7 +615,7 @@ class ContextBuilder:
         if actual > self.token_budget:
             sections = json.loads(messages[-1]["content"])
             counts = {k: self.count(canonical(v)) for k, v in sections.items()}
-            counts.update(system=self.count(system), tools=self.count(canonical(declared_tools)))
+            counts.update(system=self.count(system), tools=self.count(canonical(declared_tools)), retained_prefix=self.count(canonical(messages[1:-1])))
             raise ContextBudgetExceeded(f"Required input {actual} exceeds {self.token_budget}; section token counts excluding template overhead: {counts}", actual)
         included = set(cards)
         for card in cards.values():
@@ -654,7 +653,12 @@ class ContextBuilder:
             "token_budget": self.token_budget,
             "before_fragment_tokens": before_fragment_tokens,
         }
+        delivered = json.loads(messages[-1]["content"])
+        public_state = apply_public_state(memory.public_state, delivered)
         context["display_receipt"] = {
+            "conversation": delivery,
+            "public_state": public_state,
+            "evidence_sources": evidence_source_locators(delivered, preview.query_pages),
             "query_pages": preview.query_pages.maps[0],
             "page_keys": preview.page_keys.maps[0],
             "environment": environment_receipt,
@@ -724,22 +728,250 @@ class ContextBuilder:
         )
         if needs_detector not in cached["variants"]:
             tools = [t for t in all_tools if t["name"] == "query_detector"] if needs_detector else all_tools
-            declared_tools = tool_definitions(tools)
-            protocol_bytes = len(load_prompt("system").encode("utf-8")) + len(canonical(declared_tools).encode("utf-8"))
+            declared_tools = tool_definitions(tools, constrained=self.model_context.get("constrained_tools", False))
+            protocol_bytes = len(canonical(declared_tools).encode("utf-8"))
             cached["variants"][needs_detector] = (tools, declared_tools, protocol_bytes)
         tools, declared_tools, protocol_bytes = cached["variants"][needs_detector]
         history = history_view(memory, None, self.ablations["no_action_history"], self._history_cache)
-        rows = history["history"]
-        history_bytes = self._history_cache.get("bytes", 0) + len(canonical(rows[-1]).encode("utf-8")) + len(rows) if rows else 0
+        history_bytes = history["bytes"]
+        if memory.initial_message is not None and not self.ablations["no_action_history"]:
+            history_bytes += len(canonical(memory.initial_message).encode("utf-8"))
         fixed_bytes = history_bytes + len(canonical(history.get("history_summary", [])).encode("utf-8"))
-        fixed_bytes += protocol_bytes
+        fixed_bytes += protocol_bytes + len(self.system_prompt().encode("utf-8"))
         return {"selected": cached["selected"], "all_tools": all_tools, "tools": tools, "needs_detector": needs_detector,
                 "declared_tools": declared_tools, "history": history, "fixed_bytes": fixed_bytes}
 
-    def _compaction_input(self, body, feedback=None):
+    def system_prompt(self):
+        """从实际组件开关派生调查提示，状态集合名称复用唯一协议定义。"""
+        if self.ablations["no_action_history"]:
+            rules = load_prompt("history_disabled")
+        elif self.ablations["no_history_compaction"]:
+            rules = load_prompt("history_uncompacted")
+        else:
+            rules = load_prompt("history_handoff")
+        rules += load_prompt("review_enabled") if self.alert_review_enabled else load_prompt("review_disabled")
+        collections = ", ".join(f"{field} by {key}" for field, key in STATE_RECORD_KEYS.items() if field != "nodes")
+        protocol = load_prompt("state_protocol").replace("{{collections}}", collections)
+        return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
+
+    def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False):
+        """合并累计摘要、已交付的完整消息批次和本批涉及的调查状态。"""
+        original_covered = memory.summaries.get("history", {}).get("count", 0)
+        covered = original_covered
+        summaries = memory.summaries.get("history", {}).get("segments", [])
+        end = len(memory.queries) - (1 if window_boundary else max(1, self.compaction["keep_recent_decisions"]))
+        if end <= covered and not any(row["text"] for row in summaries):
+            return None
+        end = max(covered, end)
+        actions = history_view(memory, None, False, self._history_cache)["history"][covered - original_covered : end - original_covered]
+        count = len(actions)
+        while count or summaries:
+            batch = copy.deepcopy(actions[:count])
+            ids = {q.get("case_id") for q in batch} - {None}
+            ids.update(cid for row in summaries for cid in row["scope"]["case_ids"])
+            # 只读取本批操作直接涉及的状态，递归处理嵌套事务。
+            def identifiers(value):
+                """遍历本批操作中的字符串，供已有记录索引匹配。"""
+                if isinstance(value, str):
+                    yield value
+                elif isinstance(value, dict):
+                    for child in value.values():
+                        yield from identifiers(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        yield from identifiers(child)
+
+            refs = set(identifiers(batch))
+            ids.update(refs.intersection(memory.cases))
+            retained = {}
+            referenced = []
+            for name in ("cases", "notes", "tasks", "alerts"):
+                table = getattr(memory, name)
+                for key in sorted(refs.intersection(table)):
+                    row = table[key]
+                    ids.add(row.get("case_id", key))
+                    if name == "cases":
+                        row = {k: row[k] for k in ("case_id", "question", "status") if k in row}
+                    elif name == "alerts":
+                        row = {k: row[k] for k in ("alert_id", "case_id", "status", "summary") if k in row}
+                    referenced.append((key, name, row))
+            bounds = []
+            for key in refs.intersection(memory.evidence) | refs.intersection(memory.anomalies):
+                card = memory.evidence.get(key) or memory.anomalies[key]
+                if card.get("event_time_min") is not None:
+                    bounds.append(card)
+            bounds.extend(row["scope"] for row in summaries if row["scope"].get("event_time_min") is not None)
+            context = self.compaction_input(
+                {
+                    "scope": {
+                        "event_time_min": min((r["event_time_min"] for r in bounds), default=None),
+                        "event_time_max": max((r["event_time_max"] for r in bounds), default=None),
+                        "first_decision_id": summaries[0]["scope"]["first_decision_id"] if summaries else batch[0]["decision_id"],
+                        "last_decision_id": batch[-1]["decision_id"] if batch else summaries[-1]["scope"]["last_decision_id"],
+                        "case_ids": sorted(ids),
+                        "visible_until_exclusive": observation["visible_until_exclusive"],
+                    },
+                    "retained_memory": retained,
+                    "relevant_summaries": [{"scope": row["scope"], "summary": row["text"]} for row in summaries],
+                    "actions": batch,
+                }
+            )
+            body = context["body"]
+            start = summaries[-1]["scope"].get("next_action_offset", 0) if summaries else 0
+            if start and count > 1:
+                count = 1
+                continue
+            if count == 1 and (start or context["serialized_token_count"] > self.compaction_input_limit):
+                text = canonical(model_view(batch[0]))
+                low, high, fitting = start + 1, len(text), None
+                while low <= high:
+                    stop = (low + high) // 2
+                    body["actions"] = [{"decision_id": batch[0]["decision_id"], "start": start, "end_exclusive": stop,
+                                        "total": len(text), "action_json_text": text[start:stop]}]
+                    body["scope"]["next_action_offset"] = stop if stop < len(text) else 0
+                    candidate = self.compaction_input(copy.deepcopy(body))
+                    if candidate["serialized_token_count"] <= self.compaction_input_limit:
+                        fitting, low = candidate, stop + 1
+                    else:
+                        high = stop - 1
+                if fitting is None:
+                    return None
+                context = fitting
+                if context["body"]["scope"]["next_action_offset"]:
+                    return context, covered, covered
+            if context["serialized_token_count"] <= self.compaction_input_limit:
+                # 当前状态逐项按完整请求实测装入，原记录可独立回读。
+                for key, name, row in sorted(referenced):
+                    enriched = copy.deepcopy(context["body"])
+                    enriched["retained_memory"].setdefault(name, []).append(row)
+                    candidate = self.compaction_input(enriched)
+                    if candidate["serialized_token_count"] <= self.compaction_input_limit:
+                        context = candidate
+                return context, covered + count, covered
+            if not count:
+                return None
+            count //= self.compaction["batch_shrink_factor"]
+        return None
+
+    def build_alert_review(self, memory, proposals, data_scope, query_contracts):
+        """仅为告警级提案收集实际交付来源，不展开后台卡片或未读成员。"""
+        wanted = {source["record_id"] for proposal in proposals for node in proposal["review_nodes"] for source in node["sources"]}
+        prior_sources = {
+            source["record_id"] for proposal in proposals
+            for node in memory.alerts.get(proposal["alert_id"], {}).get("nodes", [])
+            for source in node["sources"]
+        }
+        deliveries = memory.evidence_deliveries(wanted | prior_sources)
+        body = {"query_contracts": query_contracts, "data_scope": data_scope, "proposals": proposals, "evidence_deliveries": deliveries, "authority": "Proposed reasons are unverified assessments. Only the supplied original deliveries establish observed facts. A missing body is not permission to reconstruct it from backend candidates."}
+        cases = {proposal["case_id"] for proposal in proposals}
+        related = {}
+        for index, query in enumerate(memory.queries):
+            if query.get("case_id") in cases and query.get("status") == "ok":
+                arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
+                locator = {"call_id": query.get("call_id"), "tool_name": query.get("tool"),
+                           "scope": {k: arguments[k] for k in ("operation", "node_uuid", "time", "time_range", "direction", "relation_types") if k in arguments}}
+                for record_id in query.get("displayed_record_ids", []):
+                    related[record_id] = (index, locator)
+        directory = {}
+        for record_id, (index, locator) in related.items():
+            group = directory.setdefault(index, {**locator, "submitted_record_ids": [],
+                                                  "read": {"tool_name": "read_records", "arguments": {"record_ids": []}}})
+            group["read"]["arguments"]["record_ids"].append(record_id)
+            if record_id in wanted:
+                group["submitted_record_ids"].append(record_id)
+        body["delivered_record_directory"] = list(directory.values())
+        body["directory_scope"] = "Records actually displayed across released windows for the proposed cases, grouped by original query. read.arguments.record_ids lists original IDs; submitted_record_ids marks those cited in this proposal. Choose relevant IDs to read. Directory entries are locators, not evidence bodies."
+        nodes = sorted({node["node_uuid"] for proposal in proposals for node in proposal["review_nodes"]})
+        issue = {"type": "object", "properties": {"node_uuid": {"enum": nodes}, "reason": {"type": "string", "minLength": 1}, "issue_type": {"enum": ["participation", "claim_precision"]}, "next_step": {"type": "string", "minLength": 1}, "gap_type": {"enum": ["queryable", "uncited_record", "unavailable"]}, "missing_evidence": {"type": "string", "minLength": 1}}, "required": ["node_uuid", "reason", "issue_type", "gap_type", "missing_evidence", "next_step"], "additionalProperties": False}
+        schema = {"type": "object", "properties": {"verdict": {"enum": ["allow", "needs_evidence"]}, "reason": {"type": "string", "minLength": 1}, "issues": {"type": "array", "items": issue}}, "required": ["verdict", "reason", "issues"], "additionalProperties": False,
+                  "oneOf": [{"properties": {"verdict": {"const": "allow"}, "issues": {"maxItems": 0}}}, {"properties": {"verdict": {"const": "needs_evidence"}, "issues": {"minItems": 1}}}]}
+        schema["properties"]["investigation_followups"] = {
+            "type": "array", "items": {
+                "type": "object", "properties": {
+                    "case_id": {"enum": sorted(cases)},
+                    "basis_record_ids": {"type": "array", "items": {"enum": sorted(wanted | prior_sources | related.keys())}, "minItems": 1},
+                    "question": {"type": "string", "minLength": 1},
+                    "next_step": {"type": "string", "minLength": 1},
+                },
+                "required": ["case_id", "basis_record_ids", "question", "next_step"], "additionalProperties": False,
+            },
+        }
+        schema["required"].append("investigation_followups")
+        schema["properties"]["corrections"] = {
+            "type": "array", "items": {
+                "type": "object", "properties": {
+                    "node_uuid": {"enum": nodes}, "reason": {"type": "string", "minLength": 1},
+                    "replacement_reason": {"type": "string", "minLength": 1},
+                },
+                "required": ["node_uuid", "reason", "replacement_reason"], "additionalProperties": False,
+            },
+        }
+        schema["required"].append("corrections")
+        schema["properties"]["assessment"] = {
+            "type": "object", "properties": {
+                "observed_chain": {"type": "string", "minLength": 1},
+                "attack_basis": {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        "basis_record_ids": {"type": "array", "items": {"enum": sorted(wanted | prior_sources)}, "minItems": 1},
+                        "finding": {"type": "string", "minLength": 1},
+                    }, "required": ["basis_record_ids", "finding"], "additionalProperties": False,
+                }},
+                "alternative_and_limits": {"type": "string", "minLength": 1},
+            }, "required": ["observed_chain", "attack_basis", "alternative_and_limits"], "additionalProperties": False,
+        }
+        schema["required"].append("assessment")
+        schema["oneOf"][0]["properties"]["assessment"] = {"properties": {"attack_basis": {"minItems": 1}}}
+        schema["$defs"] = {
+            "investigation_action": model_schema([
+                {"name": name, "parameters": copy.deepcopy(contract["parameters"])}
+                for name, contract in query_contracts.items()
+            ])["properties"]["action"]
+        }
+        for tool in schema["$defs"]["investigation_action"]["oneOf"]:
+            if tool["properties"]["tool_name"].get("const") == "read_records":
+                for branch in tool["properties"]["arguments"].get("oneOf", []):
+                    records = branch.get("properties", {}).get("record_ids")
+                    if records is not None:
+                        records["items"] = {"enum": sorted(wanted | prior_sources | related.keys())}
+        action = {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]}
+        issue["properties"]["next_action"] = action
+        issue["required"].append("next_action")
+        followup = schema["properties"]["investigation_followups"]["items"]
+        followup["properties"]["next_action"] = {"$ref": "#/$defs/investigation_action"}
+        followup["required"].append("next_action")
+        limits = context_budgets(context_settings())
+        output = self.model_context.get("max_output_tokens", limits["max_output_tokens"])
+        input_limit = self.token_budget
+        messages = chat_messages(load_prompt("alert_review").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema), body)
+        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        return {"purpose": "alert_review", "messages": messages, "body": body, "decision_schema": schema,
+                "serialized_token_count": count, "token_budget": input_limit, "max_output_tokens": output}
+
+    def alert_review_retry(self, context, feedback):
+        """将已有输出校验错误反馈给复核模型，不改动原提案和证据包。"""
+        retry = load_prompt("alert_review").partition("--- RETRY ---")[2].replace("{{error}}", feedback)
+        messages = [*context["messages"], {"role": "user", "content": retry}]
+        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        return {**context, "messages": messages, "serialized_token_count": count}
+
+    @property
+    def compaction_input_limit(self):
+        """返回包含提示词与消息包装的摘要输入上限。"""
+        return self.compaction["max_input_tokens"]
+
+    def compaction_retry(self, context, error, response=None, *, target=None):
+        """长度错误重压上次摘要，格式错误保留原批次并附上纠正提示。"""
+        _, _, retry = load_prompt("history_compaction").partition("--- RETRY ---")
+        body = context["body"]
+        if error.startswith("LENGTH_LIMIT:") and isinstance(response, dict) and isinstance(response.get("summary"), str):
+            body = {"scope": body["scope"], "previous_summary": response["summary"]}
+        return self.compaction_input(body, retry.replace("{{error}}", error).strip(), target=target)
+
+    def compaction_input(self, body, feedback=None, *, target=None):
         """使用同一分词计数器和生成预算格式化摘要请求。"""
         system, _, _ = load_prompt("history_compaction").partition("--- RETRY ---")
-        target = summary_target_tokens(self.compaction)
+        default_target = summary_target_tokens(self.compaction)
+        target = default_target if target is None else min(target, default_target)
         system = system.replace("{{summary_target_words}}", str(int(target * 0.6))).replace("{{summary_target_tokens}}", str(target)).replace("{{summary_limit_tokens}}", str(self.compaction["max_summary_tokens"]))
         messages = self.formatter.format(body, system.strip())
         if feedback:
@@ -763,34 +995,25 @@ class ContextBuilder:
         return context
 
 
-@cache
-def load_prompt(name):
-    """从版本控制的文本模板读取提示词，安装后也不依赖当前目录。"""
-    return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
-
-
-def describe_detector_queries(processing, window, queries):
-    """在本轮环境副本中标明最近成功的整窗发现与局部查询，复用由新到旧排列的回执。"""
+def detector_discovery(memory, observation):
+    """按当前整窗、无限定实体的实际查询展示各来源最近一次交付进度。"""
+    state = {row["detector_id"]: {**observation.get("detector_overview", {}).get(row["detector_id"], {}), "delivery": "unqueried"} for row in observation.get("catalog", []) if row.get("ready")}
+    window = observation.get("window") or {}
     interval = {"start": window.get("window_start"), "end": window.get("window_end")}
-    for query in queries:
-        detector = processing.get(query["detector_id"])
-        if detector is None or query["status"] != "ok":
+    for query in reversed(memory.queries[memory.window_start_index:]):
+        if query.get("visible_until_exclusive") != observation["visible_until_exclusive"] or query.get("tool") != "query_detector" or query.get("status") != "ok":
             continue
-        lookup = query.get("lookup")
-        whole_window = not lookup and query["time_range"] == interval
-        field = "window_discovery" if whole_window else "latest_scoped_query"
-        if field in detector:
+        args = (query.get("resolved_action") or {}).get("arguments", {})
+        key = args.get("detector_id")
+        if key not in state or state[key]["delivery"] != "unqueried" or args.get("time_range") != interval or args.get("node_uuids") or args.get("entity_types"):
             continue
-        receipt = {"call_id": query["call_id"]}
-        if not whole_window:
-            receipt.update(lookup=lookup or "time_range", time_range=query["time_range"])
-        if "source_page_selection" in query:
-            receipt["source_page_selection"] = query["source_page_selection"]
-        else:
-            receipt["page"] = query["page"]
-        detector[field] = receipt
-    for detector in processing.values():
-        detector.setdefault("window_discovery", "not_queried")
+        progress = query.get("selection_progress") or {}
+        state[key].update(delivery="queried", call_id=query.get("call_id"))
+        if "source_complete" in progress:
+            state[key].update({k: progress[k] for k in ("source_page", "source_complete", "selection_complete") if k in progress})
+        elif query.get("page"):
+            state[key]["delivery_page"] = query["page"]
+    return state
 
 
 def has_window_detector_result(queries: list[dict], window: dict, visible_until: int) -> bool:
@@ -808,43 +1031,46 @@ def has_window_detector_result(queries: list[dict], window: dict, visible_until:
 
 
 def history_view(memory, last, disabled, cache=None):
-    """复用未变的历史前缀，只投影追加记录和仍可更新的末条展示信息。"""
+    """增量缓存已交付的完整交互；压缩边界变化时重建保留后缀。"""
     if disabled:
-        return {"history": []}
+        return {"history": [], "messages": [], "bytes": 0}
     summary = memory.summaries.get("history")
-    covered = summary["count"] if summary else 0
+    covered = max(memory.window_start_index, summary["count"] if summary else 0)
     queries = memory.queries
     cache = {} if cache is None else cache
     if cache.get("queries") is not queries or cache.get("covered") != covered or covered + len(cache.get("rows", ())) > max(covered, len(queries) - 1):
         cache.clear()
-        cache.update(queries=queries, covered=covered, rows=[], bytes=0)
-    rows = cache["rows"]
-    for index in range(covered + len(rows), len(queries) - 1):
+        cache.update(queries=queries, covered=covered, rows=[], messages=[], bytes=0)
+    for index in range(covered + len(cache["rows"]), len(queries) - 1):
         item = history_entry(queries[index], index, len(queries))
-        rows.append(item)
-        cache["bytes"] += len(canonical(item).encode("utf-8"))
-    history = list(rows)
-    if len(queries) > covered:
-        history.append(history_entry(queries[-1], len(queries) - 1, len(queries), last))
-    result = {"history": history}
+        cache["rows"].append(item)
+        cache["messages"].extend(item["messages"])
+        cache["bytes"] += len(canonical(item["messages"]).encode("utf-8"))
+    rows = list(cache["rows"])
+    tail = history_entry(queries[-1], len(queries) - 1, len(queries), last) if len(queries) > covered else None
+    if tail:
+        rows.append(tail)
+    result = {"history": rows, "messages": cache["messages"], "bytes": cache["bytes"] + (len(canonical(tail["messages"]).encode("utf-8")) if tail else 0)}
     if summary:
         result["history_summary"] = [{"scope": row["scope"], "summary": row["text"]} for row in summary["segments"]]
     return result
 
 
 def history_entry(query, index, total, last=None):
-    """沿用历史字段和分页语义投影一条查询，不展开证据原文。"""
+    """把原生调用与当时真实交付的反馈作为同一摘要单元。"""
     item = {
         k: copy.deepcopy(query[k])
-        for k in ("case_id", "tool", "arguments", "status", "error", "feedback", "card_refs", "raw_read", "selection_progress", "page", "visible_until_exclusive", "memory_changes")
+        for k in ("case_id", "tool", "arguments", "status", "error", "feedback", "raw_read", "selection_progress", "page", "visible_until_exclusive", "memory_changes")
         if query.get(k) is not None
     }
     item["decision_id"] = query["decision_id"]
+    item["card_refs"] = list(query.get("displayed_record_ids", []))
+    message = query.get("model_message")
+    item["messages"] = [message, *query.get("public_messages", [])] if message else list(query.get("public_messages", []))
     if index == total - 1 and last:
         item["page"] = copy.deepcopy(last.get("page", {}))
     elif query.get("display_page"):
         item["page"] = copy.deepcopy(query["display_page"])
-    item["result_location"] = "latest observation" if index == total - 1 else "saved record IDs"
     return item
 
 

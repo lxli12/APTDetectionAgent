@@ -1,0 +1,1 @@
+Continue this window from the handoff and the following transition feedback. Earlier raw tool bodies are archived, not replayed by default.

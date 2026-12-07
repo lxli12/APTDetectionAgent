@@ -14,7 +14,7 @@ from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS, load
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends
 from apt_detection_agent.environment.apt_env import TimeGatedReplayEngine
 from apt_detection_agent.environment.windows import SourceCalendar, ToolExecution
-from apt_detection_agent.evaluation.labels import load_ground_truth
+from apt_detection_agent.evaluation.labels import load_ground_truth, load_evaluation_universe
 from apt_detection_agent.evaluation.metrics import distribution, summarize_ranked_scores, write_effectiveness, EFFECTIVENESS_DETAILS
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter
 from apt_detection_agent.preprocessing.events import source_relations
@@ -24,25 +24,30 @@ from apt_detection_agent.utils.storage import atomic_json
 
 
 def main(argv=None):
-    """按必填数据集、方法和 GPU 执行独立测试，不调用训练或语言模型。"""
+    """执行检测器测试，或只用现有评分和共享总体重算效果指标。"""
     parser = argparse.ArgumentParser(description="Test frozen detectors on 15-minute environment windows")
     parser.add_argument("--config", type=Path, default=resource_root() / "configs/detectors.yaml")
     parser.add_argument("--datasets_name", nargs="+", required=True)
     parser.add_argument("--exp_name", required=True)
     parser.add_argument("--detector_name", choices=list(CALIBRATION_SPLITS), required=True)
-    parser.add_argument("--gpu", type=int, required=True, help="服务器物理 GPU 编号，检测器进程内部自动映射")
+    parser.add_argument("--gpu", type=int, help="测试推理必填的服务器物理 GPU 编号")
+    parser.add_argument("--evaluate-only", action="store_true", help="只评价现有完整评分，不启动 GPU 推理或改写资源记录")
     args = parser.parse_args(argv)
-    if args.gpu < 0:
-        parser.error("--gpu must be a nonnegative physical GPU index")
-    configure_cuda_devices((), restart=True)
+    if args.evaluate_only:
+        if args.gpu is not None:
+            parser.error("--evaluate-only does not use --gpu")
+    elif args.gpu is None or args.gpu < 0:
+        parser.error("inference requires --gpu with a nonnegative physical GPU index")
+    if not args.evaluate_only:
+        configure_cuda_devices((), restart=True)
     config = load_config(args.config, args.exp_name)
     if not set(args.datasets_name) <= config.partitions.keys():
         parser.error("unknown dataset")
     for dataset in dict.fromkeys(args.datasets_name):
-        print(json.dumps(evaluate_dataset(config, dataset, args.detector_name, args.gpu), ensure_ascii=False), flush=True)
+        print(json.dumps(evaluate_dataset(config, dataset, args.detector_name, args.gpu, evaluate_only=args.evaluate_only), ensure_ascii=False), flush=True)
 
 
-def evaluate_dataset(config, dataset, detector_name, gpu):
+def evaluate_dataset(config, dataset, detector_name, gpu=None, *, evaluate_only=False):
     """先完成无标签推理并保存唯一评分流，再加载标签生成逐方法评估。"""
     selected = {
         spec.template_id: spec
@@ -52,11 +57,25 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
     if not selected:
         raise ValueError("no enabled detector for selected dataset")
     paths = {name: config.paths(dataset, name) for name in selected}
+    universe = load_evaluation_universe(dataset, config.exp_name)
+    outputs = {name: path.results for name, path in paths.items()}
+    predictions = {name: path.predictions for name, path in paths.items()}
+    if evaluate_only:
+        path = paths[detector_name]
+        stream = json.loads((path.predictions / "scores.json").read_text())
+        windows = json.loads((path.results / "windows.json").read_text())
+        resources = json.loads((path.results / "resources.json").read_text())
+        if (
+            stream["partition"] != dataset
+            or stream["template_id"] != detector_name
+            or len(windows) != resources["inference"]["window_count"]
+            or len(windows) != resources["evaluation_process"]["inference"]["window_count"]
+        ):
+            raise ValueError("saved detector inference identity or window counts differ")
+        return evaluate_scores(config, dataset, {detector_name: stream}, universe, outputs)
     artifacts = {name: load_deployment(path.artifacts / "deployment.json")[0] for name, path in paths.items()}
     for artifact in artifacts.values():
         artifact["runtime_backend"]["device"] = f"cuda:{gpu}"
-    outputs = {name: path.results for name, path in paths.items()}
-    predictions = {name: path.predictions for name, path in paths.items()}
     calendar = SourceCalendar.for_partition(dataset)
     expected_windows = sum((end - start) // WINDOW_NS for start, end in calendar.intervals)
     if evaluation_complete(paths[detector_name], dataset, detector_name, gpu, expected_windows):
@@ -88,23 +107,11 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
         replay = TimeGatedReplayEngine(adapter, task)
         streams, timing, pipeline = infer_windows(replay, manager, artifacts, outputs, predictions)
         loading_by_method = {name: backend.loading for name, backend in backends.items()}
-        universe = replay.nodes
     finally:
         for backend in backends.values():
             backend.close()
         adapter.close()
-    # 测试标签只在冻结推理全部结束后读取，不参与模型、阈值或状态选择。
-    metadata = project_paths(config.data_root)["data"]["metadata"]
-    attacks, starts = load_ground_truth(metadata, dataset)
-    reports = {}
-    for name, stream in streams.items():
-        began = time.perf_counter()
-        result = summarize_ranked_scores([stream], universe, attacks, attack_starts=starts)
-        result["detection_delay_seconds"] = {
-            campaign: ((hit["window_end_ns"] - starts[campaign]) / 1e9 if hit is not None else None)
-            for campaign, hit in result["first_hit"].items()
-        }
-        result["campaign_recall"] = len(result["campaign_hits"]) / len(attacks) if attacks else None
+    for name in streams:
         resources_path = outputs[name] / "resources.json"
         try:
             preparation = json.loads(resources_path.read_text()) if resources_path.is_file() else {}
@@ -126,17 +133,34 @@ def evaluate_dataset(config, dataset, detector_name, gpu):
                 },
             },
         )
+    return evaluate_scores(config, dataset, streams, universe, outputs)
+
+
+def evaluate_scores(config, dataset, streams, universe, outputs):
+    """使用保存评分和共享总体独立评价，不修改模型、评分或资源记录。"""
+    metadata = project_paths(config.data_root)["data"]["metadata"]
+    attacks, starts = load_ground_truth(metadata, dataset)
+    reports = {}
+    for name, stream in streams.items():
+        began = time.perf_counter()
+        result = summarize_ranked_scores([stream], universe, attacks, attack_starts=starts)
+        result["detection_delay_seconds"] = {
+            campaign: ((hit["window_end_ns"] - starts[campaign]) / 1e9 if hit is not None else None)
+            for campaign, hit in result["first_hit"].items()
+        }
+        result["campaign_recall"] = len(result["campaign_hits"]) / len(attacks) if attacks else None
         result["metadata"] = {
             "dataset": dataset,
             "method": name,
             "window_seconds": WINDOW_NS / 1e9,
-            "threshold_source": artifacts[name]["calibration_split"],
+            "threshold_source": stream["calibration_split"],
             "delay_definition": "first anomalous window publication at or after attack start; undetected is null",
             "evaluation_seconds": time.perf_counter() - began,
         }
         write_effectiveness(outputs[name], result)
         reports[name] = str(outputs[name] / "metrics.json")
-    return {"dataset": dataset, "detector": detector_name, "reports": reports, "resources": str(outputs[detector_name] / "resources.json")}
+    name = next(iter(streams))
+    return {"dataset": dataset, "detector": name, "reports": reports, "resources": str(outputs[name] / "resources.json")}
 
 
 def evaluation_complete(paths, dataset, detector_name, gpu, expected_windows):

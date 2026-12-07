@@ -1,12 +1,6 @@
 # tool_route：需求驱动的材料筛选与上下文生命周期方案
 
-当前调查行为恢复为 35B `26120302` 对应的 `382748d`。保留的例外仅为当前四个 detector（velox、orthrus、nodlink、magic）、各类型从 1 开始的连续编号、增量 Alert 修改、mini-agent 英文澄清模板，以及取消最终 report 的一句输出说明。实验目录、Alert 版本写盘、计时与独立评估使用最新版；取消调查续跑检查点。 此后经确认增加上下文装配复用和估算选页；固定页消息语义及摘要触发公式保留，具体边界见 memory.md。
-
-本文保留历史方案讨论；当前实际调查接口以 [tools.md](tools.md) 和 [memory.md](memory.md) 为准。后续 supporting_alert_ids、read_memory.alert、pending_reads 及新版摘要方案均不作为当前接口；Alert 增量修改为已确认恢复的例外。
-
-现行运行方式（2026-12-04）：调查从第1窗建立，记忆、摘要、分页和筛选进度在同一进程内延续。窗口统计在边界和收尾保存；进程中断后从头重跑。检测器窗口缓存和 SFT/RL 模型训练 checkpoint 保留。命令见 [README](../README.md)。
-
-状态：已接入本地实现，生命周期、轨迹及同进程续读验证边界见第14节；未部署服务器。更新：2026-12-04。真实模型/GPU与完整调查验证另行记录。
+状态：已按确认意见接入本地实现，已通过本地生命周期与完整调用检查点回归，验证边界见第14节；未部署服务器。更新：2026-12-02。本文规定现行新增合同，真实模型/GPU与完整调查验证另行记录。
 
 ## 1. 目标与已确认边界
 
@@ -66,7 +60,7 @@ context展示 → 主Agent判断 → 按需提交memory或继续查询
 | `search_observed_entities` | mini-agent筛选 | 必填 | 在原精确属性查询的匹配集合内选择完整实体；不改成全库自然语言搜索 |
 | `read_records`，记录原文/成员回读 | 直接 | 不接受 | 原记录格式及成员分页，保证不经模型筛选的回读通道 |
 | `read_records`，结果原文回读分支 | 直接 | 不接受 | 按结果定位符读取原候选集的原文，见第8节 |
-| `compare_normal_profile`及其续页 | 直接 | 不接受 | 保留特征、可比性、覆盖限制和原统计含义 |
+| `compare_normal_profile` | 直接 | 不接受 | 一次返回完整查询范围统计；仍保留参考缺失和窗口不匹配的不可比较状态 |
 | `read_memory`，`cases/tasks/case/task/search/materials/detector_queries` | 直接 | 不接受 | 有界记忆/检索结果；不让mini-agent二次解释已提交记忆 |
 | `manage_case`，`open/update/reopen/close` | 直接 | 不接受 | 原操作执行反馈 |
 | `update_investigation`，`note/revise_note/task/revise_task/link` | 直接 | 不接受 | 原操作执行反馈；retain_material/release_material工作集操作另见第10节 |
@@ -116,7 +110,7 @@ context展示 → 主Agent判断 → 按需提交memory或继续查询
 {"status": "completed", "selected_indices": [1, 4, 7]}
 ```
 
-需要澄清时返回 `{"status":"needs_clarification","issue":"Requirement excerpt: …; Available material: …; Specific obstacle: …"}`，第一段精确摘自 information_need。合法澄清交主 Agent 核对；格式或下标错误由 mini 内部纠正。可判断且没有匹配时，completed 的数组为空。
+需要澄清时返回 `{"status":"needs_clarification","issue":"Requirement excerpt: …; Current material: …; Specific obstacle: …"}`，第一段精确摘自 information_need。合法澄清交主 Agent 核对；格式或下标错误由 mini 内部纠正。可判断且没有匹配时，completed 的数组为空。
 
 上述数字仅为示例，不是稳定记录ID，也不出现在主Agent返回中。批次引用和索引映射由程序绑定。结果解析只处理本次有界输出；不为原数据新增逐节点/逐事件的重复检查或完整性扫描。越界或格式错误走明确纠正/失败流程，不能静默当成无匹配。
 
@@ -208,11 +202,10 @@ context展示 → 主Agent判断 → 按需提交memory或继续查询
 
 成功后用新摘要替换活动摘要并推进连续覆盖位置；旧版本留在产物中。context只有一份累计摘要，不按案件过滤而丢掉其他案件的未解决交接。摘要用案件ID区分问题，当前正式记忆负责权威状态，摘要保留历史变化、反证、未读范围和定位，不重复抄写整份记忆。
 
-沿用已确认配置：新实验主Agent256K、mini-agent128K总容量；最近1次决策受保护；输入预算80%触发、尝试降至40%；单次摘要最多5次调用（首次1次＋最多4次纠正）。最近1次受保护不意味着其结果脱离分页和展示预算。
+当前软阈值摘要的分母、三轮上限与逐轮重试规则见[记忆说明](memory.md#预算触发与失败处理)。
 
-40%针对完整模型输入，不能只压摘要。先修复状态视图重复和巨大唤醒字段，再压历史。没有新动作但旧摘要过大时可以重压旧摘要；更长摘要不应作为缩短输入的成功替换。失败不推进覆盖位置，不删除未承接材料，不用不可恢复的裁剪绕过预算。
 
-## 12. 配置、显示、生命周期和学习链路
+## 12. 配置、显示、恢复和学习链路
 
 ### 12.1 名称、模型与命令行入口
 
@@ -229,7 +222,7 @@ context展示 → 主Agent判断 → 按需提交memory或继续查询
 | `serve-model --role mini-agent --mini-agent-gpu <物理编号> [...]` | 从已准备角色配置启动独立服务；`max_num_seqs=2`允许跨实验并发，请求状态和轨迹各自独立 |
 | `prepare/run --set mini_agent.policy.<字段>=<值>` | 使用已有覆盖语义配置所选模型支持的推理参数、路径或vLLM显存额度；不创建重复模型注册表或另一份路径配置 |
 
-模型选择和容量在prepare阶段解析并冻结；check-model验证已冻结配置，正式run使用本次冻结值。run覆盖必须落入最终冻结配置。执行GPU由本次命令显式指定，并记录实际设备；不同实验从空调查状态开始。历史实验使用精确历史源码，不迁移旧调查状态。
+模型选择和容量在prepare阶段解析并冻结；check-model验证已冻结配置，正式run使用同一值。新实验的run覆盖如被现有合同允许，必须落入最终冻结配置；resume不能改模型、tokenizer、思考格式或context容量。新增记忆/路由检查点合同版本为6.0，旧实验使用精确历史源码读取，不将旧检查点静默迁入新合同。执行GPU可在恢复时显式重新指定，并记录实际设备。需要改变冻结语义时创建新实验。
 
 mini-agent配置由模型注册表及该角色的独立设置派生，形成自己的`model_name/policy/context`有效快照；不复制维护模型路径或比例默认值。独立容量不继承主Agent已计算出的绝对input/output上限。模型实际容量小于请求容量时，沿用共享容量解析方式，明确记录最终有效容量，不能将主Agent容量元数据套给mini-agent。
 
@@ -277,7 +270,7 @@ mini-agent任务是临时筛选，不需要复制主Agent的长期案件、记�
 
 主Agent和mini-agent模型、设备、服务配置完全可复用时，可以共用同一个vLLM服务，按各自请求额度串行调用并分开记录用量；同模型只是不充分条件，不能忽略tokenizer、适配器和实际服务容量差异。不同模型或不同设备使用各自服务。指定同一GPU不代表自动有足够显存：若需两个服务，还须明确各自显存配置和检测器余量，不能通过串行请求假装两份常驻权重不占显存。服务策略已确认：冻结policy（除派生max_tokens）及设备相同、现有服务容量足够时复用；否则独立启动。RL使用上述独立服务路径。
 
-跨普通实验共享4B时使用独立服务端点，而不是让其中某个调查持有另一个调查依赖的服务。两个客户端分别在进程内维护消息、种子序号、筛选进度与用量；结束其中一个不关闭共享服务。独立服务日志在服务所属实验的`runtime/services/mini-agent/`，普通调查重置不删除它。具体三卡启动和并发命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
+跨普通实验共享4B时使用独立服务端点，而不是让其中某个调查持有另一个调查依赖的服务。两个客户端分别保存消息、种子序号、筛选进度与用量；结束或恢复其中一个不关闭服务。独立服务日志在服务所属实验的`runtime/services/mini-agent/`，普通调查重置不删除它。具体三卡启动、并发与恢复命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
 
 mini-agent推理参数沿用所选模型配置，可用`--set mini_agent.policy.generation_options.<字段>=<值>`覆盖已有字段。筛选请求关闭thinking，需要支持该开关的模型。
 
@@ -296,8 +289,8 @@ outputs/theia_e3/agent/qwen35_27b_128k_tc_26120202/
 │   ├── agent/calls/win-XXXXXX/
 │   └── mini-agent/calls/win-XXXXXX/
 ├── runtime/
-│   ├── agent/                 # 主调查最终运行信息及执行设备
-│   ├── mini-agent/            # 模型运行信息及原文材料定位
+│   ├── agent/                 # 主调查检查点及执行设备
+│   ├── mini-agent/            # 模型运行信息、筛选进度检查点及执行设备
 │   └── environment/           # 原共享调查环境，不复制给mini-agent
 ├── logs/
 │   ├── agent/
@@ -309,21 +302,21 @@ outputs/theia_e3/agent/qwen35_27b_128k_tc_26120202/
 
 服务器示例路径因此为`/data1/lexinLi/APTDetectionAgent/outputs/theia_e3/agent/qwen35_27b_128k_tc_26120202/traces/mini-agent/`。本地、主机、容器路径继续通过现有路径配置解析，不把该绝对示例写成新默认值。
 
-“结构与主Agent一致”指分类目录、按窗口组织的调用记录、配置/轨迹/日志的职责一致，不为mini-agent伪造案件或告警。`predictions/mini-agent`只承载选择结果和来源，不输出具有主Agent调查含义的恶意节点预测。具体文件名与已有通用记录格式对齐；不复用含义不符的调查完成判定。
+“结构与主Agent一致”指分类目录、按窗口组织的调用记录、配置/检查点/日志的职责一致，不为mini-agent伪造案件或告警。`predictions/mini-agent`只承载选择结果和来源，不输出具有主Agent调查含义的恶意节点预测。具体文件名与已有通用记录格式对齐；不复用含义不符的调查完成判定。
 
 mini-agent每次模型请求具有独立调用编号，并关联主Agent决策、父工具调用、候选来源、需求和批次。窗口编号沿用父调查，多个筛选请求不能覆盖同窗文件。主记录保存来源引用和最终交付，子记录以parent_call_id反向关联父工具调用，mini-agent记录自己的真实输入、选择输出、错误、用量、模型和设备信息；不把完整子轨迹再复制进主context。
 
-冻结配置的权威来源和mini-agent角色配置展示应由同一解析结果生成。模型检查、正式run初始化和清理必须同时识别两种角色；清理仍局限同一实验内的相应类别，不能扩大删除根目录、旧实验或共享环境。检查成功的模型服务若正式run需要重启，生命周期必须明确记录，不能把配置检查等同于完整调查成功。
+冻结配置的权威来源和mini-agent角色配置展示应由同一解析结果生成，恢复不得任意选择其中一份。模型检查、正式run初始化、清理和resume必须同时识别两种角色；清理仍局限同一实验内的相应类别，不能扩大删除根目录、旧实验或共享环境。检查成功的模型服务若正式run需要重启，生命周期必须明确记录，不能把配置检查等同于完整调查成功。
 
-### 12.6 显示、进程状态、用量和学习
+### 12.6 显示、恢复、用量和学习
 
 主Agent界面显示原始内容、需求、阅读范围、是否处理完成及回读/续读参数，不显示内部局部索引、服务器路径或mini-agent隐藏思考。日志显示源工具、批次进度、选中量、输入输出token和耗时；完整调用材料保存引用，不连续打印大批原文。
 
 有效原工具调用仍计一次主Agent工具调用，其内部mini-agent模型请求不伪装成额外主Agent调查决策。mini-agent请求次数、token、耗时和重试在独立角色产物中记录，并纳入实验总开销。原工具事实读取和筛选完成状态分别记录，筛选失败不能否认原查询已经执行，也不能登记未展示证据。
 
-候选来源、可见边界、信息需求、已完成批次及交付位置在同进程路由状态中维护，原文材料和真实调用继续落盘。同进程内可通过返回的续读入口跳过成功批次；进程中断后重新开始调查，不把可读材料文件当作恢复状态。
+主调查检查点在完整父工具调用后保存或引用路由配置、候选来源与可见边界、需求、已完成候选页、已交付成员、工作集引用和当前摘要；mini-agent角色检查点保存同次处理状态和模型状态引用。两者必须对应同一已提交阶段，不各自从互不一致的“最新文件”恢复。恢复复用父工具已经提交的成功结果；检查点边界保持完整工具调用，页内中断将重做当前未完成候选页，不承诺精确恢复未提交批次；不重新查询未来范围。
 
-SFT使用主Agent当时真实输入，mini-agent请求不作为主Agent生成目标；RL rollout从第1窗建立调查，复用同一路由、模型配置与用量规则，不事后回填筛选或记忆。mini-agent本身不额外开展SFT/RL。
+SFT使用主Agent当时真实输入，mini-agent请求不作为主Agent生成目标；RL rollout和从中间状态重跑复用同一路由、模型配置、用量与恢复规则，不事后回填筛选或记忆。mini-agent本身不额外开展SFT/RL。
 
 ## 13. 已确认实现与验收范围
 
@@ -331,42 +324,87 @@ SFT使用主Agent当时真实输入，mini-agent请求不作为主Agent生成目
 
 已确认并接入：mini-agent模型须显式选择，GPU和context总容量由命令行控制；预算派生函数共用、输出比例独立；同实验根下按角色存放产物；兼容服务复用；RL本地mini-agent使用独立专用GPU服务；候选按现有工具页处理；保留/释放与结果原文回读均有实际入口。具体实验模型及显存配置由运行命令选择，不代表已完成GPU实测。本文不授权修改服务器。
 
-本地验收覆盖以下合同；历史失败实验按其精确历史源码离线核对。真实模型筛选质量和完整调查仍需新实验验证：
+本地验收覆盖以下合同；历史失败实验按原源码离线核对，不能使用新检查点合同恢复旧实验。真实模型筛选质量和完整调查仍需新实验验证：
 
 1. 路由表每个操作的schema、实际执行分支和可观察结果一致；直接分支不误调mini-agent。
 2. mini-agent看到实际内容；主Agent收到节点/事件原文及必要端点，分数和统计语义不变。
 3. 查询范围、子阅读范围、主展示范围不混淆；空候选、未选中、未处理和处理失败可区分。
 4. 未选中原文、旧筛选结果和移出context的材料都能通过返回的入口读回；续页不扩范围。
 5. 巨大唤醒ID列表不再通过memory视图重复进入context；context中只有一份滚动摘要。
-6. 同进程续读保持材料身份、已完成进度和主输入一致；子调用用量、错误反馈、GPU限制与学习轨迹实际消费闭环。
+6. 恢复前后材料身份、进度和主输入一致；子调用用量、错误反馈、GPU限制与学习轨迹实际消费闭环。
 7. 使用有明确调查目标的片段比较直接阅读与筛选，检查关键证据和反证是否丢失，不能只以压缩比例或训练loss判断正确。
 8. mini-agent模型、GPU和context命令行参数均到达实际消费者；不同容量独立派生绝对预算，不继承主Agent过大的显式上限；两端分页都满足各自模型的实际模板计数。
-9. 所有角色产物位于同一`outputs/<dataset>/agent/<exp_name>/`内，mini-agent写入分类下的mini-agent目录，主Agent产物不被覆盖；设备白名单、模型检查和服务清理链路完整。
+9. 所有角色产物位于同一`outputs/<dataset>/agent/<exp_name>/`内，mini-agent写入分类下的mini-agent目录，主Agent产物不被覆盖；设备白名单、模型检查、服务清理和恢复链路完整。
 
 验证优先使用已有一次性产物和批量统计，不新增逐节点/逐事件的热路径检查或非核心公开审计脚本。历史实验保留原源码与冻结配置；新协议不能覆盖解释旧产物。
 
-## 14. 生命周期与当前验收入口
+## 14. 2026-12-02生命周期修正与验收入口
 
 本节对应真实调用入口；验证范围及尚未验证的环境见文末，不以文档声明替代测试。案件目录及全文索引复用case_view，只输出保留材料计数和read_memory(operation=materials)入口；显式materials读取按原保留页分页，可按record_ids选择，同一记录多页不会被合并成未读整卡。按所选成员释放，任务切换只改变展示资格，不删除来源。
 
 检测器导航仅展示查询、记录和分页定位；与当前结果的重叠用节点/事件数量表达，不输出逐成员关联清单。context按read_memory页额度展示，并发放真实detector_queries续页；read_memory(operation=detector_queries)可显式读取历史导航。完整原始成员继续通过read_records读取。
 
-完整主调用顺序为：模型返回→登记实际展示→校验和事务预演→提交memory→执行工具→接收证据/更新焦点任务→记录查询→关闭决策轨迹→更新内存中的窗口计时。成功advance_time在完整决策结束后保存窗口统计，再开放下一窗并匹配唤醒；不导出完整环境、记忆或模型恢复快照。
+完整主调用的提交顺序为：模型返回→登记实际展示→校验和事务预演→提交memory→执行工具→接收证据/更新焦点任务→记录查询→关闭决策轨迹→保存主检查点（含memory、environment、主模型和mini-agent状态）。成功advance_time先保存pending_advance检查点，再开放下一窗、匹配唤醒并保存window_start检查点。页内筛选不单独提交。恢复只使用主检查点引用的子状态，归档未提交尾部；同窗已提交调用不重做。
 
-新实验默认主Agent262144、mini-agent131072；容量可独立覆盖，输出比例独立，实际值保存在冻结配置中。旧实验产物和精确历史源码保留。
+新实验默认主Agent262144、mini-agent131072；容量可独立覆盖，输出比例独立。既有实验保留其冻结容量。检查点合同6.0拒绝旧形状混入；旧实验使用精确历史源码。
 
-本地合成验证覆盖真实APTDetectionAgent.step、ActionValidator、环境工具执行、MemoryController事务和报告保存：固定响应的完整调查与mini-agent续读对照、普通决策不导出完整环境快照、事务失败回滚、摘要延续、Ctrl-C清理、检测器缓存复用、完整结果复用以及RL奖励排除未来预取窗口。模型与检测评分使用本地替身，不代表真实模型质量、GPU性能或完整训练通过。
+本地验证已覆盖真实APTDetectionAgent.step、ActionValidator、环境工具执行、MemoryController事务与实际JSON检查点写入：连续工具调用后检查提交序号/计数；制造主/mini-agent未提交尾部后重新装配恢复，确认context一致且已提交筛选不重做；在advance_time提交与开放下一窗之间中断，确认pending_advance恢复不重做工具；累计摘要替换后随下一完整调用提交、恢复只保留一份活动摘要；已结束错误调用的显式resume保留原成本并进入后续决策。模型响应与外部检测器数据源使用本地替身，不代表真实模型质量、服务器GPU性能或完整RL训练通过。
 
 压缩后重建与首次构建使用同一分页路径，避免历史缩短后却因关闭工具结果分页而停止。历史查询保留实际raw_read入口；导航的原查询页元数据不登记为本轮已读原文。
 
-本次调查不保存恢复检查点。验证记录中的历史恢复测试不作为当前功能；当前SFT样本转换和RL奖励读取使用保留的轨迹、最终运行信息及实际窗口统计。
+截至本次本地验证，11项生命周期/恢复回归通过，包括共享模型服务的主/mini-agent请求序号恢复；另有工具协议、路由、GPU限定和原生SFT/RL模板回归通过。共享服务时只在主policy快照保存请求序号，子状态不重复覆盖。
 
-## 已落实的候选页与同进程续读
+## 已落实的候选页与中断恢复
 
 语义筛选候选页只按mini-agent实际输入token容量动态组装，不设置固定候选条数上限；底层按tool_limits读取块，完整请求装得下就继续合并下一块。下一块超预算时通过查询续页继续，精确读取和主Agent原文回读保持原tool_limits。查询续页恢复原information_need、查询参数、读取粒度及可见边界。
 
-筛选页内成功批次保留索引和processed进度。后续批次失败时仍交付已选原文，标记selection_complete=false；resume_selection或结果页next_page_token恢复当前页，source_continuation进入下一查询页，raw_read回读已取得的原文。这三个入口不能混用。selection_progress保留在路由进程内；同进程续读当前页不重新筛选成功批次，进程结束后不支持恢复。原始查询的下一页不因本页mini-agent完成而自动读取。
+筛选页内成功批次保留索引和processed进度。后续批次失败时仍交付已选原文，标记selection_complete=false；resume_selection或结果页next_page_token恢复当前页，source_continuation进入下一查询页，raw_read回读已取得的原文。这三个入口不能混用。父检查点持久化selection_progress；恢复当前页不重新筛选成功批次。原始查询的下一页不因本页mini-agent完成而自动读取。
 
 请求过长时分别检查空候选请求和单候选请求。前者提示缩短需求或查询范围，后者标出冻结来源页中无法完整筛选的候选位置，交主 Agent 通过 `raw_read` 核对。已完成批次继续有效。格式纠正优先附加错误说明，装不下附加消息时使用原系统模板中的格式要求重新尝试，重试次数沿用既有配置。
 
-主 Agent 上下文装配已采用估算选页和最终精确计数，工具合同与历史前缀复用，详见 memory.md。该改动不自动覆盖本方案中 ToolRoute 的 mini-agent 候选块合并计数，后者保持原实现。
+
+## 2026-12-06：1206 进程概览与冻结分组
+
+本次保留现有 11 个工具名，在 query_entity_events 增加 operation=overview；read_records(result_ref) 共用分组原文读取，启用 mini 时额外传 information_need 才触发全组相关性筛选。不增加 process_overview 等公开工具名，它们只是实现函数。
+
+调用链为 registry → query_graph → process_overview → DatasetAdapter.process_activity → group_page；筛选链为 ToolRoute.invoke → select_group → select_batches → group_page。后端按对端节点、关系、方向计数，保存首末时间及按 (event_ns, edge_id) 排序的首个原始事件。children 仅包括向外 EVENT_CLONE；不是全部进程间关系。flows 按原始 netflow UUID 区分，不合并端口或掩盖 NA。files 同时提供逐关系子组。成员按原始 UUID 排序，操作按关系、方向排序。
+
+分组冻结查询范围、可见边界、序号和完整成员。首次展开 flow_distribution 通信目录，原始 flows 和其他组返回定位与全量统计；统计不代表主模型已经阅读所有成员。分页单位是 counterpart 成员，不是事件。无 information_need 的读取不调用 mini；筛选只投影原始成员，不改写事实，不判定恶意。原始组和筛选组使用不同定位，筛选中断保留成功批次，已有选中列表不原地改变。展示裁剪继续绑定同一个冻结列表。旧 events/neighbors 的查询、样例顺序和页合同保持原实现。
+
+overview_groups 保存于同次调查的环境状态中；当前1206没有完整调查恢复入口，本次不新增无人消费的恢复字段或宣称提供断点恢复。实际交付的页和 mini 请求仍由原 trace 路径记录。新工具协议不回写历史实验；训练导出使用实际请求中注册的 schema 和原始工具消息，不添加第二套工具协议或编排框架。
+
+依据：Anthropic 2025-09-11《Writing effective tools for agents》，Choosing the right tools、Returning meaningful context、Optimizing tool responses、Running an evaluation：https://www.anthropic.com/research/writing-tools-for-agents 。沿用按调查问题设计返回、限定职责和真实任务评价；具体 APT 分组及冻结分页为本项目实现。DuckDB arg_min 使用显式复合排序键，避免同时间事件的样例由执行顺序决定：https://duckdb.org/docs/stable/sql/functions/aggregates 。
+
+2026-12-06 后续已实现：events/neighbors 增加 peer_node_uuids 硬过滤；正常画像改为一次完整统计；通信目录按原始地址和目的端口汇总，并保留原始流节点下钻。仍不通过强制降低 mini 保留比例解决检索问题，未删除工具。
+
+
+## 2026-12-06：精准检索与通信目录
+
+`peer_node_uuids` 仅用于实体 events/neighbors：outgoing 为 node_uuid→peer，incoming 为 peer→node_uuid，both 为二者并集，自环不重复计数。schema、工具参数、计数、邻居汇总与稳定事件分页共用 DatasetAdapter._event_filter，过滤发生在 mini 之前。UUID 指原始节点，不是网络地址。省略参数保持原范围；空数组不属于公开合法输入。
+
+`compare_normal_profile` 使用 outgoing_profile 一次按原始目的索引及关系聚合，按频次计算 event_count、fanout、rarity 和 destination_novelty，缓存同范围的统计。rarity 使用与正常参考训练相同的关系频次加权公式，与逐事件浮点累加可能有尾数差异。移除 profile_event_read_limit 和分页请求分支，不保留无人消费的旧配置。processed_events=total_events、truncated=false 表示已统计全范围；参考缺失、特征不可计算及查询时长不匹配仍由 compare_reference 判定不可比较。该统计卡不携带未展示的原始事件ID，事件明细通过已有查询工具读取。
+
+`flow_distribution` 是 overview 的通信目录，不是新工具或新的实体类型。目录按原始 src_addr、dst_addr、dst_port 的精确值分组，按规范JSON键稳定排序；不规范化缺失值、NA或端口，不把图事件方向改写为网络连接方向。每行显示原始流节点数、事件数、首末时间及按关系/方向的统计，并返回 member_read。member_read 使用 read_records 读取冻结的原始UUID、完整网络属性和代表事件；原始 flows 定位仍可直接读取。
+
+目录页、原始成员页和 mini 筛选命中共用 group_page 及既有游标。目录只返回 distribution，不生成虚构的EvidenceCard或节点；下钻的原始成员才生成证据卡。mini 对目录的候选单位是通信组，对原始成员的候选单位仍是节点。展示裁剪保留目录续页，未显示的成员不能当作已经进入模型输入。read_records 仅能读取数据集提供的证据元数据，不能返回 XML 等文件的字节内容。
+
+设计依据沿用 Anthropic《Writing effective tools for agents》(2025-09-11) 中按问题选择工具、明确职责与返回有效上下文的原则；SQL采用DuckDB已有GROUP BY/count/min/max机制及原始索引映射，不接入新的Agent框架。正常训练参考和检测器未改；工具schema变化会自然进入新运行的模型请求和训练轨迹，旧实验仍用其冻结源码读取，不把旧分页参数加入新协议兼容分支。
+
+
+调查笔记和任务来源可引用已展示的成功查询，例如 `{"query_ref":"CALL-000181"}`。可用 `read_memory(operation="query_receipt", query_ref=...)` 读取原查询及其已展示的返回。引用仅说明该次查询的实体、时间、关系、筛选和分页范围。当前页为空或没有异常候选不能证明整个时间范围没有事件。恶意告警仍需引用已展示的 EV。正常画像参考可用性见公开状态的 `schema.normal_reference_available`。
+
+进程 overview 仅适用于 subject，file 和 netflow 可使用 neighbors 或 events。异常详情的 score_target 标明评分粒度和原始对象，本页事件还会展示交互对端。模型工具参数从严格执行合同派生，记忆操作显式选择 operation，批量推进的每一项并列提供 tool_name 和 arguments。
+
+
+调查工作视图按发现维护笔记，同一结论仅扩展已验证范围时按原 note_id 修订，历史版本由既有记录保存。已释放窗口的判别问题保持 ready，只有依赖未来数据的任务才进入 waiting。后续平静窗口不能关闭历史链条缺口。
+
+完整筛完的来源页通过 selection.excluded_event_counts 报告被排除的逐事件候选关系和数量，仅报告非零项。分组、邻居和异常卡的单位不同，不换算成原始事件数。中断页保留进度与 raw_read，续读完成后按整页计算。
+
+告警复核读取当前数据能力和所引交付。每个未获支持的节点返回 gap_type：queryable 表示可查询，uncited_record 需要已知记录定位，unavailable 表示数据源不提供。复核看不到完整查询史，不能断言从未查过。按节点反馈后仍按原事务原子提交。
+
+告警复核提示词统一位于 `apt_detection_agent/prompts/alert_review.txt`，由 `ContextBuilder.build_alert_review` 通过缓存的 `load_prompt` 加载，响应合同继续由上下文构造器根据实际提案派生。
+
+
+复核模板按证据边界、参与判断、缺口处理和决策输出组织。每个问题增加 issue_type（participation 或 claim_precision）和 next_step。事实措辞过度须指出可支持的替代表达；不可取得的遥测须给出降格主张、现有审计替代观察或保留假设的出口。复核请求传入本次注册表的实体查询、记录读取、记忆读取和实体搜索合同，避免自行编造参数名。原子提交规则仍适用，措辞修正也由主模型重提。
+
+任务完成指引要求核对目标范围与已查成员、剩余分页和未决分支。因果链可支持协同参与者，不要求各节点重复同一攻击行为，也不按父子关系自动判恶意。上述为通用规则，不使用实验节点、地址或标签。

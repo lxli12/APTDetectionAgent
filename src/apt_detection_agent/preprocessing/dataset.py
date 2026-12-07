@@ -167,6 +167,10 @@ class DatasetAdapter:
     # 原方法源日排除两端时刻；已选事件总体内的回放窗口仍采用左闭右开区间。
     SOURCE_DAY_SQL = "(e.timestamp_rec > ? AND e.timestamp_rec < ?)"
 
+    EDGE_ID_SQL = "('edge:' || e.event_uuid || ':' || lpad(e._id::text,20,'0'))"
+    EVENT_FROM_SQL = "event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id"
+    ARG_MIN_N_LIMIT = 1000000
+
     production = True
 
     NODE_SQL = """SELECT node_uuid, hash_id, index_id, 'file' AS kind, to_json(struct_pack(path := path))::VARCHAR AS attrs FROM file_node_table
@@ -199,6 +203,18 @@ class DatasetAdapter:
     def iter_scan(self, start, end, batch_size=10000):
         """对整个时间范围只执行一次有序查询，分批产生事件。"""
         return self._read(windows.Visibility(end), start, end, stream=True, batch_size=batch_size)
+
+    def evaluation_nodes(self):
+        """复用回放条件和双端点连接，批量提取完整测试范围的节点 UUID。"""
+        start = min(lo for lo, _ in self.date_intervals)
+        end = max(hi for _, hi in self.date_intervals)
+        where, params = self._event_filter(windows.Visibility(end), start, end)
+        sql = f"""WITH selected AS MATERIALIZED (
+            SELECT s.node_uuid AS src_uuid, d.node_uuid AS dst_uuid
+            FROM {self.EVENT_FROM_SQL} WHERE {where}
+        ) SELECT src_uuid FROM selected UNION SELECT dst_uuid FROM selected"""
+        with self.connection.execute(sql, params) as cursor:
+            return sorted("node:" + row[0] for row in cursor)
 
     def active_nodes(self, visible, start, end, seeds):
         """一次查询返回指定实体中在时间范围内活动的节点。"""
@@ -236,6 +252,7 @@ class DatasetAdapter:
         node_types=(),
         dst_addr=None,
         exclude_dst_ports=(),
+        peer_node_uuids=(),
     ):
         """在当前可见范围内按实体、方向、关系及网络属性查询事件。"""
         return self._read(
@@ -250,10 +267,11 @@ class DatasetAdapter:
             node_types=node_types,
             dst_addr=dst_addr,
             exclude_dst_ports=exclude_dst_ports,
+            peer_node_uuids=peer_node_uuids,
         )
 
     def count_events(
-        self, visible, start, end, seeds=None, direction="both", relations=(), node_types=(), dst_addr=None, exclude_dst_ports=()
+        self, visible, start, end, seeds=None, direction="both", relations=(), node_types=(), dst_addr=None, exclude_dst_ports=(), peer_node_uuids=()
     ):
         """统计同一可见范围及过滤条件下的事件数，不加载正文。"""
         return self._read(
@@ -266,8 +284,67 @@ class DatasetAdapter:
             node_types=node_types,
             dst_addr=dst_addr,
             exclude_dst_ports=exclude_dst_ports,
+            peer_node_uuids=peer_node_uuids,
             count_only=True,
         )
+
+    def neighbor_activity(self, visible, start, end, uuid, direction, relations, example_limit, peer_node_uuids=()):
+        """一次聚合邻居关系，按首次事件顺序返回完整统计和有界样例。"""
+        where, params = self._event_filter(visible, start, end, {uuid}, direction, relations, peer_node_uuids=peer_node_uuids)
+        event = "struct_pack(edge_id := edge_id, src_uuid := src_uuid, dst_uuid := dst_uuid, relation := relation, event_ns := event_ns, source_row_key := source_row_key)"
+        # DuckDB 的 N 版本限制来自官方 minmax_n_helpers.hpp；大 K 保留原正整数配置语义。
+        if example_limit < self.ARG_MIN_N_LIMIT:
+            examples = f"arg_min({event}, row(event_ns, edge_id), ?)"
+            params.append(example_limit)
+        else:
+            examples = f"list({event} ORDER BY event_ns, edge_id)"
+        sql = f"""WITH hits AS (
+            SELECT CASE WHEN 'node:' || s.node_uuid = ? THEN 'node:' || d.node_uuid ELSE 'node:' || s.node_uuid END neighbor,
+                   {self.EDGE_ID_SQL} edge_id, 'node:' || s.node_uuid src_uuid, 'node:' || d.node_uuid dst_uuid,
+                   e.operation relation, e.timestamp_rec event_ns, e._id::VARCHAR source_row_key
+            FROM {self.EVENT_FROM_SQL} WHERE {where}
+        ) SELECT neighbor, relation, count(*), min(event_ns), max(event_ns), {examples}
+          FROM hits GROUP BY neighbor, relation ORDER BY min(row(event_ns, edge_id))"""
+        with self.connection.execute(sql, [uuid, *params]) as cursor:
+            yield from cursor
+
+    def process_activity(self, visible, interval, uuid):
+        """复用事件范围约束，先按原始索引聚合，再补对端节点属性。"""
+        where, params = self._event_filter(visible, interval["start"], interval["end"])
+        index = str(self._nodes[uuid][0])
+        sql = f"""WITH hits AS (
+            SELECT IF(e.src_index_id = ?, e.dst_index_id, e.src_index_id) peer,
+                   e.src_index_id = ? outgoing, e.operation, e.timestamp_rec, {self.EDGE_ID_SQL} edge_id
+            FROM event_table e WHERE {where} AND (e.src_index_id = ? OR e.dst_index_id = ?)
+        ), grouped AS (
+            SELECT peer, outgoing, operation, count(*) n, min(timestamp_rec) first_ns,
+                   max(timestamp_rec) last_ns, arg_min(edge_id, (timestamp_rec, edge_id)) edge_id
+            FROM hits GROUP BY peer, outgoing, operation
+        ) SELECT n.node_uuid, n.kind, g.operation, g.outgoing, g.n, g.first_ns, g.last_ns, g.edge_id
+          FROM grouped g JOIN nodes n ON n.index_id::text = g.peer ORDER BY n.node_uuid, g.operation, g.outgoing"""
+        with self.connection.execute(sql, [index, index, *params, index, index]) as cursor:
+            yield from cursor
+
+    def outgoing_profile(self, visible, interval, uuid):
+        """一次聚合出向活动，返回关系和目的节点频次及真实事件时间范围。"""
+        where, params = self._event_filter(visible, interval["start"], interval["end"])
+        index = str(self._nodes[uuid][0])
+        sql = f"""WITH grouped AS (
+            SELECT e.dst_index_id peer, e.operation relation, count(*) n,
+                   min(e.timestamp_rec) first_ns, max(e.timestamp_rec) last_ns
+            FROM event_table e WHERE {where} AND e.src_index_id = ?
+            GROUP BY e.dst_index_id, e.operation
+        ) SELECT 'node:' || d.node_uuid, g.relation, g.n, g.first_ns, g.last_ns
+          FROM grouped g JOIN nodes d ON d.index_id::text = g.peer ORDER BY d.node_uuid, g.relation"""
+        relations, destinations = {}, {}
+        first = last = None
+        with self.connection.execute(sql, [*params, index]) as cursor:
+            for peer, relation, count, start, end in cursor:
+                relations[relation] = relations.get(relation, 0) + count
+                destinations[peer] = destinations.get(peer, 0) + count
+                first = start if first is None else min(first, start)
+                last = end if last is None else max(last, end)
+        return {"relation_counts": relations, "destination_counts": destinations, "first_seen": first, "last_seen": last}
 
     def node(self, uuid, visible):
         """直接读取批量节点映射，用首次出现时间限制公开可见性。"""
@@ -317,8 +394,23 @@ class DatasetAdapter:
         count_only=False,
         stream=False,
         batch_size=10000,
+        peer_node_uuids=(),
     ):
         """用同一组过滤条件执行稳定分页或精确计数。"""
+        where, params = self._event_filter(visible, start, end, seeds, direction, relations, after, source_pks, node_types, dst_addr, exclude_dst_ports, peer_node_uuids)
+        if count_only:
+            sql = f"SELECT COUNT(*) FROM {self.EVENT_FROM_SQL} WHERE {where}"
+            with self.connection.execute(sql, params) as cursor:
+                return cursor.fetchone()[0]
+        sql = f"SELECT {self.EDGE_ID_SQL},s.node_uuid,d.node_uuid,e.operation,e.timestamp_rec,e._id FROM {self.EVENT_FROM_SQL} WHERE {where} ORDER BY e.timestamp_rec,{self.EDGE_ID_SQL}"
+        if limit is not None and not stream:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._iter_edges(sql, params, batch_size)
+        return rows if stream else list(rows)
+
+    def _event_filter(self, visible, start, end, seeds=None, direction="both", relations=(), after=None, source_pks=None, node_types=(), dst_addr=None, exclude_dst_ports=(), peer_node_uuids=()):
+        """共用事件读取、计数和邻居聚合的可见范围及筛选条件。"""
         where = ["e.timestamp_rec >= ?", "e.timestamp_rec < ?", "list_contains(?, e.operation)"]
         if direction not in ("both", "forward", "backward"):
             raise ValueError("invalid edge direction")
@@ -330,19 +422,21 @@ class DatasetAdapter:
             params.append(source_pks)
         where.append("(" + " OR ".join(self.SOURCE_DAY_SQL for _ in self.date_intervals) + ")")
         params += [x for pair in self.date_intervals for x in pair]
-        key = "('edge:' || e.event_uuid || ':' || lpad(e._id::text,20,'0'))"
         if after:
-            where.append(f"(e.timestamp_rec > ? OR (e.timestamp_rec = ? AND {key} > ?))")
+            where.append(f"(e.timestamp_rec > ? OR (e.timestamp_rec = ? AND {self.EDGE_ID_SQL} > ?))")
             params += [after[0], after[0], after[1]]
         if seeds is not None:
             raw = [s.removeprefix("node:") for s in seeds]
+            peers = [p.removeprefix("node:") for p in peer_node_uuids]
             clauses = []
-            if direction in ("both", "forward"):
-                clauses.append("list_contains(?, s.node_uuid)")
-                params.append(raw)
-            if direction in ("both", "backward"):
-                clauses.append("list_contains(?, d.node_uuid)")
-                params.append(raw)
+            for mode, anchor, counterpart in (("forward", "s", "d"), ("backward", "d", "s")):
+                if direction in ("both", mode):
+                    clause = f"list_contains(?, {anchor}.node_uuid)"
+                    params.append(raw)
+                    if peers:
+                        clause += f" AND list_contains(?, {counterpart}.node_uuid)"
+                        params.append(peers)
+                    clauses.append("(" + clause + ")")
             where.append("(" + " OR ".join(clauses) + ")")
         if node_types:
             where.append("(list_contains(?, s.kind) OR list_contains(?, d.kind))")
@@ -363,16 +457,7 @@ class DatasetAdapter:
                 endpoints.append("(" + " AND ".join(filters) + ")")
             where.append("(" + " OR ".join(endpoints) + ")")
 
-        if count_only:
-            sql = f"SELECT COUNT(*) FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)}"
-            with self.connection.execute(sql, params) as cursor:
-                return cursor.fetchone()[0]
-        sql = f"SELECT {key},s.node_uuid,d.node_uuid,e.operation,e.timestamp_rec,e._id FROM event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id WHERE {' AND '.join(where)} ORDER BY e.timestamp_rec,{key}"
-        if limit is not None and not stream:
-            sql += " LIMIT ?"
-            params.append(limit)
-        rows = self._iter_edges(sql, params, batch_size)
-        return rows if stream else list(rows)
+        return " AND ".join(where), params
 
     def _iter_edges(self, sql, params, batch_size):
         """在独立游标中流式转换事件，消费结束或提前关闭时释放查询。"""

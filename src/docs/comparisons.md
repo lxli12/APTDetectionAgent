@@ -12,9 +12,9 @@
 6. **模型与情报**：系统 baseline 的 LLM 从项目 `models.yaml` 注册表按命令行选择，所有角色的实际模型与生成配置冻结保存。CTI 的许可范围作为实验条件，不与权重或评价规则混合；允许目标攻击情报的结果必须单列，比较方法获得相同情报条件。禁用 CTI 时不加载情报库、不开放检索工具，也不在提示词示例中保留目标攻击答案。
 7. **实现与环境**：保留作者模型、特征、损失及有依据的超参数；缺失项明确标明补充来源。所有组件使用外层统一环境，不覆盖当前 Python、Torch/CUDA、PyG 版本。公式检查、小样本闭环、真实 CUDA 执行和完整数据实验分开报告，不能由导入成功推断实验效果。
 
-调查输入的版本差异：新版在每个窗口发布后、主 Agent 选工具前，公开各 detector 的整窗异常候选数和本窗查询进度。旧版本只公开评分行数与处理状态。比较调查成本和检测效果时记录这一输入差异。第 84 窗已用冻结评分与真实查询回执本地回放至模型请求；该验证只覆盖输入展示。
+本次仅合入 `src_27b_26120504` 的 baseline／detector 链路；项目 Agent 保留 `src_26120302_1206_3` 的窗口工具历史、发现索引、邻居聚合和恢复语义，不以服务器 Agent 的旧实现覆盖。以下原有上游机制说明来自合入版本；其历史验证不自动视为本次组合后的验证。
 
-执行细节见 [detector 协议](detector-experiment-protocol.md)、[系统架构](architecture.md) 和 [工具协议](tools.md)。新增方法时，本文是必更新的比较记录。
+执行细节见 [detector 协议](detector-experiment-protocol.md)、[仓库结构](repository-layout.md) 和 [工具协议](tools.md)。新增方法时，本文是必更新的比较记录。
 
 ## 评估结果的含义与位置
 
@@ -102,16 +102,16 @@
 ```bash
 # 复用已准备的正常共享图；训练模型留在准备/训练实验中。
 bash scripts/eval_base_llm.sh train --baseline provseek \
-  --datasets_name theia_e3 --prepare_path 26112802 --exp_name provseek_fit
+  --datasets_name theia_e3 --prepare_path 26112802
 bash scripts/eval_base_llm.sh train --baseline provagent \
-  --datasets_name theia_e3 --prepare_path 26112802 --exp_name provagent_fit --gpu 5
+  --datasets_name theia_e3 --prepare_path 26112802 --gpu 5
 
 # ProvSeek 两个 CTI 组，共用同一 AE。
 bash scripts/eval_base_llm.sh --baseline provseek \
-  --datasets_name theia_e3 --prepare_path provseek_fit --exp_name ps_no_cti \
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name ps_no_cti \
   --llm-model glm-5.3 --protocol streaming --cti disabled
 bash scripts/eval_base_llm.sh --baseline provseek \
-  --datasets_name theia_e3 --prepare_path provseek_fit --exp_name ps_cti \
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name ps_cti \
   --llm-model glm-5.3 --protocol streaming --cti allowed --cti-archive /path/to/provseek-anonymous-DDDD.zip
 
 # OCR 完整系统：复用已完成的 detector 测试评分，不重新训练。
@@ -122,7 +122,7 @@ bash scripts/eval_base_llm.sh --baseline ocr_apt \
 # 保留原向量检索时用 --retrieval vector，并提供配置对应的嵌入 API 密钥。
 
 bash scripts/eval_base_llm.sh --baseline provagent \
-  --datasets_name theia_e3 --prepare_path provagent_fit --exp_name pa_offline \
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name pa_offline \
   --llm-model glm-5.3 --protocol offline
 
 # 单独重评已经完整结束的调查，不重跑 detector 或 LLM。
@@ -137,7 +137,7 @@ outputs/<dataset>/
 ├── <prepare_or_fit>/                  共享准备与冻结训练资源，原布局不变
 │   └── artifacts/<method>/            model、features、state、calibration
 └── baselines/<exp_name>/              与 agent/<exp_name> 平行，互不覆盖
-    ├── artifacts/<method>/            universe；ProvSeek allowed 的 CTI
+    ├── artifacts/<method>/            ProvSeek allowed 的 CTI；不保存方法专属 universe
     ├── results/<method>/              config.yaml、run.json、resources.json、metrics.json、TP/FP/FN CSV
     ├── predictions/<method>/          investigation.json、report.md、window-*.json、detector/
     ├── traces/<method>/calls/win-*/    call-*.json：真实模型输入、响应、用量与耗时
@@ -149,15 +149,15 @@ outputs/<dataset>/
 
 目录都从 `MethodPaths` 与 `paths.yaml` 的 outputs 根派生，不在每个方法重复维护路径。`run.json` 的 complete 只在全测试段结束、结果和资源保存成功后写入；失败保留现场，不能评价成完整运行。目前 baseline 不支持断点续跑，重跑使用新实验名。`true-positive-nodes.csv` 只保存 TP，与现有 detector 口径相同，不是所有预测阳性节点。
 
-## 环境与验证状态
+## 合入来源版本的环境与历史验证记录
 
 2026-12-04只读核对学校服务器：Python3.11.18、glibc2.31、Torch2.10.0+cu128、PyG2.8.1、NumPy2.2.6、Gensim4.4.0、transformers5.20.2、LlamaIndex Core0.14.25；smolagents 及其声明依赖 markdownify、duckduckgo-search 未安装，后两者列入安装输入，但不启用网页搜索工具。阿里云、清华 smolagents simple 索引均返回200且包含1.6.0。未安装依赖、未上传源码、未运行真实实验。
 
 统一环境安装输入为 `requirements-baselines.txt`，递归引用基础依赖，仅补齐实际使用的框架；保留现有正确版本，不安装作者旧 Conda 环境，不新增 DGL/Faiss/CUDA 扩展。OCR-APT 全文模式与 ProvAgent 不需要额外的 smolagents 或嵌入 API；ProvSeek 才加载 smolagents。读取到镜像和版本元数据不等于完整依赖解析、CUDA执行或真实实验已验证。
 
-本地使用临时依赖目录进行小样本功能验证，不修改项目或服务器环境：ProvSeek 的真实 AE 训练、作者特征与 MSE 对照、真实 smolagents 角色循环，以及 CTI 开/关乘 streaming/offline 四组均通过；ProvAgent 的词向量、对比训练、原型推理、正常参照读取与四角色调查闭环通过；OCR-APT 的已有评分分片读取、原生报告阶段、显式恶意节点投影通过。三种方法均接入现有独立评估并保存分类产物，离线 TTD 不伪造时间。LLM 响应和嵌入 API 在这些测试中受控替代，合成图不代表真实检测效果。
+合入来源版本记录过下列小样本功能验证（本次未重新执行这些完整链路）：ProvSeek 的真实 AE 训练、作者特征与 MSE 对照、真实 smolagents 角色循环，以及 CTI 开/关乘 streaming/offline 四组均通过；ProvAgent 的词向量、对比训练、原型推理、正常参照读取与四角色调查闭环通过；OCR-APT 的已有评分分片读取、原生报告阶段、显式恶意节点投影通过。三种方法均接入现有独立评估并保存分类产物，离线 TTD 不伪造时间。LLM 响应和嵌入 API 在这些测试中受控替代，合成图不代表真实检测效果。
 
-另已核对原生 SentenceSplitter 与向量检索、定向 GNN 均值公式、分块最近邻与全距离计算的一致性、评价函数拆分前后的结果一致性、共用训练命令的暂存发布和已有权重保留。OCR 原生后端以真实 `WindowResult` 数据结构替代后端进程检查接线与遥测保存，未执行 CUDA。调查轮数耗尽会失败；失败运行在读取标签前被评价入口拒绝。脚本帮助入口、Shell 语法、Python 语法与新模块中文文档字符串检查通过。
+来源版本还记录过原生 SentenceSplitter 与向量检索、定向 GNN 均值公式、分块最近邻与全距离计算的一致性、评价函数拆分前后的结果一致性、共用训练命令的暂存发布和已有权重保留。OCR 原生后端以真实 `WindowResult` 数据结构替代后端进程检查接线与遥测保存，未执行 CUDA。调查轮数耗尽会失败；失败运行在读取标签前被评价入口拒绝。脚本帮助入口、Shell 语法、Python 语法与新模块中文文档字符串检查通过。
 
 尚未验证学校环境完整依赖安装、真实模型 API、自管 vLLM、原生 OCR CUDA 推理和全量数据实验。尤其不能将本地 CPU 闭环或服务器包版本核对视为这些验证已完成。
 
@@ -167,4 +167,16 @@ DUPIN 和 ProvX 仍未接入：原方法包含攻击标注训练，与当前 ben
 
 ## Agent 调查能力描述（2026-12-05）
 
-默认 VELOX、ORTHRUS、NODLINK、MAGIC 的 spec.description 按实际评分对象、可补充的调查信息和证据回查方式重写。保留原作者模型、特征、正常训练/校准、窗口及冻结资源、输出粒度和评分公式，独立 detector 与 baseline 对齐协议不变；共享数据、划分、CTI 权限与评价口径沿用本文。变化仅作用于新准备实验的 Agent 可见能力文字及 system/tool 调查约定，未宣称攻击类型专长或实测互补增益；历史实验读取其冻结描述。局部模拟只验证目录到上下文的调用链、工具合同和已提交输出，不代表真实模型/生产数据效果。
+来源版本中 VELOX、ORTHRUS、NODLINK、MAGIC 的 spec.description 按实际评分对象、可补充的调查信息和证据回查方式重写。保留原作者模型、特征、正常训练/校准、窗口及冻结资源、输出粒度和评分公式，独立 detector 与 baseline 对齐协议不变；共享数据、划分、CTI 权限与评价口径沿用本文。变化仅作用于新准备实验的 Agent 可见能力文字及 system/tool 调查约定，未宣称攻击类型专长或实测互补增益；历史实验读取其冻结描述。局部模拟只验证目录到上下文的调用链、工具合同和已提交输出，不代表真实模型/生产数据效果。
+
+## 2026-12-07 统一总体及本地合入范围
+
+唯一生产入口是 `data_process.sh` 的共享准备阶段，输出 `outputs/<dataset>/<prepare_path>/artifacts/shared/universe.json`。Agent、detector、ProvSeek、ProvAgent、OCR-APT 的正式评价读取同一份纯 UUID 列表；通用评价入口使用 `--prepare_path`，不再接收任意 `--universe` 路径。完整测试日期、关系白名单、原始索引和源日边界复用回放数据读取，不用方法内部采样或调查实际覆盖节点改变评价总体。评价不改变原有训练、校准、CTI 权限、预测投影及节点／攻击／告警／时延定义。
+
+用户确认 baseline 权重统一位于原共享准备目录，取消独立训练实验目录：ProvSeek／ProvAgent 训练使用 `--prepare_path`，不接受 `--exp_name`；运行和评价使用保存的同一 `prepare_path`。OCR-APT 系统复用 detector 的缓存或冻结原生推理。训练、完整模型调查和学习奖励的运行时可见状态不因共享总体改变。
+
+已有纯 UUID 总体直接复用；缺失时 `--universe-only` 只读测试 Parquet 并补总体，不重做数据处理、特征化和训练。detector `--evaluate-only` 只读取已有评分、窗口及资源记录重算效果指标，不启动推理或改写原资源成本。历史结果保留，格式不同的实验用精确归档源码，不新增旧路径回退。
+
+本次验证范围单独记录于开发流程；服务器完整训练、GPU 推理、真实外部模型生成、CTI API 和嵌入服务未因代码合入而重新验证，不把已有报告或历史验证当作本次实验结果。
+
+本次保留本目录 `configs/agent.yaml` 的默认 detector 选择：VELOX、ORTHRUS、OCR-APT、NODLINK；合入 ProvFusion 注册不会自动替换 Agent 的选择、提示词、消息协议、采样或恢复机制。仅补齐 baseline 模型适配函数和可选日志位置。实际本地验证及所用依赖差异见 [开发流程](development.md#2026-12-07-本地验证范围)。

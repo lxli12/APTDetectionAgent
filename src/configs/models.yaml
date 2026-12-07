@@ -1,6 +1,6 @@
 # 模型接入与容量元数据；运行统一预算始终来自 agent.yaml。
 models:
-  deepseek-v4-pro:
+  deepseek-flash:
     policy:
       # 模型来源类型：api调用服务接口，local读取本地权重。
       kind: api
@@ -8,11 +8,11 @@ models:
       # 服务 API 基础地址。
       base_url: https://api.deepseek.com
       # 推理模型名称。
-      model: DeepSeek-V4-Pro
+      model: deepseek-flash
       # 实际发送给供应商 API 的模型名。
-      wire_model: deepseek-v4-pro
+      wire_model: deepseek-flash
       # 预期的响应模型名称，用于核对身份。
-      reported_model: deepseek-v4-pro
+      reported_model: deepseek-flash
       # 不可变模型版本；null 表示未获得固定版本。
       snapshot: null
       # 模型版本性质，例如 rolling_api 表示滚动 API。
@@ -23,24 +23,29 @@ models:
       supports_seed: false
       # 历史摘要响应格式；调查使用原生工具调用。
       summary_response_mode: json_object
+      temperature: 1.0
       generation_options:
-        # 供应商支持的推理强度档位。
-        reasoning_effort: max
+        # Flash 官方默认思考强度；思考模式不发送无效的温度参数。
+        reasoning_effort: high
+        top_p: 1.0
       version_evidence:
         # 模型或来源配置的官方依据地址。
-        source_url: https://api-docs.deepseek.com/api/create-chat-completion/
+        source_url: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
         # 版本证据核对日期。
-        verified_on: '2026-10-16'
+        verified_on: '2026-12-06'
         # 该版本证据或服务的已知限制。
         limitation: Provider alias is rolling; record actual response model and fingerprint.
     context:
+      model_info:
+        context_window: 1048576
+        max_output_tokens: 393216
       tokenizer:
         # backend：tokenizer 实现后端。
         backend: huggingface
         # 分词器模型名或编码名称。
-        name: deepseek-ai/DeepSeek-V4-Pro
+        name: '@model_root/llm-models/DeepSeek-V4.1-Flash-1017-tokenizer'
         # 加载模型或分词器时使用的版本，可固定到提交哈希。
-        revision: main
+        revision: null
   glm-5.3:
     policy:
       kind: api
@@ -60,9 +65,11 @@ models:
       # 单次逻辑请求最多尝试30次：首次请求加最多29次网络重试。
       retry_limit: 29
       summary_response_mode: json_object
+      temperature: 1.0
       # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
       generation_options:
         reasoning_effort: max
+        top_p: 0.95
       version_evidence:
         source_url: https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
         verified_on: '2026-11-29'
@@ -95,11 +102,20 @@ models:
       snapshot: null
       version_kind: rolling_api
       api_key_env: DASHSCOPE_API_KEY
-      temperature: 0.7
+      # 397B 官方建议与 27B/35B/4B 不同，按该型号独立维护。
+      temperature: 0.6
       summary_response_mode: json_object
       supports_seed: false
       generation_options:
+        top_p: 0.95
+        top_k: 20
+        presence_penalty: 0.0
+        repetition_penalty: 1.0
+      # 百炼兼容接口未声明 min_p，不向该服务发送未支持的参数。
+      non_thinking_generation_options:
+        temperature: 0.7
         top_p: 0.8
+        presence_penalty: 1.5
       kind: api
       thinking_parameter: enable_thinking
     context:
@@ -111,7 +127,7 @@ models:
     policy: &local_policy
       # 模型来源类型；本地模型统一使用vLLM。
       kind: local
-      # 普通Agent生成后端；vllm由run管理本机独立服务，服务设置写入本次冻结配置。
+      # 普通Agent生成后端；vllm由run管理本机独立服务，恢复时保持冻结值。
       backend: vllm
       # 本地基础模型路径；运行前必须指定真实路径。
       base_model_path: '@models.student'
@@ -151,16 +167,32 @@ models:
       tokenizer: {}
   qwen3.5-27b:
     <<: *local_model
-    policy:
+    policy: &qwen35_policy
       <<: *local_policy
       base_model_path: '@models.qwen35_27b'
+      # 9B、27B、35B-A3B、4B 官方通用采样；总容量与输出预算仍由 Agent 统一派生。
+      temperature: 1.0
+      generation_options:
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 1.5
+        repetition_penalty: 1.0
+      non_thinking_generation_options:
+        temperature: 0.7
+        top_p: 0.8
+  qwen3.5-9b:
+    <<: *local_model
+    policy:
+      <<: *qwen35_policy
+      base_model_path: '@models.student'
   qwen3.5-35b-a3b:
     <<: *local_model
     policy:
-      <<: *local_policy
+      <<: *qwen35_policy
       base_model_path: '@models.qwen35_35b'
   qwen3.5-4b:
     <<: *local_model
     policy:
-      <<: *local_policy
+      <<: *qwen35_policy
       base_model_path: '@models.qwen35_4b'

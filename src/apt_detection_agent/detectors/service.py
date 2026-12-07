@@ -184,11 +184,8 @@ class FrozenDetectorRegistry:
         inputs = [e.edge_id for e in edges]
         input_ref = digest(inputs)
         published = {}
-        anomaly_counts = {}
         for key, (rows, _) in zip(ids, results):
             compact = []
-            count = 0
-            threshold = self.artifacts[key]["threshold"]
             for original in rows:
                 row = dict(original)
                 event = row.get("score_event_time", row["event_ns"])
@@ -196,9 +193,7 @@ class FrozenDetectorRegistry:
                     raise ValueError("detector output violates current window")
                 row.pop("required_edge_ids", None)
                 row.update(required_input_ref=input_ref, available_ns=end_ns)
-                count += score_is_anomalous(row, threshold)
                 compact.append(row)
-            anomaly_counts[key] = count
             published[key] = compact
         self.rows = published
         self.end = end_ns
@@ -218,7 +213,6 @@ class FrozenDetectorRegistry:
                     "input_state": "complete",
                     "pending_events": 0,
                     "new_score_rows": len(self.rows[key]),
-                    "anomaly_candidates": anomaly_counts[key],
                     **({"input_coverage": info["input_coverage"]} if "input_coverage" in info else {}),
                 }
                 for key, (_, info) in zip(ids, results)
@@ -274,26 +268,21 @@ class FrozenDetectorRegistry:
         meta = self.templates[detector_id]
         artifact = self.artifacts[detector_id]
         cache_key = (detector_id, start, end, boundary, tuple(entity_types or ()))
-        if getattr(self, "_query_boundary", None) != boundary:
-            self._query_boundary, self._query_candidates = boundary, {}
+        if getattr(self, "_query_boundary", None) != self.end:
+            self._query_boundary, self._query_candidates = self.end, {}
         if cache_key not in self._query_candidates:
-            rows = (
-                self.score_store.rows(detector_id, start, end, boundary)
-                if getattr(self, "score_store", None) is not None
-                else self.rows[detector_id]
-            )
-            candidates = []
-            for row in rows:
-                event = row.get("score_event_time", row["event_ns"])
-                if not start <= event < end or row["available_ns"] > boundary:
-                    continue
-                if not score_is_anomalous(row, artifact["threshold"]):
-                    continue
-                if entity_types and not any(node_type(n) in entity_types for n in row["node_uuids"]):
-                    continue
-                anomaly_id = "ANOM-" + digest({"detector": detector_id, "artifact": self.artifact_hashes[detector_id], "row": row})[7:27]
-                candidates.append((-row["score"], anomaly_id, row))
-            self._query_candidates[cache_key] = sorted(candidates, key=lambda x: x[:2])
+            whole = self._query_candidates.get((detector_id, start, end, boundary, ()))
+            if entity_types and whole is not None:
+                self._query_candidates[cache_key] = [
+                    item for item in whole if any(node_type(n) in entity_types for n in item[2]["node_uuids"])
+                ]
+            else:
+                rows = (
+                    self.score_store.rows(detector_id, start, end, boundary)
+                    if getattr(self, "score_store", None) is not None
+                    else self.rows[detector_id]
+                )
+                self._query_candidates[cache_key] = self._rank_candidates(detector_id, rows, start, end, boundary, entity_types, node_type)
         candidates = self._query_candidates[cache_key]
         with measured("detector.query_rank_materialize"):
             ranked = candidates[offset : offset + limit] if limit is not None else candidates[offset:]
@@ -331,6 +320,38 @@ class FrozenDetectorRegistry:
                     )
                 )
         return (cards, len(candidates)) if include_total else cards
+
+    def prepare_discovery(self, start, end, history_start):
+        """为独立窗口视图建立整窗索引，概览仅取各来源的首条定位信息。"""
+        self._query_boundary = end
+        self._query_candidates = {}
+        overview = {}
+        for key, rows in self.rows.items():
+            if history_start is not None:
+                rows = (row for row in rows if row.get("event_time_min", row["event_ns"]) >= history_start)
+            ranked = self._rank_candidates(key, rows, start, end, end)
+            self._query_candidates[key, start, end, end, ()] = ranked
+            entry = {"anomaly_count": len(ranked)}
+            if ranked:
+                _, record_id, row = ranked[0]
+                entry["first_candidate"] = {"record_id": record_id, "score": row["score"], "first_node_uuid": next(iter(row["node_uuids"]), None)}
+            overview[key] = entry
+        return overview
+
+    def _rank_candidates(self, detector_id, rows, start, end, boundary, entity_types=None, node_type=None):
+        """沿用检测器原生异常标志、可见时间和分数排序生成候选。"""
+        candidates = []
+        for row in rows:
+            event = row.get("score_event_time", row["event_ns"])
+            if not start <= event < end or row["available_ns"] > boundary:
+                continue
+            if not score_is_anomalous(row, self.artifacts[detector_id]["threshold"]):
+                continue
+            if entity_types and not any(node_type(n) in entity_types for n in row["node_uuids"]):
+                continue
+            anomaly_id = "ANOM-" + digest({"detector": detector_id, "artifact": self.artifact_hashes[detector_id], "row": row})[7:27]
+            candidates.append((-row["score"], anomaly_id, row))
+        return sorted(candidates, key=lambda x: x[:2])
 
     def _window_scores(self, key, start, end):
         """顺序消费评分流，跨窗口保留游标，不重新扫描历史分片。"""

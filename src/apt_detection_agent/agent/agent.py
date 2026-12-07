@@ -11,17 +11,21 @@ from pathlib import Path
 import time
 from urllib.error import HTTPError
 
-from apt_detection_agent.agent.context import ContextBudgetExceeded
+import jsonschema
+
+from apt_detection_agent.agent.context import AlertReviewConfig, ContextBudgetExceeded
+from apt_detection_agent.agent.model_adapter import CONTEXT_PROTOCOL, history_assistant
 from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
+from apt_detection_agent.agent.memory.retrieval import freeze_fragment
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.trace import detector_resources, durations, preparation_resources, tool_use_report, window_report, write_alert_versions
 from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.environment.tools.registry import ToolRegistry
-from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings, summary_target_tokens
-from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error
+from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings
+from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error, PublicValidationError
 from apt_detection_agent.utils.runtime import ResourceMeter
 from apt_detection_agent.utils.storage import digest, durable_json, utc_time
 
@@ -43,6 +47,7 @@ class RunState:
     window_segment_started: float | None = None
     agent_elapsed_seconds: float = 0.0
     compaction_seconds: float = 0.0
+    alert_review_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
 
 
@@ -60,6 +65,7 @@ class APTDetectionAgent:
         ablations=None,
         memory_config=None,
         model_name=None,
+        alert_review=None,
     ):
         """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
         self.env, self.policy, self.output = env, policy, Path(output)
@@ -67,13 +73,18 @@ class APTDetectionAgent:
         self.memory_factory = memory_factory
         self.validator = validator
         self.memory_config = memory_config or {}
+        self.alert_review = AlertReviewConfig.model_validate(alert_review or {}).model_dump()
         self.model_name = model_name or getattr(policy, "model", type(policy).__name__)
         self.state = None
         self._recorder = None
         self.task = None
         self.builder = context_builder
         self.execution_devices = None
+        self._logged_queries = set()
+        self._logged_window = None
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
+        self.alert_review["enabled"] = self.alert_review["enabled"] and not self.ablations["no_alert_review"]
+        self.builder.alert_review_enabled = self.alert_review["enabled"]
         self.builder.ablations = self.ablations
 
     def reset(self, task):
@@ -130,12 +141,12 @@ class APTDetectionAgent:
 
     def _initialize_run(self, task):
         """装配全新调查，绑定记忆读取和轨迹记录，不导出恢复快照。"""
-        if task.start_window != 1:
-            raise ValueError("new investigations must start at window 1")
         if any((self.paths.traces / name).exists() for name in ("calls", "trace.json")):
             raise ValueError("run output exists; start a new investigation directory")
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
+            "context_protocol": CONTEXT_PROTOCOL,
+            "alert_review": self.alert_review,
             "context_budget": self.builder.token_budget,
             "compaction": self.builder.compaction_identity,
             "model_context": self.builder.model_context,
@@ -153,7 +164,7 @@ class APTDetectionAgent:
         recorder = EventRecorder(
             self.paths.traces,
             task.run_id,
-            {**task.resource_hashes, "policy": self.policy.policy_ref, "ablations": digest(self.ablations)},
+            {**task.resource_hashes, "policy": self.policy.policy_ref, "context_protocol": CONTEXT_PROTOCOL, "ablations": digest(self.ablations)},
             model_name=self.model_name,
             model_context=self.builder.model_context,
             episode_id=task.episode_id or f"{task.partition}/windows/{task.start_window:06d}+{task.window_count or 'all'}",
@@ -191,6 +202,7 @@ class APTDetectionAgent:
             {
                 "response": output.decision,
                 "raw_response": output.raw_response,
+                "native_message": output.native_message,
                 "context_ref": parent,
                 "usage": output.usage,
                 "provider_metadata": output.provider_metadata,
@@ -207,6 +219,7 @@ class APTDetectionAgent:
         observation = {**observation, "loop_control": run.loop_control.observation(task.budgets)}
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
+        review_before = run.alert_review_seconds
         try:
             context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
         except ContextBudgetExceeded as exceeded:
@@ -234,7 +247,7 @@ class APTDetectionAgent:
             not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
-            while self._summarize_context(run, allow_summary_only=False):
+            if self._summarize_context(run, soft=True):
                 before_tokens = context["serialized_token_count"]
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
@@ -246,11 +259,6 @@ class APTDetectionAgent:
                     env.stop("context_budget", "token")
                     return
                 self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
-                if context["serialized_token_count"] <= self.builder.token_budget * self.builder.compaction["target_ratio"]:
-                    break
-                if context["serialized_token_count"] >= before_tokens:
-                    logger.info("本次摘要未缩短输入，不连续重复压缩；原始记录保留")
-                    break
         if env.done:
             return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
@@ -259,6 +267,7 @@ class APTDetectionAgent:
             "decision_start", {"context": context, "step_index": env.decisions - run.initial_decisions, "memory_version": memory.version}
         )
         response = None
+        output = None
         decision = None
         policy_meta = {}
         result = None
@@ -284,12 +293,16 @@ class APTDetectionAgent:
             env.record_input_tokens(context["serialized_token_count"] if charged_input is None else charged_input)
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
-            # 校验和事务预演均成功后，先提交记忆，再执行同名工具或其他读取动作。
+            review = self._review_alerts(run, decision, parent)
+            # 合同、事务预演和必要的告警复核通过后才允许真实记忆提交。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
             stage = "tool"
-            observation = env.step(decision.action, memory_committed=bool(decision.memory_ops))
+            observation = env.step(decision._prepared_action, memory_committed=bool(decision.memory_ops))
             result = env.last_result
+            if review:
+                result.payload["alert_review"] = review
+                observation = env.observe()
             if result.status == "ok":
                 selection = result.payload.get("selection", {})
                 if selection.get("selection_complete") is False and selection.get("feedback"):
@@ -333,6 +346,10 @@ class APTDetectionAgent:
                     parent,
                 )
                 observation = self._error_observation("policy_error" if stage == "policy" else "runtime_error", exc)
+        finally:
+            if decision is not None and decision._prepared_memory is not None:
+                decision._prepared_memory.close()
+                decision._prepared_memory = None
         if policy_seconds is None:
             policy_seconds = time.perf_counter() - policy_started
         alert_versions = memory.alert_history[alert_offset:]
@@ -345,11 +362,118 @@ class APTDetectionAgent:
             requested=response,
             result_ref=recorder.result_reference(result.status == "invalid" and not result.feedback["tool_executed"]) if result else None,
             memory_changes=memory_changes,
+            model_message=history_assistant(output.raw_response, output.native_message) if output is not None else None,
         )
         self._complete_step(
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
-            run.compaction_seconds - compaction_before, alert_versions,
+            run.compaction_seconds - compaction_before, alert_versions, run.alert_review_seconds - review_before,
         )
+
+    def _review_alerts(self, run, decision, parent):
+        """复核预演中实际会保存的新增及改判版本，避免同批中间版本绕过复核。"""
+        if not self.alert_review["enabled"] or decision._prepared_memory is None:
+            return
+        proposals = []
+        changes = decision._prepared_memory.alert_history[len(run.memory.alert_history):]
+        previous = dict(run.memory.alerts)
+        for alert in changes:
+            aid = alert["alert_id"]
+            prior = previous.get(aid, {})
+            previous[aid] = alert
+            if alert["status"] != "active":
+                continue
+            existing = {node["node_uuid"]: node for node in prior.get("nodes", [])}
+            changed = [node for node in alert["nodes"] if node["node_uuid"] not in existing or any(node[field] != existing[node["node_uuid"]][field] for field in ("reason", "sources"))]
+            if changed:
+                proposals.append({"case_id": alert["case_id"], "alert_id": aid, "alert_version": alert["version"], "operation": "update" if prior else "publish", "summary": alert["summary"], "review_nodes": changed})
+        if not proposals:
+            return
+        context = self.builder.build_alert_review(run.memory, proposals, run.observation["schema"],
+                                                  {name: {"description": spec.description, "parameters": spec.input_schema} for name, spec in self.env.registry.specs.items()
+                                                   if name in {"query_entity_events", "read_records", "read_memory", "search_observed_entities", "compare_normal_profile"}})
+        def proposal_key(items):
+            """忽略本次自动生成的告警版本标识，严格比较提交内容和依据。"""
+            return digest([{k: v for k, v in item.items() if k != "alert_version" and (k != "alert_id" or item["operation"] == "update")} for item in items])
+
+        key = proposal_key(proposals)
+        cached = run.memory.pending_alert_reviews.get(key)
+        output = None
+        started = time.perf_counter()
+        error = None
+        accepted = False
+        requested = False
+        attempts = []
+        review = None
+        reuse = bool(cached and cached.get("status") in {"correction_ready", "awaiting_correction"} and (cached.get("review") or {}).get("verdict") == "allow")
+        if reuse:
+            review = cached["review"]
+        else:
+            for attempt in range(self.alert_review["retry_limit"] + 1):
+                try:
+                    if context["serialized_token_count"] > context["token_budget"]:
+                        error = "EVIDENCE_REVIEW_UNAVAILABLE: evidence exceeds the shared input budget; Retain the proposal and retrieve bounded exact evidence before retrying."
+                        break
+                    requested = True
+                    output = self.policy.act(context)
+                    failure = generation_error(output.decision)
+                    attempts.append({"attempt": attempt + 1, "response": output.decision, "raw_response": output.raw_response,
+                                     "usage": output.usage, "provider_metadata": output.provider_metadata, "generation_error": failure})
+                    if failure:
+                        error = "EVIDENCE_REVIEW_UNAVAILABLE: " + str(failure) + " The proposal remains pending review."
+                        continue
+                    errors = list(jsonschema.Draft202012Validator(context["decision_schema"]).iter_errors(output.decision))
+                    if errors:
+                        feedback = " ".join(dict.fromkeys(str(public_validation_error(exc, prefix=("review",))) for exc in errors))
+                        error = "EVIDENCE_REVIEW_UNAVAILABLE: invalid reviewer result; " + feedback + " Retry the same proposal."
+                        context = self.builder.alert_review_retry(context, feedback)
+                        continue
+                    review = output.decision
+                    error = None
+                    break
+                except Exception as exc:
+                    error = "EVIDENCE_REVIEW_UNAVAILABLE: reviewer request failed; Retry the pending proposal after resolving the reported service failure."
+                    attempts.append({"attempt": attempt + 1, "error_type": type(exc).__name__, "error": str(exc)})
+        if review is not None:
+            accepted = review["verdict"] == "allow" and (not review["corrections"] or reuse)
+            if not accepted:
+                error = "EVIDENCE_REVIEW: proposal requires evidence or explicit correction; " + json.dumps(review, ensure_ascii=False, separators=(",", ":")) + " Resolve participation gaps with cited observations. For allow with wording suggestions, resubmit the unchanged proposal to commit your wording, or submit the exact corrections to adopt them."
+        if accepted:
+            run.memory.pending_alert_reviews.pop(key, None)
+            for sibling in ("original_key", "corrected_key"):
+                if cached and cached.get(sibling):
+                    run.memory.pending_alert_reviews.pop(cached[sibling], None)
+            decision._prepared_memory.pending_alert_reviews = copy.deepcopy(run.memory.pending_alert_reviews)
+        else:
+            pending = {"status": ("awaiting_correction" if review["verdict"] == "allow" else "needs_evidence") if review is not None else "unavailable",
+                       "proposals": proposals, "review": review, "retry": "Resubmit the complete proposal after following the review feedback."}
+            pending["read"] = freeze_fragment(run.memory, pending)["read"]
+            run.memory.pending_alert_reviews[key] = pending
+            if review is not None and review["verdict"] == "allow" and review["corrections"]:
+                corrected = copy.deepcopy(proposals)
+                replacements = {item["node_uuid"]: item["replacement_reason"] for item in review["corrections"]}
+                for proposal in corrected:
+                    for node in proposal["review_nodes"]:
+                        if node["node_uuid"] in replacements:
+                            node["reason"] = replacements[node["node_uuid"]]
+                confirmation = {**copy.deepcopy(review), "corrections": []}
+                confirmed = {
+                    "status": "correction_ready", "original_key": key, "proposals": corrected, "review": confirmation,
+                    "retry": "Submit these exact corrected reasons with the same participants, summary and sources to confirm the correction.",
+                }
+                confirmed["read"] = freeze_fragment(run.memory, confirmed)["read"]
+                corrected_key = proposal_key(corrected)
+                pending["corrected_key"] = corrected_key
+                run.memory.pending_alert_reviews[corrected_key] = confirmed
+        elapsed = time.perf_counter() - started
+        run.alert_review_seconds += elapsed
+        run.recorder.append("alert_review", {"context": context, "proposals": proposals, "accepted": accepted, "model_requested": requested,
+                            "response": review if review is not None else output.decision if output is not None else None, "raw_response": output.raw_response if output is not None else getattr(self.policy, "last_raw_response", None) if requested else None,
+                            "usage": output.usage if output is not None else {}, "provider_metadata": output.provider_metadata if output is not None else {},
+                            "error": error, "policy_seconds": elapsed, "attempts": attempts, "reused_review": reuse}, parent)
+        logger.info("告警批量复核%s｜告警提案=%s｜耗时=%.2f秒", "通过" if accepted else "未通过", len(proposals), elapsed)
+        if not accepted:
+            raise PublicValidationError(error)
+        return review
 
     def _record_compaction_effect(self, run, before_tokens, after_tokens):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""
@@ -363,7 +487,7 @@ class APTDetectionAgent:
             self.env.replay.sequence, before_tokens, after_tokens, released,
         )
 
-    def _summarize_context(self, run, *, allow_summary_only=True):
+    def _summarize_context(self, run, *, soft=False, window_boundary=False):
         """调用模型摘要连续历史，原动作、反馈和正式记忆均不覆盖。"""
         if self.ablations["no_history_compaction"] or self.ablations["no_action_history"]:
             return False
@@ -373,16 +497,46 @@ class APTDetectionAgent:
             {**run.observation, "loop_control": run.loop_control.observation(self.task.budgets)},
             memory,
             self.env.registry,
-            result_presenter=self.env.present_result, allow_summary_only=allow_summary_only,
+            result_presenter=self.env.present_result,
+            window_boundary=window_boundary,
         )
         if prepared is None:
             return False
         context, end, first_index = prepared
-        first = context["body"]["scope"]["first_decision_id"]
-        last = context["body"]["scope"]["last_decision_id"]
+        scope = context["body"]["scope"]
+        limit = self.builder.compaction["max_summary_tokens"]
+        if not soft:
+            if end == first_index and not scope.get("next_action_offset"):
+                # 硬超限时只重压旧摘要必须取得进展，避免无法恢复调查。
+                limit = min(limit, sum(self.builder.count(row["text"]) for row in state["segments"]) - 1)
+            return limit >= 0 and self._summary_round(run, context, end, first_index, limit) is not None
+
+        # 仅统计本批实际发给模型的动作和旧摘要正文，分母在三轮内保持不变。
+        visible = json.loads(context["messages"][-1]["content"])
+        actions = visible["actions"]
+        source_tokens = self.builder.count(json.dumps(actions, ensure_ascii=False, separators=(",", ":"))) if actions else 0
+        source_tokens += sum(self.builder.count(row["summary"]) for row in visible["relevant_summaries"])
+        target = int(source_tokens * self.builder.compaction["batch_target_ratio"])
+        rounds = self.builder.compaction["soft_round_limit"]
+        body = context["body"]
+        for number in range(1, rounds + 1):
+            context = self.builder.compaction_input(body, target=target)
+            length = self._summary_round(run, context, end, first_index, limit, target=target)
+            if length is None:
+                return number > 1
+            logger.info("软阈值摘要第%d/%d轮通过｜初始材料=%d｜本轮正文=%d｜停止目标≤%d token", number, rounds, source_tokens, length, target)
+            if length <= target:
+                break
+            body = {"scope": scope, "previous_summary": state["segments"][0]["text"]}
+        return True
+
+    def _summary_round(self, run, context, end, first_index, limit, *, target=None):
+        """生成一轮摘要并在本轮内纠错，返回已保存的正文长度或失败标记。"""
+        memory = run.memory
+        state = memory.summaries["history"]
         provenance = {
-            "first_decision_id": first,
-            "last_decision_id": last,
+            "first_decision_id": context["body"]["scope"]["first_decision_id"],
+            "last_decision_id": context["body"]["scope"]["last_decision_id"],
             "start_index": first_index,
             "window_start": None,
         }
@@ -391,7 +545,7 @@ class APTDetectionAgent:
             provenance["summary_id"] = f"SUMMARY-{state['calls']:06}"
             provenance["call_type"] = "summary"
             if context["serialized_token_count"] > context["token_budget"]:
-                return False
+                return None
             started = time.perf_counter()
             logger.info(
                 "窗口%s｜正在压缩历史｜摘要=%s｜尝试=%s｜摘要请求输入 token=%s",
@@ -415,25 +569,29 @@ class APTDetectionAgent:
                     },
                 )
                 logger.warning("历史摘要请求失败，保留已验证状态：%s", exc)
-                return False
+                return None
             elapsed = time.perf_counter() - started
             run.compaction_seconds += elapsed
             response = output.decision
-            accepted = (
+            valid_format = (
                 isinstance(response, dict)
                 and set(response) == {"summary"}
                 and isinstance(response["summary"], str)
-                and self.builder.count(response["summary"]) <= self.builder.compaction["max_summary_tokens"]
             )
-            previous = memory.summaries.get("history", {}).get("segments", [])
-            if accepted and end == first_index and not context["body"]["scope"].get("next_action_offset") and self.builder.count(response["summary"]) >= sum(self.builder.count(row["text"]) for row in previous):
-                accepted = False
-                error = "LENGTH_LIMIT: recompressing 'previous_summary' must reduce its token count, remove repetition and preserve unresolved work."
-            elif accepted:
+            length = self.builder.count(response["summary"]) if valid_format else None
+            accepted = valid_format and length <= limit
+            retry_target = target
+            if accepted:
                 error = None
-            elif isinstance(response, dict) and set(response) == {"summary"} and isinstance(response["summary"], str):
-                target = summary_target_tokens(self.builder.compaction)
-                error = f"LENGTH_LIMIT: summary contains {self.builder.count(response['summary'])} tokens, exceeding {self.builder.compaction['max_summary_tokens']}; shorten the supplied summary to about {target} tokens."
+            elif valid_format:
+                retry_target = min(limit, length // 2)
+                error = (
+                    f"LENGTH_LIMIT: current summary: {length} tokens; maximum for this round: {limit}. "
+                    f"Reduce the current text by at least 50%, to {retry_target} tokens or fewer."
+                )
+                if target is not None:
+                    retry_target = min(retry_target, target)
+                logger.info("摘要长度未通过｜%s", error)
             else:
                 error = generation_error(response) or 'FORMAT_ERROR: expected exactly {"summary":"..."}; return one complete JSON object.'
             run.recorder.append(
@@ -462,11 +620,11 @@ class APTDetectionAgent:
             )
             if accepted:
                 memory.save_summary({**provenance, "scope": context["body"]["scope"], "text": response["summary"]}, end)
-                return True
+                return length
             if attempt < self.builder.compaction["retry_limit"]:
-                context = self.builder.compaction_retry(context, error, response)
+                context = self.builder.compaction_retry(context, error, response, target=retry_target)
         logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史，由实际输入容量决定能否继续", self.builder.compaction["retry_limit"] + 1)
-        return False
+        return None
 
     def _error_observation(self, reason, original):
         """取得终止观察；清理失败时保留原始异常。"""
@@ -478,7 +636,7 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
-    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=()):
+    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=(), alert_review_seconds=0.0):
         """保存决策轨迹并更新内存中的窗口耗时。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
@@ -492,19 +650,29 @@ class APTDetectionAgent:
             "context_seconds": context_seconds,
             "policy_seconds": policy_seconds,
             "compaction_seconds": compaction_seconds,
+            "alert_review_seconds": alert_review_seconds,
         }
         meter.decision(record["elapsed_seconds"], policy_meta)
         recorder.append("decision_end", record, parent)
         if result and result.status == "tool_error":
             logger.error("Tool execution failed: %s %s", result.tool_name, result.error)
 
+        arguments = decision.action.arguments if decision else {}
+        tool_name = result.tool_name if result else "未执行"
+        if self._logged_window != env.replay.sequence:
+            self._logged_queries.clear()
+            self._logged_window = env.replay.sequence
+        signature = (tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+        repeated = signature in self._logged_queries
+        if result and result.status == "ok" and tool_name in {"query_detector", "query_entity_events", "read_audit_events", "read_records", "compare_normal_profile"} and not arguments.get("page_token"):
+            self._logged_queries.add(signature)
         usage = format_generation_usage(policy_meta)
         logger.info(
             "窗口%s/%s｜决策%s｜工具=%s｜结果=%s｜耗时=%.2f秒%s",
             env.replay.sequence,
             len(env.replay.windows),
             env.decisions - run.initial_decisions,
-            format_tool_name(result.tool_name if result else "未执行", decision.action.arguments if decision else {}),
+            format_tool_name(tool_name, arguments, result, run.observation.get("window"), repeated),
             result.status if result else env.reason,
             record["elapsed_seconds"],
             "｜" + usage if usage else "",
@@ -543,10 +711,9 @@ class APTDetectionAgent:
             return []
         memory, recorder, env = run.memory, run.recorder, self.env
         prior = memory.version
-        before = {name: copy.deepcopy(getattr(memory, name)) for name in ("notes", "tasks", "alerts")}
-        memory.transaction(
-            decision.memory_ops, env, set(context["included_record_ids"]), decision.decision_id, env.decisions - run.initial_decisions
-        )
+        changes = decision._prepared_memory.investigation_records[len(memory.investigation_records):]
+        memory.commit_preview(decision._prepared_memory)
+        decision._prepared_memory = None
         recorder.append(
             "memory_transaction",
             {
@@ -561,10 +728,10 @@ class APTDetectionAgent:
         )
 
         return [
-            {"kind": name, "record_id": key, "case_id": value["case_id"], **({"state": value["state"]} if "state" in value else {})}
-            for name, prior_records in before.items()
-            for key, value in getattr(memory, name).items()
-            if prior_records.get(key) != value
+            {"kind": name, "record_id": row["record_id"], "case_id": value["case_id"], **({"state": value["state"]} if "state" in value else {})}
+            for row in changes
+            if (name := row["collection"]) in {"notes", "tasks", "alerts"}
+            if (value := row["value"]) is not None
         ]
 
     def _ingest_result(self, run, result, parent):
@@ -619,12 +786,33 @@ class APTDetectionAgent:
     def _open_next_window(self, run):
         """保存当前窗口统计后开放新窗口，维持调查的时间可见边界。"""
         env, memory = self.env, run.memory
-        self._update_window_timing(run, completed=True)
-        self._save_window_timings(run)
         if self.task.window_count is not None and env.replay.sequence >= (self.task.start_window + self.task.window_count - 1):
+            self._update_window_timing(run, completed=True)
+            self._save_window_timings(run)
             env.stop("window_range_complete")
             run.observation = env.observe()
             return
+        if env.replay.sequence >= len(env.replay.windows):
+            self._update_window_timing(run, completed=True)
+            self._save_window_timings(run)
+            env.stop("stream_exhausted")
+            run.observation = env.observe()
+            return
+        if not self.ablations["no_action_history"] and not self.ablations["no_history_compaction"]:
+            target = max(0, len(memory.queries) - 1)
+            while memory.summaries.get("history", {}).get("count", 0) < target:
+                if not self._summarize_context(run, window_boundary=True):
+                    self._update_window_timing(run)
+                    self._save_window_timings(run)
+                    env.stop("window_handoff_error")
+                    run.observation = env.observe()
+                    logger.error("跨窗交接失败；原始消息和已有摘要已保留，未开放下一窗")
+                    return
+            memory.begin_window()
+        elif self.ablations["no_action_history"]:
+            memory.begin_window()
+        self._update_window_timing(run, completed=True)
+        self._save_window_timings(run)
         run.observation = env.open_next_window()
         run.meter.close_window(env.previous_window_finished_monotonic)
         if not env.done:
@@ -662,7 +850,7 @@ class APTDetectionAgent:
             "done": env.done,
             "status": (
                 "failed"
-                if env.reason in {"policy_error", "runtime_error", "tool_error", "summary_error"}
+                if env.reason in {"policy_error", "runtime_error", "tool_error", "summary_error", "window_handoff_error"}
                 else ("completed" if env.reason in {"stream_exhausted", "window_range_complete"} else "stopped")
             ),
             "termination_reason": env.reason,
@@ -698,6 +886,7 @@ class APTDetectionAgent:
         for role, usage in totals["models"].items():
             models[role] = {k: v for k, v in usage.items() if v is not None} if usage["calls"] else {"calls": 0}
         models["summary"]["failures"] = totals["summary_failures"]
+        models["alert_review"]["rejections"] = totals["alert_review_rejections"]
         effects = totals["compaction_effects"]
         models["summary"]["context_increases"] = sum(e["released_tokens"] < 0 for e in effects)
         if getattr(env, "tool_route", None):
@@ -758,20 +947,25 @@ class APTDetectionAgent:
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
         fields = ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_seconds")
-        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary")}
+        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary", "alert_review")}
         totals = {"models": models, "summary_failures": 0, "compaction_effects": [],
-                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": []}
+                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": [], "alert_review_rejections": 0}
         for event in events:
             payload, kind = event["payload"], event["kind"]
-            if kind in {"llm", "context_compaction"}:
-                role = "decision" if kind == "llm" else "summary"
+            if kind in {"llm", "context_compaction", "alert_review"}:
+                role = {"llm": "decision", "context_compaction": "summary", "alert_review": "alert_review"}[kind]
                 model = models[role]
+                if role == "alert_review":
+                    totals["alert_review_rejections"] += not payload["accepted"]
+                    if not payload["model_requested"]:
+                        continue
                 model["calls"] += 1
                 for key in fields:
                     value = payload.get("usage", {}).get(key)
                     model[key] = model[key] + value if model[key] is not None and value is not None else None
                 if role == "summary":
                     totals["summary_failures"] += not payload["accepted"]
+                if role != "decision":
                     models[role]["policy_seconds"] += payload.get("policy_seconds", 0)
             elif kind == "decision_end":
                 if "context_seconds" in payload:

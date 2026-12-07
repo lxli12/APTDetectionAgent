@@ -23,17 +23,18 @@ RETRY_BUSINESS_CODES = frozenset({"1302", "1305"})
 
 @dataclass(frozen=True)
 class ModelResponse:
-    """适配器已解析的跨组件响应；业务校验由 Validator 执行。"""
+    """保存解析动作、原始响应和官方原生消息，业务校验由 Validator 执行。"""
 
     decision: dict
     raw_response: Any = None
     usage: dict = field(default_factory=dict)
     provider_metadata: dict = field(default_factory=dict)
     token_trace: dict | None = None
+    native_message: dict | None = None
 
 
 class Model(Protocol):
-    """统一远程 API 和本地策略的生成接口。"""
+    """统一远程 API 和本地策略的生成及恢复接口。"""
 
     policy_ref: dict | str
 
@@ -47,19 +48,36 @@ class Model(Protocol):
         """重置一次调查的策略状态。"""
         ...
 
+    def snapshot(self) -> dict | None:
+        """导出继续生成所需的策略状态。"""
+        ...
+
+    def restore(self, state: dict | None, events: list[dict]) -> None:
+        """恢复后端策略状态并接入已提交调用记录。"""
+        ...
+
     def close(self) -> None:
         """释放策略持有的外部资源。"""
         ...
 
 
 class StatelessPolicy:
-    """无采样状态的模型实现。"""
+    """无采样状态的模型实现；恢复时明确拒绝非空状态。"""
 
     last_raw_response = None
 
     def reset(self, task):
-        """清空上一响应。"""
+        """清空上一响应，无需恢复采样状态。"""
         self.last_raw_response = None
+
+    def snapshot(self):
+        """无状态策略不产生随机状态快照。"""
+        return None
+
+    def restore(self, state, events):
+        """无状态策略只接受空采样快照。"""
+        if state is not None:
+            raise ValueError("stateless policy received sampling state")
 
     def close(self):
         """无常驻模型资源需要释放。"""
@@ -82,6 +100,7 @@ class APIClient(StatelessPolicy):
         reported_model=None,
         supports_seed=False,
         generation_options=None,
+        non_thinking_generation_options=None,
         version_kind="provider_snapshot",
         request_timeout_seconds=None,
         request_timeout_limit_seconds=None,
@@ -131,7 +150,11 @@ class APIClient(StatelessPolicy):
         self.reported_model = reported_model or snapshot
         self.supports_seed = supports_seed
         self.generation_options = dict(generation_options or {})
-        allowed = {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort", "top_p", "chat_template_kwargs", "stop_token_ids", "ignore_eos"}
+        self.non_thinking_generation_options = dict(non_thinking_generation_options or {})
+        sampling = {"top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"}
+        if set(self.non_thinking_generation_options) - {"temperature", *sampling}:
+            raise ValueError("unsupported non-thinking sampling option")
+        allowed = {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort", "chat_template_kwargs", "stop_token_ids", "ignore_eos", *sampling}
         if set(self.generation_options) - allowed:
             raise ValueError("unsupported provider generation option")
         if "enable_thinking" in self.generation_options and type(self.generation_options["enable_thinking"]) is not bool:
@@ -160,6 +183,7 @@ class APIClient(StatelessPolicy):
             "retry_max_delay_seconds": self.retry_max_delay_seconds,
             "retry_backoff_factor": self.retry_backoff_factor,
             "temperature": temperature,
+            "non_thinking_generation_options": self.non_thinking_generation_options,
             "max_tokens": max_tokens,
             "summary_response_mode": summary_response_mode,
             "wire_model": self.wire_model,
@@ -252,6 +276,7 @@ class APIClient(StatelessPolicy):
             self.summary_response_mode,
             self.generation_options,
             SEED if self.supports_seed else None,
+            self.non_thinking_generation_options,
         )
         request = urllib.request.Request(
             self.base_url + "/chat/completions",

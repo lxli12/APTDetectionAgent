@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 按必填数据集、方法、GPU 编号和实验名测试一个冻结检测器；不同 tmux 结果互不覆盖。
+# 测试冻结检测器；--evaluate-only 只评价现有评分，不需要 GPU。
 set -euo pipefail
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"

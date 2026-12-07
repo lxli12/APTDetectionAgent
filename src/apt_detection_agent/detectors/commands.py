@@ -22,6 +22,7 @@ def detectorctl_main(argv=None):
     parser.add_argument("--exp_name")
     parser.add_argument("--detector_name", choices=list(CALIBRATION_SPLITS), help="训练必填，每次指定一个方法")
     parser.add_argument("--gpu", type=int, help="训练必填，选择 nvidia-smi 物理 GPU 编号，进程内部自动映射")
+    parser.add_argument("--universe-only", action="store_true", help="仅补生成共享测试评价节点总体，不执行正常数据准备和构图")
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
     if args.command == "schema":
         print(json.dumps(DetectorConfig.model_json_schema(), indent=2))
@@ -30,6 +31,8 @@ def detectorctl_main(argv=None):
         parser.error("--datasets_name required")
     if not args.exp_name:
         parser.error("--exp_name required")
+    if args.universe_only and args.command != "prepare-shared":
+        parser.error("--universe-only requires prepare-shared")
     if args.command == "train":
         if not args.detector_name:
             parser.error("train requires --detector_name")
@@ -40,7 +43,7 @@ def detectorctl_main(argv=None):
         parser.error("--gpu is only used by train")
     config = load_config(args.config, args.exp_name)
     if args.command == "prepare-shared":
-        artifacts = prepare_shared(config, args.datasets_name)
+        artifacts = prepare_shared(config, args.datasets_name, universe_only=args.universe_only)
     else:
         artifacts = (
             train(config, args.datasets_name, args.detector_name, args.gpu)

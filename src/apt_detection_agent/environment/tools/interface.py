@@ -1,5 +1,6 @@
 """工具调用、反馈和模型可见工具合同。"""
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import Field
@@ -13,6 +14,14 @@ class ToolCall(Contract):
 
     tool_name: str
     arguments: dict
+
+
+@dataclass(frozen=True)
+class PreparedToolCall:
+    """将已校验执行参数与模型原始提交绑定，仅供本次内部执行消费。"""
+
+    action: ToolCall
+    requested_action: dict
 
 
 class ToolSpec(Contract):

@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections import ChainMap
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, append_versions, rebuild_views, record_heads
-from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory
+from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory, freeze_fragment
 from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions, wake_view
 from apt_detection_agent.agent.memory.updates import apply_public
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, validate_references
 from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import digest
+
+
+QUERY_TOOLS = {"query_entity_events", "read_audit_events", "query_detector", "search_observed_entities", "compare_normal_profile"}
 
 
 class RetrievalConfig(BaseModel):
@@ -37,6 +41,7 @@ class MemoryController:
         self.version = 0
         self.focus = None
         self.review_matches = {}
+        self.pending_alert_reviews = {}
         self.cases = {}
         self.summaries = {}
         self.query_pages = {}
@@ -47,6 +52,7 @@ class MemoryController:
         self.presented_records = set()
         self.presented_members = {}
         self.material_views = {}
+        self.delivery_sources = {}
         self.alerts = {}
         self.evidence = {}
         self.anomalies = {}
@@ -55,6 +61,10 @@ class MemoryController:
         self._record_heads = {}
         self.alert_history = []
         self.queries = []
+        self._query_receipts = {}
+        self.initial_message = None
+        self.public_state = {}
+        self.window_start_index = 0
         self.provisional_snapshots = []
 
     def ingest(self, env):
@@ -119,7 +129,7 @@ class MemoryController:
                                     for n in self.notes.values()
                                     if n["case_id"] == k
                                     for source in n["sources"]
-                                    if source["record_id"] in self.evidence
+                                    if source.get("record_id") in self.evidence
                                 }
                             )
                             for k in self.cases
@@ -160,7 +170,7 @@ class MemoryController:
         """保存领域状态与触发记录，派生索引在恢复时重建。"""
         return {
             **copy.deepcopy(
-                {k: v for k, v in vars(self).items() if k not in {"_trigger_index", "_record_heads", "_search", "presented_records"}}
+                {k: v for k, v in vars(self).items() if k not in {"_trigger_index", "_record_heads", "_search", "_query_receipts", "presented_records"}}
             ),
             "presented_records": sorted(self.presented_records),
             "trigger_records": copy.deepcopy(self._trigger_index.records),
@@ -170,12 +180,17 @@ class MemoryController:
         """校验运行身份与当前合同，恢复状态并重建版本和触发索引。"""
         if data["run_id"] != self.run_id or data["partition"] != self.partition:
             raise ValueError("cross-run memory restore")
-        if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads", "_search"}) | {"trigger_records"}:
+        data = {**data, "pending_alert_reviews": data.get("pending_alert_reviews", {})}
+        if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads", "_search", "_query_receipts"}) | {"trigger_records"}:
             raise ValueError("memory snapshot fields differ from the current contract")
         views = rebuild_views(data["investigation_records"])
         if any(views[name] != data[name] for name in views):
             raise ValueError("memory projection differs from investigation records")
         self.__dict__.update(copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"}))
+        for pending in self.pending_alert_reviews.values():
+            if "read" not in pending:
+                pending["read"] = freeze_fragment(self, pending)["read"]
+        self._query_receipts = {q["call_id"]: i for i, q in enumerate(self.queries) if q.get("public_messages") and q.get("status") == "ok" and q.get("tool") in QUERY_TOOLS}
         self._record_heads = record_heads(self.investigation_records)
         self.presented_records = set(data["presented_records"])
         self._trigger_index = TriggerIndex(data["trigger_records"])
@@ -201,7 +216,7 @@ class MemoryController:
         refs = set(case.get("source_refs", []))
         refs.update(source["record_id"] for source in case.get("conclusion_sources", []))
         for item in [*case.get("links", []), *(n for n in self.notes.values() if n["case_id"] == case_id)]:
-            refs.update(source["record_id"] for source in item.get("sources", []))
+            refs.update(source["record_id"] for source in item.get("sources", []) if "record_id" in source)
         return refs
 
     def task_records(self, task_id):
@@ -215,8 +230,8 @@ class MemoryController:
             if n["case_id"] == task["case_id"]
             and (n["kind"] == "finding" or n["note_id"] in task.get("hypothesis_ids", []))
         ]
-        refs = {r["record_id"] for n in notes for r in n.get("sources", [])}
-        refs.update(source["record_id"] for source in task.get("sources", []))
+        refs = {r["record_id"] for n in notes for r in n.get("sources", []) if "record_id" in r}
+        refs.update(source["record_id"] for source in task.get("sources", []) if "record_id" in source)
         refs.update(self.cases[task["case_id"]].get("source_refs", []))
         return [
             copy.deepcopy(task),
@@ -279,18 +294,6 @@ class MemoryController:
                 "page": {key: copy.deepcopy(value) for key, value in (query.get("display_page") or query.get("page") or {}).items() if key != "query_id"},
                 "error": query.get("error"),
             }
-            if arguments.get("node_uuids"):
-                row["lookup"] = "directed_scores"
-            elif arguments.get("entity_types"):
-                row["lookup"] = "type_filtered"
-            progress = query.get("selection_progress") or {}
-            if progress.get("reading_progress"):
-                row["source_page_selection"] = {
-                    **progress["reading_progress"],
-                    "selection_complete": not bool(progress.get("resume_selection")),
-                    "has_next_source_page": bool(progress.get("source_continuation")),
-                    "returned_members": (query.get("page") or {}).get("returned_members"),
-                }
             previous = [self.presented_members[key] for key in refs if key not in current_records and key in self.presented_members]
             if previous and current_records:
                 nodes = {node for record in previous for node in record.get("node_uuids", [])}
@@ -330,6 +333,24 @@ class MemoryController:
         """提交实际展示覆盖，扩大已读成员集合而不篡改原始记录。"""
         self.query_pages.update(receipt.get("query_pages", {}))
         self.page_keys.update(receipt.get("page_keys", {}))
+        delivered = receipt.get("conversation", [])
+        if self.initial_message is None and delivered:
+            self.initial_message = copy.deepcopy(delivered[0])
+            delivered = delivered[1:]
+        if self.queries and delivered:
+            query = self.queries[-1]
+            if query["status"] == "ok" and query["tool"] in QUERY_TOOLS:
+                self._query_receipts[query["call_id"]] = len(self.queries) - 1
+            self.queries[-1]["public_messages"] = copy.deepcopy(delivered)
+            self.queries[-1]["displayed_record_ids"] = list(receipt["records"])
+            for source in receipt.get("evidence_sources", []):
+                self.delivery_sources.setdefault(source["record_id"], {}).setdefault(source["signature"], {
+                    "query_index": len(self.queries) - 1,
+                    "message_index": len(delivered) - 1,
+                    "path": source["path"],
+                })
+        if "public_state" in receipt:
+            self.public_state = copy.deepcopy(receipt["public_state"])
         if self.queries and receipt.get("context_path"):
             self.queries[-1]["context_path"] = receipt["context_path"]
         if self.queries and receipt["limit"] is not None:
@@ -341,6 +362,35 @@ class MemoryController:
             coverage = self.presented_members.setdefault(key, {})
             for field, values in members.items():
                 coverage[field] = sorted(set(coverage.get(field, ())).union(values))
+
+    def begin_window(self):
+        """重置模型工作区与已交付状态，保留推进调用、正式记忆和全部原始轨迹。"""
+        self.initial_message = None
+        self.public_state = {}
+        self.window_start_index = max(0, len(self.queries) - 1)
+
+    def evidence_deliveries(self, record_ids):
+        """只解析引用命中的交付消息，复用原文定位并排除无关历史片段。"""
+        parsed, deliveries = {}, {}
+        for key in sorted(record_ids):
+            for locator in self.delivery_sources.get(key, {}).values():
+                index = locator["query_index"], locator["message_index"]
+                query = self.queries[index[0]]
+                if index not in parsed:
+                    parsed[index] = json.loads(query["public_messages"][index[1]]["content"])
+                body = parsed[index]
+                value = body
+                for part in locator["path"]:
+                    value = value[part]
+                observed = body.get("observation", {})
+                fragment = locator["path"][-1] == "fragment"
+                entry = {"decision_id": query["decision_id"], "records": [] if fragment else [value]}
+                if fragment:
+                    entry["fragment"] = value
+                if locator["path"][0] == "observation":
+                    entry.update(page=observed.get("page"), selection=observed.get("payload", {}).get("selection"))
+                deliveries.setdefault(digest(entry), entry)
+        return list(deliveries.values())
 
     def set_focus(self, case_id, now):
         """工具执行后更新调查焦点；实际变更才推进版本并发布投影。"""
@@ -358,7 +408,7 @@ class MemoryController:
             self.version += 1
             self._publish_views("select_task", now, {task["case_id"]})
 
-    def record_query(self, decision, result, context, visible_until, requested=None, result_ref=None, memory_changes=None):
+    def record_query(self, decision, result, context, visible_until, requested=None, result_ref=None, memory_changes=None, model_message=None):
         """记录决策请求、实际动作、反馈和结果引用，推进记忆版本。"""
         self.version += 1
         action = (requested or {}).get("action") or {}
@@ -367,6 +417,7 @@ class MemoryController:
         self.queries.append(
             {
                 "decision_id": decision.decision_id if decision else None,
+                "model_message": copy.deepcopy(model_message),
                 "call_id": result.call_id if result else None,
                 "case_id": (decision.focus_case_id if decision else context.get("focus_case_id")),
                 "tool": action.get("tool_name") or (result.tool_name if result else None),
@@ -375,7 +426,7 @@ class MemoryController:
                 "requested_decision": requested,
                 "result_ref": result_ref,
                 "selection_progress": {k: copy.deepcopy(v) for k, v in result.payload.get("selection", {}).items()
-                                       if k in {"reading_progress", "resume_selection", "source_continuation", "selected_ref", "feedback"}} if result else {},
+                                       if k in {"reading_progress", "resume_selection", "source_continuation", "selected_ref", "feedback", "source_complete", "selection_complete", "source_page"}} if result else {},
                 "raw_read": copy.deepcopy((result.payload.get("selection") or {}).get("raw_read")) if result else None,
                 "memory_changes": memory_changes or [],
                 "resolved_action": (decision.action.model_dump() if decision else None),
@@ -402,6 +453,7 @@ class MemoryController:
             self._search.remove(previous["summary_id"])
         state["segments"] = [row]
         state["count"] = end
+        self.public_state = {}
         self._search.put(row["summary_id"], "summaries", {"record_id": row["summary_id"], **row})
 
     def active_alerts(self):
@@ -426,6 +478,11 @@ class MemoryController:
             projected.close()
             raise
         return projected
+
+    def commit_preview(self, projected):
+        """接管已预演的当前决策状态与索引，原记忆对象身份保持不变。"""
+        self._search.db.close()
+        self.__dict__.update(vars(projected))
 
     def _refs(self, op, context_ids):
         """检查事务证据存在且已实际展示给策略。"""

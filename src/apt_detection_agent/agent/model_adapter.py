@@ -8,11 +8,16 @@ import time
 import urllib.request
 from collections import deque
 from copy import deepcopy
+from functools import cache
 from importlib import import_module
 from types import SimpleNamespace
 
 
+from apt_detection_agent.utils.configuration import resource_root
+
 INVESTIGATION_PROTOCOL = "native_tool_call_v1"
+CONTEXT_PROTOCOL = "window_tool_history_v2"
+STRUCTURED_PURPOSES = frozenset({"history_compaction", "material_selection", "alert_review"})
 
 GENERATION_USAGE_FIELDS = (
     "input_tokens", "output_tokens", "cached_input_tokens", "thinking_tokens", "final_tokens",
@@ -55,6 +60,12 @@ class GenerationMetrics:
         }
 
 
+@cache
+def load_prompt(name):
+    """从统一提示词目录缓存读取文本，保留模板本身的空格。"""
+    return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
+
+
 def provider_generation_usage(usage):
     """沿用供应商报告的思考数量；完整响应没有分段时间时明确留空。"""
     thinking = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
@@ -74,37 +85,128 @@ def chat_messages(system, body):
     return [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(body, ensure_ascii=False, separators=(",", ":"))}]
 
 
+def history_assistant(raw_response, message=None):
+    """保存可接续的原生响应；损坏调用保留为明确的原始输出记录。"""
+    if message is None and (not raw_response or not raw_response.get("choices")):
+        return None
+    original = message if message is not None else raw_response["choices"][0]["message"]
+    message = {key: deepcopy(original[key]) for key in ("content", "reasoning_content", "tool_calls") if original.get(key) is not None}
+    message["role"] = "assistant"
+    try:
+        for call in message.get("tool_calls", []):
+            arguments = call["function"]["arguments"]
+            if not call.get("id") or not call["function"].get("name"):
+                raise ValueError("missing native call identity")
+            parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+            if not isinstance(parsed, dict):
+                raise ValueError("arguments are not an object")
+            if not isinstance(arguments, str):
+                call["function"]["arguments"] = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    except (KeyError, TypeError, ValueError):
+        return {"role": "assistant", "content": json.dumps({"invalid_native_response": original}, ensure_ascii=False, separators=(",", ":"))}
+    return message
+
+
+def conversation_messages(system, initial, history, latest, content, summaries=()):
+    """窗内接续真实调用；新窗用交接与推进回执开启独立消息后缀。"""
+    bootstrap = initial is None
+    if bootstrap and latest:
+        scope = json.loads(content)["scope"]
+        initial = {"role": "user", "content": json.dumps({"window_start": scope.get("window"), "instruction": load_prompt("window_resume")}, ensure_ascii=False, separators=(",", ":"))}
+    elif bootstrap:
+        delivery = [{"role": "user", "content": content}]
+        return [{"role": "system", "content": system}, *delivery], delivery
+    messages = [{"role": "system", "content": system}, initial]
+    if summaries:
+        messages.append({"role": "user", "content": json.dumps({"historical_handoff": list(summaries), "authority": "Historical observations and model assessments only. A saved or submitted judgment is not independent confirmation; current feedback supplies the latest state."}, ensure_ascii=False, separators=(",", ":"))})
+    messages.extend(history)
+    if latest:
+        messages.append(latest)
+    calls = (latest or {}).get("tool_calls", [])
+    delivery = [{"role": "tool", "tool_call_id": call["id"], "content": content} for call in calls]
+    if not delivery:
+        delivery = [{"role": "user", "content": content}]
+    return [*messages, *delivery], ([initial, *delivery] if bootstrap else delivery)
+
+
+def template_messages(messages, *, training=False):
+    """按本地 Qwen 官方用户轮次转换思考及工具参数，训练历史不计损失。"""
+    result = deepcopy(messages)
+    last_user = next((i for i in range(len(result) - 1, -1, -1) if result[i]["role"] == "user"), -1)
+    for index, message in enumerate(result):
+        if message.get("role") != "assistant":
+            continue
+        if training:
+            message["loss"] = False
+        reasoning = message.pop("reasoning_content", None)
+        if index < last_user:
+            content = message.get("content") or ""
+            if isinstance(content, str) and "</think>" in content:
+                message["content"] = content.split("</think>")[-1].lstrip("\n")
+        elif reasoning is not None:
+            message["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + (message.get("content") or "")
+        for call in message.get("tool_calls", []):
+            arguments = call["function"]["arguments"]
+            if isinstance(arguments, str):
+                call["function"]["arguments"] = json.loads(arguments)
+    return result
+
+
 def template_options(options, thinking=None):
     """合并模型模板选项及单次思考设置，计数和生成共享结果。"""
     return {**options, **({"enable_thinking": thinking} if thinking is not None else {})}
 
 
-def tool_definitions(tools):
-    """仅包装注册表已有定义，供API、模型模板和训练共同使用。"""
-    return [{"type": "function", "function": {**tool, "parameters": tool_parameter_schema(tool["parameters"])}} for tool in tools]
+def tool_definitions(tools, *, constrained=False):
+    """复用注册表合同；受约束后端保留分支必填关系，计数与请求共享定义。"""
+    return [{"type": "function", "function": {**tool, "parameters": grammar_schema(tool["parameters"]) if constrained else tool_parameter_schema(tool["parameters"])}} for tool in tools]
 
 
 def tool_parameter_schema(schema, *, argument=False):
-    """为官方解析器暴露分支字段类型，原oneOf约束保持不变。"""
+    """从严格合同派生模型可见字段与操作枚举，执行端仍使用原合同。"""
     schema = deepcopy(schema)
-    branches = schema.get("oneOf")
+    branches = schema.pop("oneOf", None)
     if branches:
-        if argument and "type" not in schema:
-            schema["anyOf"] = branches
         properties = {}
         for branch in branches:
             for name, value in branch.get("properties", {}).items():
                 properties.setdefault(name, []).append(value)
-        if properties:
+        if properties and all(branch.get("type") == "object" or "properties" in branch for branch in branches):
+            schema["type"] = "object"
             schema["properties"] = {
                 name: values[0] if all(value == values[0] for value in values) else {"anyOf": values}
                 for name, values in properties.items()
             }
+            common = set(branches[0].get("required", []))
+            for branch in branches[1:]:
+                common.intersection_update(branch.get("required", []))
+            schema["required"] = sorted(common)
+            for key in ("operation", "tool_name"):
+                if key not in common:
+                    continue
+                rules = [branch["properties"][key] for branch in branches]
+                if all("const" in rule or "enum" in rule for rule in rules):
+                    choices = [choice for rule in rules for choice in (rule["enum"] if "enum" in rule else [rule["const"]])]
+                    schema["properties"][key] = {"type": "string", "enum": list(dict.fromkeys(choices))}
         else:
             schema["anyOf"] = branches
     for name, value in schema.get("properties", {}).items():
         schema["properties"][name] = tool_parameter_schema(value, argument=True)
+    if isinstance(schema.get("items"), dict):
+        schema["items"] = tool_parameter_schema(schema["items"], argument=True)
+    for keyword in ("anyOf", "allOf"):
+        if keyword in schema:
+            schema[keyword] = [tool_parameter_schema(value, argument=True) for value in schema[keyword]]
     return schema
+
+
+def grammar_schema(value):
+    """仅移除当前官方语法后端不支持的唯一性关键字，接收端仍校验原合同。"""
+    if isinstance(value, dict):
+        return {key: grammar_schema(item) for key, item in value.items() if key != "uniqueItems"}
+    if isinstance(value, list):
+        return [grammar_schema(item) for item in value]
+    return value
 
 
 def native_tool_parser(name, tokenizer):
@@ -120,14 +222,16 @@ def native_reasoning_parser(name, tokenizer):
 
 
 def native_tool_message(parser, message, tools, *, reasoning_parser=None):
-    """复用官方非流式解析与类型恢复，不采用Swift的全字符串参数结果。"""
+    """统一复用官方思考解析，调查才解析原生工具，辅助请求保留纯 JSON。"""
     request = SimpleNamespace(tools=[
-        SimpleNamespace(type=tool["type"], function=SimpleNamespace(**tool["function"])) for tool in tools
+        SimpleNamespace(type=tool["type"], function=SimpleNamespace(**tool["function"])) for tool in tools or []
     ])
     content = message.get("content") or ""
     if reasoning_parser is not None and message.get("reasoning_content") is None:
         reasoning, content = reasoning_parser.extract_reasoning(content, request)
-        message = {**message, "reasoning_content": reasoning}
+        message = {**message, "content": content, "reasoning_content": reasoning}
+    if tools is None:
+        return message
     result = parser.extract_tool_calls(content or "", request)
     return {**message, "content": result.content, "tool_calls": [call.model_dump() for call in result.tool_calls]}
 
@@ -136,7 +240,7 @@ def tools_for_context(context):
     """调查声明实际工具，摘要不传入任何调查工具。"""
     if context.get("purpose") == "baseline" and not context["tools"]:
         return None
-    return None if context.get("purpose") in {"history_compaction", "material_selection"} else context["tools"]
+    return None if context.get("purpose") in STRUCTURED_PURPOSES else context["tools"]
 
 
 def smolagents_model(policy, builder, record):
@@ -199,27 +303,31 @@ def baseline_embeddings(texts, options, timeout):
     return [row["embedding"] for row in sorted(body["data"], key=lambda row: row["index"])], body.get("usage", {})
 
 
-def tool_request(context):
+def tool_request(context, *, required=False):
     """普通服务使用同一工具声明与单调用策略。"""
     tools = tools_for_context(context)
-    return {} if tools is None else {"tools": tools, "tool_choice": "auto", "parallel_tool_calls": False}
+    choice = "required" if required and context.get("purpose") != "baseline" else "auto"
+    return {} if tools is None else {"tools": tools, "tool_choice": choice, "parallel_tool_calls": False}
 
 
-def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_token_ids):
+def sampling_options(temperature, generation, non_thinking_generation, thinking):
+    """按实际请求的思考模式选取模型采样参数，不改变统一容量预算。"""
+    return {"temperature": temperature, **(generation or {}), **((non_thinking_generation or {}) if not thinking else {})}
+
+
+def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_token_ids, generation=None, non_thinking_generation=None):
     """把状态视图与实际工具交给vLLM，摘要沿用独立生成额度。"""
     response_format = {}
-    if context.get("purpose") == "material_selection":
-        # vLLM 0.19.1 的语法编译器拒绝 uniqueItems，筛选器仍在接收响应时检查索引唯一性。
-        schema = deepcopy(context["decision_schema"])
-        for branch in schema["oneOf"]:
-            indices = branch["properties"].get("selected_indices")
-            if indices is not None:
-                indices.pop("uniqueItems", None)
-        response_format = {"response_format": {"type": "json_schema", "json_schema": {"name": "material_selection", "schema": schema}}}
+    if context.get("purpose") in {"material_selection", "alert_review"}:
+        schema = grammar_schema(context["decision_schema"])
+        if context["purpose"] == "alert_review":
+            # 交叉字段语义由既有接收校验保留，语法后端约束完整对象及字段合同。
+            schema.pop("oneOf", None)
+        response_format = {"response_format": {"type": "json_schema", "json_schema": {"name": context["purpose"], "schema": schema}}}
     return {
         "model": model,
         "messages": context["messages"],
-        "temperature": temperature,
+        **sampling_options(temperature, generation, non_thinking_generation, template_options(options, context.get("thinking")).get("enable_thinking", True)),
         "max_tokens": context.get("max_output_tokens", max_tokens),
         "seed": seed,
         "stop_token_ids": stop_token_ids,
@@ -227,14 +335,15 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
         "chat_template_kwargs": template_options(options, context.get("thinking")),
         "stream": True,
         "stream_options": {"include_usage": True},
+        "return_token_ids": True,
         **response_format,
-        **tool_request(context),
+        **tool_request(context, required=True),
     }
 
 
 def receive_vllm_stream(response, progress_interval=None):
     """合并官方SSE响应并按片段到达时间记录思考耗时，不估算token数量。"""
-    content, reasoning, calls = [], [], {}
+    content, reasoning, calls, token_ids = [], [], {}, []
     body = {"choices": [{"message": {"role": "assistant"}, "finish_reason": None}]}
     first = first_content = last_reasoning = None
     completed = False
@@ -255,6 +364,7 @@ def receive_vllm_stream(response, progress_interval=None):
                 if event.get(key) is not None:
                     body[key] = event[key]
             for choice in event.get("choices", []):
+                token_ids.extend(choice.get("token_ids") or [])
                 delta = choice.get("delta", {})
                 thought = delta.get("reasoning") or delta.get("reasoning_content")
                 text = delta.get("content")
@@ -295,6 +405,7 @@ def receive_vllm_stream(response, progress_interval=None):
     if not completed:
         raise RuntimeError("GENERATION_ERROR: vLLM stream interrupted; no complete response was received.")
     body["choices"][0]["message"].update(content="".join(content))
+    body["choices"][0]["token_ids"] = token_ids
     if calls:
         body["choices"][0]["message"]["tool_calls"] = [calls[index] for index in sorted(calls)]
     if reasoning:
@@ -308,7 +419,7 @@ def receive_vllm_stream(response, progress_interval=None):
 def render_chat(tokenizer, messages, options, *, tokenize, tools=None):
     """模型官方模板同时编码消息与工具，不复制工具标签实现。"""
     return tokenizer.apply_chat_template(
-        messages,
+        template_messages(messages),
         tools=tools or [],
         tokenize=tokenize,
         add_generation_prompt=True,
@@ -327,16 +438,10 @@ def training_messages(messages, raw_response, *, response_token_ids=None, respon
     elif response_token_ids is not None:
         assistant = {"role": "assistant", "content": list(response_token_ids)}
     else:
-        assistant = deepcopy(raw_response["choices"][0]["message"])
+        assistant = template_messages([raw_response["choices"][0]["message"]])[0]
         assistant["role"] = "assistant"
-        reasoning = assistant.pop("reasoning_content", None)
-        if reasoning is not None:
-            assistant["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + (assistant.get("content") or "")
-        for call in assistant.get("tool_calls") or []:
-            function = call["function"]
-            if isinstance(function["arguments"], str):
-                function["arguments"] = json.loads(function["arguments"])
-    return [*messages, assistant]
+    assistant["loss"] = True
+    return [*template_messages(messages, training=True), assistant]
 
 
 def provider_generation(options, parameter, thinking):
@@ -347,7 +452,7 @@ def provider_generation(options, parameter, thinking):
     return generation
 
 
-def chat_payload(context, model, temperature, max_tokens, summary_response_mode, generation, seed=None):
+def chat_payload(context, model, temperature, max_tokens, summary_response_mode, generation, seed=None, non_thinking_generation=None):
     """把统一上下文转换为 Chat Completion 请求，供应商差异只在此处处理。"""
     generation = dict(generation)
     if "chat_template_kwargs" in generation:
@@ -365,18 +470,18 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
             generation["enable_thinking"] = False
         elif "thinking" in generation:
             generation["thinking"] = {"type": "disabled"}
+    thinking = generation.get("thinking", {}).get("type") == "enabled" if "thinking" in generation else generation.get("enable_thinking", generation.get("chat_template_kwargs", {}).get("enable_thinking", True))
     payload = {
         "model": model,
         "messages": context["messages"],
-        "temperature": temperature,
+        **sampling_options(temperature, generation, non_thinking_generation, thinking),
         "max_tokens": context.get("max_output_tokens", max_tokens),
-        **generation,
     }
     if seed is not None:
         payload["seed"] = seed
-    if generation.get("thinking") == {"type": "enabled"}:
+    if model.lower().startswith("deepseek") and thinking:
         payload.pop("temperature")
-    if context.get("purpose") in {"history_compaction", "material_selection"}:
+    if context.get("purpose") in STRUCTURED_PURPOSES:
         payload["response_format"] = {"type": summary_response_mode}
         if summary_response_mode == "json_schema":
             payload["response_format"]["json_schema"] = {"name": context["purpose"], "strict": True, "schema": context["decision_schema"]}
@@ -395,20 +500,24 @@ def ordered_message(message):
 
 
 def parse_model_message(message, finish_reason, *, summary=False):
-    """调查只读取原生调用，摘要独立解析JSON，不在协议之间回退。"""
+    """调查读取原生调用，辅助生成独立解析 JSON，不在协议之间回退。"""
     if finish_reason not in ({"stop", "length"} if summary else {"stop", "length", "tool_calls"}):
         return {"invalid_finish_reason": finish_reason}
     if summary:
         text = message.get("content") or ""
+        if not text.strip():
+            if finish_reason == "length":
+                return {"invalid_generation_response": "thinking_limit" if message.get("reasoning_content") else "output_limit"}
+            return {"invalid_generation_response": "empty_final"}
         return parse_summary_generation(
             text,
             thinking=text.lstrip().startswith("<think>"),
             limit_reached=finish_reason == "length",
         )
     calls = message.get("tool_calls") or []
-    if len(calls) != 1:
-        if finish_reason == "length" and not calls:
-            return {"invalid_generation_response": "tool_call_limit"}
+    if not calls:
+        return {"invalid_generation_response": "tool_call_limit" if finish_reason == "length" else "no_tool_call"}
+    if len(calls) > 1:
         return {"invalid_raw_response": message, "parse_error": f"expected one tool call, received {len(calls)}"}
     function = calls[0].get("function") or {}
     arguments = function.get("arguments")
@@ -504,3 +613,9 @@ def configure_thinking(settings, thinking=None, effort=None):
         options["reasoning_effort"] = effort
     if thinking is not None:
         settings["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = thinking == "on"
+
+
+def validate_resume_options(resume, thinking, effort, overrides):
+    """恢复沿用冻结的思考、后端和消融设置，拒绝点路径覆盖绕过。"""
+    if resume and (thinking is not None or effort is not None or any(any(word in item.partition("=")[0] for word in ("thinking", "reasoning_effort", "ablations", "backend", "policy.vllm")) for item in overrides)):
+        raise ValueError("UNAVAILABLE: --resume preserves frozen thinking, backend and ablation settings; omit these overrides.")

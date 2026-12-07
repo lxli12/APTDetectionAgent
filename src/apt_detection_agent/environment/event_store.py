@@ -17,7 +17,7 @@ from apt_detection_agent.environment.windows import task_inputs
 from apt_detection_agent.utils.configuration import ResumeStateMismatch
 from apt_detection_agent.utils.storage import atomic_json, digest, durable_json, sync_directory, utc_time
 
-TRACE_SCHEMA_VERSION = "2.0"
+TRACE_SCHEMA_VERSION = "3.0"
 
 
 @dataclass(frozen=True, eq=False)
@@ -43,6 +43,7 @@ class EventRecorder:
         "cards": "produced_records",
         "wake": "wake",
         "validation_error": "validation_error",
+        "alert_review": "alert_review",
         "execution_error": "execution_error",
         "model_response_error": "model_response_error",
         "decision_end": "outcome",
@@ -65,6 +66,7 @@ class EventRecorder:
         self.window_index = None
         self.window_document = None
         self.shared_refs = set()
+        self._message_refs = {}
         self.next_call = 1
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -135,19 +137,25 @@ class EventRecorder:
         if self.active_document is not None:
             row["span_id"] = str(self.active_path.resolve()) + f"#events/{len(self.active_document['events'])}"
             field = self.PAYLOAD_FIELDS[kind]
-            saved = copy.deepcopy(payload)
-            if kind in {"decision_start", "context_compaction"}:
+            if kind in {"decision_start", "context_compaction", "alert_review"}:
+                source = payload["context"]
+                saved = {key: copy.deepcopy(value) for key, value in payload.items() if key != "context"}
                 saved["context"] = {
-                    key: saved["context"][key]
-                    for key in ("messages", "tools", "serialized_token_count", "token_budget", "max_output_tokens", "purpose")
-                    if key in saved["context"]
+                    key: copy.deepcopy(source[key])
+                    for key in ("serialized_token_count", "token_budget", "max_output_tokens", "purpose")
+                    if key in source
                 }
                 context = saved["context"]
-                if context.get("messages") and context["messages"][0]["role"] == "system":
-                    context["system_ref"] = self._share(context["messages"].pop(0))
-                if "tools" in context:
-                    context["tools_ref"] = self._share(context.pop("tools"))
-            elif kind == "decision_end":
+                if source.get("purpose"):
+                    for key in ("decision_schema", "thinking"):
+                        if key in source:
+                            context[key] = copy.deepcopy(source[key])
+                context["message_refs"] = [self._share_message(message) for message in source["messages"]]
+                if "tools" in source:
+                    context["tools_ref"] = self._share(source["tools"])
+            else:
+                saved = copy.deepcopy(payload)
+            if kind == "decision_end":
                 for key in ("requested_decision", "result", "usage"):
                     saved.pop(key, None)
             elif kind == "memory_transaction":
@@ -184,6 +192,13 @@ class EventRecorder:
             self.shared_refs.add(key)
         return key
 
+    def _share_message(self, message):
+        """已冻结消息仅首次序列化和取摘要，后续请求复用其身份引用。"""
+        identity = id(message)
+        if identity not in self._message_refs:
+            self._message_refs[identity] = (message, self._share(message))
+        return self._message_refs[identity][1]
+
     def result_reference(self, rejected=False):
         """返回当前决策文件中的真实工具结果或决策拒绝位置。"""
         return {"path": str(self.active_path.resolve()), "field": "decision_rejection" if rejected else "tool_result"}
@@ -210,11 +225,12 @@ class EventRecorder:
 class DetectorWindowStore:
     """单写者窗口存储；结果不可变，续算状态独立于 Agent 提交位置。"""
 
-    def __init__(self, root, identity):
+    def __init__(self, root, identity, *, history_start=None):
         """核对窗口存储身份并加载最近完成位置，缓存少量窗口。"""
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.identity = identity
+        self.history_start = history_start
         self.cache = OrderedDict()
         self.cache_lock = Lock()
         index = self.root / "index.json"
@@ -242,7 +258,7 @@ class DetectorWindowStore:
                 "CREATE TABLE IF NOT EXISTS scores (id INTEGER PRIMARY KEY, window INTEGER, detector TEXT, event INTEGER, available INTEGER, position INTEGER); CREATE INDEX IF NOT EXISTS score_time ON scores(detector,event,available); CREATE TABLE IF NOT EXISTS members (node TEXT, score INTEGER, PRIMARY KEY(node,score));"
             )
             indexed = {r[0] for r in db.execute("SELECT DISTINCT window FROM scores")}
-        for sequence in range(1, (self.latest or {}).get("sequence", 0) + 1):
+        for sequence in range(identity.get("task", {}).get("start_window", 1), (self.latest or {}).get("sequence", 0) + 1):
             if sequence not in indexed:
                 self._index_scores(sequence, self.window(sequence))
 
@@ -310,7 +326,10 @@ class DetectorWindowStore:
         with sqlite3.connect(self.score_index) as db:
             locations = db.execute(sql + " ORDER BY window,position", params).fetchall()
         for sequence, position in locations:
-            yield self.window(sequence)["scores"][detector][position]
+            row = self.window(sequence)["scores"][detector][position]
+            # 复用源窗口时，跨越调查起点的整张证据卡不能交给模型。
+            if self.history_start is None or row.get("event_time_min", row["event_ns"]) >= self.history_start:
+                yield row
 
     def close(self):
         """清空窗口缓存，释放已加载评分。"""
@@ -375,8 +394,15 @@ def read_call_document(file, shared=None):
     if not isinstance(doc, dict):
         return doc
     shared = {} if shared is None else shared
-    for field in ("input", "compaction"):
+    for field in ("input", "compaction", "alert_review"):
         context = doc.get(field, {}).get("context", {})
+        if "message_refs" in context:
+            messages = []
+            for key in context.pop("message_refs"):
+                if key not in shared:
+                    shared[key] = json.loads((file.parents[2] / "shared" / (key + ".json")).read_text())
+                messages.append(shared[key])
+            context["messages"] = messages
         for locator in ("system_ref", "tools_ref"):
             if locator in context:
                 key = context.pop(locator)

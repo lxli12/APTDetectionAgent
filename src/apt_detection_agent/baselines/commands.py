@@ -21,7 +21,8 @@ def main(argv=None):
     for command in ("train", "run", "evaluate", "test"):
         sub = commands.add_parser(command)
         sub.add_argument("--datasets_name", required=True, choices=sorted((*TRAIN_PARTITIONS, *TEST_PARTITIONS)))
-        sub.add_argument("--exp_name", required=True)
+        if command != "train":
+            sub.add_argument("--exp_name", required=True)
         sub.add_argument("--baseline", required=True, choices=("provseek", "provagent") if command == "train" else ("provseek", "ocr_apt", "provagent"))
         if command != "evaluate":
             sub.add_argument("--config", type=Path)
@@ -42,7 +43,7 @@ def main(argv=None):
             sub.add_argument("--reasoning-effort", choices=("low", "high", "max"))
             sub.add_argument("--set", dest="overrides", action="append", default=[])
     args = parser.parse_args(argv)
-    root = experiment_root(args.datasets_name, args.exp_name) if args.command == "train" else baseline_root(args.datasets_name, args.exp_name)
+    root = experiment_root(args.datasets_name, args.prepare_path) if args.command == "train" else baseline_root(args.datasets_name, args.exp_name)
     paths = MethodPaths(root, args.baseline)
     if args.command == "evaluate":
         print(json.dumps(evaluate(paths), ensure_ascii=False))

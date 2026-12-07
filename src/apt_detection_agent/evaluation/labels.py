@@ -9,105 +9,23 @@ from pathlib import Path
 import sys
 import time
 
-from apt_detection_agent.preprocessing import dataset
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, dataset_schema_text, date_bounds, public_dataset
 from apt_detection_agent.preprocessing.events import source_relations
-from apt_detection_agent.utils.artifacts import ArtifactStore
-from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, experiment_root, resolve_root_paths
-from apt_detection_agent.utils.storage import atomic_json, canonical, file_hash, require_test_inputs
+from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, evaluation_universe_path
+from apt_detection_agent.utils.storage import atomic_json, file_hash, require_test_inputs
 
 
-def universe_main(argv=None):
-    """解析公开节点总体导出参数，并保存评估引用文件。"""
-    parser = argparse.ArgumentParser(description="Export the evaluation universe from a verified raw snapshot")
-    parser.add_argument("--source", type=Path, required=True, help="Ready source receipt")
-    parser.add_argument("--datasets_name", required=True)
-    parser.add_argument("--exp_name", required=True)
-    args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
-    receipt = json.loads(args.source.read_text())
-    if receipt["partition"] != args.datasets_name:
-        parser.error("source receipt differs from selected dataset")
-    shared = experiment_root(args.datasets_name, args.exp_name) / "artifacts/shared"
-    artifact_store = shared / "evaluation_universe"
-    output = shared / "universe.json"
-    reference = export_universe(args.source, artifact_store)
-    if output.exists() and json.loads(output.read_text()) != reference:
-        raise ValueError("Existing evaluation universe differs; choose a fresh output path")
-    atomic_json(output, reference)
-    print(json.dumps(reference))
-
-
-def export_universe(source_path, store_root):
-    """构建不依赖攻击标签的完整节点集合，供独立评估确定节点总体。"""
-    store_root = Path(store_root).resolve()
-    source = json.loads(Path(source_path).read_text())
-    partition = source["partition"]
-    if partition not in (*TRAIN_PARTITIONS, *TEST_PARTITIONS) or source.get("status") != "PARQUET_READY":
-        raise ValueError("ready registered dataset source receipt required")
-    dates = [date_bounds(d) for d in public_dataset(partition)["test_dates"]]
-    relations = source_relations(partition)
-    identity = {
-        "snapshot_id": source["snapshot_id"],
-        "partition": partition,
-        "dates": dates,
-        "relations": relations,
-        "implementation_hash": file_hash(__file__),
-        "adapter_hash": file_hash(dataset.__file__),
-    }
-    store = ArtifactStore(store_root)
-    key = store.key("mixed_graph_universe", identity, {})
-    if store.state(key) == "COMPLETE":
-        path, manifest = store.read(key)
-        expected = {"kind": "mixed_graph_universe", "config": identity, "upstream": {}}
-        if canonical(manifest["identity"]) != canonical(expected):
-            raise ValueError("universe configuration changed; choose a new experiment name")
-        return {"key": key, "path": str(path / "nodes.json"), "hash": file_hash(path / "nodes.json")}
-    adapter = DatasetAdapter(partition, dates, relations, source["snapshot_id"])
+def load_evaluation_universe(partition, prepare_path):
+    """读取共享准备发布的测试 UUID 列表；缺失时提示独立补生成。"""
+    path = evaluation_universe_path(partition, prepare_path)
     try:
-        with store.build("mixed_graph_universe", identity, {}) as (_, work):
-            if dataset_schema_text(partition) != source["schema"]:
-                raise ValueError("dataset schema changed")
-            nodes, days = set(), []
-            for start, end in dates:
-                count = collect_day(adapter.connection, start, end, relations, nodes)
-                days.append({"start_ns": start, "end_ns": end, "endpoint_indices": count})
-                print(json.dumps({"partition": partition, "day_completed": start, "unique_nodes_so_far": len(nodes)}), flush=True)
-            if not nodes:
-                raise ValueError("complete mixed graph has no nodes")
-            atomic_json(work / "nodes.json", sorted(nodes))
-            atomic_json(
-                work / "scope.json",
-                {
-                    **identity,
-                    "node_count": len(nodes),
-                    "days": days,
-                    "uses_ground_truth": False,
-                    "uses_predictions": False,
-                    "source_day_boundary": "open",
-                    "replay_window_boundary": "half_open",
-                },
-            )
-    finally:
-        adapter.close()
-    path, _ = store.read(key)
-    return {"key": key, "path": str(path / "nodes.json"), "hash": file_hash(path / "nodes.json")}
-
-
-def collect_day(connection, start, end, relations, nodes):
-    """收集源日内符合关系白名单的端点 UUID，并检查原始索引歧义。"""
-    sql = f"WITH endpoints AS (\n        SELECT DISTINCT src_index_id AS index_id FROM event_table e\n        WHERE {DatasetAdapter.SOURCE_DAY_SQL}\n          AND list_contains(?, e.operation)\n        UNION\n        SELECT DISTINCT dst_index_id FROM event_table e\n        WHERE {DatasetAdapter.SOURCE_DAY_SQL}\n          AND list_contains(?, e.operation)\n    ), nodes AS ({DatasetAdapter.NODE_SQL})\n    SELECT e.index_id,n.node_uuid FROM endpoints e\n    LEFT JOIN nodes n ON n.index_id::text=e.index_id"
-    indices = set()
-    with connection.cursor() as cursor:
-        cursor.itersize = 10000
-        cursor.execute(sql, [start, end, list(relations)] * 2)
-        for index_id, uuid in cursor:
-            if uuid is None or not isinstance(uuid, str) or not uuid:
-                raise ValueError("source event endpoint has no original UUID")
-            if index_id in indices:
-                raise ValueError("ambiguous endpoint index across original node tables")
-            indices.add(index_id)
-            nodes.add("node:" + uuid)
-    return len(indices)
+        nodes = json.loads(path.read_text())
+    except FileNotFoundError as exc:
+        message = f"Missing evaluation universe: {path}; run scripts/data_process.sh "
+        raise FileNotFoundError(message + f"--datasets_name {partition} --exp_name {prepare_path} --universe-only") from exc
+    if not isinstance(nodes, list):
+        raise ValueError(f"Evaluation universe must be a UUID list: {path}; historical formats require their archived source")
+    return nodes
 
 
 def load_label_manifest(root: str | Path) -> dict:

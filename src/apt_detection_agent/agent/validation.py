@@ -1,6 +1,7 @@
 """单动作校验：仅补机械参数；证据、时间与事务分别校验。"""
 
 import json
+from collections import ChainMap
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ class ActionValidator:
         if failure:
             raise PublicValidationError(failure)
         if isinstance(response, dict) and "invalid_raw_response" in response:
-            raise PublicValidationError("FORMAT_ERROR: " + response.get("parse_error", "response contains no usable tool call") + ", issue exactly one call using the supplied tool schema.")
+            raise PublicValidationError("FORMAT_ERROR: " + response.get("parse_error", "response contains no usable tool call") + "; Issue exactly one call using the supplied tool schema.")
         name = (
             (response.get("action") or {}).get("tool_name")
             if isinstance(response, dict) and isinstance(response.get("action"), dict)
@@ -29,7 +30,7 @@ class ActionValidator:
         )
         if isinstance(name, str) and name not in context.get("available_tool_names", env.registry.specs):
             raise PublicValidationError(
-                "UNAVAILABLE: tool cannot run now, choose 'tool_name' from " + ", ".join(repr(name) for name in context.get("available_tool_names", env.registry.specs))
+                "UNAVAILABLE: tool cannot run now; Choose \"tool_name\" from " + ", ".join(json.dumps(name) for name in context.get("available_tool_names", env.registry.specs))
             )
         if name == "read_records":
             args = response["action"].get("arguments")
@@ -47,7 +48,7 @@ class ActionValidator:
         except jsonschema.ValidationError as exc:
             args = (response.get("action") or {}).get("arguments") if name == "read_records" else None
             if isinstance(args, dict) and "result_ref" in args and "path" in args:
-                raise PublicValidationError("INVALID_ARGUMENT: 'path' selects a field only with 'fragment_ref'. To read a single card use 'read_records' with " + '{"record_ids":["<complete record_id from the result>"]}.') from exc
+                raise PublicValidationError("INVALID_ARGUMENT: \"path\" selects a field only with \"fragment_ref\"; To read a single card use \"read_records\" with " + '{"record_ids":["<complete record_id from the result>"]}.') from exc
             raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         if memory is None and "resolution_state" in context:
             memory = SimpleNamespace(**context["resolution_state"])
@@ -94,8 +95,12 @@ class ActionValidator:
         # 续页恢复原查询参数，不能把上一页的时间范围重解释为当前窗口。
         continuation = set(args) == {"page_token"}
         if continuation:
-            args = restore_page_arguments(args, memory.query_pages if name == "read_memory" else env.page_queries)
+            pages = ChainMap(env.page_queries, getattr(memory, "query_pages", {}))
+            args = restore_page_arguments(args, pages, name)
             action["arguments"] = args
+        if name == "read_records" and "result_ref" in args and args["result_ref"] not in env.overview_groups:
+            if not getattr(env, "tool_route", None) or "information_need" in args:
+                raise PublicValidationError("INVALID_REFERENCE: this locator cannot select a group; Use a frozen overview \"result_ref\" for group selection or read the supplied raw page without \"information_need\".")
         focus = context.get("focus_case_id")
         if memory is not None:
             for field, store in (("note_id", memory.notes), ("task_id", memory.tasks), ("alert_id", memory.alerts)):
@@ -116,7 +121,7 @@ class ActionValidator:
                 raise PublicValidationError(
                     "new_case_id_is_generated: omit case_id for {\"operation\": \"open\"} and use the generated case_id returned after success"
                 )
-            focus = f"CASE-{len(memory.cases) + 1:06}"
+            focus = f"CASE-{env.decisions:06}"
         if name in MEMORY_TOOLS or (name == "read_memory" and args["operation"] in {"case", "materials"}):
             if not focus:
                 raise PublicValidationError("case_id_required: choose an existing case or open one")
@@ -124,7 +129,7 @@ class ActionValidator:
         if name == "read_memory" and args["operation"] == "task" and "task_id" not in args:
             task_id = (context.get("body", {}).get("investigation", {}).get("current_task") or {}).get("task_id")
             if not task_id:
-                raise PublicValidationError("INVALID_ARGUMENT: no focused ready task; use 'read_memory' with {\"operation\":\"tasks\"} to select a task_id.")
+                raise PublicValidationError("INVALID_ARGUMENT: no focused ready task; use \"read_memory\" with {\"operation\":\"tasks\"} to select a task_id.")
             args["task_id"] = task_id
         operations = []
         if name in MEMORY_TOOLS:
@@ -135,7 +140,8 @@ class ActionValidator:
                 """递归收集记忆操作引用的来源记录。"""
                 if isinstance(value, dict):
                     for source in value.get("sources", []):
-                        yield source["record_id"]
+                        if "record_id" in source:
+                            yield source["record_id"]
                     for key, child in value.items():
                         if key != "sources":
                             yield from sources(child)
@@ -147,7 +153,7 @@ class ActionValidator:
             operations[0]["evidence_refs"] = sorted(refs & memory.evidence.keys()) if memory else []
             operations[0]["anomaly_refs"] = sorted(refs & memory.anomalies.keys()) if memory else []
         if name == "query_entity_events" and args["operation"] == "entities":
-            if any(k in args for k in ("time", "direction", "relation_types", "page_token")):
+            if any(k in args for k in ("time", "direction", "relation_types", "peer_node_uuids", "page_token")):
                 raise PublicValidationError("entities_parameters: use only {\"operation\": \"entities\"} and node_uuid")
         elif (name in {"read_records", "read_memory"} and "time" in args) or name in {
             "query_detector",
@@ -162,7 +168,7 @@ class ActionValidator:
             if name == "read_audit_events" and args.get("event_ids"):
                 if args.keys() & {"time", "node_types", "relation_types", "dst_addr", "exclude_dst_ports"}:
                     raise PublicValidationError("exact_event_lookup: use event_ids only")
-                start, end = env.task.start_ns, env.visible_until
+                start, end = env.replay.history_start, env.visible_until
             elif isinstance(spec, dict):
                 if "record_id" in spec:
                     card = None if memory is None else memory.evidence.get(spec["record_id"], memory.anomalies.get(spec["record_id"]))
@@ -199,10 +205,8 @@ class ActionValidator:
         decision = self.resolve(response, context, env, memory)
         if any(q.get("decision_id") == decision.decision_id for q in memory.queries):
             raise PublicValidationError("duplicate_decision_id")
-        env.validate(decision.action)
+        decision._prepared_action = env.validate(decision.action, deepcopy(response["action"]))
         # 工具合同通过后，再在隔离记忆副本预演；任何失败均发生在真实副作用之前。
         if decision.memory_ops:
-            checked = memory.preview(decision.memory_ops, env, set(context["included_record_ids"]), decision.decision_id)
-            if checked is not None:
-                checked.close()
+            decision._prepared_memory = memory.preview(decision.memory_ops, env, set(context["included_record_ids"]), decision.decision_id)
         return decision

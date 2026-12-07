@@ -97,11 +97,44 @@ def detach_file_handler(handler):
     handler.close()
 
 
-def format_tool_name(name, arguments):
-    """按工具、操作或检测器、方向展示最多三级调用名称。"""
+def format_tool_name(name, arguments, result=None, window=None, repeated=False):
+    """用已有调用参数和分页元数据生成单行操作摘要，不读取证据正文。"""
     parts = [name or "未执行"]
     parts.extend(str(arguments[key]) for key in ("operation", "detector_id", "direction") if arguments.get(key))
-    return "/".join(parts[:3])
+    label = "/".join(parts[:3])
+    details = []
+    page = result.page if result else {}
+    if arguments.get("page_token"):
+        details.append("续页")
+        if page.get("start") is not None and page.get("end") is not None:
+            details.append(f"{page['start']}–{page['end']}" + (f"/{page['total']}" if page.get("total") is not None else ""))
+        else:
+            details.append(str(arguments["page_token"]))
+    else:
+        if name == "query_detector":
+            nodes = arguments.get("node_uuids")
+            details.append(f"定向·{len(nodes)}节点" if nodes is not None else "发现")
+        if arguments.get("node_uuid"):
+            details.append(str(arguments["node_uuid"]).removeprefix("node:")[:8])
+        if arguments.get("result_ref"):
+            details.append(str(arguments["result_ref"]))
+        if arguments.get("relation_types"):
+            relations = arguments["relation_types"]
+            details.append(str(relations[0]).removeprefix("EVENT_") if len(relations) == 1 else f"{len(relations)}类事件")
+        for key in ("case_id", "task_id", "state", "status"):
+            if arguments.get(key):
+                details.append(str(arguments[key]))
+        scope = arguments.get("time")
+        if name in {"query_detector", "query_entity_events", "read_audit_events", "compare_normal_profile"}:
+            current = scope in (None, "current") or isinstance(scope, dict) and window and scope.get("start") == window.get("window_start") and scope.get("end") == window.get("window_end")
+            details.append("当前窗" if current else "指定时间范围")
+        if repeated:
+            details.append("同参重查")
+    if page.get("returned_members") is not None:
+        details.append(f"返回{page['returned_members']}项")
+    if name == "advance_time" and window:
+        details.append("推进窗口")
+    return label + ("｜" + "·".join(details) if details else "")
 
 
 def format_generation_usage(usage):

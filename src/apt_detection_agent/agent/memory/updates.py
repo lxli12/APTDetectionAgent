@@ -14,7 +14,7 @@ def apply_public(memory, op, env):
     now = env.visible_until
     ablations = getattr(env, "ablations", {})
     if op.op == "update_investigation" and ((operation in {"note", "revise_note"} and ablations.get("no_note_memory")) or (operation in {"task", "revise_task"} and ablations.get("no_task_memory"))):
-        raise PublicValidationError(f"UNAVAILABLE: '{operation}' memory is disabled for this experiment, choose a tool from the supplied registry.")
+        raise PublicValidationError(f"UNAVAILABLE: \"{operation}\" memory is disabled for this experiment; Choose a tool from the supplied registry.")
     # 开案从已展示来源推导种子实体；模型无需重复提交可唯一推导的节点列表。
     if op.op == "manage_case" and operation == "open":
         refs = source_refs(memory, a["sources"])
@@ -54,7 +54,7 @@ def update_case(memory, case, operation, a, env):
         case.update(changes)
     else:
         if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
-            raise PublicValidationError("STATE_CONFLICT: finish or explicitly cancel unresolved tasks before closing the case.")
+            raise PublicValidationError("STATE_CONFLICT: the case has unresolved tasks; Finish or explicitly cancel its unresolved tasks before closing it.")
         source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
         if a["outcome"] == "malicious" and not any(x["case_id"] == cid and x["status"] == "active" for x in memory.alerts.values()):
             raise PublicValidationError(
@@ -78,18 +78,18 @@ def update_investigation(memory, case, operation, a, env):
                 views = view if isinstance(view, list) else [view] if view else []
                 selected = next((selected for item in views if (selected := material_member(item, selector)) is not None), None)
                 if selected is None:
-                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is absent from the latest display of this record. Use 'read_records' to display the member first.")
+                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is absent from the latest display of this record; Use \"read_records\" to display the member first.")
                 retained.setdefault(key, {})[identity] = {"reason": a["reason"], "task_id": task_id, "member": member, "record": selected}
             else:
                 if identity not in retained.get(key, {}):
-                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is not retained for this task. Inspect 'read_memory' with {{\"operation\": \"materials\"}}.")
+                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is not retained for this task; Inspect \"read_memory\" with {{\"operation\": \"materials\"}}.")
                 del retained[key][identity]
                 if not retained[key]:
                     del retained[key]
     elif operation in {"note", "revise_note"}:
         seen = set()
         for item in a["notes"]:
-            nid = item["note_id"] if operation == "revise_note" else f"NOTE-{len(memory.notes) + 1:06}"
+            nid = item["note_id"] if operation == "revise_note" else f"NOTE-{env.decisions:06}-{len(memory.notes):06}"
             if nid in seen:
                 raise PublicValidationError("duplicate_note_in_request")
             seen.add(nid)
@@ -110,7 +110,7 @@ def update_investigation(memory, case, operation, a, env):
         old = memory.tasks.get(tid, {})
         if operation == "revise_task" and (not old or old["case_id"] != cid):
             raise PublicValidationError("task_not_in_case")
-        tid = tid or f"TASK-{len(memory.tasks) + 1:06}"
+        tid = tid or f"TASK-{env.decisions:06}-{len(memory.tasks):06}"
         task = {
             "state": "ready",
             **old,
@@ -146,7 +146,7 @@ def update_investigation(memory, case, operation, a, env):
             raise PublicValidationError("cancel_requires_reason: explain why this task should no longer be pursued")
         if task["state"] == "done":
             if not task.get("conclusion") or not task.get("sources"):
-                raise PublicValidationError("INVALID_ARGUMENT: 'state' equal to 'done' requires 'conclusion' and 'sources', supply both fields.")
+                raise PublicValidationError("INVALID_ARGUMENT: \"state\" equal to \"done\" requires \"conclusion\" and \"sources\"; Supply \"conclusion\" and \"sources\" when setting \"state\": \"done\".")
             source_refs(memory, task["sources"])
         memory.tasks[tid] = task
         case["current_task_id"] = tid
@@ -164,42 +164,38 @@ def update_investigation(memory, case, operation, a, env):
 
 
 def update_alert(memory, case, operation, a, env):
-    """将增量修改合成完整告警版本，沿用案件状态和原始依据规则。"""
+    """核对逐节点原始依据，发布、修改或撤回告警并更新案件判断。"""
     cid, now = case["case_id"], env.visible_until
-    aid = a.get("alert_id") or f"ALERT-{len(memory.alerts) + 1:06}"
+    aid = a.get("alert_id") or f"ALERT-{env.decisions:06}-{len(memory.alerts):06}"
     prior = memory.alerts.get(aid)
     if operation != "publish" and (not prior or prior["case_id"] != cid or prior["status"] != "active"):
         raise PublicValidationError("invalid_alert_transition")
-    if operation == "update":
-        members = {n["node_uuid"]: n for n in prior["nodes"]}
-        touched = set()
-        for field in ("add_nodes", "edit_nodes", "remove_nodes"):
-            for entry in a.get(field, []):
-                key = entry["node_uuid"]
-                if key in touched or (key in members) == (field == "add_nodes"):
-                    raise PublicValidationError(f"INVALID_ARGUMENT: '{field}' conflicts with current membership or another edit for {key}")
-                touched.add(key)
-                if field == "remove_nodes":
-                    del members[key]
-                else:
-                    members[key] = entry
-        if not members:
-            raise PublicValidationError("INVALID_ARGUMENT: use retract with reason to remove the final node")
-        if not touched and a.get("summary", prior["summary"]) == prior["summary"]:
-            raise PublicValidationError("INVALID_ARGUMENT: supply a changed summary or node edit")
-        a = {**a, "nodes": list(members.values()), "summary": a.get("summary", prior["summary"])}
     if operation == "retract":
         alert = {**prior, "status": "retracted", "updated_at": now, "version": prior["version"] + 1, "retraction_reason": a["reason"]}
     else:
-        nodes = [n["node_uuid"] for n in a["nodes"]]
+        changed = a["nodes"] if operation == "publish" else a.get("upsert_nodes", [])
+        nodes = [n["node_uuid"] for n in changed]
+        removed = [n["node_uuid"] for n in a.get("remove_nodes", [])]
+        current = {node["node_uuid"]: deepcopy(node) for node in (prior or {}).get("nodes", [])}
         if len(nodes) != len(set(nodes)) or not set(nodes) <= env.observed_nodes:
             raise PublicValidationError("invalid_alert_nodes")
-        refs = set()
-        for node in a["nodes"]:
+        if len(removed) != len(set(removed)) or set(removed) & set(nodes) or not set(removed) <= current.keys():
+            raise PublicValidationError("INVALID_ARGUMENT: invalid alert removals; Supply distinct current nodes in \"remove_nodes\" and remove any overlap with \"upsert_nodes\".")
+        for key in removed:
+            del current[key]
+        for patch in changed:
+            node = {**current.get(patch["node_uuid"], {}), **patch}
+            if not node.get("reason") or not node.get("sources"):
+                raise PublicValidationError("INVALID_ARGUMENT: a new alert node lacks supporting fields; Supply \"reason\" and \"sources\" for each new alert node.")
+            if node.get("attack_stage") is None:
+                node.pop("attack_stage", None)
             nr = source_refs(memory, node["sources"], evidence=True)
             if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
-                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}. Use 'read_records' with node_uuid to find its saved evidence. If still unverified, save a hypothesis.")
-            refs.update(set(nr) & memory.evidence.keys())
+                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_records\" with node_uuid to find its saved evidence, or save a hypothesis if it remains unverified.")
+            current[node["node_uuid"]] = node
+        if not current:
+            raise PublicValidationError("STATE_CONFLICT: an active alert requires supported nodes; use retract with a reason to remove the entire alert.")
+        refs = {source["record_id"] for node in current.values() for source in node["sources"]} & memory.evidence.keys()
         edges = sorted({e for k in refs for e in memory.presented_members[k]["edge_ids"]})
         alert = IncidentAlert(
             alert_id=aid,
@@ -207,17 +203,17 @@ def update_alert(memory, case, operation, a, env):
             dataset=memory.partition,
             emitted_at=prior["emitted_at"] if prior else now,
             updated_at=now,
-            predicted_malicious_nodes=nodes,
+            predicted_malicious_nodes=list(current),
             evidence_edges=[env.edge(e) for e in edges],
             anchor_nodes=[],
             evidence_refs=sorted(refs),
             affected_host=env.task.host,
-            summary=a["summary"],
+            summary=a.get("summary", (prior or {}).get("summary")),
             version=prior["version"] + 1 if prior else 1,
         ).model_dump()
-        alert["nodes"] = a["nodes"]
-        if operation == "update":
-            alert["changes"] = {key: a[key] for key in ("add_nodes", "edit_nodes", "remove_nodes") if key in a}
+        alert["nodes"] = list(current.values())
+        if removed:
+            alert["node_removals"] = deepcopy(a["remove_nodes"])
     if operation == "publish" and "report_number" not in case:
         case["report_number"] = 1 + max((c.get("report_number", 0) for c in memory.cases.values()), default=0)
     memory.alerts[aid] = alert
@@ -250,7 +246,12 @@ def create_case(memory, env, a, now, evidence, anomalies, cid):
 
 def source_refs(memory, sources, *, evidence=False):
     """检查来源唯一、存在且已展示，必要时要求原始证据。"""
-    refs = [s["record_id"] for s in sources]
+    receipts = [s["query_ref"] for s in sources if "query_ref" in s]
+    if any(ref not in memory._query_receipts for ref in receipts):
+        raise PublicValidationError("source_not_loaded: cite a displayed successful query")
+    if len(receipts) != len(set(receipts)):
+        raise PublicValidationError("duplicate_source")
+    refs = [s["record_id"] for s in sources if "record_id" in s]
     if len(refs) != len(set(refs)):
         raise PublicValidationError("duplicate_source")
     if not set(refs) <= memory.evidence.keys() | memory.anomalies.keys():

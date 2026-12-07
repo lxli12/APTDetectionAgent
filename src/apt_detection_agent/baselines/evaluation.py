@@ -2,7 +2,7 @@
 
 import json
 
-from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest
+from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest, load_evaluation_universe
 from apt_detection_agent.evaluation.metrics import _alerts, alert_graph_metrics, evaluate_run, evaluate_node_submission, graph_matching, summarize_usage, write_effectiveness
 from apt_detection_agent.utils.configuration import load_yaml, project_paths
 
@@ -17,7 +17,7 @@ def evaluate(paths):
     metadata = project_paths()["data"]["metadata"]
     attacks, starts = load_ground_truth(metadata, partition)
     investigation = json.loads((paths.predictions / "investigation.json").read_text())
-    universe = json.loads((paths.artifacts / "universe.json").read_text())
+    universe = load_evaluation_universe(partition, settings["prepare_path"])
     usage = json.loads((paths.results / "resources.json").read_text())["runtime"]
     if settings["protocol"] == "streaming":
         campaigns = next(row["campaigns"] for row in load_label_manifest(metadata)["partitions"] if row["partition"] == partition)

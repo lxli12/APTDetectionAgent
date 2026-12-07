@@ -1,7 +1,5 @@
 # Agent 总体设计
 
-当前调查行为恢复为 35B `26120302` 对应的 `382748d`。保留的例外仅为当前四个 detector（velox、orthrus、nodlink、magic）、各类型从 1 开始的连续编号、增量 Alert 修改、mini-agent 英文澄清模板，以及取消最终 report 的一句输出说明。实验目录、Alert 版本写盘、计时与独立评估使用最新版；取消调查续跑检查点。 此后经确认增加上下文装配复用和估算选页；固定页消息语义及摘要触发公式保留，具体边界见 memory.md。
-
 更新日期：2026-12-02。本文与 [Memory 与 Context](memory.md)、[工具设计](tools.md) 构成统一设计，对应本地实现。命令与产物操作另见 development.md 和 repository-layout.md。
 
 ## tool_route与mini-agent实施边界
@@ -20,7 +18,7 @@
 
 `agent/model_adapter.py` 是模型和训练框架的统一格式适配边界。Context 生成固定的 system/user 消息；API 请求转换、供应商思考参数映射、官方 tokenizer 模板调用、回答解析和训练 assistant 消息转换由该模块维护。策略客户端负责传输或生成，学习模块负责样本与 rollout，不各自复制模板转换逻辑。
 
-普通本地Agent统一使用vLLM服务。`agent/vllm.py`只负责自管/独立共享服务生命周期、流式传输及同进程请求序号管理；消息和thinking转换仍由`model_adapter.py`维护，工具执行与调查流程不进入服务进程。模型用`policy.vllm.tensor_parallel_size`指定分片数，`--llm-gpu 5 6`指定有序物理卡；检测器另选卡。配置`service_url`时客户端不加载权重，独立`serve-model`进程持有服务，两个实验各自保留历史、请求序号与轨迹。协调进程不暴露GPU。后端、服务设置和生成预算首次运行冻结，KV缓存不属于调查检查点。完整三卡命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
+普通本地Agent统一使用vLLM服务。`agent/vllm.py`只负责自管/独立共享服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`model_adapter.py`维护，工具执行与调查流程不进入服务进程。模型用`policy.vllm.tensor_parallel_size`指定分片数，`--llm-gpu 5 6`指定有序物理卡；检测器另选卡。配置`service_url`时客户端不加载权重，独立`serve-model`进程持有服务，两个实验各自保留历史、请求序号与轨迹。协调进程不暴露GPU。后端、服务设置和生成预算首次运行冻结，KV缓存不属于调查检查点。完整三卡命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
 
 ## Agent 核心与执行顺序
 
@@ -65,15 +63,15 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 | alert_id | 案件内正式告警的身份；版本更新、撤回和最终节点提交以此为准 |
 | Attack N | 已形成告警的案件在可读报告中的稳定标题；不是 campaign_id，也不按标签编号匹配 |
 
-Agent 的正式输出为提交的 Alert 版本与最终案件状态，具体目录见本文“实验产物与独立评估”。不再从 Case 编号生成 Attack N 报告。
+报告编号的持久化归属见 memory.md。Agent 通过现有动作维护案件和告警，运行结束时由已提交状态确定性生成 `predictions/agent/report.md`，按 `# Attack N` 展示范围、结论、节点角色与证据、案件关联和未决问题。`investigation.json` 是结构化调查结果，report.md 是其关联记忆的可读投影，不是另一份可独立编辑的状态，也不额外调用 LLM 重写报告。未形成告警的问题列入未决调查；已撤回的章节明确标记，不冒充有效检测。
 
 `evaluation/eval_agent.py` 读取结构化产物而非解析 Markdown。节点级主指标使用整个数据集运行结束时最终 active 告警的节点 UUID 并集 P，与固定测试节点总体 U 内的恶意标签集合 G=(∪G_c)∩U 比较，其中 G_c 为各 campaign_id 的原始标签节点集合：TP=|P∩G|、FP=|P−G|、FN=|G−P|、TN=|U−(P∪G)|。沿用统一节点身份表示，Agent 与独立 detector 均通过 evaluation_scope 将节点级真值限制在 U 内；图外标签不参与节点级 TP、FN 或其他混淆计数。预测集合必须属于 U，不静默丢弃范围外预测。现有范围元数据仅供离线说明标签范围，不属于 Agent 可见信息或检测结果。跨窗口、跨告警或跨案件重复 UUID 只计一次；撤回或移除的节点不计入，除非仍在其他有效告警中。历史上曾经告警过的节点并集不是 P。结案不等于撤回，不要求正确拆分案件才能计算节点指标。
 
-告警历史用于检测时间、更新与撤回分析；案件关联用于解释调查组织，二者不改变节点级主指标。逐 campaign 的命中、节点覆盖与告警集合匹配继续使用原始 G_c；其中节点覆盖的分母为 |G_c|，与节点级真值取交集的范围处理不同。这些只是辅助指标，不能仅凭共享 UUID 宣称识别了独立攻击。主 TTD 使用首次正确 Alert 正式发布时累计 Agent 工作时间，减去攻击开始所在窗口开放时的累计 Agent 工作时间；支持证据须满足官方攻击时段约束。具体字段与缺失口径见本文“调查资源产物”，不使用数据窗口差。未提供相应标签的攻击链、边级归属不伪造指标。
+告警历史用于检测时间、更新与撤回分析；案件关联用于解释调查组织，二者不改变节点级主指标。逐 campaign 的命中、节点覆盖与告警集合匹配继续使用原始 G_c；其中节点覆盖的分母为 |G_c|，与节点级真值取交集的范围处理不同。这些只是辅助指标，不能仅凭共享 UUID 宣称识别了独立攻击。TTD 需有对应攻击时段的新报告依据；只有节点集合不足以判定时标记不可判定，不把负延迟截成零或误记为提前发现。事件时间发布延迟与墙钟计算耗时分别报告；未提供相应标签的攻击链、边级归属不伪造指标。
 
 完整数据集评价与限定窗口分支明确区分。片段结束时的最终有效集合可报告累计覆盖，但必须标注窗口范围及继承状态，不能称为全数据集完整运行结果，也不能把继承告警当作片段新增发现。标签只在独立评价或授权奖励阶段加载。
 
-调查与 Alert 版本放 predictions/agent/investigation，配置、指标和资源放 results/agent，运行元数据放 runtime/agent，实际调用放 traces/agent。独立评价不重跑 detector 或调查。
+产物复用现有职责：调查结果与可读报告放 predictions/agent，配置、metrics.json 与 resources.json 放 results/agent，恢复状态放 runtime/agent，实际操作与摘要调用放 Trace。报告所需笔记、任务与关联读取已提交记忆/检查点，不复制整份 Trace 到报告或增加平行记忆存储。评价不重跑 detector、不重新调查、不重复生成 detector 专属指标。
 
 ## 检索与实际开销
 
@@ -91,7 +89,7 @@ Agent 的正式输出为提交的 Alert 版本与最终案件状态，具体目�
 
 准备与 detector 实验根目录为 `outputs/<datasets_name>/<exp_name>/`；Agent 调查根目录为 `outputs/<datasets_name>/agent/<exp_name>/`，并用必填 `prepare_path` 引用 `outputs/<datasets_name>/<prepare_path>/` 下的准备资源。exp_name 必须显式指定。数据与冻结中间资源、日志、运行状态及预测分门别类；配置、指标与资源统计集中在 results 下的对应方法目录。
 
-正常决策与摘要 Trace 分别记录调用类型及标识；不保存窗口或逐决策调查检查点。历史恢复只使用精确历史源码。
+正常决策与摘要 Trace 分别标明调用类型和各自标识，不能以文件目录位置把摘要误计为一次调查决策。窗口检查点位于 runtime/agent/checkpoints，保存窗口开始调查前的状态；恢复复用已提交摘要、记忆与允许的 detector 历史状态，不公开未来缓存，不无条件重新摘要。
 
 Memory 的持久状态与 Context 的候选投影分离，交付后才提交展示回执。标签只进入独立评价与授权学习奖励，模型可见内容统一剔除数据集和实验身份，保留 OS 与合法可见证据。
 
@@ -99,9 +97,9 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 实现按唯一配置与输入布局、摘要与独立记账、案件与订阅、索引检索、报告与评价、prompt 与学习消费方的顺序衔接。复用已有模块，不新增平行接口、协议兼容层或没有实际调用方的定义。
 
-验证重点是：默认保留数为 1 时最新反馈仍可用；摘要保留反证、未决分支与真实覆盖；waiting 不丢失案件归属；同一告警实体跨多个窗口仍能提醒，同进程窗口推进不重复提醒；旧案后续确认实体可被关联；命中不自动重开或合案；正常与摘要请求顺序稳定；重试不消耗调查配额；所有实际调用成本可汇总；后续决策复用已提交摘要。小样本流程验证不作为真实数据效果或全天运行吞吐结论。
+验证重点是：默认保留数为 0 时最新反馈仍可用；摘要保留反证、未决分支与真实覆盖；waiting 不丢失案件归属；同一告警实体跨多个窗口仍能提醒，窗口恢复不重复提醒；旧案后续确认实体可被关联；命中不自动重开或合案；正常与摘要请求顺序稳定；重试不消耗调查配额；所有实际调用成本可汇总；恢复不重复生成已提交摘要。小样本流程验证不作为真实数据效果或全天运行吞吐结论。
 
-本地合成验证覆盖真实调查事务、跨窗、Alert 版本、独立评价及同进程续读；不代表真实模型效果或性能。
+本地验证使用合成事件与确定性策略，覆盖实际工具事务、报告生成、独立评价、摘要失败重试与冷却、主决策额度隔离及 Agent 检查点恢复。真实模型输出质量、代表性数据规模的检索开销、GPU 前缀缓存收益和长时吞吐仍需实测，不由这些功能验证推断。
 
 ## 调查工具调用协议
 
@@ -109,51 +107,10 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 模型适配集中在agent/model_adapter.py，普通API、vLLM、模板计数、SFT导出与RL复用；上下文模块负责领域状态，模型模块负责传输，环境负责校验和执行。工具调用格式失败继续作为决策拒绝反馈，不执行半成品或默取多个调用中的第一个。
 
-## 实验产物与独立评估
+告警复核同时输出提交裁决与未完成调查建议。裁决维持原事务门控；建议通过同一结果消息进入主模型、历史和交接，由主模型使用既有任务机制处理。同案件跨窗已展示记录目录在复核请求构建时从查询回执取得，不遍历节点或事件，也不把目录定位当作证据正文。依据恶意执行链评估共享角色时同时考虑可解释的正常行为，避免把缺少独立外联误作无参与依据。
 
-调查输出为 `predictions/agent/investigation/alert_history/<alert_id>/version-000001.json` 等完整版本，最高版本表示该 Alert 当前状态；收尾保存 `cases.json`。不生成 `report.md`、`alerts.json` 或单体 `investigation.json`。每次发布、修订或撤回均保存版本，原 Alert ID 与版本不由程序合并。
+复核预算直接复用主 Agent 的 max_input_tokens 与 max_output_tokens（含思考和最终输出），配置中不再维护独立 output_ratio。生成失败先于业务 schema 判断，同一提案和证据最多两次尝试，保持模型原思考设置。pending_alert_reviews 保存完整未提交提案和处理状态，并进入上下文、历史及恢复快照。跨窗目录复用案件历史查询回执，既有告警来源提供原始交付正文。非阻断措辞修正由 corrections 给出完整 replacement_reason，主模型明确重提完全相同的修正提案时复用裁决，实质变化重新复核；缺少参与证据仍阻断，不能凭措辞降格放行。
 
-主、mini-agent 不保存调查恢复检查点；中断后从头调查。事务预演和失败回滚的内存 snapshot/restore、同进程分页、筛选进度和摘要继续保留。Trace 每个完成调用写一次，不随每条事件重写。
+复核输入使用注册工具的原描述和参数合同，并明确数据源不提供的观察类别。issues.next_action 为可执行的现有查询动作或 null；investigation_followups.next_action 必须符合现有查询合同，仍由主模型决定何时调用。原有响应 schema 校验同时检查这些动作，不逐节点增加检查。校验失败的具体反馈进入同一复核的下一次已批准尝试。missing operation 可确定且其他必需字段齐全时，误用反馈给出保留原参数的完整修正 JSON，由模型显式重提。
 
-`results/agent/node_comparison.json` 比较各 Alert 首次正式发布版本节点并集与最终 active 节点并集，分别给出节点清单及 TP、FP、FN、Precision、Recall、F1。`per_attack.json` 保存官方攻击时间、首次正确检出及 Agent 工作 TTD；`window_timings.json` 分离 Agent 调查、前置准备与跨窗等待。缺失时间标记不可用，不使用数据窗口差替代。计时与标签只进入实验记录和独立评价，不注入模型上下文。
-
-事件时间 TTD、调查工作 TTD、静态覆盖及各方法结果目录统一见[评估比较协议](comparisons.md#评估结果的含义与位置)。
-
-### 调查资源产物
-
-Agent 的五份统计文件位于 `results/agent/`。
-
-| 文件 | 内容 |
-| --- | --- |
-| metrics.json | 评估范围、最终节点与攻击及告警匹配指标、Agent 调查 TTD 分布、评估状态 |
-| per_attack.json | 按 campaign_id 合并最终节点覆盖、首次正确告警及版本、实际输出 UTC、调查 TTD、官方攻击起止 UTC 和最终匹配告警 |
-| resources.json | 主模型决策、历史摘要、mini-agent 用量与资源峰值；Agent 工作、前置工作、实际等待分别汇总 |
-| tool_use.json | 按工具、分支、显式可选参数和已知 detector 统计成功数、尝试数及执行前拒绝。空返回页按实际交付成员数或分页范围统计并记录可测页数。未提取节点或边的查询另计 |
-| node_comparison.json | 各 Alert 首次正式发布节点并集与最终有效并集、各自 TP/FP/FN 节点清单及六项指标；逐告警首次/最终版本的数据边界、实际发布 UTC 和累计工作秒数；首次正确检出引用 per_attack.json |
-| window_timings.json | 按窗口号记录数据范围、实际开放/关闭 UTC、调查时长与累计起点、告警版本输出时间、前置工作、实际等待和 detector 明细 |
-
-窗口计时在内存中累计，窗口边界与收尾保存 window_timings.json，不新增逐决策检查点。首次窗口在服务及调查初始化完成后开始计时；后续窗口从 detector 结果向 Agent 开放起计时，到推进下一窗口或调查终止时停止。上下文构建/压缩、主/mini-agent 调用、工具查询、调查记忆、重试、调查其他案件和告警输出均计入 agent_seconds。窗口边界统计写出、初始化、等待下一窗口准备以及收尾评测不计入。固定配置仅在运行汇总记录；未测阶段省略，实测零产出保留。
-
-Agent 调查 TTD 使用单调时钟累计工作时间：首次正确告警版本的累计调查秒数减去官方攻击开始所在半开窗口 [window_start_ns, window_end_ns) 开放时的 agent_elapsed_start_seconds。跨窗口累计全部调查工作，排除各窗口之间的准备等待，不按案件归属裁剪时间，不仅计算最后告警窗口。不要求 1×实时回放，不包含攻击开始到完整窗口可用之间的数据等待，不能称为端到端在线 TTD。
-
-本批完整版本文件原子写出并完成同步后，记录 published_at_utc 和 agent_elapsed_seconds，保存在所在窗口的 alert_publications 中。同批多个告警共用输出时点；同一告警在一次事务内修改多次，各中间版本仍归档供阅读，但只有该事务最终对外状态获得发布计时并参与首次正确检出。emitted_at/updated_at 仍是数据可见边界，不改成实际 UTC，也不再用于项目 Agent 的 TTD。opened_at_utc、closed_at_utc 和 published_at_utc 是本次真实执行 UTC，官方攻击 UTC 属于数据时间；二者不能直接相减。
-
-独立评估按 alert_history 的真实提交顺序寻找首次正确版本：当时为 active，预测命中该攻击节点，且该版本的支持边在官方攻击时段内涉及被预测的 GT 节点。仅使用该版本当时提交的证据，不借用后续证据；后来删除命中节点或撤回告警不抹去首次正确检出。最终节点指标继续使用最终 active 告警并集，因此最终未检出与历史上曾正确检出可以同时成立。缺少起始窗或输出计时则将 agent_investigation_ttd_seconds 设为 null 并标记 timing_unavailable，不退回窗口时间差；未检出标记 not_detected。汇总同时报告可测 TTD 数、未检出数和计时不可用数。旧实验仍由精确历史源码解释。
-
-前置工作 preparation 从读取窗口到评分、状态与索引发布完成，分别记录 source_read_seconds、detector_seconds、publication_seconds、total_seconds 及实际起止 UTC；后台预取的耗时正常记录。缓存模式只记录本次缓存读取，不把源实验的推理时间当成本次计算。preparation_wait_ms 是请求窗口时阻塞等待后台任务的实测时间，起止时点分别为 preparation_wait_started_at_utc、preparation_wait_completed_at_utc；原 publication_wait_ms 是包含结果读取与视图交接的整体接收耗时。resources.json 分别汇总 preparation 和 preparation_wait，Agent 工作分布为 runtime.windows，总工作秒数为 runtime.active_seconds。前置工作可能与 Agent 并行，实际等待与前置工作也有重叠，三者不可直接相加。
-
-Trace 事件先在内存中累积；每个决策在 decision_end、每个摘要在 context_compaction、显式中断在 decision_interrupted 时各写一次调用 JSON，不逐事件重写。窗口事件在切窗或收尾时一次写入 window.json；mini-agent 重复进入同窗不重置调用编号。已结束调用的路径及事件引用保持原格式，后续查询、训练和评估直接读取。进程被强制终止时，未结束调用及尚未写出的窗口事件可能缺失，不为调查续跑保存半轮检查点。
-
-首次/最终节点对比只在独立 Agent 评估时生成，不增加调查热路径写入或校验。`node_comparison.json.first_publication` 汇总每个 Alert 首次正式对外发布版本当时为 active 的节点，即使后来删除节点或撤回仍保留在首次并集；`final_active` 使用每个 Alert 最新版本中 active 告警的节点并集，主指标保持此口径。两者均对同一固定总体和恶意真值评分，含 tp、fp、fn、precision、recall、f1，重叠 UUID 只计一次。最终指标直接复用主评估结果，不重复计算。每个阶段保存预测并集和 TP/FP/FN 节点列表，不额外输出逐告警或逐节点文件。
-
-同一事务内只有最终对外状态具有正式发布计时，首次发布按已有 alert_publications 选择，不能把事务内中间版本冒充首次发布。若只有归档版本而无任何该告警的发布计时，使用首份归档版本作内容对比，并明确 selection_basis=first_archived_version_timing_unavailable，实际 UTC 和工作时间为 null，不声称已恢复精确发布时间。每个告警的 final_version 是其最后一次提交，不额外生成“最终确认”或用实验结束时间替代；撤回版本仍展示时间，但 included_in_final_union=false。
-
-对比文件 alerts 中的 first_publication/final_version 分别保存 version、status、visible_until_utc、published_at_utc、agent_elapsed_seconds 和 timing_status。visible_until_utc 是数据时间；published_at_utc 是本次执行时间，二者不可相减。官方攻击开始/结束、首次正确检出的实际 UTC 与 Agent TTD 唯一保存在 per_attack.json 的 first_detection；对比文件通过 first_correct_detection 引用该位置，避免复制整份逐攻击结果。无告警时输出空并集及真实 FN；缺少计时不补造，未命中的攻击仍为 not_detected。
-
-调查语义合同按实体角色、未读分支和 Alert 提交组织，见 tools.md 的“调查角色、覆盖与提交约定”。方法用途来自各 detector 的 spec.description，运行循环、记忆/工具协议和评价边界复用现有实现；本轮仅修改模型可见文字，不增加逐节点校验、强制方法轮询或额外模型调用。
-
-非法 relation_types 在现有工具参数入口返回 INVALID_ARGUMENT，字段为 action.arguments.relation_types，并列出当前数据源允许的完整关系名称；不自动补 EVENT_ 前缀，不进入底层查询后再以 tool_error 终止。该修复是本次明确批准的历史行为例外。
-
-### 上下文装配成本
-
-普通路径采用一次轻量选页估算和一次最终精确计数；未变化历史及工具合同复用。真实硬超限、显式片段读取仍走既有缩页和分片处理。官方源码、版本、调用前后逻辑和适配边界统一见 [memory.md](memory.md#上下文装配复用与快速选页2026-12-05)。不将服务端前缀缓存与本地装配缓存混为一谈。
+本地 vLLM 的参数语法约束在 model_adapter 中集中适配。ContextBuilder 缓存实际发送的完整工具合同，tokenizer 与服务使用同一工具声明；API、mini、reviewer 和 baseline 按各自消息协议复用适配模块。HTTP 主调查采用官方 required 工具调用路径，mini/reviewer 使用官方结构化 JSON，baseline 保留可结束回答的 auto 路径。没有替换运行框架或官方解析器。

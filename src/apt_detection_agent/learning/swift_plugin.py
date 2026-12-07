@@ -24,7 +24,7 @@ from transformers import Trainer as TransformersTrainer
 from apt_detection_agent.agent.factory import get_agent, get_context_builder, get_environment
 from apt_detection_agent.agent.policy import ModelResponse, StatelessPolicy
 from apt_detection_agent.agent.runner import AgentRunner
-from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, GenerationMetrics, parse_model_message, training_messages, template_options, generation_stops, tools_for_context, native_tool_parser, native_reasoning_parser, native_tool_message
+from apt_detection_agent.agent.model_adapter import CONTEXT_PROTOCOL, INVESTIGATION_PROTOCOL, GenerationMetrics, parse_model_message, training_messages, template_messages, template_options, generation_stops, tools_for_context, native_tool_parser, native_reasoning_parser, native_tool_message
 from apt_detection_agent.agent.trace import investigation_completed, run_metadata_path
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.learning.commands import training_paths
@@ -93,9 +93,10 @@ class SwiftRolloutPolicy(StatelessPolicy):
         self.thinking_end_ids = scheduler.tokenizer.encode("</think>", add_special_tokens=False) if thinking else ()
 
     def act(self, context):
-        """发送当步真实输入，训练目标仅记录调查响应，压缩调用仍保存原始产物。"""
+        """发送真实输入，训练仅监督调查响应，摘要和复核独立留痕。"""
+        self.last_raw_response = None
         request = RolloutInferRequest(
-            messages=deepcopy(context["messages"]),
+            messages=template_messages(context["messages"]),
             uuid=self.request.uuid,
             tools=tools_for_context(context),
             chat_template_kwargs=template_options(self.runtime["context"]["tokenizer"]["chat_template_kwargs"], context.get("thinking")),
@@ -112,16 +113,15 @@ class SwiftRolloutPolicy(StatelessPolicy):
         raw = asdict(response)
         self.last_raw_response = raw
         message = raw["choices"][0]["message"]
-        if request.tools is not None:
-            message = native_tool_message(
-                self.scheduler.tool_parser,
-                message,
-                request.tools,
-                reasoning_parser=self.scheduler.reasoning_parser if request.chat_template_kwargs["enable_thinking"] else None,
-            )
+        message = native_tool_message(
+            self.scheduler.tool_parser,
+            message,
+            request.tools,
+            reasoning_parser=self.scheduler.reasoning_parser if request.chat_template_kwargs["enable_thinking"] else None,
+        )
         response.id = self.request.uuid
         ids = None
-        if context.get("purpose") != "history_compaction":
+        if request.tools is not None:
             ids, mask = self.scheduler.get_response_token_data(request, choice)
             self.outputs.append(
                 RolloutOutput(
@@ -139,9 +139,10 @@ class SwiftRolloutPolicy(StatelessPolicy):
             decision=parse_model_message(
                 message,
                 choice.finish_reason,
-                summary=context.get("purpose") == "history_compaction",
+                summary=request.tools is None,
             ),
             raw_response=raw,
+            native_message=message,
             token_trace=({"response_prefix_ids": ids[:len(ids) - len(choice.token_ids)]} if ids is not None else None),
             usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": len(choice.token_ids), **metrics.usage()},
             provider_metadata={"finish_reason": choice.finish_reason, "provider_response_id": provider_response_id},
@@ -170,7 +171,7 @@ class InvestigationGRPOTrainer(GRPOTrainer):
     def samples2requests(self, samples):
         """在原生请求上关联本次采样策略的训练配置路径和优化步数。"""
         requests = super().samples2requests(samples)
-        reference = {"investigation_protocol": INVESTIGATION_PROTOCOL, "training_config": str(Path(os.environ["APT_SWIFT_CONFIG"]).resolve()), "optimizer_step": self.state.global_step}
+        reference = {"investigation_protocol": INVESTIGATION_PROTOCOL, "context_protocol": CONTEXT_PROTOCOL, "training_config": str(Path(os.environ["APT_SWIFT_CONFIG"]).resolve()), "optimizer_step": self.state.global_step}
         for request in requests:
             request.data_dict["policy_ref"] = reference
         return requests

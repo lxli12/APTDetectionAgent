@@ -10,7 +10,7 @@ from statistics import mean, pstdev
 
 
 from apt_detection_agent.agent.trace import read_investigation, investigation_completed, read_trace_document, run_metadata_path, trace_path
-from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest
+from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest, load_evaluation_universe
 from apt_detection_agent.evaluation.metrics import confusion_metrics, evaluate_run, ratio
 from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
 from apt_detection_agent.utils.configuration import MethodPaths
@@ -182,11 +182,7 @@ def evaluate_agent_output(settings, output):
 
     """读取独立标签评估已保存调查，保留原始运行用量。"""
     attacks, starts = load_ground_truth(settings["evaluation"]["source_metadata"], settings["task"]["partition"])
-    universe = json.loads(Path(settings["evaluation"]["universe"]).read_text())
-    if isinstance(universe, dict):
-        if file_hash(universe["path"]) != universe["hash"]:
-            raise ValueError("evaluation universe changed")
-        universe = json.loads(Path(universe["path"]).read_text())
+    universe = load_evaluation_universe(settings["task"]["partition"], settings["prepare_path"])
     campaigns = next(
         p["campaigns"]
         for p in load_label_manifest(settings["evaluation"]["source_metadata"])["partitions"]

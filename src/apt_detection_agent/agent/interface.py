@@ -3,10 +3,10 @@
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from apt_detection_agent.agent.memory.records import MemoryOp
-from apt_detection_agent.environment.tools.interface import ToolCall
+from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall
 from apt_detection_agent.utils.configuration import Contract
 
 
@@ -17,6 +17,8 @@ class InternalDecisionEnvelope(Contract):
     focus_case_id: str | None = None
     memory_ops: list[MemoryOp] = Field(default_factory=list)
     action: ToolCall
+    _prepared_action: PreparedToolCall = PrivateAttr()
+    _prepared_memory: Any = PrivateAttr(default=None)
 
 
 @dataclass(frozen=True)
@@ -51,8 +53,12 @@ class Agent(Protocol):
 class Formatter(Protocol):
     """将领域状态格式化为消息，工具声明由适配层独立处理。"""
 
-    def format(self, context: dict, system: str) -> list[dict]:
+    def format(self, context: dict, system: str, *, previous_state: dict | None = None) -> list[dict]:
         """生成可被计数和发送的模型消息。"""
+        ...
+
+    def project(self, context: dict, *, previous_state: dict | None = None) -> dict:
+        """提供与最终编码一致的状态投影，供分页预估复用。"""
         ...
 
 
@@ -71,6 +77,9 @@ class Memory(Protocol):
     evidence: dict
     anomalies: dict
     queries: list
+    initial_message: dict | None
+    public_state: dict
+    window_start_index: int
     alert_history: list
     provisional_snapshots: list
 
@@ -135,11 +144,23 @@ class Memory(Protocol):
         """返回不改变当前状态的事务预演结果。"""
         ...
 
+    def commit_preview(self, projected) -> None:
+        """接管本决策已完成校验的隔离状态，不重复执行记忆事务。"""
+        ...
+
+    def evidence_deliveries(self, record_ids) -> list[dict]:
+        """按交付索引读取实际消息中的指定证据，不扫描全部历史。"""
+        ...
+
     def transaction(self, operations, env, context_ids, decision_id=None, step_index=None):
         """原子提交一组已校验的记忆操作。"""
         ...
 
-    def record_query(self, decision, result, context, visible_until, requested=None, result_ref=None, memory_changes=None):
+    def begin_window(self) -> None:
+        """保留正式调查状态，开启新的窗口消息工作区。"""
+        ...
+
+    def record_query(self, decision, result, context, visible_until, requested=None, result_ref=None, memory_changes=None, model_message=None):
         """记录实际请求、执行反馈、依据及展示信息。"""
         ...
 
@@ -243,7 +264,7 @@ class Environment(Protocol):
         """生成带可靠续页的受限展示。"""
         ...
 
-    def validate(self, action) -> None:
+    def validate(self, action, requested_action=None) -> PreparedToolCall:
         """校验工具请求及其可见范围。"""
         ...
 

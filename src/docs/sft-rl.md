@@ -1,10 +1,22 @@
 # 轨迹、SFT 与 RL
 
-更新日期：2026-12-04。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
+更新日期：2026-12-02。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
+
+## 2026-12-06：窗口工作区与告警复核
+
+默认 window 内追加工具消息与状态增量；跨窗交接后不默认重放旧窗全文。训练继续消费当时真实请求，包含 handoff、完整入口状态和 snapshot/delta 反馈，不在训练时从后台重新拼接卡片。
+
+首次告警/新增节点及理由或来源变化的 alert_review 请求与响应保存在父决策的独立事件中。Swift 使用是否携带调查工具区分调查生成与辅助生成：复核和摘要不追加主调查 RolloutOutput，不计入 DEC 决策数量；当前主动作及被拒绝后的反馈仍进入统一轨迹。资源报告单列 models.alert_review，审核失败不自动执行提案。未执行真实优化器或 GPU 训练，不能把合成检查等同于 SFT/RL 验证。
+
+## 2026-12-06：连续消息历史
+
+调查输入现为初始 user 与连续 assistant/tool 消息；训练直接使用当时实际请求，不用最终记忆回填。`model_adapter.training_messages` 将历史 assistant 标为 `loss=false`，当前目标为 `loss=true`；Swift 的 preserve_thinking 开启，由统一适配层按真实 user 边界处理思考，避免工具续接时二次清理。RL 推理复用同一转换，当前目标仍采用框架原始采样 token。
+
+3.0 轨迹通过共享 message_refs 保存消息，`read_call_document` / `read_events` 在既有数据集构造前恢复完整 messages 与 tools。未执行真实 SFT/RL 训练；适配与 mask 的本地合成检查不能替代实际训练验证。详细来源及变更见[实施记录](context-memory-plan.md)。
 
 ## mini-agent接入约束
 
-[tool_route方案](tool-route-plan.md)要求轨迹保留主Agent当时真实工具schema、information_need和已展示原文；不能用最终记忆或事后筛选回填输入。mini-agent独立请求记录在同一实验的traces/mini-agent，不拼成主Agent的assistant生成目标。RL rollout从第1窗建立调查，使用与普通run相同的候选来源、同进程选择进度、交付范围及冻结配置。mini-agent不独立训练，额外模型用量计入实验开销。
+[tool_route方案](tool-route-plan.md)要求轨迹保留主Agent当时真实工具schema、information_need和已展示原文；不能用最终记忆或事后筛选回填输入。mini-agent独立请求记录在同一实验的traces/mini-agent，不拼成主Agent的assistant生成目标。RL、从中间状态重跑和恢复必须携带同一候选来源、选择进度、交付范围及冻结配置，不能只在普通run入口接入。mini-agent不独立训练，额外模型用量计入实验开销。
 
 ## 统一配置与命名
 
@@ -31,10 +43,10 @@ thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokeni
 | 名称 | 含义与范围 |
 | --- | --- |
 | run_id | 一次实际运行/采样；相同任务的不同模型、重采样拥有不同运行目录 |
-| episode_id | 一份具体调查任务，包含调查输入身份与从第1窗开始的窗口范围；组内候选共享任务，也是同题轨迹配额单位 |
-| task_family_id | 同一调查输入及其不同窗口数量和模型运行；用于训练/验证整体隔离 |
-| window_index / start_window | window_index 是从1计数的实际回放位置；start_window 固定为1 |
-| window_count | 从第1窗起处理的窗口数；不表示动作数或模型调用数 |
+| episode_id | 一份具体调查片段，包含来源检查点与窗口范围；组内候选共享任务，也是同题轨迹配额单位 |
+| task_family_id | 同一源调查运行及其派生片段和模型分支；用于训练/验证整体隔离 |
+| window_index / start_window | 从 1 开始的实际回放窗口位置，包含空闲窗口 |
+| window_count | 从起始窗口起处理的窗口数；不表示动作数或模型调用数 |
 | call_index | 当前窗口内从 1 开始的模型调用编号，包含调查与历史压缩 |
 | step_index | 本次调查片段内从 1 开始的决策尝试编号，格式拒绝与调用失败也计入；压缩和网络重试不占新编号 |
 | attempt_id / sequence_id | 记录器本次启动的标识与轨迹事件顺序号；attempt_id 不表示 API 网络重试次数 |
@@ -49,45 +61,56 @@ thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokeni
 
 | 思路 | 当前实现与边界 |
 | --- | --- |
-| 重复采集同一调查任务 | 选定模型在新实验目录从第1窗重新执行，可用window_count限定前N窗；复用检测器缓存时仍从空案件、记忆和历史开始。 |
-| SFT 与 RL 的角色分开 | SFT 采集使用命令选择的模型，筛选后监督其真实有效决策；RL 使用当前学生策略，从相同调查输入和空状态生成多个候选。旧候选可以派生 SFT，不能替代当前策略的 GRPO 同策略采样。 |
-| 不用一条 24h 文本塞进上下文 | 采集单位为从第1窗开始的连续窗口任务，监督单位为当步状态视图与真实 assistant 调用；每步输入已包含当时可见的历史、案件、任务、检索和工具反馈。此前上下文是条件，不要求模型重新生成 observation 或旧工具结果。 |
+| 一条长调查定位难段后重复采集 | 先完成源运行，再用第 n 窗开始前的检查点及 window_count 分支；教师或其他选定模型在新实验目录重新执行，恢复案件、记忆、待办、历史摘要及可见数据边界。不是把不同运行的文本任意拼接，也不支持跳到未保存的任意决策时刻。 |
+| SFT 与 RL 的角色分开 | SFT 采集使用命令选择的模型，筛选后监督其真实有效决策；RL 使用当前学生策略，从相同片段起点生成多个候选。旧候选可以派生 SFT，不能替代当前策略的 GRPO 同策略采样。 |
+| 不用一条 24h 文本塞进上下文 | 采集单位为连续窗口片段，监督单位为当步状态视图与真实 assistant 调用；每步输入已包含当时可见的历史、案件、任务、检索和工具反馈。此前上下文是条件，不要求模型重新生成 observation 或旧工具结果。 |
 | 按质量和能力覆盖筛选 | selection.yaml 的调查类型配额、有效步门槛、去重、每 episode 上限和人工／完整替代审阅实际参与 select_corpus；重复采集一个难段不会自然变成多个独立 episode。没有套用截图中的阶段、长短轨迹百分比或固定成功率区间。 |
 | 失败后修复 | 失败调用保留在真实轨迹和后续状态中；SFT 不把失败动作直接当正确目标，成功修复可以进入有效目标。终局成功也仍要经过有效步筛选与审阅。 |
-| Pivot 难度筛选 | 当前没有自动用学生 K 次试跑识别 Pivot、按成功率触发教师重跑或自动调整难段配额的入口。当前采集从第1窗开始，可以限定前 N 窗，不能声称已实现截图中的 PivotRL 或 Rollback Curriculum。 |
+| Pivot 难度筛选 | 当前没有自动用学生 K 次试跑识别 Pivot、按成功率触发教师重跑或自动调整难段配额的入口。现有窗口分支可以人工构造难段任务，不能声称已实现截图中的 PivotRL 或 Rollback Curriculum。 |
 
-训练／验证以 task_family_id 整体隔离，来自同一调查输入的不同窗口数量和教师／学生运行不能因切片而跨集合。当前没有启用一个“先生成多步追加消息再截断”的训练分支；若要改变任务采样或权重，应另行明确实验方案，不能借工具协议迁移悄悄改算法。
+训练／验证以 task_family_id 整体隔离，来自同一源调查的重叠窗口和教师／学生分支不能因切片而跨集合。当前没有启用一个“先生成多步追加消息再截断”的训练分支；若要改变任务采样或权重，应另行明确实验方案，不能借工具协议迁移悄悄改算法。
 
-## 从头采集与检测器缓存复用
+## 优先使用窗口片段
 
-调查从第1窗开始，可用 `--window-count N` 限定前 N 窗。Agent 与 mini-agent 不再保存调查检查点，不支持中断恢复、检查点导出或从中间窗口继承调查状态；SFT/RL 模型训练检查点与原生训练恢复不受影响。
+一个数据集的完整调查可能很长，采集和训练不要求每次从头跑完。第 n 窗检查点表示该窗开始调查前的状态，n=10、x=3 调查第 10、11、12 窗。源运行的检查点、配置与 detector 缓存通过路径引用，不复制整份历史。
 
 ```bash
 bash scripts/run_agent.sh prepare \
-  --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_first3 \
-  --model glm-5.3 --window-count 3 \
-  --reuse-detectors-from ../outputs/theia_e3/agent/source_run
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_win10 \
+  --model glm-5.3 \
+  --source-run ../outputs/theia_e3/agent/source_run --from-window 10 --window-count 3
 bash scripts/run_agent.sh run \
-  --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_first3
+  --datasets_name theia_e3 --prepare_path 26112802 --exp_name glm_win10
 ```
 
-`--reuse-detectors-from` 只复用线索缓存，不继承调查记忆；必须保留引用的源缓存。批量采集和 RL 的 episode_manifest 使用准备好的完整运行配置列表，`task.start_window` 为1，可设置 `task.window_count`；不再通过 trajectories checkpoint/construct 构造中间窗口任务。trajectories generate/batch 从头执行未完成任务，已完成且匹配的产物仍可复用。
+相同运行中断后用 `--resume` 从最近提交的窗口状态重启未完成窗口；换模型或换范围使用新的运行。不能跳到尚未保存起始状态的任意窗口。`--reuse-detectors-from` 仅复用线索缓存，不继承调查记忆。
 
-RL 的 segment_new_nodes 奖励从 `runtime/agent/run.json` 取得 detector_store，从 `results/agent/window_timings.json` 取得实际调查窗口，再汇总相同检测器窗口产物中的 new_node_ids；不读取 Agent checkpoint，也不纳入仅预取而未调查的未来窗口。奖励公式和信用分配不变。
+批量采集和 RL 共用同一任务清单：
 
-框架仍对同一任务采样多个候选，再进行组内训练。同源模型运行按 task_family_id 整体划分；原生随机切分关闭，没有提供验证集时不生成隐式验证集。筛选阶段按 episode_id 计算独立任务数及每任务轨迹上限。
+```bash
+python -m apt_detection_agent.learning.trajectories checkpoint \
+  --run ../outputs/theia_e3/agent/source_run --window 10 --output /tmp/win10.json
+# /tmp/checkpoints.json 是所选检查点路径的 JSON 数组。
+python -m apt_detection_agent.learning.trajectories construct \
+  --checkpoints /tmp/checkpoints.json --window-count 3 --output /tmp/episodes.json
+python -m apt_detection_agent.learning.trajectories batch \
+  --episodes /tmp/episodes.json --model glm-5.3 \
+  --datasets_name theia_e3 --exp_name collection --execute
+```
+
+`configs/learning/rl.yaml` 的 `episode_manifest` 可直接指向同一份 episodes.json。每项的 `start_window`、`window_count` 和 `source_checkpoint` 进入 rollout；框架对同一项采样多个候选，再进行组内训练。相邻、重叠窗口和同源状态的模型分支共享源运行路径表示的 task_family_id；训练/验证必须按这个字段整体划分。原生随机切分关闭；没有提供验证集时不生成隐式验证集。筛选阶段的独立片段数与每片段轨迹上限按 episode_id 计数，不把整条长调查误当成一道训练题。
 
 ## 三类基础产物
 
-Agent trace 格式为 `schema_version: "2.0"`。版本化的是具体产物合同，不要求每个内部记录重复声明版本。
+新 Agent trace 和检查点格式为 `schema_version: "2.0"`。版本化的是具体产物合同，不要求每个内部记录重复声明版本。
 
 | 位置（相对单次运行目录） | 内容 |
 | --- | --- |
 | results/agent/config.yaml；traces/agent/run.json | 实际配置、模型和 tokenizer 元数据；静态信息保存一次 |
 | traces/agent/calls/win-000010/call-000001.json | 当次真实 messages、原始响应和 thinking、工具反馈、状态、用量与耗时 |
 | traces/agent/calls/win-000010/window.json | 窗口生命周期事件与可读 UTC 边界 |
-| runtime/agent/run.json | 最终运行信息及 detector_store 缓存来源 |
-| results/agent/window_timings.json | 实际调查窗口与耗时 |
+| runtime/agent/checkpoint.json | 最近提交的恢复位置 |
+| runtime/agent/checkpoints/win-000010.json | 第 10 窗开始调查前的环境、记忆和采样状态 |
 | runtime/environment/windows/ | 不可变 detector 窗口、索引及最近续算状态 |
 
 原始 messages 与独立 tools 共同构成实际输入，每次完整保存，不把完整 body、决策 schema 和执行校验工作集另存一份。供应商原始响应与解析对象均保留：API 的 reasoning_content 是思考正文，content 是正式正文，工具调用保存在独立 tool_calls 字段，不再生成独立动作摘要。本地和 rollout 响应保留原始文本与实际输出 token；解析后的决策不冒充原始响应。
@@ -98,9 +121,9 @@ Agent trace 格式为 `schema_version: "2.0"`。版本化的是具体产物合�
 
 调用和窗口顶层的时间使用 UTC 字符串；执行状态继续使用精确整数纳秒。统一格式化不经过浮点秒。短标量列表和字典在整行不超过 240 字符时折叠；长 ID/UUID/引用数组逐项显示。JSONL 用于训练样本交换，一行一样本与阅读 JSON 的排版互不冲突。
 
-分页令牌采用运行内短查询编号和偏移（如 `Q000001:10`、`M000001:10`），参数、冻结边界和事件游标保存在本进程状态中，续页时复用；进程中断后不能续接原令牌。令牌只能配合同一运行状态使用，不是独立可移植的查询描述。
+分页令牌采用运行内短查询编号和偏移（如 `Q000001:10`、`M000001:10`），参数、冻结边界和事件游标保存在运行状态中，检查点恢复时复用。令牌只能配合同一运行状态使用，不是独立可移植的查询描述。
 
-`agent-jobs inspect CALL.json` 查看单次调用，添加 `--view messages` 按角色展开实际输入，并在阅读时派生 JSON 正文缩进，避免保存重复 body；`python -m apt_detection_agent export-trace RUN` 可按需导出完整事件阅读文件。原始轨迹、冻结配置、最终运行信息和检测器缓存是基础产物，SFT 样本与阅读导出是派生产物。复用时保留路径指向的源资源；跨机器发布时需同时提供资源和路径映射，不声称滚动 API 可逐 token 再现。
+`agent-jobs inspect CALL.json` 查看单次调用，添加 `--view messages` 按角色展开实际输入，并在阅读时派生 JSON 正文缩进，避免保存重复 body；`python -m apt_detection_agent export-trace RUN` 可按需导出完整事件阅读文件。原始轨迹、检查点和缓存是基础产物，SFT 样本与阅读导出是派生产物。复用时保留路径指向的源资源；跨机器发布时需同时提供资源和路径映射，不声称滚动 API 可逐 token 再现。
 
 ## 两张 A800 80GB 的默认起点
 
@@ -170,13 +193,13 @@ bash scripts/train_rl.sh --train-gpus 6 \
 | 延续训练 | 指向原生 checkpoint，恢复优化器和训练步数 |
 | 对外复现 | 发布源码版本、实际配置、依赖环境导出、模型/适配器来源、任务清单，以及可合法共享的数据和缓存路径映射 |
 
-旧 rollout 可以派生 SFT 样本或重算奖励；改变策略后，不能直接把它当成当前策略的 GRPO 同策略采样。发布前可用学习环境的 `python -m pip freeze` 导出实际安装版本；基础依赖文件的固定版本不代表已锁定全部传递依赖。路径映射须覆盖任务配置、模型训练检查点、detector 缓存和原始调用定位；保留这些来源才能跨机复用。
+旧 rollout 可以派生 SFT 样本或重算奖励；改变策略后，不能直接把它当成当前策略的 GRPO 同策略采样。发布前可用学习环境的 `python -m pip freeze` 导出实际安装版本；基础依赖文件的固定版本不代表已锁定全部传递依赖。路径映射须覆盖任务配置、检查点引用、detector 缓存和原始调用定位；保留这些来源才能跨机复用。
 
 ## 接入依据与验证边界
 
 已核对 ms-swift 4.6.1 的官方源码：RolloutScheduler.get_response_token_data、RolloutOutput、逐步动态样本分支、GRPOTrainer._compute_advantages 与 TrainerFactory。该版本允许每次任务返回多条独立训练记录；上游已提示将来可能移除此分支，因此升级必须同时迁移本适配，不能无条件升级。
 
-本地已用真实 Qwen tokenizer 和 ms-swift 4.6.1 完成合成回归，包括精确 token/mask 对齐、框架读取、任务族与配额、短令牌和 scheduler→Agent→奖励链路。另以随机初始化的微型 Qwen3.5（包含线性注意力与完整注意力层）执行原生 SFT 优化及 checkpoint 恢复，覆盖单进程和双 CPU/Gloo 进程；RL 执行真实模型采样、参考策略 KL、优化及 checkpoint 恢复，奖励与不同轨迹长度由测试信号提供。DEC-GRPO 和原生 GRPO 均完成双进程整组目标与逐微批累积的梯度对照，各 30 个 LoRA 参数张量的最大绝对差为 1.862645149230957e-09。上述历史验证曾覆盖当时的独立Transformers推理后端；该实现现已删除，不能作为当前vLLM生成链路的运行证明。
+本地已用真实 Qwen tokenizer 和 ms-swift 4.6.1 完成合成回归，包括精确 token/mask 对齐、框架读取、片段恢复、任务族与配额、短令牌和 scheduler→Agent→奖励链路。另以随机初始化的微型 Qwen3.5（包含线性注意力与完整注意力层）执行原生 SFT 优化及 checkpoint 恢复，覆盖单进程和双 CPU/Gloo 进程；RL 执行真实模型采样、参考策略 KL、优化及 checkpoint 恢复，奖励与不同轨迹长度由测试信号提供。DEC-GRPO 和原生 GRPO 均完成双进程整组目标与逐微批累积的梯度对照，各 30 个 LoRA 参数张量的最大绝对差为 1.862645149230957e-09。上述历史验证曾覆盖当时的独立Transformers推理后端；该实现现已删除，不能作为当前vLLM生成链路的运行证明。
 
 上述执行环境是本地 CPU/Torch 2.11，不是目标 Linux/Torch 2.10/A800 环境；随机微型模型与固定奖励不能证明调查效果。尚未执行 Qwen3.5-9B 的双卡 GPU 训练、CUDA 扩展构建或真实 vLLM 分布式 rollout。服务器仅做只读核对，未安装依赖或修改环境。学习环境的基础依赖完成过 Linux/Python 3.12 解析；这不替代 CUDA 内核与目标驱动的实测。
 
@@ -212,3 +235,13 @@ RL的官方思考解析在项目适配层执行，不给Rollout传入框架明�
 空思考有一个 token 细节：把完整渲染文本重新分词，可能把生成边界两侧的两个换行合成一个 token；实际推理是先编码 prompt，再采样续写。因此训练需要对齐真实 generation prefix 与续写边界，而不能为了让重分词结果相同，把模板前缀也纳入 loss。RL 始终保留实际采样 ID 和框架前缀 mask；本地模板核对分别验证正文、prompt token、续写 token 和 mask。
 
 RL 轨迹派生 SFT 时，response_prefix_ids 与原始 sampled token 一起组成 Swift 原生 token-backed content；loss_scale 明确把注入前缀置 0、真实 sampled token 置 1。不能只导出纯 token 列表后指望字符串规则识别 `<think>`；在线 RL 继续使用框架的 response_loss_mask，不改写采样或 logprob。
+
+## 1206 增量协议与复核配置
+
+主调查统一使用 window_tool_history_v2，包含记录级状态补丁、manage_alert 的 upsert_nodes/remove_nodes 以及笔记部分修订。样本仍取当时实际 messages、tools 和原始模型调用；历史 assistant 不计当前目标损失，不用完整合并后的告警替代模型实际生成的增量。完整告警版本继续供评价与奖励消费；七阶段值仅作节点可选语义字段。
+
+轨迹 plan_batch/run_attempt 显式传递 alert_review。训练 CLI 在 --set 前从唯一默认配置派生该字段，RL 将规范化后的训练设置写入每个 episode，覆盖源 episode 的旧复核开关；Swift 的 get_agent 实际消费同一冻结值。关闭与输出比例可以正常传到运行时。辅助复核/摘要仍不新增主动作 RolloutOutput 或 DEC 步数，其耗时、响应与拒绝保存在各自事件中。
+
+这是新源码与新协议的本地修改，需要独立新实验名重新 prepare，不用新版恢复历史混合版本调查；没有执行真实模型、CUDA 或优化器训练。
+
+本地 HTTP 调查的 required 语法约束由 vLLM 服务执行，对外仍返回标准工具调用。轨迹训练沿用解析后的原生工具消息及统一模板，不把服务端生成的 JSON 包装文本或思考片段拼成训练动作；新增生成 token ID 仅用于复盘。Swift/RL 自身生成仍使用其原有官方解析与业务校验，不因 HTTP 推理采用 required 就声称训练生成也已受相同语法约束。上下文工具声明按所用模型后端派生并参与实际模板计数。

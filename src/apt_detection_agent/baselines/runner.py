@@ -135,7 +135,6 @@ def run(args, options, paths, device):
             else:
                 offline_seconds = 0.0
             atomic_json(paths.predictions / "investigation.json", {"alerts": list(active.values()), "alert_history": history})
-            atomic_json(paths.artifacts / "universe.json", sorted(replay.nodes))
             (paths.predictions / "report.md").write_text(previous_report)
         for key in ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_tokens", "final_tokens"):
             values = [row.get(key) for row in usage_rows]

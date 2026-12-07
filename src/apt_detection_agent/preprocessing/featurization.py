@@ -10,6 +10,7 @@ import torch
 from yacs.config import CfgNode
 import yaml
 
+from apt_detection_agent.environment.windows import SourceCalendar
 from apt_detection_agent.detectors.features.nodlink import NodlinkFeatures
 from apt_detection_agent.detectors.features.flash import FlashFeatures
 from apt_detection_agent.detectors.features.magic import MagicFeatures
@@ -17,17 +18,18 @@ from apt_detection_agent.detectors.features.provfusion import ProvFusionFeatures
 from apt_detection_agent.detectors.features.ocr_apt import fit_time_bounds, ocr_features, typed_relation_vocabulary
 from apt_detection_agent.detectors.features.orthrus import OrthrusFeatures, extract_msg_from_data
 from apt_detection_agent.detectors.features.velox import VeloxFeatures
-from apt_detection_agent.preprocessing.events import DARPA_RELATIONS, Edge, NODE_TYPES, OPTC_RELATIONS, prepare_source
+from apt_detection_agent.preprocessing.dataset import DatasetAdapter
+from apt_detection_agent.preprocessing.events import DARPA_RELATIONS, Edge, NODE_TYPES, OPTC_RELATIONS, prepare_source, source_relations
 from apt_detection_agent.preprocessing.graph_data import get_rel2id
 from apt_detection_agent.preprocessing.graphs import build_graph_store, readonly_store
 from apt_detection_agent.preprocessing.runtime import set_seed
-from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS, load_yaml
+from apt_detection_agent.utils.configuration import MethodPaths, WINDOW_NS, load_yaml, evaluation_universe_path
 from apt_detection_agent.utils.runtime import log, log_tqdm, measure_resources
 from apt_detection_agent.utils.storage import ROOT, atomic_json, temporary_directory
 
 
-def prepare_shared(config, datasets_name):
-    """单独发布共享正常窗口与 SQLite 图，供多个方法训练进程复用。"""
+def prepare_shared(config, datasets_name, *, universe_only=False):
+    """准备共享正常数据及测试评价总体，补生成模式只执行总体准备。"""
     if not datasets_name or not set(datasets_name) <= config.partitions.keys():
         raise ValueError("select registered datasets with --datasets_name")
     execution = load_yaml(ROOT / "configs/execution.yaml")["detector_training"]
@@ -37,17 +39,40 @@ def prepare_shared(config, datasets_name):
         source = config.partitions[partition]
         paths = config.paths(partition, "shared")
         paths.runtime.mkdir(parents=True, exist_ok=True)
-        params = {"source_export": {"window_ns": WINDOW_NS}, **source.parameters}
-        with temporary_directory(paths.runtime, prefix=".prepare-") as work:
-            with measure_resources("cpu") as cost:
-                index = prepare_source(params, partition, source, config, Path(work), build=True)
-                graph = prepare_graph(index, config, partition, build=True)
-        resource_path = paths.results / "resources.json"
-        if not resource_path.exists():
-            atomic_json(resource_path, {"preprocessing": cost})
-        log(f"Ready {partition}: shared windows and graph")
-        results.append({"partition": partition, "status": "COMPLETE", "graph": str(graph)})
+        result = {"partition": partition, "status": "COMPLETE"}
+        if not universe_only:
+            params = {"source_export": {"window_ns": WINDOW_NS}, **source.parameters}
+            with temporary_directory(paths.runtime, prefix=".prepare-") as work:
+                with measure_resources("cpu") as cost:
+                    index = prepare_source(params, partition, source, config, Path(work), build=True)
+                    graph = prepare_graph(index, config, partition, build=True)
+            resource_path = paths.results / "resources.json"
+            if not resource_path.exists():
+                atomic_json(resource_path, {"preprocessing": cost})
+            result["graph"] = str(graph)
+        result["universe"] = str(prepare_evaluation_universe(config, partition))
+        log(f"Ready {partition}: {result}")
+        results.append(result)
     return results
+
+
+def prepare_evaluation_universe(config, partition):
+    """持锁复用或原子发布测试节点全集，不访问标签和检测器产物。"""
+    output = evaluation_universe_path(partition, config.exp_name)
+    runtime = config.paths(partition, "shared").runtime
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / "universe.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if output.exists():
+            return output
+        calendar = SourceCalendar.for_partition(partition)
+        adapter = DatasetAdapter(partition, list(calendar.intervals), source_relations(partition), config.partitions[partition].snapshot_id)
+        try:
+            nodes = adapter.evaluation_nodes()
+        finally:
+            adapter.close()
+        atomic_json(output, nodes)
+    return output
 
 
 def prepare_graph(index_path, config, partition, *, build=False):
