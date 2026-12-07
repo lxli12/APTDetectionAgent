@@ -9,7 +9,7 @@ import re
 
 from smolagents import CodeAgent, Tool, ToolCallingAgent
 
-from apt_detection_agent.agent.model_adapter import smolagents_model
+from apt_detection_agent.baselines.model import smolagents_model
 
 REPORT_CONTRACT = """Return a JSON object with keys report (string) and alerts (array).
 Each alert has alert_id (stable string), predicted_malicious_nodes (array of exact node: UUIDs),

@@ -8,7 +8,8 @@ from datetime import datetime
 import yaml
 
 from apt_detection_agent.agent.trace import trace_steps
-from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, training_messages
+from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL
+from apt_detection_agent.models.templates import training_messages
 from apt_detection_agent.evaluation.eval_agent import read_completed_run
 from apt_detection_agent.learning.reward import score_run
 from apt_detection_agent.utils.configuration import SEED, resource_root

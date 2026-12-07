@@ -19,7 +19,8 @@ from apt_detection_agent.agent.memory.memory import MemoryController, RetrievalC
 from apt_detection_agent.agent.memory.retrieval import Scheduler
 from apt_detection_agent.agent.memory.triggers import TriggerLimits
 from apt_detection_agent.agent.policy import APIClient
-from apt_detection_agent.agent.model_adapter import provider_generation, render_chat, template_options
+from apt_detection_agent.models.providers import provider_generation
+from apt_detection_agent.models.templates import render_chat, template_options
 from apt_detection_agent.agent.validation import ActionValidator
 from apt_detection_agent.agent.tool_route import ToolRoute
 from apt_detection_agent.agent.vllm import VLLMPolicy, load_vllm_resources, local_execution_policy
@@ -249,7 +250,7 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
             def counter(messages, thinking=None, tools=None):
                 """用实际聊天模板计数，本地摘要同步使用关闭思考的模板。"""
-                encoded = render_chat(tokenizer, messages, template_options(kwargs, thinking) if model is not None else kwargs, tokenize=True, tools=tools)
+                encoded = render_chat(tokenizer, messages, template_options(kwargs, thinking) if model is not None else kwargs, tokenize=True, tools=tools, local=model is not None)
                 # 新版分词器可能返回 BatchEncoding；计数输入 token，不能计数字段数。
                 return len(encoded["input_ids"] if isinstance(encoded, Mapping) else encoded)
 
@@ -297,7 +298,6 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
 
     resolved = {
         "context_window": capacity,
-        "constrained_tools": model is not None and policy_config.get("backend") == "vllm",
         "input_fill_ratio": options["input_fill_ratio"],
         "estimate_bytes_per_token": options["estimate_bytes_per_token"],
         "max_input_tokens": input_limit,

@@ -6,7 +6,7 @@ from importlib import import_module
 import numpy as np
 from nltk.tokenize import PunktSentenceTokenizer
 
-from apt_detection_agent.agent.model_adapter import baseline_embeddings
+from apt_detection_agent.baselines.model import baseline_embeddings
 from apt_detection_agent.utils.configuration import agent_defaults
 
 

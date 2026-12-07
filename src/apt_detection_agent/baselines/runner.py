@@ -12,7 +12,7 @@ import torch
 
 from apt_detection_agent.agent.experiments import apply_setting_overrides, model_settings
 from apt_detection_agent.agent.factory import get_model
-from apt_detection_agent.agent.model_adapter import configure_thinking
+from apt_detection_agent.models.configuration import configure_thinking
 from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
 from apt_detection_agent.agent.vllm import local_execution_policy
 from apt_detection_agent.detectors.configuration import load_config

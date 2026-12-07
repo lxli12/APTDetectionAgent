@@ -14,9 +14,10 @@ from urllib.error import HTTPError
 import jsonschema
 
 from apt_detection_agent.agent.context import AlertReviewConfig, ContextBudgetExceeded
-from apt_detection_agent.agent.model_adapter import CONTEXT_PROTOCOL, history_assistant
+from apt_detection_agent.models.messages import CONTEXT_PROTOCOL, history_assistant
 from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
+from apt_detection_agent.environment.tools.interface import model_schema
 from apt_detection_agent.agent.memory.retrieval import freeze_fragment
 from apt_detection_agent.agent.policy import Model
 from apt_detection_agent.agent.runner import LoopControl
@@ -48,6 +49,7 @@ class RunState:
     agent_elapsed_seconds: float = 0.0
     compaction_seconds: float = 0.0
     alert_review_seconds: float = 0.0
+    case_disposition_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
 
 
@@ -220,6 +222,7 @@ class APTDetectionAgent:
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
         review_before = run.alert_review_seconds
+        disposition_before = run.case_disposition_seconds
         try:
             context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
         except ContextBudgetExceeded as exceeded:
@@ -294,6 +297,7 @@ class APTDetectionAgent:
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
             review = self._review_alerts(run, decision, parent)
+            self._review_disposition(run, decision, parent)
             # 合同、事务预演和必要的告警复核通过后才允许真实记忆提交。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
@@ -366,7 +370,7 @@ class APTDetectionAgent:
         )
         self._complete_step(
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
-            run.compaction_seconds - compaction_before, alert_versions, run.alert_review_seconds - review_before,
+            run.compaction_seconds - compaction_before, alert_versions, run.alert_review_seconds - review_before, run.case_disposition_seconds - disposition_before,
         )
 
     def _review_alerts(self, run, decision, parent):
@@ -387,6 +391,10 @@ class APTDetectionAgent:
             if changed:
                 proposals.append({"case_id": alert["case_id"], "alert_id": aid, "alert_version": alert["version"], "operation": "update" if prior else "publish", "summary": alert["summary"], "review_nodes": changed})
         if not proposals:
+            for alert in changes:
+                approved = decision._prepared_memory.ledger["approved_alerts"].get(alert["alert_id"])
+                if alert["status"] == "active" and approved and approved["version"] == alert["version"] - 1:
+                    decision._prepared_memory.ledger.confirm_alerts([alert], approved["review_key"])
             return
         context = self.builder.build_alert_review(run.memory, proposals, run.observation["schema"],
                                                   {name: {"description": spec.description, "parameters": spec.input_schema} for name, spec in self.env.registry.specs.items()
@@ -443,6 +451,7 @@ class APTDetectionAgent:
                 if cached and cached.get(sibling):
                     run.memory.pending_alert_reviews.pop(cached[sibling], None)
             decision._prepared_memory.pending_alert_reviews = copy.deepcopy(run.memory.pending_alert_reviews)
+            decision._prepared_memory.ledger.confirm_alerts([decision._prepared_memory.alerts[proposal["alert_id"]] for proposal in proposals], key)
         else:
             pending = {"status": ("awaiting_correction" if review["verdict"] == "allow" else "needs_evidence") if review is not None else "unavailable",
                        "proposals": proposals, "review": review, "retry": "Resubmit the complete proposal after following the review feedback."}
@@ -474,6 +483,122 @@ class APTDetectionAgent:
         if not accepted:
             raise PublicValidationError(error)
         return review
+
+    def _review_disposition(self, run, decision, parent):
+        """在真实提交前统一检查正式良性结案与本轮有变化的开放案件交接。"""
+        if not self.alert_review["enabled"]:
+            return
+        memory = decision._prepared_memory or run.memory
+        advancing = decision.action.tool_name == "advance_time"
+        closing = {op.arguments.case_id for op in decision.memory_ops
+                   if op.op == "manage_case" and op.arguments.operation == "close" and op.arguments.data.get("outcome") == "benign"}
+        reconsider = memory.ledger.reconsider_cases(memory) if advancing or closing else set()
+        if not advancing:
+            reconsider &= closing
+        case_ids = sorted(set(memory.ledger.candidates(memory, advancing, decision.memory_ops)) | reconsider)
+        blockers = memory.ledger.blockers(self.env.visible_until, None if advancing else closing) if advancing or closing else []
+        blockers = [row for row in blockers if row["case_id"] not in reconsider]
+        if blockers:
+            public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
+            raise PublicValidationError("STATE_CONFLICT: current released data has open action obligations " + json.dumps(public, ensure_ascii=False) + '; Execute the listed bounded actions, or explicitly close the owning case with "outcome":"inconclusive", a conclusion and sources after resolving or cancelling its tasks, then retry.')
+        if not case_ids:
+            return
+        contracts = {name: {"description": spec.description, "parameters": spec.input_schema}
+                     for name, spec in self.env.registry.specs.items()
+                     if name in {"query_entity_events", "read_detail", "read_memory", "search_observed_entities", "read_audit_events"}}
+        context = self.builder.build_case_disposition(memory, case_ids, run.observation["schema"], contracts)
+        key = memory.ledger.review_key(context["body"]["proposals"], context["body"]["coverage"])
+        cached = run.memory.ledger["reviews"].get(key)
+        started = time.perf_counter()
+        attempts, output, error = [], None, None
+        review, expected = (cached["review"], cached["expected_actions"]) if cached else (None, None)
+        if not cached:
+            for attempt in range(self.alert_review["retry_limit"] + 1):
+                if context["serialized_token_count"] > context["token_budget"]:
+                    error = "DISPOSITION_REVIEW_UNAVAILABLE: actual delivered evidence exceeds the shared input budget; Preserve the case as unresolved or explicitly close it as inconclusive with sources rather than declaring it benign."
+                    break
+                try:
+                    output = self.policy.act(context)
+                    attempts.append({"attempt": attempt + 1, "response": output.decision, "raw_response": output.raw_response,
+                                     "usage": output.usage, "provider_metadata": output.provider_metadata})
+                    failure = generation_error(output.decision)
+                    if failure:
+                        raise PublicValidationError(str(failure))
+                    jsonschema.Draft202012Validator(context["decision_schema"]).validate(output.decision)
+                    expected = self._disposition_actions(output.decision, case_ids, memory, contracts, run.observation)
+                    review = output.decision
+                    error = None
+                    break
+                except Exception as exc:
+                    feedback = str(public_validation_error(exc)) if is_contract_error(exc) else type(exc).__name__ + ": " + str(exc)
+                    attempts.append({"attempt": attempt + 1, "error": feedback})
+                    error = "DISPOSITION_REVIEW_UNAVAILABLE: no valid independent disposition was produced; Retry after resolving the reported generation or service failure, or explicitly retain an inconclusive disposition. " + feedback
+                    context = self.builder.case_disposition_retry(context, feedback)
+        accepted = review is not None and all(row["verdict"] == "allow" for row in review["cases"])
+        if review is not None:
+            memory.ledger.apply_review(review, expected, key, self.env.visible_until)
+            for cid in reconsider:
+                memory.ledger["obligation_alert_reviews"][cid] = memory.ledger.alert_profile(memory, cid)
+            entry = {"review": copy.deepcopy(review), "expected_actions": copy.deepcopy(expected)}
+            memory.ledger["reviews"][key] = entry
+            # 新义务也是状态变化；同一裁决后的重复请求应命中缓存而非再次请求模型。
+            updated = copy.deepcopy(context["body"]["proposals"])
+            for proposal in updated:
+                proposal["obligations"] = [row for row in memory.ledger.visible_obligations() if row["case_id"] == proposal["case"]["case_id"]]
+            memory.ledger["reviews"][memory.ledger.review_key(updated, context["body"]["coverage"])] = entry
+            if not accepted:
+                memory.ledger.touch(case_ids)
+            if memory is not run.memory:
+                # 拒绝只保留独立裁决，不提交本次普通笔记、任务及告警更新。
+                run.memory.ledger["reviews"].update(copy.deepcopy(memory.ledger["reviews"]))
+                if not accepted:
+                    run.memory.ledger["obligations"].update({oid: copy.deepcopy(row) for oid, row in memory.ledger["obligations"].items() if row["status"] == "open"})
+                    for cid in reconsider:
+                        if run.memory.ledger.alert_profile(run.memory, cid) == memory.ledger.alert_profile(memory, cid):
+                            run.memory.ledger["obligation_alert_reviews"][cid] = memory.ledger.alert_profile(memory, cid)
+                    run.memory.ledger.touch(case_ids)
+        elapsed = time.perf_counter() - started
+        run.case_disposition_seconds += elapsed
+        run.recorder.append("case_disposition", {"context": context, "accepted": accepted, "reused_review": bool(cached),
+                            "response": review, "attempts": attempts, "policy_seconds": elapsed,
+                            "usage": output.usage if output else {}, "error": error}, parent)
+        logger.info("案件处置复核%s｜案件=%s｜复用=%s｜耗时=%.2f秒", "通过" if accepted else "未通过", len(case_ids), bool(cached), elapsed)
+        if not accepted:
+            if review is not None:
+                error = "DISPOSITION_REVIEW: material investigation questions remain; " + json.dumps(review, ensure_ascii=False, separators=(",", ":")) + '; Execute the indicated actions or reassess the cited observations; alternatively explicitly close as "inconclusive" with conclusion and sources after resolving or cancelling unfinished tasks, preserving deferred obligations.'
+            raise PublicValidationError(error)
+
+    def _disposition_actions(self, review, case_ids, memory, contracts, observation):
+        """复用主调查合同解析复核动作，拒绝当前数据与工具无法执行的建议。"""
+        rows = review["cases"]
+        if sorted(row["case_id"] for row in rows) != case_ids:
+            raise PublicValidationError('INVALID_REVIEW: cases are missing or repeated; Return every supplied "case_id" exactly once.')
+        expected = {}
+        schema = model_schema([{"name": name, "parameters": contract["parameters"]} for name, contract in contracts.items()])
+        for row in rows:
+            if (row["verdict"] == "allow") != (not row["obligations"]):
+                raise PublicValidationError('INVALID_REVIEW: verdict conflicts with obligations; Use "allow" with no obligations or "needs_evidence" with specific supported obligations.')
+            released = [item["obligation_id"] for item in row["release_obligations"]]
+            owned = {oid for oid, item in memory.ledger["obligations"].items() if item["case_id"] == row["case_id"] and item["status"] == "open"}
+            if len(released) != len(set(released)) or not set(released) <= owned or (released and row["case_id"] not in memory.ledger.reconsider_cases(memory)):
+                raise PublicValidationError('INVALID_ARGUMENT: obligation release lacks a changed reviewed alert or names another case; Release only current-case open obligations after examining the supplied reviewed alert.')
+            remaining = [item for oid, item in memory.ledger["obligations"].items() if oid in owned - set(released) and item["completion_kind"] == "action"]
+            if row["verdict"] == "allow" and remaining:
+                raise PublicValidationError('INVALID_ARGUMENT: open action obligations remain; Explicitly justify their release, or return "needs_evidence" with the still-required bounded action.')
+            actions = []
+            for item in row["obligations"]:
+                action = item["next_action"]
+                if (item["completion_kind"] == "action") != (action is not None):
+                    raise PublicValidationError('INVALID_REVIEW: obligation kind conflicts with next_action; Supply an executable "next_action" for action obligations and null for judgment obligations.')
+                if action is None:
+                    actions.append(None)
+                    continue
+                resolved = self.validator.resolve({"action": action}, {"decision_schema": schema, "available_tool_names": list(contracts),
+                                                  "focus_case_id": row["case_id"], "window": observation["window"]}, self.env, memory)
+                prepared = self.env.validate(resolved.action, action)
+                actions.append(prepared.action.model_dump())
+            expected[row["case_id"]] = actions
+        return expected
 
     def _record_compaction_effect(self, run, before_tokens, after_tokens):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""
@@ -636,7 +761,7 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
-    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=(), alert_review_seconds=0.0):
+    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=(), alert_review_seconds=0.0, case_disposition_seconds=0.0):
         """保存决策轨迹并更新内存中的窗口耗时。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
@@ -651,6 +776,7 @@ class APTDetectionAgent:
             "policy_seconds": policy_seconds,
             "compaction_seconds": compaction_seconds,
             "alert_review_seconds": alert_review_seconds,
+            "case_disposition_seconds": case_disposition_seconds,
         }
         meter.decision(record["elapsed_seconds"], policy_meta)
         recorder.append("decision_end", record, parent)
@@ -887,6 +1013,7 @@ class APTDetectionAgent:
             models[role] = {k: v for k, v in usage.items() if v is not None} if usage["calls"] else {"calls": 0}
         models["summary"]["failures"] = totals["summary_failures"]
         models["alert_review"]["rejections"] = totals["alert_review_rejections"]
+        models["case_disposition"]["rejections"] = totals["case_disposition_rejections"]
         effects = totals["compaction_effects"]
         models["summary"]["context_increases"] = sum(e["released_tokens"] < 0 for e in effects)
         if getattr(env, "tool_route", None):
@@ -946,13 +1073,25 @@ class APTDetectionAgent:
     @staticmethod
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
-        fields = ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_seconds")
-        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary", "alert_review")}
+        fields = ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_tokens", "final_tokens", "thinking_seconds", "final_seconds")
+        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary", "alert_review", "case_disposition")}
         totals = {"models": models, "summary_failures": 0, "compaction_effects": [],
-                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": [], "alert_review_rejections": 0}
+                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": [], "alert_review_rejections": 0, "case_disposition_rejections": 0}
         for event in events:
             payload, kind = event["payload"], event["kind"]
-            if kind in {"llm", "context_compaction", "alert_review"}:
+            if kind == "case_disposition":
+                totals["case_disposition_rejections"] += not payload["accepted"]
+                model = models["case_disposition"]
+                attempts = payload.get("attempts", [])
+                model["calls"] += len({item["attempt"] for item in attempts})
+                for attempt in attempts:
+                    if "usage" not in attempt:
+                        continue
+                    for key in fields:
+                        value = attempt["usage"].get(key)
+                        model[key] = model[key] + value if model[key] is not None and value is not None else None
+                model["policy_seconds"] += payload.get("policy_seconds", 0)
+            elif kind in {"llm", "context_compaction", "alert_review"}:
                 role = {"llm": "decision", "context_compaction": "summary", "alert_review": "alert_review"}[kind]
                 model = models[role]
                 if role == "alert_review":

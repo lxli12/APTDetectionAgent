@@ -7,7 +7,8 @@ import ast
 import json
 import re
 
-from apt_detection_agent.agent.model_adapter import baseline_generate, parse_json_object
+from apt_detection_agent.baselines.model import baseline_generate
+from apt_detection_agent.models.messages import parse_json_object
 from apt_detection_agent.baselines.ocr_apt.prompts import get_llm_prompts
 from apt_detection_agent.baselines.retrieval import Documents
 

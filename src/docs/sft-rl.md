@@ -10,7 +10,7 @@
 
 ## 2026-12-06：连续消息历史
 
-调查输入现为初始 user 与连续 assistant/tool 消息；训练直接使用当时实际请求，不用最终记忆回填。`model_adapter.training_messages` 将历史 assistant 标为 `loss=false`，当前目标为 `loss=true`；Swift 的 preserve_thinking 开启，由统一适配层按真实 user 边界处理思考，避免工具续接时二次清理。RL 推理复用同一转换，当前目标仍采用框架原始采样 token。
+调查输入现为初始 user 与连续 assistant/tool 消息；训练直接使用当时实际请求，不用最终记忆回填。`models.templates.training_messages` 将历史 assistant 标为 `loss=false`，当前目标为 `loss=true`；Swift 的 preserve_thinking 开启，由统一适配层按真实 user 边界处理思考，避免工具续接时二次清理。RL 推理复用同一转换，当前目标仍采用框架原始采样 token。
 
 3.0 轨迹通过共享 message_refs 保存消息，`read_call_document` / `read_events` 在既有数据集构造前恢复完整 messages 与 tools。未执行真实 SFT/RL 训练；适配与 mask 的本地合成检查不能替代实际训练验证。详细来源及变更见[实施记录](context-memory-plan.md)。
 
@@ -38,7 +38,7 @@
 
 thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 
-模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、mini-agent 128K 默认预算仍由 Agent 配置维护。`agent/model_adapter.py` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
+模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、mini-agent 128K 默认预算仍由 Agent 配置维护。`models/` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
 
 | 名称 | 含义与范围 |
 | --- | --- |
@@ -144,7 +144,7 @@ python -m apt_detection_agent.learning.trajectories batch \
 
 ## SFT：按决策步监督真实输出
 
-`learning/dataset.py` 沿用已有轨迹质量、去重、配额和审阅流程，导出 `samples.jsonl`。每条包含当步实际 messages 与最终一条 assistant，保留真实 thinking 与决策正文。`model_adapter.training_messages` 将 GLM 的 reasoning_content 与 content 组合为 `<think>思考正文</think>` 加正式回答，再交学生 Qwen 模板编码，不复用教师 token ID。来源通过调用文件路径、episode/run/window/call/step 字段定位，统一使用 run_id，不再重复保存同值的 trajectory_id，也不在每条样本累积复制全部历史事件地址。审阅样本数的默认值来自 `configs/learning/selection.yaml` 的 review_count。
+`learning/dataset.py` 沿用已有轨迹质量、去重、配额和审阅流程，导出 `samples.jsonl`。每条包含当步实际 messages 与最终一条 assistant，保留真实 thinking 与决策正文。`models.templates.training_messages` 将 GLM 的 reasoning_content 与 content 组合为 `<think>思考正文</think>` 加正式回答，再交学生 Qwen 模板编码，不复用教师 token ID。来源通过调用文件路径、episode/run/window/call/step 字段定位，统一使用 run_id，不再重复保存同值的 trajectory_id，也不在每条样本累积复制全部历史事件地址。审阅样本数的默认值来自 `configs/learning/selection.yaml` 的 review_count。
 
 框架负责完整序列编码与 loss：`last_round+ignore_think_prefix` 屏蔽输入与模板提供的 opening thinking 前缀，本步模型生成的 reasoning、闭合标记和决策参与训练。固定 thinking 下，模型主动立即结束思考的闭合决策仍属于输出，因此关闭框架对整个空 thinking 块的自动屏蔽。SFT 使用常用的逐步 token 监督，取消旧片段逆步数权重，不设置 assistant.loss_scale，避免绕过原生 opening-think mask。框架负责正常采样，不再运行旧自研分层重采样循环。历史压缩响应不作为调查动作目标，实际输入中的摘要仍保留。
 
@@ -244,4 +244,8 @@ RL 轨迹派生 SFT 时，response_prefix_ids 与原始 sampled token 一起组�
 
 这是新源码与新协议的本地修改，需要独立新实验名重新 prepare，不用新版恢复历史混合版本调查；没有执行真实模型、CUDA 或优化器训练。
 
-本地 HTTP 调查的 required 语法约束由 vLLM 服务执行，对外仍返回标准工具调用。轨迹训练沿用解析后的原生工具消息及统一模板，不把服务端生成的 JSON 包装文本或思考片段拼成训练动作；新增生成 token ID 仅用于复盘。Swift/RL 自身生成仍使用其原有官方解析与业务校验，不因 HTTP 推理采用 required 就声称训练生成也已受相同语法约束。上下文工具声明按所用模型后端派生并参与实际模板计数。
+此前本地 HTTP 调查采用 required；当前本地实现改用原生 XML + auto，见 development.md 的模型适配说明。SFT/RL 本轮暂缓核对，以下为既有训练机制说明。轨迹训练沿用解析后的原生工具消息及统一模板，不把服务端生成的 JSON 包装文本或思考片段拼成训练动作；新增生成 token ID 仅用于复盘。Swift/RL 自身生成仍使用其原有官方解析与业务校验，不因 HTTP 推理采用 required 就声称训练生成也已受相同语法约束。上下文工具声明按所用模型后端派生并参与实际模板计数。
+
+### 调查义务状态
+
+`obligations` 沿用 window_tool_history_v2，按 obligation_id 使用 snapshot/upsert/remove；训练消息与在线调用共享格式化和重建逻辑，无新增模型厂商模板。case_disposition 是独立结构化复核，不带主调查工具调用，不作为主调查 llm/decision_end 监督目标；其后续拒绝反馈和义务状态仍进入真实调查输入。SFT/RL 继续通过同一个 APTDetectionAgent 循环执行处置门控；no_alert_review 同时关闭独立处置审查，其他消融组件保持独立。

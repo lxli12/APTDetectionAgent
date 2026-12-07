@@ -20,9 +20,12 @@ from urllib.error import HTTPError, URLError
 from pydantic import BaseModel, ConfigDict, Field
 from transformers import AutoConfig, AutoTokenizer
 
-from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, receive_vllm_stream, vllm_payload, generation_stops
+from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL, parse_model_message
+from apt_detection_agent.models.providers import receive_vllm_stream, vllm_payload
+from apt_detection_agent.models.templates import GenerationMetrics, generation_stops
+from apt_detection_agent.models.qwen import QWEN_REASONING_PARSER, QWEN_TOOL_PARSER, native_tool_parser, native_tool_message
 from apt_detection_agent.agent.policy import APIClient
-from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices
+from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices, resource_root
 from apt_detection_agent.utils.storage import local_policy_reference
 
 logger = logging.getLogger("apt_detection_agent.agent")
@@ -86,7 +89,10 @@ class VLLMPolicy(APIClient):
         self.template_kwargs = builder.model_context["chat_template_kwargs"]
         self.capacity = builder.model_context["context_window"]
         self.stop_token_ids, _ = generation_stops(tokenizer, model_config)
+        self.thinking_end_ids = tokenizer.encode("</think>", add_special_tokens=False)
+        self.tool_start_ids = tokenizer.encode("<tool_call>", add_special_tokens=False)
         self.backend_version = version("vllm")
+        self.tool_parser = native_tool_parser(self.settings.tool_call_parser, tokenizer) if self.settings.tool_call_parser in {"qwen3_coder", QWEN_TOOL_PARSER} else None
         reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
         if options.get("policy_ref") and options["policy_ref"] != reference:
             raise ValueError("INVALID_ARGUMENT: inference model paths differ from the frozen policy.")
@@ -182,6 +188,9 @@ class VLLMPolicy(APIClient):
             "--enable-prefix-caching" if settings.enable_prefix_caching else "--no-enable-prefix-caching",
             "--enable-chunked-prefill" if settings.enable_chunked_prefill else "--no-enable-chunked-prefill",
         ]
+        if settings.tool_call_parser == QWEN_TOOL_PARSER or settings.reasoning_parser == QWEN_REASONING_PARSER:
+            plugin = str(resource_root() / "apt_detection_agent/models/vllm_plugin.py")
+            command.extend(["--tool-parser-plugin", plugin, "--reasoning-parser-plugin", plugin])
         if settings.enforce_eager:
             command.append("--enforce-eager")
         if options.get("adapter_path"):
@@ -244,9 +253,10 @@ class VLLMPolicy(APIClient):
             headers={"Content-Type": "application/json"},
         )
         started = datetime.now(timezone.utc).isoformat()
+        request_started_at = time.perf_counter()
         try:
             with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
-                body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds)
+                body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else None)
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             self.last_raw_response = {"http_status": exc.code, "body_text": detail}
@@ -254,7 +264,18 @@ class VLLMPolicy(APIClient):
             raise RuntimeError(f"GENERATION_ERROR: vLLM HTTP {exc.code}: {detail}") from exc
         self.last_raw_response = body
         result = self._parse_response(body, payload, started)
-        return replace(result, usage={**result.usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
+        if self.tool_parser is not None and result.decision.get("invalid_generation_response") == "no_tool_call" and payload.get("tools") is not None:
+            choice = body["choices"][0]
+            message = native_tool_message(self.tool_parser, choice["message"], payload["tools"], finish_reason=choice.get("finish_reason"))
+            result = replace(result, decision=parse_model_message(message, choice.get("finish_reason")), native_message=message)
+        ids = body["choices"][0]["token_ids"]
+        usage = dict(result.usage)
+        if ids:
+            metrics = GenerationMetrics(payload["chat_template_kwargs"].get("enable_thinking", True), self.thinking_end_ids, self.tool_start_ids)
+            metrics.observe(ids)
+            counts = metrics.usage()
+            usage.update(thinking_tokens=counts["thinking_tokens"], final_tokens=counts["final_tokens"])
+        return replace(result, usage={**usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
 
     def close(self):
         """终止本次服务的独立进程组并关闭日志，重复清理不影响其他实验。"""

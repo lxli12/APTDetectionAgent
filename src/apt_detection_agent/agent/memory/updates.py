@@ -61,6 +61,7 @@ def update_case(memory, case, operation, a, env):
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
             )
         case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
+    memory.ledger.transition(cid, operation, a.get("outcome"), a.get("conclusion"))
 
 
 def update_investigation(memory, case, operation, a, env):
@@ -242,6 +243,7 @@ def create_case(memory, env, a, now, evidence, anomalies, cid):
         "last_review": now,
     }
     memory.focus = cid
+    memory.ledger.attach(cid, evidence | anomalies)
 
 
 def source_refs(memory, sources, *, evidence=False):

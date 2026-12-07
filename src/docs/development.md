@@ -114,7 +114,7 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --ex
 
 API 每次请求等待 60 秒，首次失败后最多额外重试 10 次，退避从 5 秒按倍率 2 增长、最多 30 秒；参数只在 `defaults.api` 维护。重试属于同一次模型调用，不执行工具、不增加调查 step；成功响应保留原始结果和解析对象，失败尝试记录在响应元数据中。认证、权限、参数和额度耗尽不重试。终端打印错误正文、业务码、请求标识及重试进度；详情仍保存到轨迹。
 
-调查消息固定为 system 协议加 user 上下文，字段按 role、content 排列。`agent/model_adapter.py` 统一官方聊天模板调用、API 请求参数、响应解析及训练 assistant 消息转换：Context 复用 chat_messages，API 与本地策略复用请求转换、模板调用及解析，SFT 导出与 ms-swift rollout 共用 training_messages。供应商的 reasoning_content 保持原名，训练转换保留思考和正式回答边界。每次实际输入完整保存；原始卡片和展示视图保持现有内存复用方式，不为文件去重引入热路径重读。没有记忆操作时不调用或记录空事务，工具限额从冻结运行配置读取。模块重命名后，所有调用方和文档使用同一个文件名，不保留旧名转发文件。
+调查消息固定为 system 协议加 user 上下文，字段按 role、content 排列。`models/` 统一官方聊天模板调用、API 请求参数、响应解析及训练 assistant 消息转换：Context 复用 chat_messages，API 与本地策略复用请求转换、模板调用及解析，SFT 导出与 ms-swift rollout 共用 training_messages。供应商的 reasoning_content 保持原名，训练转换保留思考和正式回答边界。每次实际输入完整保存；原始卡片和展示视图保持现有内存复用方式，不为文件去重引入热路径重读。没有记忆操作时不调用或记录空事务，工具限额从冻结运行配置读取。模块重命名后，所有调用方和文档使用同一个文件名，不保留旧名转发文件。
 
 ## 服务器代码替换与运行资源保留
 
@@ -474,7 +474,7 @@ cat > .cache/check_vllm_qwen.py <<'PY'
 
 from vllm import LLM, SamplingParams
 from transformers import AutoTokenizer
-from apt_detection_agent.agent.model_adapter import render_chat, template_options
+from apt_detection_agent.models.templates import render_chat, template_options
 
 
 def main():
@@ -540,7 +540,7 @@ printf '旧环境实验名：%s\n' "$EXP_NAME"
 "$PYTHON" - <<'PY'
 from apt_detection_agent.agent.experiments import model_settings
 from apt_detection_agent.agent.factory import get_model
-from apt_detection_agent.agent.model_adapter import chat_messages
+from apt_detection_agent.models.messages import chat_messages
 from apt_detection_agent.utils.configuration import load_yaml
 
 config = model_settings(load_yaml('configs/agent.yaml'), 'glm-5.3')
@@ -565,7 +565,7 @@ OLD_RUN
 
 ### 调查日志与模型请求失败
 
-思考开关统一使用 `agent.yaml` 的 `defaults.context.tokenizer.chat_template_kwargs.enable_thinking`（默认 true）；调查、历史摘要、本地模板、SFT 和 RL 复用该设置，摘要不再单独关闭思考。模型专用参数转换集中在 `agent/model_adapter.py`。GLM-5.3 不接受关闭思考。
+思考开关统一使用 `agent.yaml` 的 `defaults.context.tokenizer.chat_template_kwargs.enable_thinking`（默认 true）；调查、历史摘要、本地模板、SFT 和 RL 复用该设置，摘要不再单独关闭思考。模型专用参数转换集中在 `models/`。GLM-5.3 不接受关闭思考。
 
 API 请求沿用统一等待和重试额度；包括历史摘要在内的模型请求最终失败后，以 `policy_error` 停止实验并保存失败响应，不继续调查。摘要内容格式不合格仍使用独立的摘要格式重试配置。每个调查决策在结束时输出一行工具、状态、耗时和实际输入/输出 token 数；凭据仍脱敏。告警操作只输出案件和操作，完整告警继续保存于轨迹和预测产物。
 
@@ -597,7 +597,7 @@ bash scripts/run_agent.sh run \
 
 调查继续按当前状态视图运行，工具声明通过独立 tools 参数传入；每步只接收一个原生工具调用，不再接收正文 JSON 决策包或独立行动摘要。工具合同、参数业务校验、执行反馈和预算扣减规则保持不变。历史压缩继续返回原摘要 JSON。
 
-API、本地 vLLM、tokenizer 计数、SFT 导出和 Swift RL 复用 model_adapter 中的工具与消息适配。轨迹记录当步工具声明，SFT 使用实际模型消息；RL 将当步工具声明传到训练编码，并保留实际生成 token 和 loss mask。新协议标识参与策略身份和语料检查，旧协议产物仍按精确历史源码使用。
+API、本地 vLLM、tokenizer 计数、SFT 导出和 Swift RL 复用 models 中的工具与消息适配。轨迹记录当步工具声明，SFT 使用实际模型消息；RL 将当步工具声明传到训练编码，并保留实际生成 token 和 loss mask。新协议标识参与策略身份和语料检查，旧协议产物仍按精确历史源码使用。
 
 ## 2026-12-02 五个独立 tmux
 
@@ -1034,13 +1034,51 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 验证使用本机既有临时依赖及 Python 3.10／Torch 2.3 CPU 环境，另用 Python 3.13／Torch 2.11／DuckDB 2.0.1 验证批量查询与模型运算；不是服务器固定环境的等价运行。未修改外层 `.venv`、服务器环境或服务器代码，未在真实数据上重做训练或推理。新增回归夹具留在临时目录，没有加入发布源码。
 
-本轮调查回归同时覆盖重复消息交付、原始生成参数与解析后参数、复核建议的工具合同、当前线索与历史假设的延续。官方依据采用 vLLM v0.19.1 的 qwen3xml_tool_parser.extract_tool_calls_streaming 与 ChatCompletionRequest.return_token_ids；返回的生成 token 仅保存到轨迹供回放，运行时不从思考中恢复动作。Qwen-Agent FnCallAgent._run 沿用原生工具循环、完整工具声明与结果追加。Anthropic Writing effective tools for agents 强调职责说明、有效返回和可执行错误；本项目复用已有注册表描述与 schema 约束复核 next_action，保留原调查循环。
+本轮调查回归同时覆盖重复消息交付、原始生成参数与解析后参数、复核建议的工具合同、当前线索与历史假设的延续。官方依据采用 vLLM v0.19.1 的 qwen3xml_tool_parser.extract_tool_calls_streaming 与 ChatCompletionRequest.return_token_ids；返回的生成 token 保存到轨迹供回放，完整调用恢复的后续变更见下文“保留 thinking 的完整调用恢复”。Qwen-Agent FnCallAgent._run 沿用原生工具循环、完整工具声明与结果追加。Anthropic Writing effective tools for agents 强调职责说明、有效返回和可执行错误；本项目复用已有注册表描述与 schema 约束复核 next_action，保留原调查循环。
 官方来源 https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/tool_parsers/qwen3xml_tool_parser.py 、https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/entrypoints/openai/chat_completion/protocol.py 、https://github.com/QwenLM/Qwen-Agent/blob/main/qwen_agent/agents/fncall_agent.py 、https://www.anthropic.com/research/writing-tools-for-agents 。
 
-本地 vLLM 主调查采用 v0.19.1 官方 required 调用链，完整 schema 从注册表派生；模型模板计数与 HTTP 请求使用相同投影。API 与允许自然语言最终回答的 baseline 不强制 required。mini/reviewer 使用官方 JSON schema 响应路径，接收端保留完整业务合同。参考 [vLLM 0.19.1 工具调用](https://docs.vllm.ai/en/v0.19.1/features/tool_calling/) 及该版本 `ChatCompletionRequest.to_sampling_params`、`OpenAIServingChat`。不升级 vLLM 或修改常驻服务配置。
+此前本地 vLLM 调查使用 v0.19.1 required 路径。该路径在 XML 模板之外添加 JSON 工具语法约束，新实现统一为原生 XML + auto，详见下文；mini/reviewer 继续使用独立 JSON schema 响应路径。历史产物的 required 行为保留在冻结源码，不以当前适配重写历史实验。
 
 复核交付目录按原查询共享范围和回读参数，保留全部记录身份；不为压缩目录删原始证据。复核输出投影在副本上收紧记录身份，原注册表不被修改。独立回放中，required 对已进入最终输出区的参数有效；模型在思考区结束且未提交调用时仍可能返回 no_tool_call，继续作为未执行反馈处理，不能宣称格式错误已经归零。单次正反例放行结果不能替代整轮检测评价。
 
 ### 调查采样与复现
 
 新实验思考模式使用 temperature=0.6，非思考模式使用 temperature=0；两者均使用 top_p=0.95；Qwen 系列使用 top_k=20，其他模型不配置 top_k。思考开关独立控制。所有本地 vLLM 请求使用 experiment.yaml 的固定 seed=42，请求序号仅用于追踪，不参与种子计算。支持 seed 的 API 复用同一固定值，不支持的供应商按接口能力省略。历史实验继续使用冻结配置。固定 seed 不能消除在线组批与浮点计算差异。
+
+### 保留 thinking 的原生调用与完整恢复
+
+2026-12-08。本地 Qwen 主调查统一采用 XML 模板与 `tool_choice=auto`，不再添加 required 的 JSON 数组生成约束，保留 thinking、采样及统一预算。`models.messages` 维护固定消息、工具视图及统一调用对象；`models.templates` 维护 Qwen 历史转换和 tokenizer 编码；`models.providers` 维护供应商请求与 SSE；`models.qwen` 维护官方解析器适配。API 与本地计数复用相同工具投影；Qwen HTTP 消息先作与计数完全相同的历史转换，云 API 的思考格式仍由供应商及其模板处理。
+
+新服务命令通过 `--tool-parser-plugin` 和 `--reasoning-parser-plugin` 加载 `models/vllm_plugin.py`，分别选用 `apt_qwen3_coder` 与 `apt_qwen3`。插件继承 [vLLM v0.19.1 Qwen3CoderToolParser](https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/tool_parsers/qwen3coder_tool_parser.py)，回移 [v0.20.1 Qwen3ReasoningParser](https://github.com/vllm-project/vllm/blob/v0.20.1/vllm/reasoning/qwen3_reasoning_parser.py) 的 `<tool_call>` 隐式思考边界。官方 [api_server.setup_server/run_server_worker](https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/entrypoints/openai/api_server.py) 在参数校验及服务初始化前导入插件。原解析器名称不被覆盖。
+
+参数类型视图复用 `tool_parameter_schema`，按 schema 对象身份缓存。字符串保留原文；结构、数字、布尔等类型仅作 JSON 解码，失败保留原值交既有 Validator。未知字段、错误包装、坏 JSON、缺字段和空值不自动修补。多个 schema 分支具有同一 operation 时，错误反馈只在匹配 operation 的分支中复用现有校验错误选取参数形式，避免误提示其他 operation；不新增校验或改变放行规则。
+
+客户端在正常结束且没有原生调用时，还能从正文或思考区恢复唯一、完整且位于末尾的 XML 调用，不重新生成。长度耗尽、损坏结构、重复参数、多调用与纯思考保留错误。恢复后的提议继续进入原 Validator、环境拒绝、记忆查询记录及下一轮 tool 回执，ID 与调用匹配；有结构不等于引用、证据或执行通过。`raw_response` 和采样 token 不重写，规范化结果保存在 `native_message`。system 不加入重复 XML 协议示例，已删除要求思考中不写完整协议的句子。
+
+用量沿用供应商 prompt/completion/cache 数量。本地有真实生成 ID 时按显式 `</think>` 或隐式 `<tool_call>` 分段：显式闭合标记归思考，工具起始标记及后续 EOS 归回答；无 ID 且供应商未报告阶段数量时留空。资源汇总累计 thinking/final token 与分段耗时，遇到未知值继续保留未知。流式 TTFT 从 HTTP 发出前计时，空 role 与 usage 尾包不算生成；阶段时间以客户端到达时刻计量，不是 GPU 内核耗时。主循环的 policy、decision、context、tool 计时边界不变。
+
+本轮从归档的 268 份 r09 响应中选 14 份经典样本，结果为原生调用保留 2、恢复后 schema 候选 5、INVALID_ARGUMENT 5、UNAVAILABLE 1、FORMAT_ERROR 1。14 份实际消息经 vLLM 文本消息消费函数与官方 tokenizer 渲染，与本地 ContextBuilder 计数逐 token 一致；原采样 ID 数量与供应商 completion 用量一致。11 份 XML 样本的官方完整提取与七 token 合成分片状态机参数一致；另测显式/隐式边界、缓存与未知用量、角色空包、纯思考、断流和服务错误。历史未保存原始 SSE，合成流用于解析及计时逻辑回归，不能还原历史网络耗时。
+
+随后以服务器实际环境为准复核：Python 3.11.18、vLLM 0.19.1、Transformers 5.20.2、tokenizers 0.23.3、Torch 2.10.0+cu128、Pydantic 2.14.3、jsonschema 4.26.0、XGrammar 0.2.9；实际驱动 550.90.12，设备为 A800-SXM4-80GB。经明确授权，仅在独立进程内存加载本地代码，使用服务器现有 `.venv`、真实官方协议类/解析器及原始 trace；14 份决定、原始响应与 token 用量检查通过，11 份 XML 的真实官方流式解析通过，7 份拒绝反馈及 6 项确定时钟检查通过。4 份选中请求（含长历史）经现有服务 `/tokenize` 返回的 token ID 与本地模板完全一致。
+
+服务器复核发现并修复了本地替身检查未覆盖的 HTTP 输入类型边界：`function.arguments` 在线路上必须是 JSON 字符串，Transformers 模板需要对象。`tool_argument_messages` 统一维护两个表示；Qwen HTTP 与计数共用思考转换，HTTP 选择字符串参数，计数选择对象参数，云 HTTP 也只作参数字符串转换而不注入 Qwen 思考标签。修正前两份带调用历史的 `/tokenize` 请求返回 400，修正后上述 4 份均通过，不能将之前的局部模板比对当作完整服务输入验证。
+
+没有启动 GPU 服务或执行新的真实模型推理，也没有修改服务器。外部已运行服务不会因本地配置更新而加载插件，`/v1/models` 就绪检查只证明模型名和容量；现有 backend_version 来自协调进程安装包，不是外部服务版本证明。后续获准部署时仍需核对服务版本、插件启动参数和实际生成。ms-swift、SFT/RL 本轮暂缓，不宣称训练链路已对齐或通过验证。
+
+### 第八窗需求约束与来源续页
+
+2026-12-08。本地生成适配对业务 `pattern=\S` 字符串移除生成端 pattern/minLength；接收端继续使用原合同校验非空白。依据为 [XGrammar v0.2.9 的 GenerateString](https://github.com/mlc-ai/xgrammar/blob/v0.2.9/cpp/json_schema_converter.cc) 与 [vLLM v0.19.1 required 工具 schema 转换](https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/tool_parsers/utils.py)。不改服务版本、采样、预算或业务阈值。长句、中文、引号、反斜杠和换行使用真实 XGrammar v0.2.9 CPU 编译器验证；空白仍由业务合同拒绝。
+
+已完成的同参同页筛选返回 `RESULT_REUSED`，不交付重复正文、不调用 mini、不替 Agent 翻页。顶层反馈、工具说明与系统提示区分来源续页和原文回读；摘要提示要求保留完整工具名及参数对象。重复活动统计复用现有 process_overview、process_activity、flow_distribution 与成员读取，不新增事件聚合、逐记录检查或阈值。响应设计参考 [Anthropic Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 中关于有效返回、token 效率和可执行反馈的说明，保留现有 Agent 循环。
+
+本地用 r09 第八窗冻结产物和真实 Theia Parquet 验证动作解析、环境 step、源页游标、原文回读、空选择及中断续处理。已产出第一页 1–340 后，从 Q000083:340 连续取得 341–620、621–900、901–1170、1171–1310；事件 ID 与完整查询逐项一致，整体无重复、无遗漏，末页无续页。同页重复仅返回原定位及原覆盖，不调用筛选模型。已有目录在完整原表上统计 LOCAL 通信为 1124 次。
+
+以上分页用例的 mini 选择和 token 计数使用明确标记的测试替身，因此这些页大小不代表真实 mini 模板容量或筛选质量。夹具先保留原始首次可见性，再批量冻结目标实体该窗全部原始行以加速重复读取；目录历史查询恢复完整原表。验证运行于本机已有临时 Python 3.13／DuckDB 2.0.1 依赖，没有修改项目 .venv。真实 35B 调用与离线执行分开记录：独立游标对照能生成正确 page_token-only 动作；带原完整历史及旧摘要的回放仍未正确续页。使用原第 17 调用的完整压缩输入、冻结生成参数和新增的续页保留规则实际生成新摘要，替换第 18 调用的历史摘要后再回放，仍重发初始 timeline 和单字符 D，没有提交来源续页。不能据离线分页或独立对照宣称第八窗循环已修复，也不能把整个问题归因于摘要丢失。服务器源码、配置和原实验均未变更。
+
+### 调查处置回归
+
+处置复核复用主模型输入/输出预算、alert_review.enabled/retry_limit，不新增阻断次数、阈值或比例。no_alert_review 关闭该审查；mini、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
+
+回归覆盖空切窗、嵌套更新后的审查、拒绝回滚、无task义务、重复裁决缓存、指定页/mini完成、未决延期/重开、JSON快照、增量remove、结构化模型适配及真实历史trace的路由/交付重放。离线回归不证明在线模型会改善检测率，必须另做新实验评估；本轮没有操作服务器。
+
+2026-12-08 本地验证记录：57项离线状态/合同/存储/适配检查通过，报告 `/tmp/apt_disposition_regression_report.json`；r08窗口9/10实际动作的路由核对位于 `/tmp/apt_disposition_trace_routing.json`，不代表新模型输出或检测率提升。执行环境为已有 `.venv-core`（Python 3.13）；默认 `.venv`（Python 3.9.6）在原有 `environment/tools/interface.py` 的 TypedDict 联合类型注解处即导入失败，`.venv-dev`（Python 3.12）缺少 duckdb，均未修改。完整源码编译和 git diff --check 通过，未启动服务器或真实模型实验。

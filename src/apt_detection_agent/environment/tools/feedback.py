@@ -167,7 +167,7 @@ def concise_feedback(message):
     if isinstance(message, FeedbackText):
         return message
     head, separator, detail = str(message).partition(":")
-    categories = {"OK", "FORMAT_ERROR", "LENGTH_LIMIT", "INVALID_ARGUMENT", "INVALID_REFERENCE", "UNAVAILABLE", "STATE_CONFLICT", "RUNTIME_ERROR", "EVIDENCE_REVIEW", "EVIDENCE_REVIEW_UNAVAILABLE"}
+    categories = {"OK", "FORMAT_ERROR", "LENGTH_LIMIT", "INVALID_ARGUMENT", "INVALID_REFERENCE", "UNAVAILABLE", "STATE_CONFLICT", "RUNTIME_ERROR", "EVIDENCE_REVIEW", "EVIDENCE_REVIEW_UNAVAILABLE", "DISPOSITION_REVIEW", "DISPOSITION_REVIEW_UNAVAILABLE"}
     if head in categories and separator:
         if head in {"FORMAT_ERROR", "INVALID_ARGUMENT", "INVALID_REFERENCE", "STATE_CONFLICT", "UNAVAILABLE"} and ";" not in detail:
             return rejection(head, detail.strip().rstrip("."), "Retry with the indicated correction using the supplied tool schema.")
@@ -269,6 +269,13 @@ def public_validation_error(exc, prefix=("action", "arguments")):
                     if key in exc.instance and (("const" in rule and exc.instance[key] == rule["const"]) or exc.instance[key] in values):
                         matches.append(index)
                         break
+            if len(matches) > 1:
+                # 同一操作的多种参数形式，只在已匹配操作中复用现有错误数量选分支。
+                matched_errors = {index: [] for index in matches}
+                for error in exc.context:
+                    if error.schema_path and error.schema_path[0] in matched_errors:
+                        matched_errors[error.schema_path[0]].append(error)
+                matches = [min(matched_errors, key=lambda index: len(matched_errors[index]))]
             if len(matches) != 1:
                 forms = [b.get("properties", {}).get("operation", {}) for b in branches]
                 if forms and all("const" in form for form in forms):

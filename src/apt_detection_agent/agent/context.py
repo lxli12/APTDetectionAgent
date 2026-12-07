@@ -11,7 +11,7 @@ from math import isfinite
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apt_detection_agent.agent.interface import Formatter
-from apt_detection_agent.agent.model_adapter import load_prompt, chat_messages, conversation_messages, tool_definitions
+from apt_detection_agent.models.messages import load_prompt, chat_messages, conversation_messages, tool_definitions
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
 from apt_detection_agent.environment.tools.interface import model_schema
@@ -20,7 +20,7 @@ from apt_detection_agent.utils.configuration import agent_defaults, context_sett
 from apt_detection_agent.utils.storage import canonical, digest
 
 
-STATE_RECORD_KEYS = {"notes": "note_id", "alerts": "alert_id", "related_cases": "case_id", "open_questions": "task_id", "nodes": "node_uuid"}
+STATE_RECORD_KEYS = {"notes": "note_id", "alerts": "alert_id", "related_cases": "case_id", "open_questions": "task_id", "nodes": "node_uuid", "obligations": "obligation_id"}
 
 
 class AlertReviewConfig(BaseModel):
@@ -94,7 +94,7 @@ class JSONFormatter:
             state = body["investigation"]
             body["investigation"] = {
                 k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews")
+                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations")
             }
             if "pages" in state:
                 body["investigation"]["pages"] = state["pages"]
@@ -130,7 +130,7 @@ def decision_view(body):
             result["payload"][key] = state[key]
     investigation = {
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews")
+        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations")
     }
     page = result.get("page") or {}
     if page.get("newly_displayed_members") == 0 and page.get("start"):
@@ -332,6 +332,7 @@ class ContextBuilder:
         if task and task.get("hypothesis_ids"):
             wanted = set(task["hypothesis_ids"])
             notes = [n for n in notes if n["kind"] == "finding" or n["note_id"] in wanted]
+        notes = [memory.ledger.note_view(note, memory) for note in notes]
         observation_view = {
             k: copy.deepcopy(observation[k])
             for k in ("window", "visible_until_exclusive", "done", "last_result", "loop_control")
@@ -385,6 +386,7 @@ class ContextBuilder:
                     else None
                 ),
                 "notes": notes,
+                "obligations": memory.ledger.visible_obligations(),
                 "current_task": copy.deepcopy(task),
                 "records": record_rows,
                 "latest_action": (latest_query or {}).get("resolved_action"),
@@ -659,6 +661,7 @@ class ContextBuilder:
         public_state = apply_public_state(memory.public_state, delivered)
         context["display_receipt"] = {
             "conversation": delivery,
+            "observation": delivered.get("observation", {}),
             "public_state": public_state,
             "evidence_sources": evidence_source_locators(delivered, preview.query_pages),
             "query_pages": preview.query_pages.maps[0],
@@ -730,7 +733,7 @@ class ContextBuilder:
         )
         if needs_detector not in cached["variants"]:
             tools = [t for t in all_tools if t["name"] == "query_detector"] if needs_detector else all_tools
-            declared_tools = tool_definitions(tools, constrained=self.model_context.get("constrained_tools", False))
+            declared_tools = tool_definitions(tools)
             protocol_bytes = len(canonical(declared_tools).encode("utf-8"))
             cached["variants"][needs_detector] = (tools, declared_tools, protocol_bytes)
         tools, declared_tools, protocol_bytes = cached["variants"][needs_detector]
@@ -785,7 +788,7 @@ class ContextBuilder:
 
             refs = set(identifiers(batch))
             ids.update(refs.intersection(memory.cases))
-            retained = {}
+            retained = {"obligations": memory.ledger.visible_obligations()}
             referenced = []
             for name in ("cases", "notes", "tasks", "alerts"):
                 table = getattr(memory, name)
@@ -854,6 +857,67 @@ class ContextBuilder:
                 return None
             count //= self.compaction["batch_shrink_factor"]
         return None
+
+    def build_case_disposition(self, memory, case_ids, data_scope, query_contracts):
+        """为结案及切窗构造独立证据视图，不沿用主模型私有推理。"""
+        proposals, coverage, refs = [], {}, set()
+        for cid in case_ids:
+            case = memory.cases[cid]
+            notes = [copy.deepcopy(row) for row in memory.notes.values() if row["case_id"] == cid]
+            tasks = [copy.deepcopy(row) for row in memory.tasks.values() if row["case_id"] == cid]
+            rows = memory.ledger.coverage(cid)
+            reviewed_alerts = memory.ledger.approved_alerts(memory, cid)
+            refs.update(key for alert in reviewed_alerts for key in alert["evidence_refs"])
+            refs.update(memory.case_record_ids(cid))
+            refs.update(key for row in rows for key in row["record_ids"])
+            proposals.append({"case": copy.deepcopy(case), "notes": notes, "tasks": tasks, "reviewed_alerts": reviewed_alerts,
+                              "obligations": [row for row in memory.ledger.visible_obligations() if row["case_id"] == cid]})
+            coverage[cid] = rows
+        deliveries = memory.evidence_deliveries(refs)
+        record_ids = sorted(refs & memory.presented_records)
+        query_ids = sorted({row["call_id"] for rows in coverage.values() for row in rows} & memory._query_receipts.keys())
+        sources = []
+        for name, ids in (("record_id", record_ids), ("query_ref", query_ids)):
+            if ids:
+                sources.append({"type": "object", "properties": {name: {"enum": ids}}, "required": [name], "additionalProperties": False})
+        action_schema = model_schema([{"name": name, "parameters": copy.deepcopy(contract["parameters"])} for name, contract in query_contracts.items()])["properties"]["action"]
+        obligation = {
+            "type": "object", "properties": {
+                "question": {"type": "string", "minLength": 1},
+                "decision_relevance": {"type": "string", "minLength": 1},
+                "basis_sources": {"type": "array", "items": {"anyOf": sources}, "minItems": 1},
+                "completion_kind": {"enum": ["action", "judgment"]},
+                "next_action": {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]},
+            }, "required": ["question", "decision_relevance", "basis_sources", "completion_kind", "next_action"], "additionalProperties": False,
+        }
+        result = {"type": "object", "properties": {
+            "case_id": {"enum": case_ids}, "verdict": {"enum": ["allow", "needs_evidence"]},
+            "reason": {"type": "string", "minLength": 1}, "obligations": {"type": "array", "items": obligation},
+        }, "required": ["case_id", "verdict", "reason", "obligations"], "additionalProperties": False}
+        obligation_ids = [row["obligation_id"] for row in memory.ledger.visible_obligations() if row["case_id"] in case_ids and row["status"] == "open"]
+        releases = {"type": "array", "items": {"type": "object", "properties": {
+            "obligation_id": {"enum": obligation_ids}, "reason": {"type": "string", "minLength": 1},
+            "basis_sources": {"type": "array", "items": {"anyOf": sources}, "minItems": 1},
+        }, "required": ["obligation_id", "reason", "basis_sources"], "additionalProperties": False}} if obligation_ids else {"type": "array", "maxItems": 0}
+        result["properties"]["release_obligations"] = releases
+        result["required"].append("release_obligations")
+        schema = {"type": "object", "properties": {"cases": {"type": "array", "items": result, "minItems": len(case_ids), "maxItems": len(case_ids)}},
+                  "required": ["cases"], "additionalProperties": False, "$defs": {"investigation_action": action_schema}}
+        body = {"proposals": proposals, "coverage": coverage, "evidence_deliveries": deliveries,
+                "data_scope": data_scope, "query_contracts": query_contracts}
+        messages = chat_messages(load_prompt("case_disposition").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema), body)
+        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        limits = context_budgets(context_settings())
+        return {"purpose": "case_disposition", "messages": messages, "body": body, "decision_schema": schema,
+                "serialized_token_count": count, "token_budget": self.token_budget,
+                "max_output_tokens": self.model_context.get("max_output_tokens", limits["max_output_tokens"])}
+
+    def case_disposition_retry(self, context, feedback):
+        """只修正独立处置响应合同，不把失败生成当作证据裁决。"""
+        retry = load_prompt("case_disposition").partition("--- RETRY ---")[2].replace("{{error}}", feedback)
+        messages = [*context["messages"], {"role": "user", "content": retry}]
+        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
+        return {**context, "messages": messages, "serialized_token_count": count}
 
     def build_alert_review(self, memory, proposals, data_scope, query_contracts):
         """仅为告警级提案收集实际交付来源，不展开后台卡片或未读成员。"""

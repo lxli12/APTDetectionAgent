@@ -1,0 +1,39 @@
+"""统一模型思考开关及恢复配置的边界，不维护Agent预算。"""
+
+
+def configure_thinking(settings, thinking=None, effort=None):
+    """首次运行前绑定真实模型支持的思考选项，不为本地模型伪造强度。"""
+    if thinking not in {None, "on", "off"}:
+        raise ValueError("INVALID_ARGUMENT: thinking must be on or off.")
+    policy = settings["policy"]
+    local = policy.get("kind", "api") == "local"
+    glm = str(policy.get("wire_model", policy.get("model", ""))).lower().startswith("glm-5.3")
+    if local:
+        if effort is not None:
+            raise ValueError("UNAVAILABLE: local Qwen supports a thinking switch, not reasoning-effort levels.")
+        if thinking is not None:
+            settings["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = thinking == "on"
+        return
+    options = policy.setdefault("generation_options", {})
+    if glm:
+        if thinking == "off":
+            raise ValueError("UNAVAILABLE: GLM-5.3 requires thinking; choose low, high or max reasoning effort.")
+        if thinking is not None:
+            options["thinking"] = {"type": "enabled"}
+    elif thinking is not None:
+        parameter = policy.get("thinking_parameter")
+        if parameter not in {"thinking", "enable_thinking"}:
+            raise ValueError("UNAVAILABLE: this model has no declared thinking switch.")
+        options[parameter] = {"type": "enabled" if thinking == "on" else "disabled"} if parameter == "thinking" else thinking == "on"
+    if effort is not None:
+        if "reasoning_effort" not in options or effort not in {"low", "high", "max"}:
+            raise ValueError("INVALID_ARGUMENT: reasoning-effort is unsupported; use this model's declared levels.")
+        options["reasoning_effort"] = effort
+    if thinking is not None:
+        settings["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = thinking == "on"
+
+
+def validate_resume_options(resume, thinking, effort, overrides):
+    """恢复沿用冻结的思考、后端和消融设置，拒绝点路径覆盖绕过。"""
+    if resume and (thinking is not None or effort is not None or any(any(word in item.partition("=")[0] for word in ("thinking", "reasoning_effort", "ablations", "backend", "policy.vllm")) for item in overrides)):
+        raise ValueError("UNAVAILABLE: --resume preserves frozen thinking, backend and ablation settings; omit these overrides.")

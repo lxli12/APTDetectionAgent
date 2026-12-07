@@ -14,6 +14,7 @@ from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, appen
 from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory, freeze_fragment
 from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions, wake_view
 from apt_detection_agent.agent.memory.updates import apply_public
+from apt_detection_agent.agent.memory.ledger import InvestigationLedger
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, validate_references
 from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import digest
@@ -44,6 +45,7 @@ class MemoryController:
         self.focus = None
         self.review_matches = {}
         self.pending_alert_reviews = {}
+        self.ledger = InvestigationLedger()
         self.cases = {}
         self.summaries = {}
         self.query_pages = {}
@@ -110,6 +112,7 @@ class MemoryController:
                     list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
                 )
             self._publish_views(decision_id, env.visible_until, affected_cases)
+            self.ledger.touch(affected_cases)
             self.committed_decisions[decision_id] = operation_hash
             if operations:
                 self.provisional_snapshots.append(
@@ -189,6 +192,7 @@ class MemoryController:
         if any(views[name] != data[name] for name in views):
             raise ValueError("memory projection differs from investigation records")
         self.__dict__.update(copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"}))
+        self.ledger = InvestigationLedger(self.ledger)
         for pending in self.pending_alert_reviews.values():
             if "read" not in pending:
                 pending["read"] = freeze_fragment(self, pending)["read"]
@@ -216,7 +220,7 @@ class MemoryController:
         """汇总案件及笔记实际引用的原始证据和异常记录。"""
         case = self.case_record(case_id)
         refs = set(case.get("source_refs", []))
-        refs.update(source["record_id"] for source in case.get("conclusion_sources", []))
+        refs.update(source["record_id"] for source in case.get("conclusion_sources", []) if "record_id" in source)
         for item in [*case.get("links", []), *(n for n in self.notes.values() if n["case_id"] == case_id)]:
             refs.update(source["record_id"] for source in item.get("sources", []) if "record_id" in source)
         return refs
@@ -227,7 +231,7 @@ class MemoryController:
             raise PublicValidationError("unknown_task: choose an existing task_id")
         task = self.tasks[task_id]
         notes = [
-            n
+            self.ledger.note_view(n, self)
             for n in self.notes.values()
             if n["case_id"] == task["case_id"]
             and (n["kind"] == "finding" or n["note_id"] in task.get("hypothesis_ids", []))
@@ -364,6 +368,7 @@ class MemoryController:
             coverage = self.presented_members.setdefault(key, {})
             for field, values in members.items():
                 coverage[field] = sorted(set(coverage.get(field, ())).union(values))
+        self.ledger.observe_delivery(self, receipt)
 
     def begin_window(self):
         """重置模型工作区与已交付状态，保留推进调用、正式记忆和全部原始轨迹。"""

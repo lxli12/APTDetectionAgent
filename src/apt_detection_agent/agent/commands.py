@@ -14,11 +14,12 @@ import typer
 import yaml
 
 from apt_detection_agent.agent.configuration import freeze_runtime, load_runtime
-from apt_detection_agent.agent.model_adapter import load_prompt
+from apt_detection_agent.models.messages import load_prompt
 from apt_detection_agent.agent.experiments import ExperimentConfig, plan, resolve_settings
 from apt_detection_agent.agent.factory import get_agent, get_environment, get_model, get_tool_route, get_context_builder
 from apt_detection_agent.agent.logging import attach_file_handler, configure_logging, detach_file_handler
-from apt_detection_agent.agent.model_adapter import chat_messages, configure_thinking, tool_definitions
+from apt_detection_agent.models.messages import chat_messages, tool_definitions
+from apt_detection_agent.models.configuration import configure_thinking
 from apt_detection_agent.agent.vllm import local_execution_policy, VLLMPolicy, load_vllm_resources
 from apt_detection_agent.agent.runner import AgentRunner
 from apt_detection_agent.agent.trace import iter_artifact_records, prepare_agent_run, record_execution_devices
@@ -225,7 +226,7 @@ def check_model(config, output, *, llm_gpu=None, mini_agent_gpu=None):
                     "request": "This is a model preflight only. Make exactly the requested native tool call; no tool will execute.",
                     "requested_call": expected["action"],
                 }),
-                "tools": tool_definitions(model_tools(registry), constrained=builder.model_context.get("constrained_tools", False)),
+                "tools": tool_definitions(model_tools(registry)),
             },
             {
                 "purpose": "history_compaction",

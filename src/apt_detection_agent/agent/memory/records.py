@@ -336,6 +336,9 @@ def model_view(value):
         "review_at",
         "activated_at",
         "ended_at",
+        "created_at",
+        "resolved_at",
+        "required_until",
     }
     for key in time_fields & result.keys():
         if type(result[key]) is int:

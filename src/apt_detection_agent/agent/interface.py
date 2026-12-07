@@ -82,6 +82,7 @@ class Memory(Protocol):
     window_start_index: int
     alert_history: list
     provisional_snapshots: list
+    ledger: Any
 
 
     def context_preview(self):

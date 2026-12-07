@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 
-from apt_detection_agent.agent.model_adapter import INVESTIGATION_PROTOCOL, chat_payload, ordered_message, parse_model_message, provider_generation_usage
+from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL, ordered_message, parse_model_message, response_message
+from apt_detection_agent.models.providers import chat_payload, provider_generation_usage
 from apt_detection_agent.utils.configuration import SEED, agent_defaults, context_budgets, context_settings
 
 logger = logging.getLogger("apt_detection_agent.policy")
@@ -304,8 +305,9 @@ class APIClient(StatelessPolicy):
             "finish_reason": body["choices"][0].get("finish_reason"),
             "stop_reason": body["choices"][0].get("stop_reason"),
         }
+        message = response_message(body["choices"][0]["message"])
         decision = parse_model_message(
-            body["choices"][0]["message"],
+            message,
             body["choices"][0].get("finish_reason"),
             summary=payload.get("tools") is None,
         )
@@ -313,6 +315,7 @@ class APIClient(StatelessPolicy):
             decision = {"invalid_provider_model": body.get("model"), "expected_model": self.reported_model}
         return ModelResponse(
             decision=decision,
+            native_message=message,
             provider_metadata=self.last_response,
             raw_response=body,
             usage={

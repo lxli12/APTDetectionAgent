@@ -44,6 +44,7 @@ class EventRecorder:
         "wake": "wake",
         "validation_error": "validation_error",
         "alert_review": "alert_review",
+        "case_disposition": "case_disposition",
         "execution_error": "execution_error",
         "model_response_error": "model_response_error",
         "decision_end": "outcome",
@@ -137,7 +138,7 @@ class EventRecorder:
         if self.active_document is not None:
             row["span_id"] = str(self.active_path.resolve()) + f"#events/{len(self.active_document['events'])}"
             field = self.PAYLOAD_FIELDS[kind]
-            if kind in {"decision_start", "context_compaction", "alert_review"}:
+            if kind in {"decision_start", "context_compaction", "alert_review", "case_disposition"}:
                 source = payload["context"]
                 saved = {key: copy.deepcopy(value) for key, value in payload.items() if key != "context"}
                 saved["context"] = {
@@ -394,7 +395,7 @@ def read_call_document(file, shared=None):
     if not isinstance(doc, dict):
         return doc
     shared = {} if shared is None else shared
-    for field in ("input", "compaction", "alert_review"):
+    for field in ("input", "compaction", "alert_review", "case_disposition"):
         context = doc.get(field, {}).get("context", {})
         if "message_refs" in context:
             messages = []

@@ -209,7 +209,7 @@ assistant: native tool call B
 
 | 文件 | 修改及实际消费 |
 |---|---|
-| `agent/model_adapter.py` | 新增 `history_assistant` 保存原生输出；`conversation_messages` 统一组装会话和匹配调用 ID；`template_messages` 集中处理本地 Qwen 思考、工具参数及训练历史 mask。`render_chat`、SFT 转换、RL 推理复用适配层。定义版本标记 `append_only_tool_history_v1`。 |
+| `models/` | 新增 `history_assistant` 保存原生输出；`conversation_messages` 统一组装会话和匹配调用 ID；`template_messages` 集中处理本地 Qwen 思考、工具参数及训练历史 mask。`render_chat`、SFT 转换、RL 推理复用适配层。定义版本标记 `append_only_tool_history_v1`。 |
 | `agent/memory/memory.py` | 增加初始已交付消息；每条查询保存原生 assistant 及其后来实际交付的反馈。沿用 record_display 的提交时机，候选构造或分页试算不提前改变已交付历史。snapshot / restore 带上这些字段。 |
 | `agent/interface.py` | 同步 Memory 接口声明和 record_query 参数，避免调用方与实现脱节。 |
 | `agent/agent.py` | 在真实执行循环中将原始模型响应交给历史适配器并记录；运行设置和轨迹资源记录上下文协议版本。保留原来的生成、校验、事务和工具执行顺序。 |
@@ -591,3 +591,21 @@ KV缓存不能任意从正文中挑选片段并拼装。精确前缀一致才可
 用户授权使用 MAGIC 替换 OCR_APT 跑第 1–12 窗。核对发现 configs/execution.yaml 的 detector_inference.devices 缺少 magic；prepare_agent_environment 对 native 后端直接读取 runtime["devices"][detector_id]，即使传入 --detector-gpu 也只覆盖已有键，不能补齐缺项。本地补入 magic: cuda:6，与既有显式 --detector-gpu 覆盖路径一致；不改训练参数、模型或推理算法。前文 14 文件为上下文方案完成时的计数，加入此配置后为 15 文件。
 
 跨窗口未决假设保留原始来源、可取得的下一项证据以及 ready/waiting 和唤醒条件。新窗事件只触发重新调查，不自动确认为恶意；可回查的历史缺口继续 ready，真正依赖未来的观察才 waiting。后续静默不替代历史因果验证。已交付的原始消息通过 delivery_sources 回读，可与新窗证据共同提交复核。pending_alert_reviews 的工作视图只显示稳定 review_id、状态、案件和原文读取入口，完整提案一次冻结后续读，避免正文去重后反复作为变更重新发送。
+
+## 调查覆盖、处置复核与窗口交接（2026-12-08）
+
+本节取代此前“缺口等同未完成任务”“按关系穷尽所有邻居”的拟议方案。实现基础仍是既有原生工具循环、隔离事务预演和实际交付索引，不新增编排框架。研究借鉴：LongHorizon-Harness §2 的外置状态、FGSE §4 的作用域与反例、DoG §3 的依据区分、AIDA §V 的独立证据审查；本实现不声称复现这些论文的完整机制或效果。
+
+- 程序只消费成功交付回执，复用分页和来源索引，记录查询范围、mini处理、展示覆盖及组合目录；覆盖不足不自动等于恶意或必须查完。
+- 每次正式良性结案必须独立处置复核；切窗检查本轮有调查状态变化、没有有效告警且没有 ready/waiting 任务的未关闭案件，不依赖良性标签或主模型主动创建任务。义务不依赖任务存在。
+- 复核必须提供实际交付来源、可能改变结论的判别问题及当前工具支持的动作；只讨论材料能力外的问题不能生成强制查询。复核可允许案件继续开放，不强制判为良性或恶意。
+- 当前可执行的开放动作义务阻止切窗和良性结案。动作完成指精确指定的有界工具动作成功交付（不是“整组所有行为查清”）；mini中断不算完成。指定动作只解除程序执行义务，证据充分性在下一次处置复核判断。需要全部分组时应明确请求其后续动作，不把一个 read 隐式扩大为穷尽查询。
+- 主模型从第一次起即可显式 inconclusive 收口，给出原因和来源；该案件义务延期而非删除，当前 ready/waiting 任务仍须按原合同完成或明确取消。等待未来数据则保留开放案件和 waiting 任务，允许推进。
+- 延期义务全局可见并提供 reopen 入口；不要求每窗口重新调查所有历史案件。显式 reopen 时恢复其未决义务。旧范围查空不覆盖未来时间，不设置恶意/良性永久标签。
+- 相同结论、证据交付和义务状态复用复核结果；失败的网络/生成请求不缓存为裁决。沿用现有复核开关、重试次数、主模型预算来源，不新增次数或阈值。no_alert_review 关闭处置复核及其阻断，覆盖和既有任务机制仍独立工作。
+- 切窗先预演 updates，再复核预演后的状态，通过后才提交更新与推进。拒绝时普通更新不提交，独立复核记录和义务单独持久保存；空 updates 同样经过门控。
+- obligations 按 obligation_id 纳入 window_tool_history_v2 的 snapshot/upsert/remove；工作视图移除不删除持久历史。压缩保留义务入口，恢复从账本重建，训练重放消费同一状态协议；处置审查使用独立 span，不冒充主调查决策。
+
+官方来源：https://arxiv.org/html/2608.01964v1 、https://arxiv.org/html/2611.14326v1 、https://arxiv.org/html/2612.03206v1 、https://arxiv.org/html/2610.10608v1 。这些原文支持机制取舍，不证明本项目的固定溯源规则或检测增益。
+
+已确认的补充语义：良性排除义务建立后出现通过告警复核的有效告警，切窗（或再次良性结案）可重审原义务。账本保存具体告警版本的复核凭据；仅有 active 状态不构成凭据。复核必须在 release_obligations 中明确列出不再影响结论的义务、理由和已展示来源，状态保存为 waived，区别于实际执行后的 resolved。仍有必要的义务继续保留；同一已复核告警不反复触发重审，纯摘要修改沿用原参与节点批准身份。独立发布有效告警不额外经过这道处置门控，旧义务在下次切窗检查；混合提交仍保持原子性，失败不能把尚未提交告警支持的豁免写入真实状态。

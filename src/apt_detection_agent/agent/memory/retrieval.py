@@ -201,7 +201,7 @@ def read_memory(self, arguments, size=None):
         cid = arguments["case_id"]
         case = self.case_record(cid)
         rows = (
-            [{"kind": "note", **n} for n in self.notes.values() if n["case_id"] == cid]
+            [{"kind": "note", **self.ledger.note_view(n, self)} for n in self.notes.values() if n["case_id"] == cid]
             + [{"kind": "task", **t} for t in self.tasks.values() if t["case_id"] == cid]
             + [{"kind": "link", **x} for x in case.get("links", [])]
             + [{"kind": "alert", **x} for x in self.alerts.values() if x["case_id"] == cid]
@@ -211,6 +211,7 @@ def read_memory(self, arguments, size=None):
             for row in self.summaries.get("history", {}).get("segments", [])
             if cid in row["scope"]["case_ids"]
         )
+        rows.extend({"kind": "obligation", **row} for row in self.ledger.visible_obligations() if row["case_id"] == cid)
         result = {"case_id": cid, "question": case["question"], "state": case["status"], **{key: copy.deepcopy(case[key]) for key in ("conclusion", "conclusion_sources") if key in case}}
         if case.get("retained_materials"):
             result["retained_materials"] = case_view(case)["retained_materials"]

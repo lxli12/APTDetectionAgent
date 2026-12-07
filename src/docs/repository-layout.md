@@ -21,18 +21,24 @@
 | `preprocessing/featurization.py` | 独立共享准备、四种方法特征化；训练阶段只复用共享图。 |
 | `detectors/configuration.py`、`commands.py` | 方法与来源配置、训练/共享准备/状态命令。 |
 | `detectors/training.py` | 单方法特征化、训练、校准和冻结发布。 |
-| `detectors/features/`、`models/` | 方法特有特征和模型。 |
+| `detectors/features/`、`detectors/models/` | 方法特有特征和模型。 |
 | `detectors/artifacts.py` | 部署配置引用、校准装载和评分流。 |
 | `detectors/native.py`、`service.py` | 常驻推理进程、窗口并发与结果发布。 |
 | `environment/apt_env.py`、`windows.py` | 调查环境、事件时间窗口、可见性与任务范围。 |
 | `environment/event_store.py` | 决策记录、可读 detector 窗口及续算状态。 |
 | `environment/tools/` | 工具合同、分派、取证和线索查询。 |
 | `agent/` | 模型接入、预算、记忆、调查循环、轨迹和恢复。 |
-| `agent/model_adapter.py` | 固定消息格式、供应商参数映射、官方聊天模板调用、响应解析与训练消息转换。 |
+| `models/messages.py` | 固定消息、工具合同投影与统一调用对象解析。 |
+| `models/templates.py` | 模板编码、历史思考与训练转换、生成结束边界。 |
+| `models/qwen.py` | 官方 Qwen 解析器适配及完整调用恢复。 |
+| `models/vllm_plugin.py` | 由 vLLM 官方插件入口加载共享解析器。 |
+| `models/providers.py` | 供应商请求映射、vLLM 流接收与用量字段。 |
+| `models/configuration.py` | 模型思考开关及恢复配置边界。 |
+| `baselines/model.py` | 固定 baseline 与作者框架的模型桥接。 |
 | `learning/` | 模型轨迹采样、样本筛选、ms-swift 原生训练入口与 rollout/DEC 扩展。 |
 | `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
 | `utils/` | 配置路径、原子发布、存储、日志和资源统计。 |
-| `apt_detection_agent/prompts/` | `system.txt`、`history_compaction.txt`、`alert_review.txt` 与 `mini_agent.txt`，分别维护调查、历史压缩、告警复核及 mini 筛选提示词。组件开关文本由 history_disabled、history_uncompacted、history_handoff、review_enabled、review_disabled 模板维护，状态协议、窗口续接、候选索引和连通性测试分别使用 state_protocol、window_resume、selection_index 和 check_model_summary 模板。统一通过 model_adapter.load_prompt 缓存加载。 |
+| `apt_detection_agent/prompts/` | `system.txt`、`history_compaction.txt`、`alert_review.txt`、`case_disposition.txt` 与 `mini_agent.txt`，分别维护调查、历史压缩、告警复核、案件处置及 mini 筛选提示词。组件开关文本由 history_disabled、history_uncompacted、history_handoff、review_enabled、review_disabled 模板维护，状态协议、窗口续接、候选索引和连通性测试分别使用 state_protocol、window_resume、selection_index 和 check_model_summary 模板。统一通过 models.messages.load_prompt 缓存加载。 |
 
 表内省略了发布目录 `src/`；Python 模块还省略公共前缀 `apt_detection_agent/`。`baseline/` 只保留本地上游参考，正常训练和推理不依赖它；授权与固定来源见 `THIRD_PARTY_NOTICES.md`。
 
@@ -107,8 +113,10 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 
 `baselines/` 按 ProvSeek、ProvAgent 和 OCR-APT 各自组织方法。训练权重与校准保存在 `outputs/<dataset>/<prepare_path>/artifacts/<baseline>/`，训练记录保存在同根 `results/<baseline>/`；训练入口不提供独立实验目录。调查、预测、轨迹及资源保存在 `outputs/<dataset>/baselines/<exp_name>/`，其下仍按 artifacts/results/predictions/traces/runtime/logs 分类。不再生成 baseline 专属 universe。
 
-`detectors/features/provfusion.py`、`models/provfusion.py` 及对应配置接入已有特征化、训练、冻结部署和原生推理接口。`scripts/eval_base_llm.sh` 是系统 baseline 唯一脚本入口；模型适配集中复用 `agent/model_adapter.py`。项目 Agent 的窗口历史、邻居聚合、告警复核及恢复实现保留本目录版本。
+`detectors/features/provfusion.py`、`detectors/models/provfusion.py` 及对应配置接入已有特征化、训练、冻结部署和原生推理接口。`scripts/eval_base_llm.sh` 是系统 baseline 唯一脚本入口；模型适配集中复用 `models/`。项目 Agent 的窗口历史、邻居聚合、告警复核及恢复实现保留本目录版本。
 
 ## 取证执行模块
 
 registry.py 只注册合同与执行器；interface.py 定义工具类型、分页与 ref 投影；graph.py 执行组合调查并冻结目录；read.py 分派精确引用读取及已存证据检索；detector.py 查询冻结线索。数据库过滤与批量聚合位于 preprocessing/dataset.py。mini 路由在 agent/tool_route.py，上下文分片与 reviewer 材料在 agent/context.py。已删除 tools/reference.py 及正常画像比较、专用参考生成入口。
+
+调查处置新增职责：`apt_detection_agent/agent/memory/ledger.py` 保存确定性覆盖与义务状态；`apt_detection_agent/prompts/case_disposition.txt` 保存独立处置提示词。调用顺序为实际交付记账 → 隔离预演 → 处置门控/复核 → 普通记忆提交 → 工具执行/窗口推进，继续沿用现有 agent、context、memory 和 event_store 模块。

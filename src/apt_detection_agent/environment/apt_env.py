@@ -23,7 +23,7 @@ from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_depl
 from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends, load_public_registry
 from apt_detection_agent.environment.event_store import DetectorWindowStore
-from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, is_contract_error, public_validation_error, action_feedback
+from apt_detection_agent.environment.tools.feedback import ContractError, FeedbackText, PublicValidationError, is_contract_error, public_validation_error, action_feedback
 from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall, ToolResult, parse_page_token, resolve_detail
 from apt_detection_agent.environment.tools.registry import default_registry, restore_page_arguments
 from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar, Visibility, task_inputs, verify_timing_evidence
@@ -801,8 +801,10 @@ class APTStreamEnv:
             )
             self.failed += 1
             self.invalid_streak += 1
+        selection_feedback = (result.payload.get("selection") or {}).get("feedback") or {}
+        success_feedback = FeedbackText("RESULT_REUSED", selection_feedback["message"]) if selection_feedback.get("code") == "RESULT_REUSED" else "OK: tool execution completed."
         result.feedback = action_feedback(
-            error if result.status != "ok" else "OK: tool execution completed.",
+            error if result.status != "ok" else success_feedback,
             raw,
             result.visible_until_exclusive,
             tool_executed=executed,
