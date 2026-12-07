@@ -20,16 +20,12 @@ defaults:
   detector_artifacts: {}
   # 是否预计算下一窗口检测器结果；不提前向模型释放未来数据。
   detector_prefetch: true
-  # 正常训练参考产物路径；null 表示未提供比较参考。
-  normal_profiles: null
   tool_execution:
     # replay_events_per_read：窗口回放每次从 Parquet 读取的事件数；不改变 15 分钟数据窗口。
     replay_events_per_read: 10000
-    # 每个邻居最多返回的原始事件示例数；正整数；关系次数仍统计整个查询范围。
-    neighbor_event_example_limit: 10
   generation:
     # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
-    temperature: 0.7
+    temperature: 0.6
   # 精确读取与回读使用各自分页大小；mini-agent语义筛选把这些条数用作底层读取块，按token容量合并候选页。
   tool_limits:
     query_detector:
@@ -39,14 +35,12 @@ defaults:
       # 每页按查询顺序读取的审计事件数，不是随机采样。
       audit_events_per_page: 10
     query_entity_events:
-      # entity_events_per_page：events 操作每页返回的关联事件数。
+      # entity_events_per_page：timeline 操作每页返回的关联事件数。
       entity_events_per_page: 10
-      # neighbors_per_page：neighbors 操作每页返回的邻居实体数，不是底层扫描事件数。
-      neighbors_per_page: 10
     search_observed_entities:
       # 属性搜索每页返回的匹配实体数。
       matched_entities_per_page: 10
-    read_records:
+    read_detail:
       # 每张记录每页成员数：有边子图按事件计并补齐端点，纯节点卡按实体计。
       record_members_per_page: 10
     read_memory:

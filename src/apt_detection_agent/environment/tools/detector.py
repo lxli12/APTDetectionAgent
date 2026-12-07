@@ -55,7 +55,7 @@ def query_detector(env, call, call_id):
     selected = [env.anomalies.get(c.record_id, c) for c in selected]
     views = []
     for card in selected:
-        view = anomaly_view(env, card.model_dump(), 0, env.task.tool_limits["read_records"]["record_members_per_page"])
+        view = anomaly_view(env, card.model_dump(), 0, env.task.tool_limits["read_detail"]["record_members_per_page"])
         views.append(view)
     processing = env.detector_window_timings[-1].get("processing", {}).get(a["detector_id"], {})
     return ({"records": views, "processing": processing}, page, [], selected)
@@ -102,7 +102,7 @@ def anomaly_view(env, raw, offset, limit):
             "end": min(offset + limit, total),
             "next_offset": next_offset,
             "next_page_token": (
-                env._page_token({"record_ids": [raw["record_id"]]}, next_offset, "read_records") if next_offset is not None else None
+                env._page_token({"record_ids": [raw["record_id"]]}, next_offset, "read_detail") if next_offset is not None else None
             ),
         },
     }

@@ -220,7 +220,7 @@ def validate_references(refs, available, *, field, addressable=()):
     raise PublicValidationError(
         FeedbackText(
             "INVALID_REFERENCE",
-            f'field {json.dumps(field)} contains {", ".join(details)}; Read indexed IDs with "read_records" and submit only presented IDs in {json.dumps(field)}.',
+            f'field {json.dumps(field)} contains {", ".join(details)}; Read indexed IDs with "read_detail" and submit only presented IDs in {json.dumps(field)}.',
             field,
         )
     )

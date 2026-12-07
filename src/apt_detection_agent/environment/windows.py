@@ -95,14 +95,12 @@ class Budgets(Contract):
 
 
 class ToolExecution(Contract):
-    """定义事件读取批大小和邻居调查展示参数。"""
+    """定义回放事件读取批大小。"""
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True, strict=True)
 
     replay_events_per_read: int = Field(default_factory=lambda: agent_defaults()["tool_execution"]["replay_events_per_read"], gt=0)
-    neighbor_event_example_limit: int = Field(
-        default_factory=lambda: agent_defaults()["tool_execution"]["neighbor_event_example_limit"], gt=0
-    )
+
 
 
 def default_tool_limits():

@@ -57,7 +57,7 @@ investigation 内部顺序与用途固定如下，空列表保留其位置：
 
 - 全局原则、当前边界和可用动作始终可见。
 - 焦点案件仅展示当前问题所需的笔记、任务和引用；其他案件通过有限目录与 read_memory 读取。
-- read_memory、read_records 和取证工具新读取的内容都进入 observation.payload；下一轮成为正式记忆投影或历史，不额外建立“检索上下文”区。
+- read_memory、read_detail 和取证工具新读取的内容都进入 observation.payload；下一轮成为正式记忆投影或历史，不额外建立“检索上下文”区。
 - historical_handoff 只含一份活动累计摘要，合并旧交接与新增历史；不按当前焦点过滤掉其他案件的未决交接，范围元数据用于定位原记录。
 - 当次反馈内部合并重复正文，其他位置保留 ID；历史 tool 原文不被事后改写，模型主动重复读取时可以再次返回同一正文。必要的最新反馈优先展示；超大结果分页并明确未读范围，不能把未展示解释成不存在。
 
@@ -160,7 +160,7 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 |---|---|---|
 | no_note_memory | 笔记写入与修改；新实验无笔记可回忆／检索 | 案件、任务、直接结论、证据与告警 |
 | no_task_memory | 任务写入、读取、自动context投影 | 笔记、案件与告警 |
-| no_memory_retrieval | 主动read_memory入口 | 有界自动视图、read_records和原始图查询 |
+| no_memory_retrieval | 主动read_memory入口 | 有界自动视图、read_detail和原始图查询 |
 | no_event_wakeup | 新事件与事件时间驱动的自动复查 | 手动查询和任务更新；不自动完成等待任务 |
 | no_case_context | 自动案件与相关案件context视图 | 案件身份、输出归属；主动检索独立控制 |
 | no_alert_context | 自动历史告警context视图 | 告警发布、更新、撤回与预测账本 |
@@ -197,7 +197,7 @@ Trace 区分正常决策与摘要调用，summary_id 不冒用 step_index；恢�
 
 read_memory(operation=cases/case)只返回保留材料的计数及显式读取入口，不带工作集正文；全文索引使用相同案件投影。read_memory(operation=materials, case_id=...)按页读取保留内容，可用record_ids限定；该读取是主Agent明确请求，不让未选材料通过案件目录自动回流。
 
-检测器导航不复制逐节点/事件关联清单，使用查询定位、记录ID和共享数量。默认context只放有界导航页，续页及历史导航由read_memory(operation=detector_queries)消费，源成员通过read_records回读。
+检测器导航不复制逐节点/事件关联清单，使用查询定位、记录ID和共享数量。默认context只放有界导航页，续页及历史导航由read_memory(operation=detector_queries)消费，源成员通过read_detail回读。
 
 唤醒信息携带实际window_start/window_end；旧任务或案件提醒保留原命中范围，后续安静窗口不能改写成当前命中。
 
@@ -221,6 +221,6 @@ ActionValidator 保留 Memory.preview 的隔离结果。告警复核比较它与
 
 pending_alert_reviews 保存尚未通过复核或等待显式确认修正的完整提案、状态及复核结果，随 MemoryController 快照恢复，作为当前工作视图和交接中的未完成工作。复核生成失败不提交拟议领域更新。确认精确修正提案后清理对应原始和修正待办；节点、来源、摘要或其他理由变化重新请求复核。
 
-待复核正文在复核产生时一次注册为已有 read_records 字段续读材料；工作视图只展示稳定 review_id、状态、案件与 read 入口。未变化状态不重复追加完整提案，原始理由和来源通过已有字段续读恢复。旧快照在恢复时一次补齐入口。
+待复核正文在复核产生时一次注册为已有 read_detail 字段续读材料；工作视图只展示稳定 review_id、状态、案件与 read 入口。未变化状态不重复追加完整提案，原始理由和来源通过已有字段续读恢复。旧快照在恢复时一次补齐入口。
 
 跨窗假设继续复用 note/revise_note、task/revise_task 与已有唤醒索引。可取得的历史判别证据保持 ready，未来实体活动或期限使用 waiting；新窗口匹配后进入 ready，随后结合旧记录与新记录判断，不由唤醒直接生成恶意结论。工作视图保留未完成任务的 reason 和 hypothesis_ids，调查交接保存证据缺口与唤醒条件；旧提案修辞重试不能替代当前新线索或已唤醒任务。

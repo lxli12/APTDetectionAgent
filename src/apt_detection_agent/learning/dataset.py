@@ -39,6 +39,13 @@ def semantic_signature(calls):
             }
         if isinstance(value, list):
             return [normalize(v, key) for v in value]
+        if key == "id" and isinstance(value, str) and value.startswith(("CALL-", "Q", "M")):
+            separator = "/" if "/" in value else ":" if ":" in value else ""
+            root, suffix = value.split(separator, 1) if separator else (value, "")
+            if root not in aliases:
+                counters["reference"] += 1
+                aliases[root] = "reference:" + str(counters["reference"])
+            return aliases[root] + (separator + suffix if separator else "")
         if key == "campaign_id":
             return value
         if isinstance(value, str) and (
@@ -145,7 +152,7 @@ def assess(records):
     elif any(
         c["valid"]
         and (c.get("result") or {}).get("tool_name") == "query_entity_events"
-        and c["end"]["decision"]["action"]["arguments"]["operation"] == "neighbors"
+        and c["end"]["decision"]["action"]["arguments"]["operation"] in {"process_overview", "file_lineage", "flow_peers"}
         for c in calls
     ):
         primary = "causal_investigation"

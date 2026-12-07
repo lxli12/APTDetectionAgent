@@ -6,7 +6,6 @@ import argparse
 import json
 from pathlib import Path
 
-from apt_detection_agent.detectors.training import prepare_normal_reference
 from apt_detection_agent.environment.apt_env import build_environment, data_preflight
 from apt_detection_agent.environment.tools.registry import default_registry
 from apt_detection_agent.utils.configuration import MethodPaths, experiment_root, agent_root, load_yaml, resolve_root_paths
@@ -14,7 +13,7 @@ from apt_detection_agent.utils.storage import atomic_json, digest, read_json, re
 
 
 def control_main(argv=None):
-    """分派环境预检、冻结输入登记、正常参考准备和工具合同导出。"""
+    """分派环境预检、冻结输入登记、工具合同导出。"""
     parser = argparse.ArgumentParser(description="APT investigation and detector commands")
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser("preflight")
@@ -26,10 +25,6 @@ def control_main(argv=None):
     inputs.add_argument("--output", type=Path, required=True)
     check = sub.add_parser("check-inputs")
     check.add_argument("inventory", type=Path)
-    reference = sub.add_parser("prepare-reference", help="fit auxiliary reference from normal training windows only")
-    reference.add_argument("--config", type=Path, required=True)
-    reference.add_argument("--datasets_name", required=True)
-    reference.add_argument("--exp_name", required=True)
     schemas = sub.add_parser("tool-registry")
     schemas.add_argument("--output", type=Path, required=True)
     args = argparse.Namespace(**resolve_root_paths(vars(parser.parse_args(argv))))
@@ -58,12 +53,6 @@ def control_main(argv=None):
         print(manifest["freeze_hash"])
     elif args.command == "check-inputs":
         print(require_test_inputs(args.inventory))
-    elif args.command == "prepare-reference":
-        config = load_yaml(args.config)
-        if config["partition"] != args.datasets_name:
-            parser.error("normal reference differs from selected dataset")
-        output = experiment_root(args.datasets_name, args.exp_name) / "artifacts/shared/normal_profiles.json"
-        print(prepare_normal_reference(config, output))
     elif args.command == "tool-registry":
         registry = default_registry()
         atomic_json(args.output, {"tool_registry_hash": registry.hash, "tools": [value.model_dump() for value in registry.specs.values()]})

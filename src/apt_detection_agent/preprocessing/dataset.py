@@ -169,7 +169,6 @@ class DatasetAdapter:
 
     EDGE_ID_SQL = "('edge:' || e.event_uuid || ':' || lpad(e._id::text,20,'0'))"
     EVENT_FROM_SQL = "event_table e JOIN nodes s ON s.index_id::text=e.src_index_id JOIN nodes d ON d.index_id::text=e.dst_index_id"
-    ARG_MIN_N_LIMIT = 1000000
 
     production = True
 
@@ -288,24 +287,42 @@ class DatasetAdapter:
             count_only=True,
         )
 
-    def neighbor_activity(self, visible, start, end, uuid, direction, relations, example_limit, peer_node_uuids=()):
-        """一次聚合邻居关系，按首次事件顺序返回完整统计和有界样例。"""
-        where, params = self._event_filter(visible, start, end, {uuid}, direction, relations, peer_node_uuids=peer_node_uuids)
-        event = "struct_pack(edge_id := edge_id, src_uuid := src_uuid, dst_uuid := dst_uuid, relation := relation, event_ns := event_ns, source_row_key := source_row_key)"
-        # DuckDB 的 N 版本限制来自官方 minmax_n_helpers.hpp；大 K 保留原正整数配置语义。
-        if example_limit < self.ARG_MIN_N_LIMIT:
-            examples = f"arg_min({event}, row(event_ns, edge_id), ?)"
-            params.append(example_limit)
-        else:
-            examples = f"list({event} ORDER BY event_ns, edge_id)"
-        sql = f"""WITH hits AS (
-            SELECT CASE WHEN 'node:' || s.node_uuid = ? THEN 'node:' || d.node_uuid ELSE 'node:' || s.node_uuid END neighbor,
-                   {self.EDGE_ID_SQL} edge_id, 'node:' || s.node_uuid src_uuid, 'node:' || d.node_uuid dst_uuid,
-                   e.operation relation, e.timestamp_rec event_ns, e._id::VARCHAR source_row_key
-            FROM {self.EVENT_FROM_SQL} WHERE {where}
-        ) SELECT neighbor, relation, count(*), min(event_ns), max(event_ns), {examples}
-          FROM hits GROUP BY neighbor, relation ORDER BY min(row(event_ns, edge_id))"""
-        with self.connection.execute(sql, [uuid, *params]) as cursor:
+    def endpoint_flows(self, visible, interval, address, port):
+        """直接在数据库筛出指定对端且在可见查询区间活动的原始流。"""
+        where, params = self._event_filter(visible, interval["start"], interval["end"])
+        sql = f"""WITH flows AS (
+            SELECT index_id, node_uuid FROM nodes WHERE kind = 'netflow'
+              AND json_extract_string(attrs::JSON, '$.dst_addr') = ?
+              AND json_extract_string(attrs::JSON, '$.dst_port') = ?
+        ) SELECT DISTINCT f.node_uuid FROM event_table e
+          JOIN flows f ON (e.src_index_id = f.index_id::text OR e.dst_index_id = f.index_id::text)
+          WHERE {where} ORDER BY f.node_uuid"""
+        with self.connection.execute(sql, [address, str(port), *params]) as cursor:
+            return ["node:" + row[0] for row in cursor]
+
+    def batch_activity(self, visible, interval, anchors):
+        """按实体各自起始时间批量聚合双向活动，避免逐实体扫描。"""
+        where, params = self._event_filter(visible, interval["start"], interval["end"])
+        indices = [str(self._nodes[uuid][0]) for uuid in anchors]
+        starts = [max(interval["start"], start) for start in anchors.values()]
+        sql = f"""WITH anchors AS (
+            SELECT unnest(?::VARCHAR[]) idx, unnest(?::BIGINT[]) start_ns
+        ), hits AS (
+            SELECT a.idx anchor, IF(e.src_index_id = a.idx, e.dst_index_id, e.src_index_id) peer,
+                   e.src_index_id = a.idx outgoing, e.operation, e.timestamp_rec,
+                   {self.EDGE_ID_SQL} edge_id
+            FROM event_table e JOIN anchors a ON (e.src_index_id = a.idx OR e.dst_index_id = a.idx)
+            WHERE {where} AND e.timestamp_rec >= a.start_ns
+        ), grouped AS (
+            SELECT anchor, peer, outgoing, operation, count(*) n, min(timestamp_rec) first_ns,
+                   max(timestamp_rec) last_ns, arg_min(edge_id, (timestamp_rec, edge_id)) edge_id
+            FROM hits GROUP BY anchor, peer, outgoing, operation
+        ) SELECT a.node_uuid, n.node_uuid, n.kind, g.operation, g.outgoing,
+                 g.n, g.first_ns, g.last_ns, g.edge_id
+          FROM grouped g JOIN nodes a ON a.index_id::text = g.anchor
+          JOIN nodes n ON n.index_id::text = g.peer
+          ORDER BY a.node_uuid, n.node_uuid, g.operation, g.outgoing"""
+        with self.connection.execute(sql, [indices, starts, *params]) as cursor:
             yield from cursor
 
     def process_activity(self, visible, interval, uuid):
@@ -325,26 +342,6 @@ class DatasetAdapter:
         with self.connection.execute(sql, [index, index, *params, index, index]) as cursor:
             yield from cursor
 
-    def outgoing_profile(self, visible, interval, uuid):
-        """一次聚合出向活动，返回关系和目的节点频次及真实事件时间范围。"""
-        where, params = self._event_filter(visible, interval["start"], interval["end"])
-        index = str(self._nodes[uuid][0])
-        sql = f"""WITH grouped AS (
-            SELECT e.dst_index_id peer, e.operation relation, count(*) n,
-                   min(e.timestamp_rec) first_ns, max(e.timestamp_rec) last_ns
-            FROM event_table e WHERE {where} AND e.src_index_id = ?
-            GROUP BY e.dst_index_id, e.operation
-        ) SELECT 'node:' || d.node_uuid, g.relation, g.n, g.first_ns, g.last_ns
-          FROM grouped g JOIN nodes d ON d.index_id::text = g.peer ORDER BY d.node_uuid, g.relation"""
-        relations, destinations = {}, {}
-        first = last = None
-        with self.connection.execute(sql, [*params, index]) as cursor:
-            for peer, relation, count, start, end in cursor:
-                relations[relation] = relations.get(relation, 0) + count
-                destinations[peer] = destinations.get(peer, 0) + count
-                first = start if first is None else min(first, start)
-                last = end if last is None else max(last, end)
-        return {"relation_counts": relations, "destination_counts": destinations, "first_seen": first, "last_seen": last}
 
     def node(self, uuid, visible):
         """直接读取批量节点映射，用首次出现时间限制公开可见性。"""

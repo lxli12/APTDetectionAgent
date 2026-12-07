@@ -100,7 +100,7 @@ def result_page(env, arguments, total, offset, count, unit):
     """按统一格式生成当前页范围和后续查询令牌。"""
     end = offset + count
     identity = parse_page_token(env._page_token(arguments, offset))[0]
-    return {
+    page = {
         "query_id": identity,
         "unit": unit,
         "total": total,
@@ -110,8 +110,39 @@ def result_page(env, arguments, total, offset, count, unit):
         "truncated": end < total,
     }
 
+    if page["next_page_token"] and env._query_tool == "read_detail":
+        page["next_read"] = {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": page["next_page_token"]})}
+    return page
+
 
 def parse_page_token(token):
     """拆分运行内短查询编号和偏移；查询约束仍由对应状态持有者验证。"""
     identity, offset = token.rsplit(":", 1)
     return identity, int(offset)
+
+
+def detail_arguments(arguments):
+    """把内部冻结读取位置投影为唯一公开引用，不猜测引用前缀。"""
+    if "ref" in arguments:
+        return arguments
+    if "page_token" in arguments:
+        return {"ref": {"kind": "page", "id": arguments["page_token"]}}
+    if "fragment_ref" in arguments:
+        return {"ref": {"kind": "fragment", "id": arguments["fragment_ref"],
+                        **{key: arguments[key] for key in ("path", "offset") if key in arguments}}}
+    if "result_ref" in arguments:
+        return {"ref": {"kind": "group", "id": arguments["result_ref"]}}
+    if "event_ids" in arguments:
+        return {"ref": {"kind": "event", "id": arguments["event_ids"][0]}}
+    if "record_ids" in arguments and len(arguments["record_ids"]) == 1:
+        return {"ref": {"kind": "record", "id": arguments["record_ids"][0]}}
+    return arguments
+
+
+def resolve_detail(arguments):
+    """将已校验的公开引用解析成现有冻结读取参数。"""
+    ref = arguments["ref"]
+    field = {"record": "record_ids", "event": "event_ids", "group": "result_ref",
+             "page": "page_token", "fragment": "fragment_ref"}[ref["kind"]]
+    return {field: [ref["id"]] if field in {"record_ids", "event_ids"} else ref["id"],
+            **{key: ref[key] for key in ("path", "offset") if key in ref}}

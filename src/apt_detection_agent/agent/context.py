@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
+
 import copy
 import json
 from math import isfinite
@@ -135,7 +137,7 @@ def decision_view(body):
         sources = (investigation["focus_case"] or {}).get("source_refs", [])
         ids = [row["record_id"] for row in state.get("records", []) if row.get("record_id") in sources]
         if ids:
-            page["read_focus_records"] = {"tool_name": "read_records", "arguments": {"record_ids": ids}}
+            page["read_focus_records"] = [{"tool_name": "read_detail", "arguments": detail_arguments({"record_ids": [key]})} for key in ids]
     if state.get("memory_pages"):
         investigation["pages"] = state["memory_pages"]
     return {
@@ -296,7 +298,7 @@ class ContextBuilder:
         if page_limit is not None and observation.get("last_result") and latest_query:
             action = latest_query.get("resolved_action") or {"tool_name": latest_query["tool"], "arguments": latest_query["arguments"]}
             if observation["last_result"].get("status") == "ok":
-                if action["tool_name"] == "read_memory":
+                if action["tool_name"] == "read_memory" and action["arguments"].get("operation") != "evidence":
                     observation["last_result"] = preview.present_result(observation["last_result"], page_limit)
                 elif result_presenter:
                     observation["last_result"] = result_presenter(observation["last_result"], action, page_limit)
@@ -311,7 +313,7 @@ class ContextBuilder:
         case = memory.cases.get(focus)
         cards = {}
         record_rows = copy.deepcopy((observation.get("last_result") or {}).get("payload", {}).get("records", []))
-        if latest_query and latest_query.get("tool") == "read_records":
+        if latest_query and latest_query.get("tool") == "read_detail":
             for card in record_rows:
                 if card.get("kind") == "evidence":
                     seen = memory.presented_members.get(card["record_id"], {})
@@ -499,10 +501,10 @@ class ContextBuilder:
         actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
         target = int(self.token_budget * self.input_fill_ratio)
         before_fragment_tokens = actual
-        fragment_args = (latest_query or {}).get("arguments") or {}
-        reading = (latest_query or {}).get("tool") == "read_records" and "fragment_ref" in fragment_args and (last or {}).get("status") == "ok"
+        fragment_args = ((latest_query or {}).get("resolved_action") or {}).get("arguments", (latest_query or {}).get("arguments") or {})
+        reading = (latest_query or {}).get("tool") == "read_detail" and "fragment_ref" in fragment_args and (last or {}).get("status") == "ok"
         fragment_limit = self.token_budget if _prepared.get("accept_below_hard") else target
-        if reading or (page_limit == 1 and actual > fragment_limit and "read_records" in registry.specs):
+        if reading or (page_limit == 1 and actual > fragment_limit and "read_detail" in registry.specs):
             public = json.loads(messages[-1]["content"])
             observed = public["observation"]
             payload = observed["payload"]
@@ -875,12 +877,12 @@ class ContextBuilder:
         directory = {}
         for record_id, (index, locator) in related.items():
             group = directory.setdefault(index, {**locator, "submitted_record_ids": [],
-                                                  "read": {"tool_name": "read_records", "arguments": {"record_ids": []}}})
-            group["read"]["arguments"]["record_ids"].append(record_id)
+                                                  "record_reads": []})
+            group["record_reads"].append({"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": record_id}}})
             if record_id in wanted:
                 group["submitted_record_ids"].append(record_id)
         body["delivered_record_directory"] = list(directory.values())
-        body["directory_scope"] = "Records actually displayed across released windows for the proposed cases, grouped by original query. read.arguments.record_ids lists original IDs; submitted_record_ids marks those cited in this proposal. Choose relevant IDs to read. Directory entries are locators, not evidence bodies."
+        body["directory_scope"] = "Records actually displayed across released windows for the proposed cases, grouped by original query. record_reads contains exact read_detail actions for original IDs; submitted_record_ids marks those cited in this proposal. Choose relevant IDs to read. Directory entries are locators, not evidence bodies."
         nodes = sorted({node["node_uuid"] for proposal in proposals for node in proposal["review_nodes"]})
         issue = {"type": "object", "properties": {"node_uuid": {"enum": nodes}, "reason": {"type": "string", "minLength": 1}, "issue_type": {"enum": ["participation", "claim_precision"]}, "next_step": {"type": "string", "minLength": 1}, "gap_type": {"enum": ["queryable", "uncited_record", "unavailable"]}, "missing_evidence": {"type": "string", "minLength": 1}}, "required": ["node_uuid", "reason", "issue_type", "gap_type", "missing_evidence", "next_step"], "additionalProperties": False}
         schema = {"type": "object", "properties": {"verdict": {"enum": ["allow", "needs_evidence"]}, "reason": {"type": "string", "minLength": 1}, "issues": {"type": "array", "items": issue}}, "required": ["verdict", "reason", "issues"], "additionalProperties": False,
@@ -928,11 +930,15 @@ class ContextBuilder:
             ])["properties"]["action"]
         }
         for tool in schema["$defs"]["investigation_action"]["oneOf"]:
-            if tool["properties"]["tool_name"].get("const") == "read_records":
-                for branch in tool["properties"]["arguments"].get("oneOf", []):
-                    records = branch.get("properties", {}).get("record_ids")
-                    if records is not None:
-                        records["items"] = {"enum": sorted(wanted | prior_sources | related.keys())}
+            if tool["properties"]["tool_name"].get("const") == "read_detail":
+                reference = tool["properties"]["arguments"]["properties"]["ref"]
+                reference["oneOf"] = [
+                    {"type": "object", "properties": {"kind": {"const": "record"}, "id": {"enum": sorted(wanted | prior_sources | related.keys())}},
+                     "required": ["kind", "id"], "additionalProperties": False},
+                    *[{**branch, "properties": {**branch["properties"], "kind": {"enum": [kind for kind in branch["properties"]["kind"].get("enum", []) if kind != "record"]}}}
+                      if "enum" in branch["properties"]["kind"] else branch
+                      for branch in reference["oneOf"]],
+                ]
         action = {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]}
         issue["properties"]["next_action"] = action
         issue["required"].append("next_action")

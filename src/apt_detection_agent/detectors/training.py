@@ -17,7 +17,7 @@ import yaml
 
 from apt_detection_agent.detectors.artifacts import load_deployment, publish_deployment
 from apt_detection_agent.detectors.configuration import CALIBRATION_SPLITS
-from apt_detection_agent.detectors.inference import NormalReference, ocr_scores, reference_profile
+from apt_detection_agent.detectors.inference import ocr_scores
 from apt_detection_agent.detectors.models import orthrus
 from apt_detection_agent.detectors.models.flash import FlashModel, flash_batches, flash_predictions, flash_scores
 from apt_detection_agent.detectors.models.magic import MagicKNN, MagicModel
@@ -57,34 +57,6 @@ def execute(config, command, datasets_name, detector_name=None):
     if command == "status":
         return [state(config, job) for job in selected]
     raise ValueError("unsupported operation")
-
-
-def prepare_normal_reference(config, output, adapter=None):
-    """只从正常训练窗口拟合统计参考，不训练或评分检测模型。"""
-    source = public_source(config)
-    interval = int(config["interval_ns"])
-    output = Path(output)
-    if interval <= 0 or 900_000_000_000 % interval:
-        raise ValueError("reference interval must divide the 900-second agent window")
-    owned = adapter is None
-    if owned:
-        adapter = source_adapter(config, source, ("train",))
-    source["production_data"] = adapter.production
-    output.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        profile = NormalReference(source["partition"], interval)
-        total = len(source["dates"]["train"]) * 86_400_000_000_000 // interval
-        windows = log_tqdm(
-            iter_windows(adapter, source["dates"]["train"], interval), total=total, desc="Normal training reference", unit="window"
-        )
-        with temporary_directory(output.parent, prefix="normal-fit-") as scratch:
-            profile.fit_windows(windows, Path(scratch) / "windows.jsonl")
-        normal = reference_profile(profile.profile, source, profile.feature_distributions)
-        atomic_json(output, normal)
-        return normal["profile_hash"]
-    finally:
-        if owned:
-            adapter.close()
 
 
 def jobs(config, datasets_name, detector_name=None):

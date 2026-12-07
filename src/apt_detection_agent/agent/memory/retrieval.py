@@ -1,5 +1,6 @@
 """维护显式调查焦点、记忆搜索及可恢复的冻结分页。"""
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
 import copy
 import json
 import re
@@ -260,7 +261,7 @@ def memory_page(self, identity, offset, size):
 
 def fragment_read(ref, path=(), offset=0):
     """生成定位冻结字段的下一次工具调用。"""
-    return {"tool_name": "read_records", "arguments": {"fragment_ref": ref, "path": list(path), "offset": offset}}
+    return {"tool_name": "read_detail", "arguments": detail_arguments({"fragment_ref": ref, "path": list(path), "offset": offset})}
 
 
 def freeze_fragment(preview, value, records=()):
@@ -288,5 +289,5 @@ def fragment_text(memory, args):
         if type(offset) is not int or not 0 <= offset < len(text):
             raise ValueError()
     except (KeyError, IndexError, ValueError, TypeError):
-        raise PublicValidationError("INVALID_REFERENCE: fragment location is invalid; Copy the returned \"fragment_ref\", use JSON keys or zero-based indices in \"path\", and choose an \"offset\" inside the serialized field.") from None
+        raise PublicValidationError("INVALID_REFERENCE: fragment location is invalid; Copy a returned \"read_detail\" fragment reference, use JSON keys or zero-based indices in \"ref.path\", and choose \"ref.offset\" inside the serialized field.") from None
     return text, saved

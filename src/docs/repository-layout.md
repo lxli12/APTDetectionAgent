@@ -108,3 +108,7 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 `baselines/` 按 ProvSeek、ProvAgent 和 OCR-APT 各自组织方法。训练权重与校准保存在 `outputs/<dataset>/<prepare_path>/artifacts/<baseline>/`，训练记录保存在同根 `results/<baseline>/`；训练入口不提供独立实验目录。调查、预测、轨迹及资源保存在 `outputs/<dataset>/baselines/<exp_name>/`，其下仍按 artifacts/results/predictions/traces/runtime/logs 分类。不再生成 baseline 专属 universe。
 
 `detectors/features/provfusion.py`、`models/provfusion.py` 及对应配置接入已有特征化、训练、冻结部署和原生推理接口。`scripts/eval_base_llm.sh` 是系统 baseline 唯一脚本入口；模型适配集中复用 `agent/model_adapter.py`。项目 Agent 的窗口历史、邻居聚合、告警复核及恢复实现保留本目录版本。
+
+## 取证执行模块
+
+registry.py 只注册合同与执行器；interface.py 定义工具类型、分页与 ref 投影；graph.py 执行组合调查并冻结目录；read.py 分派精确引用读取及已存证据检索；detector.py 查询冻结线索。数据库过滤与批量聚合位于 preprocessing/dataset.py。mini 路由在 agent/tool_route.py，上下文分片与 reviewer 材料在 agent/context.py。已删除 tools/reference.py 及正常画像比较、专用参考生成入口。

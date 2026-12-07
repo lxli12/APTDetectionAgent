@@ -1040,3 +1040,7 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 本地 vLLM 主调查采用 v0.19.1 官方 required 调用链，完整 schema 从注册表派生；模型模板计数与 HTTP 请求使用相同投影。API 与允许自然语言最终回答的 baseline 不强制 required。mini/reviewer 使用官方 JSON schema 响应路径，接收端保留完整业务合同。参考 [vLLM 0.19.1 工具调用](https://docs.vllm.ai/en/v0.19.1/features/tool_calling/) 及该版本 `ChatCompletionRequest.to_sampling_params`、`OpenAIServingChat`。不升级 vLLM 或修改常驻服务配置。
 
 复核交付目录按原查询共享范围和回读参数，保留全部记录身份；不为压缩目录删原始证据。复核输出投影在副本上收紧记录身份，原注册表不被修改。独立回放中，required 对已进入最终输出区的参数有效；模型在思考区结束且未提交调用时仍可能返回 no_tool_call，继续作为未执行反馈处理，不能宣称格式错误已经归零。单次正反例放行结果不能替代整轮检测评价。
+
+### 调查采样与复现
+
+新实验思考模式使用 temperature=0.6，非思考模式使用 temperature=0；两者均使用 top_p=0.95；Qwen 系列使用 top_k=20，其他模型不配置 top_k。思考开关独立控制。所有本地 vLLM 请求使用 experiment.yaml 的固定 seed=42，请求序号仅用于追踪，不参与种子计算。支持 seed 的 API 复用同一固定值，不支持的供应商按接口能力省略。历史实验继续使用冻结配置。固定 seed 不能消除在线组批与浮点计算差异。

@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import jsonschema
 
 from apt_detection_agent.agent.interface import InternalDecisionEnvelope
-from apt_detection_agent.detectors.inference import BASELINE_FEATURES
 from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, public_validation_error, utc_ns
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, restore_page_arguments
+from apt_detection_agent.environment.tools.interface import resolve_detail
 
 
 class ActionValidator:
@@ -32,23 +32,9 @@ class ActionValidator:
             raise PublicValidationError(
                 "UNAVAILABLE: tool cannot run now; Choose \"tool_name\" from " + ", ".join(json.dumps(name) for name in context.get("available_tool_names", env.registry.specs))
             )
-        if name == "read_records":
-            args = response["action"].get("arguments")
-            if isinstance(args, dict):
-                field = "path" if "fragment_ref" in args else "record_ids"
-                if isinstance(args.get(field), str):
-                    try:
-                        array = json.loads(args[field])
-                    except ValueError:
-                        array = None
-                    if isinstance(array, list):
-                        response = {**response, "action": {**response["action"], "arguments": {**args, field: array}}}
         try:
             jsonschema.validate(response, context["decision_schema"])
         except jsonschema.ValidationError as exc:
-            args = (response.get("action") or {}).get("arguments") if name == "read_records" else None
-            if isinstance(args, dict) and "result_ref" in args and "path" in args:
-                raise PublicValidationError("INVALID_ARGUMENT: \"path\" selects a field only with \"fragment_ref\"; To read a single card use \"read_records\" with " + '{"record_ids":["<complete record_id from the result>"]}.') from exc
             raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         if memory is None and "resolution_state" in context:
             memory = SimpleNamespace(**context["resolution_state"])
@@ -56,6 +42,9 @@ class ActionValidator:
         proposed = deepcopy(response)
         action = proposed["action"]
         name, args = action["tool_name"], action["arguments"]
+        if name == "read_detail":
+            args = resolve_detail(args)
+            action["arguments"] = args
         if name == "advance_time":
             operations = []
             for index, update in enumerate(args.get("updates", [])):
@@ -98,9 +87,9 @@ class ActionValidator:
             pages = ChainMap(env.page_queries, getattr(memory, "query_pages", {}))
             args = restore_page_arguments(args, pages, name)
             action["arguments"] = args
-        if name == "read_records" and "result_ref" in args and args["result_ref"] not in env.overview_groups:
+        if name == "read_detail" and "result_ref" in args and args["result_ref"] not in env.overview_groups:
             if not getattr(env, "tool_route", None) or "information_need" in args:
-                raise PublicValidationError("INVALID_REFERENCE: this locator cannot select a group; Use a frozen overview \"result_ref\" for group selection or read the supplied raw page without \"information_need\".")
+                raise PublicValidationError("INVALID_REFERENCE: the group reference is not available; Copy a returned \"read_detail\" action with \"ref.kind\":\"group\" from an entity directory or original candidate page.")
         focus = context.get("focus_case_id")
         if memory is not None:
             for field, store in (("note_id", memory.notes), ("task_id", memory.tasks), ("alert_id", memory.alerts)):
@@ -152,20 +141,13 @@ class ActionValidator:
             refs = set(sources(args))
             operations[0]["evidence_refs"] = sorted(refs & memory.evidence.keys()) if memory else []
             operations[0]["anomaly_refs"] = sorted(refs & memory.anomalies.keys()) if memory else []
-        if name == "query_entity_events" and args["operation"] == "entities":
-            if any(k in args for k in ("time", "direction", "relation_types", "peer_node_uuids", "page_token")):
-                raise PublicValidationError("entities_parameters: use only {\"operation\": \"entities\"} and node_uuid")
-        elif (name in {"read_records", "read_memory"} and "time" in args) or name in {
-            "query_detector",
-            "read_audit_events",
-            "query_entity_events",
-            "compare_normal_profile",
-            "search_observed_entities",
+        if (name in {"read_detail", "read_memory"} and ("time" in args or "event_ids" in args)) or name in {
+            "query_detector", "read_audit_events", "query_entity_events", "search_observed_entities",
         }:
             window = context["window"]
             spec = args.get("time", "current")
             start, end = window["window_start"], window["window_end"]
-            if name == "read_audit_events" and args.get("event_ids"):
+            if name == "read_detail" and args.get("event_ids"):
                 if args.keys() & {"time", "node_types", "relation_types", "dst_addr", "exclude_dst_ports"}:
                     raise PublicValidationError("exact_event_lookup: use event_ids only")
                 start, end = env.replay.history_start, env.visible_until
@@ -179,10 +161,10 @@ class ActionValidator:
                     start, end = utc_ns(spec["start"]), utc_ns(spec["end"])
             if not continuation:
                 args["time_range"] = {"start": start, "end": end}
+            if name == "read_detail" and "event_ids" in args:
+                args.update(env.task.tool_limits["read_audit_events"])
             if name in env.task.tool_limits and not continuation:
                 args.update(env.task.tool_limits[name])
-            if name == "compare_normal_profile":
-                args.setdefault("feature_set", list(BASELINE_FEATURES))
         if context.get("current_detector_query_required"):
             window = context["window"]
             if (

@@ -1,5 +1,6 @@
 """按工具操作调度临时mini-agent，投影原文并维护可恢复材料定位。"""
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
 from collections import Counter
 from copy import deepcopy
 import json
@@ -11,7 +12,6 @@ from apt_detection_agent.agent.model_adapter import chat_messages, load_prompt
 from apt_detection_agent.agent.logging import attach_file_handler, detach_file_handler
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.environment.event_store import EventRecorder
-from apt_detection_agent.environment.tools.graph import group_page
 from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, action_feedback
 from apt_detection_agent.utils.configuration import MethodPaths
@@ -55,9 +55,8 @@ def uses_selection(name, arguments):
     """按已确认操作区分需求筛选与精确原文读取。"""
     return (
         name == "query_detector" and not arguments.get("node_uuids")
-        or name == "read_audit_events" and not arguments.get("event_ids")
-        or name == "query_entity_events" and arguments.get("operation") in {"events", "neighbors"}
-        or name == "read_records" and "node_uuid" in arguments and "information_need" in arguments
+        or name == "read_audit_events"
+        or name == "query_entity_events" and arguments.get("operation") == "timeline"
         or name == "search_observed_entities"
     )
 
@@ -74,36 +73,28 @@ def route_specs(specs):
             routed["properties"]["information_need"] = INFORMATION_NEED
             routed["required"] = [*routed.get("required", []), "information_need"]
             direct = deepcopy(initial)
-            if spec.name in {"query_detector", "read_audit_events"}:
-                key = "node_uuids" if spec.name == "query_detector" else "event_ids"
+            if spec.name == "query_detector":
+                key = "node_uuids"
                 direct["required"] = [*direct.get("required", []), key]
                 routed["not"] = {"required": [key]}
             elif spec.name == "query_entity_events":
-                direct["properties"]["operation"] = {"const": "entities"}
-                routed["properties"]["operation"] = {"enum": ["events", "neighbors"]}
+                direct = None
+                routed["properties"]["operation"] = {"const": "timeline"}
             else:
                 direct = None
             schema["oneOf"] = [routed, *([direct] if direct else []), *branches[1:]]
-        if spec.name == "read_records":
-            schema["oneOf"][0]["oneOf"][1]["properties"]["information_need"] = INFORMATION_NEED
-            schema["oneOf"] = [*schema["oneOf"][0]["oneOf"], *schema["oneOf"][1:]]
-            for branch in schema["oneOf"]:
-                if "result_ref" in branch.get("properties", {}):
-                    branch["properties"]["information_need"] = INFORMATION_NEED
         output = deepcopy(spec.output_schema)
-        if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities", "read_records"}:
+        if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities", "read_detail"}:
             for branch in output.get("oneOf", [output]):
                 branch.setdefault("properties", {})["selection"] = {"type": "object"}
-                if spec.name == "read_records":
+                if spec.name == "read_detail":
                     branch["properties"]["processing"] = {"type": "object"}
         description = spec.description
         if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
             description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Use source_page, selected_count and reading_progress to decide what remains unresolved. For resume_selection (this page), source_continuation (next source page) or raw_read (unfiltered page), call the indicated tool with only the fields inside its arguments. These are distinct actions; do not treat partial or empty delivery as complete coverage."
-        if spec.name == "read_records":
-            description += " For saved-member lookup by node_uuid, optional information_need selects among hard matches. Omit it for exact hard-filter results. For a frozen overview group, result_ref alone reads members; add information_need to select relevant members across the entire group. For original candidate pages, use result_ref alone from raw_read. To continue it, pass only page_token from next_page_token. To select one known card, pass record_ids with its complete ID."
         if spec.name == "query_entity_events":
-            description += ' Initial events/neighbors: supply operation, node_uuid and information_need. For a continuation, submit only {"page_token":"<returned cursor>"}.'
+            description += ' Only timeline uses semantic selection; process_overview, file_lineage and flow_peers return deterministic inventories. Initial timeline: supply operation, node_uuid and information_need. For a continuation, submit only {"page_token":"<returned cursor>"}.'
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
     return result
 
@@ -211,9 +202,9 @@ class ToolRoute:
 
     def invoke(self, env, call, call_id, executor):
         """读取原候选页后按需求筛选，精确回读保持无模型的直接路径。"""
-        if call.tool_name == "read_records" and call.arguments.get("result_ref"):
+        if call.tool_name == "read_detail" and call.arguments.get("result_ref"):
             if call.arguments["result_ref"] in env.overview_groups:
-                handler = self.select_group if "information_need" in call.arguments else executor
+                handler = executor
                 return env.execute_query(call, call_id, handler)
             return env.execute_query(call, call_id, self.read_query)
         if not uses_selection(call.tool_name, call.arguments):
@@ -225,7 +216,7 @@ class ToolRoute:
         else:
             boundary = env.visible_until
         key = digest([self.config, call.tool_name, {k: v for k, v in call.arguments.items() if k != "page_token"}, offset, boundary])
-        if call.tool_name == "read_records":
+        if call.tool_name == "read_detail":
             key = digest([key, env._page_token(call.arguments, offset, call.tool_name)])
         cached = self.selection_progress.get(key)
         if cached:
@@ -267,7 +258,7 @@ class ToolRoute:
             **({"excluded_event_counts": dict(+excluded)} if complete and +excluded else {}),
             "selected_count": len(selected),
             "reused_from": cached["source_ref"] if cached else None,
-            "raw_read": {"tool_name": "read_records", "arguments": {"result_ref": ref}},
+            "raw_read": {"tool_name": "read_detail", "arguments": detail_arguments({"result_ref": ref})},
             "source_continuation": {"tool_name": call.tool_name, "arguments": {"page_token": page["next_page_token"]}} if page.get("next_page_token") else None,
         }
         if not complete:
@@ -284,42 +275,6 @@ class ToolRoute:
         delivery = {"next_page_token": page.get("next_page_token") if complete else token, "truncated": not complete or bool(page.get("next_page_token")), "unit": "candidate_page", "returned_members": len(selected), "continuation_tool": call.tool_name}
         return shown, delivery, evidence, anomalies
 
-    def select_group(self, env, call, call_id):
-        """从冻结分组筛选，保存已完成批次及不可变的命中列表。"""
-        args = call.arguments
-        ref = args["result_ref"]
-        source = env.overview_groups[ref]
-        env.query_visible = Visibility(source["visible_until"])
-        env.query_sequence = source["sequence"]
-        key = digest([self.config, ref, args["information_need"]])
-        progress = self.selection_progress.setdefault(key, {"processed": 0, "indices": []})
-        members = source["members"]
-        total = len(members)
-        unit = "one network-address/destination-port group with a member_read locator; not an individual flow or event" if source.get("kind") == "flow_distribution" else "one distinct counterpart node with observed operations and representative events"
-        scope = {"candidate_unit": unit, "result_ref": ref, "node_uuid": source["node_uuid"], "time_range": source["time_range"], "total": total}
-        prior = len(progress["indices"]) if args.get("page_token") and progress["processed"] < total else 0
-        if progress["processed"] < total:
-            items = [{"content": m} for m in members]
-            progress["processed"], feedback = self.select_batches(
-                env, call, call_id, items, scope, source["visible_until"], progress["processed"], progress["indices"], call.model_dump()
-            )
-        else:
-            feedback = None
-        count = len(progress["indices"])
-        if "selected_ref" not in progress or progress["count"] != count:
-            progress["selected_ref"] = call_id + "/selected"
-            progress["count"] = count
-            env.overview_groups[progress["selected_ref"]] = {**source, "members": [members[i] for i in progress["indices"]]}
-        complete = progress["processed"] == total
-        selection = {"information_need": args["information_need"], "source_ref": ref, "selected_ref": progress["selected_ref"], "selected_count": count,
-                     "source_complete": True, "selection_complete": complete, "reading_progress": {"processed": progress["processed"], "candidate_count": total},
-                     "raw_read": {"tool_name": "read_records", "arguments": {"result_ref": ref}}}
-        if not complete:
-            cursor = env._page_token(args, 0)
-            selection.update(feedback=feedback, resume_selection={"tool_name": "read_records", "arguments": {"page_token": cursor}})
-        payload, page, cards, anomalies = group_page(env, call, call_id, progress["selected_ref"], prior)
-        payload["selection"] = selection
-        return payload, page, cards, anomalies
 
     def select_batches(self, env, call, call_id, items, page, boundary, start, selected_indices, requested_action):
         """按实际请求容量筛选完整成员，保留成功批次的全局位置。"""
@@ -419,8 +374,8 @@ class ToolRoute:
         """只读取本运行已登记的来源文件，不接受任意路径。"""
         if ref not in self.sources:
             if isinstance(ref, str) and ref.startswith("Q") and ":" in ref:
-                raise PublicValidationError("INVALID_REFERENCE: a page cursor was used as a result reference; Continue the page using \"read_records\" with " + json.dumps({"page_token": ref}) + ".")
-            raise PublicValidationError("INVALID_REFERENCE: \"result_ref\" is unknown; Copy a \"source_ref\" returned in this experiment.")
+                raise PublicValidationError("INVALID_REFERENCE: a page cursor was used as a result reference; Continue the page using \"read_detail\" with " + json.dumps(detail_arguments({"page_token": ref})) + ".")
+            raise PublicValidationError("INVALID_REFERENCE: the frozen result reference is unknown; Copy the returned \"raw_read\" action containing a structured group reference.")
         return json.loads(Path(self.sources[ref]).read_text())
 
     def read(self, env, arguments):
@@ -428,9 +383,11 @@ class ToolRoute:
         source = self.source(arguments["result_ref"])
         items = candidates(source["payload"])
         offset = env._page_token(arguments)
-        limit = env.task.tool_limits["read_records"]["record_members_per_page"]
+        limit = env.task.tool_limits["read_detail"]["record_members_per_page"]
         end = min(offset + limit, len(items))
         page = {"start": offset + 1 if end > offset else 0, "end": end, "total": len(items), "unit": "source_members", "next_page_token": env._page_token(arguments, end) if end < len(items) else None, "truncated": end < len(items)}
+        if page["next_page_token"]:
+            page["next_read"] = {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": page["next_page_token"]})}
         page["query_id"] = "raw:" + arguments["result_ref"]
         shown = project(source["payload"], items[offset:end], selection_view="selection" in source["payload"])
         if "selection" not in shown:
@@ -438,7 +395,7 @@ class ToolRoute:
         return shown, page, [], []
 
     def read_query(self, env, call, call_id):
-        """在原环境查询边界内绑定read_records游标，避免继承父工具名称。"""
+        """在原环境查询边界内绑定read_detail游标，避免继承父工具名称。"""
         return self.read(env, call.arguments)
 
     def present(self, env, result, limit, action=None):
@@ -453,7 +410,8 @@ class ToolRoute:
         offset = env._page_token(action["arguments"]) if action and action["arguments"].get("result_ref") else 0
         shown["payload"] = project(payload, items[:limit])
         shown["payload"]["selection"]["delivery_complete"] = False
-        shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_records"), "continuation_tool": "read_records", "truncated": True}
+        shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_detail"), "continuation_tool": "read_detail", "truncated": True}
+        shown["page"]["next_read"] = {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": shown["page"]["next_page_token"]})}
         return shown
 
     def close(self):

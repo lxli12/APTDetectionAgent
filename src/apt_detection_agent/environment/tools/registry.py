@@ -3,15 +3,13 @@
 import json
 from copy import deepcopy
 
-from .detector import anomaly_view, query_detector
-from .graph import group_page, query_graph, search_observed_entities
-from .reference import compare_normal_profile
+from .detector import query_detector
+from .graph import query_graph, search_observed_entities
+from .read import read_detail, read_memory
 import jsonschema
 
-from apt_detection_agent.agent.memory.records import evidence_view, material_member
-from apt_detection_agent.detectors.inference import BASELINE_FEATURES
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError
-from apt_detection_agent.environment.tools.interface import ToolSpec, parse_page_token, result_page
+from apt_detection_agent.environment.tools.interface import ToolSpec, parse_page_token, detail_arguments
 from apt_detection_agent.environment.windows import default_tool_limits
 from apt_detection_agent.preprocessing.events import source_relations
 from apt_detection_agent.utils.storage import digest
@@ -180,6 +178,8 @@ class ToolRegistry:
             args.pop("case_id", None)
         if "page_token" in args and len(args) > 1:
             args.pop("page_token")
+        if call.tool_name == "read_detail":
+            args = detail_arguments(args)
         self.validators[call.tool_name].validate(args)
 
     def validate_result(self, name, payload):
@@ -265,7 +265,6 @@ def default_registry(limits=None, partition=None):
             object_schema(
                 {
                     **query,
-                    "event_ids": {**STRINGS, "description": "Already supplied event IDs for exact raw reads. Submit alone, without time, filters or information_need; results bypass mini-agent selection."},
                     "relation_types": relation_types,
                     "dst_addr": STRING,
                     "exclude_dst_ports": {
@@ -277,53 +276,43 @@ def default_registry(limits=None, partition=None):
                     "node_types": {"type": "array", "items": {"enum": ["subject", "file", "netflow"]}, "minItems": 1, "uniqueItems": True},
                 }
             ),
-            "Purpose: inspect raw visible interactions when an event or a specific activity interval is known. Input: event_ids already observed, supplied alone; do not combine exact IDs with time or other filters. Exact lookup uses the released history. Otherwise query a time interval and optional relation_types, node_types, dst_addr or exclude_dst_ports. Omitted time means the current window. Result: chronological event evidence with endpoint properties and page coverage. An empty filtered page applies only to that query scope. Use relevant events to test a causal explanation; continue with page_token alone.",
+            "Hunt visible events by time and optional relation_types, node_types, dst_addr or exclude_dst_ports. Time defaults to current. Results preserve chronological order, original event IDs, endpoint attributes and coverage. Use read_detail with an event reference for exact event recovery. An empty result applies only to this query scope. Continue the frozen hunt with page_token alone.",
         ),
         "query_entity_events": (
             "provenance",
-            object_schema(
-                {
-                    **query,
-                    "operation": {"enum": ["entities", "events", "neighbors"]},
-                    "node_uuid": {**STRING, "description": "An observed node UUID. For entities, reads its exact attributes; for events/neighbors, bounds candidate activity only and information_need is required when mini-agent routing is enabled."},
-                    "peer_node_uuids": {**STRINGS, "description": "Exact counterpart node UUIDs for events/neighbors. Outgoing matches node_uuid -> peer; incoming matches peer -> node_uuid; both is their union. Filters before counting, pagination and relevance selection. This is not a netflow address or port."},
-                    "direction": {"enum": ["outgoing", "incoming", "both"]},
-                    "relation_types": relation_types,
-                },
-                ("operation", "node_uuid"),
-            ),
-            "Purpose: investigate one observed node_uuid. Use overview only for subject (process) nodes. For file or netflow choose neighbors or events. Use overview for a process inventory across the full interval: child processes, communication flows, files and per-operation file groups. Children include outgoing EVENT_CLONE only; use neighbors/events for other process-process relations. It returns full counts and frozen result_ref locators; the first page shows flow_distribution grouped by original src_addr, dst_addr and dst_port; member_read expands every original flow UUID and source port. Read result_ref with read_records. Use neighbors for one-hop relation statistics and events for chronological detail; overview representatives do not establish a complete timeline. First lookup: pass operation and node_uuid directly. Use entities for node properties; {\"operation\": \"events\"} reads its chronological interactions; {\"operation\": \"neighbors\"} summarizes one-hop activity. For events/neighbors, peer_node_uuids restricts counterpart entities before retrieval; optional direction is outgoing, incoming or both; time defaults to current and relation_types can narrow the query. Result: evidence records, entity properties and coverage. Neighbor relation counts cover the requested visible range, but example event_ids are bounded and are not a complete timeline. Neighbor pages count entities; event pages count events. Reuse supplied properties; inspect selected events when exact order matters. Continue with page_token alone.",
-        ),
-        "compare_normal_profile": (
-            "provenance",
-            object_schema(
-                {
-                    "time": TIME,
-                    "node_uuid": STRING,
-                    "feature_set": {"type": "array", "items": {"enum": list(BASELINE_FEATURES)}, "minItems": 1, "uniqueItems": True},
-                },
-                ("node_uuid",),
-            ),
-            "Purpose: test whether one observed node differs from the available frozen normal-training reference. Input: node_uuid, optional time (current by default), and optional feature_set from the listed feature names. Result: complete outgoing statistics for the requested visible range in one response, without event pagination. Missing reference data or an interval incompatible with the reference still makes comparison incomplete. Statistics do not expose individual events or prove benignness; query_entity_events(operation=events,direction=outgoing) reads original detail.",
+            {"oneOf": [
+                object_schema({"operation": {"const": "timeline"}, "node_uuid": STRING, "time": TIME,
+                               "peer_node_uuids": STRINGS, "direction": {"enum": ["outgoing", "incoming", "both"]},
+                               "relation_types": relation_types}, ("operation", "node_uuid")),
+                object_schema({"operation": {"enum": ["process_overview", "file_lineage"]},
+                               "node_uuid": STRING, "time": TIME}, ("operation", "node_uuid")),
+                object_schema({"operation": {"const": "flow_peers"}, "node_uuid": STRING, "time": TIME}, ("operation", "node_uuid")),
+                object_schema({"operation": {"const": "flow_peers"}, "dst_addr": STRING,
+                               "dst_port": {"type": "integer", "minimum": 0, "maximum": 65535}, "time": TIME},
+                              ("operation", "dst_addr", "dst_port")),
+            ]},
+            "Investigate observed entities. process_overview inventories process children, files and communication, with historical execution-file writers under explicit writer_lookup_range. file_lineage inventories file writers, executors and each executor's communication after its first matching execute. flow_peers inventories communication processes for one flow UUID or exact destination address and port. Counts cover the complete query interval; frozen member groups supply read_detail actions. timeline reads chronological events with optional peer UUID, relation and direction hard filters. Representative events are examples, not complete timelines. No operation determines maliciousness. Time defaults to current.",
         ),
         "search_observed_entities": (
             "provenance",
             object_schema({**query, "attribute_name": {**STRING, "description": "Exact visible attribute name from environment.schema; not a semantic search expression."}, "attribute_value": {**STRING, "description": "Exact attribute value to match before any relevance selection; not a substring, pattern or natural-language query."}}, ("attribute_name", "attribute_value")),
             "Purpose: locate a visible entity when an exact property value is known but its UUID is not. Input: attribute_name from environment.schema, exact attribute_value, and optional time (current by default). This is not substring or semantic search. Result: matching entity evidence and page coverage, not a maliciousness judgment. Use a returned node_uuid for targeted event queries; continue with page_token alone.",
         ),
-        "read_records": (
+        "read_detail": (
             "memory_read",
-            {"oneOf": [
-                object_schema({"record_ids": STRINGS}, ("record_ids",)),
-                object_schema({"node_uuid": STRING, "time": TIME, "relation_types": relation_types}, ("node_uuid",)),
-                object_schema({"fragment_ref": STRING, "path": {"type": "array", "items": {"anyOf": [STRING, {"type": "integer", "minimum": 0}]}}, "offset": {"type": "integer", "minimum": 0}}, ("fragment_ref",)),
-            ]},
-            "Use result_ref returned by overview to page frozen counterpart groups or a flow_distribution directory. Directory rows are statistics, not original event evidence; follow member_read to obtain original flow members. This tool reads recorded metadata and events, never file bytes or file contents. Copy a returned fragment_ref to recover frozen public JSON. Only this branch accepts path and offset. Within path, strings select object keys and integers select zero-based array indices. The offset is a zero-based Unicode character position in the serialized selected value. Follow next_read until complete. Read registered evidence in this run. Supply record_ids for exact EV or ANOM member pages. Supply node_uuid to find saved EV members containing that entity, including unexpanded members. Optional time (event time) or relation_types restrict matches to events. Without either, include entity attributes, matching neighbor summaries and incident events across released history. Continue with page_token alone. For events outside saved evidence use 'query_entity_events'.",
+            object_schema({"ref": {"type": "object", "oneOf": [
+                object_schema({"kind": {"enum": ["record", "event", "group", "page"]}, "id": STRING}, ("kind", "id")),
+                object_schema({"kind": {"const": "fragment"}, "id": STRING,
+                               "path": {"type": "array", "items": {"anyOf": [STRING, {"type": "integer", "minimum": 0}]}},
+                               "offset": {"type": "integer", "minimum": 0}}, ("kind", "id")),
+            ]}}, ("ref",)),
+            "Read one frozen reference exactly. Copy a returned read action. record reads EV/ANOM members, event reads an observed event, group reads a frozen member directory or raw result, page continues its original frozen query, and fragment reads serialized JSON with optional path and character offset. No relevance selection or new entity search occurs. Use read_memory operation=evidence to search saved evidence by node_uuid.",
         ),
         "read_memory": (
             "memory_read",
             {
                 "oneOf": [
+                    object_schema({"operation": {"const": "evidence"}, "node_uuid": STRING, "time": TIME, "relation_types": relation_types}, ("operation", "node_uuid")),
                     object_schema({"operation": {"const": "query_receipt"}, "query_ref": STRING}, ("operation", "query_ref")),
                     object_schema({"operation": {"enum": ["tasks", "cases", "detector_queries"]}}, ("operation",)),
                     object_schema({"operation": {"const": "task"}, "task_id": {**STRING, "description": "Omit to read the focused ready task."}}, ("operation",)),
@@ -335,7 +324,7 @@ def default_registry(limits=None, partition=None):
                     ),
                 ]
             },
-            "Purpose: recover committed investigation state or locate prior work. Use query_receipt with query_ref to recover a cited query and its delivered result. Input: {\"operation\": \"cases\"} lists open case state and compact material locators without retained bodies; {\"operation\": \"materials\"} explicitly reads retained pages for case_id (or current focus), optionally restricted by record_ids; {\"operation\": \"detector_queries\"} pages historical detector query locators; {\"operation\": \"tasks\"} lists unfinished tasks; {\"operation\": \"case\"} reads case_id (or current focus); {\"operation\": \"task\"} returns the current task by default or a specified task_id, with related notes and source locators; {\"operation\": \"search\"} requires query and supports case_id/time restrictions. Result: investigation records or search locators, with available pagination. Search does not itself create evidence. Read evidence/anomaly bodies through read_records and investigation records through a case read. Continue a paged query with page_token alone.",
+            "Purpose: recover committed investigation state or locate prior work. Use operation=evidence with node_uuid to search saved EV members; optional time and relation_types filter event matches, and omitted filters include saved entity and neighbor views. This search bypasses mini and does not query new source data. Use query_receipt with query_ref to recover a cited query and its delivered result. Input: {\"operation\": \"cases\"} lists open case state and compact material locators without retained bodies; {\"operation\": \"materials\"} explicitly reads retained pages for case_id (or current focus), optionally restricted by record_ids; {\"operation\": \"detector_queries\"} pages historical detector query locators; {\"operation\": \"tasks\"} lists unfinished tasks; {\"operation\": \"case\"} reads case_id (or current focus); {\"operation\": \"task\"} returns the current task by default or a specified task_id, with related notes and source locators; {\"operation\": \"search\"} requires query and supports case_id/time restrictions. Result: investigation records or search locators, with available pagination. Search does not itself create evidence. Read evidence/anomaly bodies through read_detail and investigation records through a case read. Continue a paged query with page_token alone.",
         ),
         "advance_time": (
             "control",
@@ -368,14 +357,14 @@ def default_registry(limits=None, partition=None):
             }[name],
         )
     outputs = {
-        "query_entity_events": object_schema({"records": {"type": "array"}, "overview": {"type": "object"}, "distribution": {"type": "array"}}, ("records",)),
+        "query_entity_events": object_schema({"records": {"type": "array"}, "overview": {"type": "object"}, "distribution": {"type": "array"}, "lineage": {"type": "object"}, "peers": {"type": "object"}, "query_range": {"type": "object"}}, ("records",)),
         "query_detector": {
             "oneOf": [
                 object_schema({"records": {"type": "array"}, "processing": {"type": "object"}}, ("records", "processing")),
                 object_schema({"scores": {"type": "array"}, "score_status": STRING}, ("scores", "score_status")),
             ]
         },
-        "read_records": object_schema({"records": {"type": "array"}, "fragment": {"type": "object"}, "distribution": {"type": "array"}}, ("records",)),
+        "read_detail": object_schema({"records": {"type": "array"}, "fragment": {"type": "object"}, "distribution": {"type": "array"}}, ("records",)),
         "read_memory": object_schema(
             {"records": {"type": "array"}, "case_id": STRING, "question": STRING, "state": STRING, "conclusion": STRING, "conclusion_sources": SOURCES, "retained_materials": {"type": "object"}},
             ("records",),
@@ -401,7 +390,6 @@ def default_registry(limits=None, partition=None):
         "read_audit_events",
         "query_entity_events",
         "search_observed_entities",
-        "read_records",
         "read_memory",
     ):
         category, schema, description = definitions[name]
@@ -410,10 +398,8 @@ def default_registry(limits=None, partition=None):
             {"oneOf": [initial_schema(schema), object_schema({"page_token": STRING}, ("page_token",))]},
             description.replace("continues the identical query", "alone continues the frozen query"),
         )
-    definitions["query_entity_events"][1]["oneOf"].insert(1, object_schema(
-        {"operation": {"const": "overview"}, "node_uuid": STRING, "time": TIME}, ("operation", "node_uuid")
-    ))
-    definitions["read_records"][1]["oneOf"].append(object_schema({"result_ref": STRING}, ("result_ref",)))
+    entity_branches = definitions["query_entity_events"][1]["oneOf"]
+    definitions["query_entity_events"][1]["oneOf"] = [*entity_branches[0]["oneOf"], entity_branches[1]]
     specs = [
         ToolSpec(
             name=name,
@@ -453,7 +439,7 @@ def restore_page_arguments(arguments, pages, tool_name):
         raise PublicValidationError("invalid_page_token: use next_page_token from the previous result") from None
     if owner != tool_name:
         raise PublicValidationError(
-            f"INVALID_ARGUMENT: Cursor belongs to {json.dumps(owner)}; Continue with {json.dumps(owner)} using only {json.dumps(arguments)}, or omit \"page_token\" to start a new query.",
+            f"INVALID_ARGUMENT: Cursor belongs to {json.dumps(owner)}; Continue with {json.dumps(owner)} using only {json.dumps(detail_arguments(arguments) if owner == 'read_detail' else arguments)}, or omit \"page_token\" to start a new query.",
             field="action.tool_name",
         )
     return {**query, "page_token": arguments["page_token"]}
@@ -475,74 +461,6 @@ def advance_time(env, call, call_id):
     )
 
 
-def read_records(env, call, call_id):
-    """读取已取得证据或告警记录，按成员页返回原始内容。"""
-    a = dict(call.arguments)
-    if "result_ref" in a:
-        return group_page(env, call, call_id, a["result_ref"], env._page_token(a))
-    if "fragment_ref" in a:
-        payload = env.memory_reader(a)
-        return payload, {"next_page_token": None, "truncated": False}, [], []
-    offset = env._page_token(a)
-    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
-    if "node_uuid" in a:
-        identity = parse_page_token(env._page_token(a, offset))[0]
-        snapshot = env.page_queries[identity]
-        if "matches" not in snapshot:
-            matches = []
-            node, interval = a["node_uuid"], a.get("time_range")
-            relations = set(a.get("relation_types", []))
-            for key, card in env.evidence.items():
-                if card.visible_until_exclusive > env.query_visible.event_ns or node not in card.node_uuids:
-                    continue
-                body = card.observation
-                if not interval and not relations and any(n["node_uuid"] == node for n in body.get("entities", [])):
-                    matches.append((key, {"node_uuid": node}))
-                if not interval and not relations:
-                    for neighbor in body.get("neighbors", []):
-                        if neighbor["entity"]["node_uuid"] == node:
-                            matches.append((key, {"neighbor_uuid": node}))
-                for event in body.get("events", []):
-                    if node not in (event["src_uuid"], event["dst_uuid"]):
-                        continue
-                    if interval and not interval["start"] <= event["event_ns"] < interval["end"]:
-                        continue
-                    if not relations or event["relation"] in relations:
-                        matches.append((key, {"event_id": event["event_id"]}))
-            snapshot["matches"] = matches
-        matches = snapshot["matches"]
-        rows = [material_member(env.evidence[key].model_dump(), selector) for key, selector in matches[offset:offset + limit]]
-        return {"records": rows}, result_page(env, a, len(matches), offset, len(rows), "saved_evidence_members"), [], []
-    cards = []
-    more = False
-    for key in a["record_ids"]:
-        card = env.evidence.get(key) or env.anomalies.get(key)
-        if card is None:
-            raise PublicValidationError("INVALID_REFERENCE: expected \"ANOM\" or \"EV\" record IDs; Read observed edge IDs using \"read_audit_events\" with \"event_ids\".")
-        raw = card.model_dump()
-        if raw["kind"] == "evidence" and offset:
-            observation = raw["observation"]
-            members = observation.get("neighbors", observation.get("events") or observation.get("entities", []))
-            if offset >= len(members):
-                continue
-        view = anomaly_view(env, raw, offset, limit) if raw["kind"] == "anomaly" else evidence_view(raw, offset, limit)
-        if offset and not view.get("node_uuids") and not view.get("edge_ids"):
-            continue
-        more |= view.get("page", {}).get("next_offset") is not None
-        cards.append(view)
-    return ({"records": cards}, {"next_page_token": env._page_token(a, offset + limit) if more else None, "truncated": more}, [], [])
-
-
-def read_memory(env, call, call_id):
-    """调用绑定的记忆读取接口，返回当前查询页。"""
-    if env.memory_reader is None:
-        raise PublicValidationError("memory_reader_unavailable: use existing record IDs and the returned page token")
-    payload = env.memory_reader(call.arguments)
-    token = payload.pop("next_page_token", None)
-    page = payload.pop("page", {})
-    return payload, {**page, "next_page_token": token, "truncated": bool(token)}, [], []
-
-
 def memory_receipt(env, call, call_id):
     # Agent负责事务；工具进程只记录同名操作的预算和回执。
     """返回已经由记忆事务提交的操作回执。"""
@@ -557,9 +475,8 @@ def memory_receipt(env, call, call_id):
 DEFAULT_EXECUTORS = {
     "advance_time": advance_time,
     "query_detector": query_detector,
-    "read_records": read_records,
+    "read_detail": read_detail,
     "read_memory": read_memory,
-    "compare_normal_profile": compare_normal_profile,
     "search_observed_entities": search_observed_entities,
     "read_audit_events": query_graph,
     "query_entity_events": query_graph,

@@ -390,7 +390,7 @@ class APTDetectionAgent:
             return
         context = self.builder.build_alert_review(run.memory, proposals, run.observation["schema"],
                                                   {name: {"description": spec.description, "parameters": spec.input_schema} for name, spec in self.env.registry.specs.items()
-                                                   if name in {"query_entity_events", "read_records", "read_memory", "search_observed_entities", "compare_normal_profile"}})
+                                                   if name in {"query_entity_events", "read_detail", "read_memory", "search_observed_entities"}})
         def proposal_key(items):
             """忽略本次自动生成的告警版本标识，严格比较提交内容和依据。"""
             return digest([{k: v for k, v in item.items() if k != "alert_version" and (k != "alert_id" or item["operation"] == "update")} for item in items])
@@ -664,7 +664,7 @@ class APTDetectionAgent:
             self._logged_window = env.replay.sequence
         signature = (tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
         repeated = signature in self._logged_queries
-        if result and result.status == "ok" and tool_name in {"query_detector", "query_entity_events", "read_audit_events", "read_records", "compare_normal_profile"} and not arguments.get("page_token"):
+        if result and result.status == "ok" and tool_name in {"query_detector", "query_entity_events", "read_audit_events", "read_detail"} and not arguments.get("page_token"):
             self._logged_queries.add(signature)
         usage = format_generation_usage(policy_meta)
         logger.info(

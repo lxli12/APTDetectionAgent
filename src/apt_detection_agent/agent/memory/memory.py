@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
+
 import copy
 import json
 from collections import ChainMap
@@ -17,7 +19,7 @@ from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import digest
 
 
-QUERY_TOOLS = {"query_entity_events", "read_audit_events", "query_detector", "search_observed_entities", "compare_normal_profile"}
+QUERY_TOOLS = {"query_entity_events", "read_audit_events", "query_detector", "search_observed_entities"}
 
 
 class RetrievalConfig(BaseModel):
@@ -237,7 +239,7 @@ class MemoryController:
             copy.deepcopy(task),
             *copy.deepcopy(notes),
             *[
-                {"record_id": key, "kind": "source_locator", "read": {"tool_name": "read_records", "arguments": {"record_ids": [key]}}}
+                {"record_id": key, "kind": "source_locator", "read": {"tool_name": "read_detail", "arguments": detail_arguments({"record_ids": [key]})}}
                 for key in sorted(refs)
                 if key in self.evidence or key in self.anomalies
             ],

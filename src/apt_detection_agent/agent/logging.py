@@ -125,7 +125,7 @@ def format_tool_name(name, arguments, result=None, window=None, repeated=False):
             if arguments.get(key):
                 details.append(str(arguments[key]))
         scope = arguments.get("time")
-        if name in {"query_detector", "query_entity_events", "read_audit_events", "compare_normal_profile"}:
+        if name in {"query_detector", "query_entity_events", "read_audit_events"}:
             current = scope in (None, "current") or isinstance(scope, dict) and window and scope.get("start") == window.get("window_start") and scope.get("end") == window.get("window_end")
             details.append("当前窗" if current else "指定时间范围")
         if repeated:

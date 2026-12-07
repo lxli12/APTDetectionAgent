@@ -1,12 +1,26 @@
 """检索已释放溯源图并形成证据记录。"""
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
 from .feedback import ContractError
 from .interface import parse_page_token, query_state, result_page
 from apt_detection_agent.environment.windows import Visibility
 
 from apt_detection_agent.agent.memory.records import EvidenceCard
-from apt_detection_agent.preprocessing.events import Edge, event_view
+from apt_detection_agent.preprocessing.events import event_view
 from apt_detection_agent.utils.storage import canonical, digest
+
+
+def query_graph(env, call, call_id):
+    """按公开操作分派实体读取、邻居汇总和事件分页。"""
+    arguments = call.arguments
+    operation = arguments.get("operation")
+    if operation == "process_overview":
+        return process_overview(env, call, call_id)
+    if operation == "file_lineage":
+        return file_lineage(env, call, call_id)
+    if operation == "flow_peers":
+        return flow_peers(env, call, call_id)
+    return query_event_page(env, call, call_id)
 
 
 def search_observed_entities(env, call, call_id):
@@ -32,27 +46,13 @@ def search_observed_entities(env, call, call_id):
     return evidence_result(env, call, call_id, payload, page, rows)
 
 
-def query_graph(env, call, call_id):
-    """按公开操作分派实体读取、邻居汇总和事件分页。"""
-    arguments = call.arguments
-    if arguments.get("operation") == "overview":
-        return process_overview(env, call, call_id)
-    if arguments.get("operation") == "entities":
-        return entity_result(env, call, call_id)
-    if call.tool_name == "read_audit_events" and arguments.get("event_ids"):
-        return read_event_ids(env, call, call_id)
-    if arguments.get("operation") == "neighbors":
-        return query_neighbors(env, call, call_id)
-    return query_event_page(env, call, call_id)
-
-
 def process_overview(env, call, call_id):
     """冻结同范围的成员、代表事件和操作子组，首屏展示可下钻通信分布。"""
     args = call.arguments
     seed = args["node_uuid"]
     if env.adapter.node_attributes(seed).node_type != "subject":
-        raise ContractError("INVALID_ARGUMENT: overview requires a subject node; Use \"overview\" with a process \"node_uuid\", or use \"neighbors\" or \"events\" for a file or netflow.")
-    saved = query_state(env, {"operation": "overview", "node_uuid": seed, "time_range": args["time_range"]})
+        raise ContractError("INVALID_ARGUMENT: process_overview requires a process; Use \"process_overview\" with a process \"node_uuid\", \"file_lineage\" for a file, or \"flow_peers\" for a flow.")
+    saved = query_state(env, {"operation": "process_overview", "node_uuid": seed, "time_range": args["time_range"]})
     if "overview" not in saved:
         groups = {"children": {}, "flows": {}, "files": {}}
         totals = {}
@@ -82,186 +82,61 @@ def process_overview(env, call, call_id):
             ref = call_id + "/" + group
             env.overview_groups[ref] = {"members": list(members.values()), "node_uuid": seed, "time_range": args["time_range"],
                                         "visible_until": env.query_visible.event_ns, "sequence": env.query_sequence}
-            overview[group] = {"result_ref": ref, "nodes": len(members), "events": totals.get(group, 0)}
+            overview[group] = {"result_ref": ref, "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "group", "id": ref}}}, "nodes": len(members), "events": totals.get(group, 0)}
         if "EVENT_CLONE" not in env.adapter.relations:
             overview["children"] = {"available": False, "reason": "No configured direct child relation for this source."}
         elif common:
             overview["children"]["common_attributes"] = common
         overview["flow_distribution"] = flow_distribution(env, call_id, overview["flows"]["result_ref"])
+        executed = groups.get("files/EVENT_EXECUTE", {})
+        writer_interval = {"start": env.replay.history_start, "end": env.query_visible.event_ns}
+        writer_rows = env.adapter.batch_activity(env.query_visible, writer_interval, {uuid: writer_interval["start"] for uuid in executed})
+        writers = activity_members(env, writer_rows, peer_kind="subject", relation="EVENT_WRITE", outgoing=False) if executed else []
+        overview["writers"] = freeze_group(env, call_id, "writers", seed, writer_interval, writers, "process_overview")
+        overview["writer_lookup_range"] = writer_interval
         saved["overview"] = overview
     overview = saved["overview"]
     payload, page, cards, anomalies = group_page(env, call, call_id, overview["flow_distribution"]["result_ref"])
     return {**payload, "overview": overview}, page, cards, anomalies
 
 
-def flow_distribution(env, call_id, ref):
-    """按原始地址和目的端口生成目录，每行仍指向完整原始流成员。"""
-    source = env.overview_groups[ref]
-    groups = {}
-    fields = ("src_addr", "dst_addr", "dst_port")
-    for member in source["members"]:
-        network = {field: member["entity"]["attributes"].get(field) for field in fields}
-        key = canonical(network)
-        group = groups.setdefault(key, {"network": network, "members": [], "operations": {}})
-        group["members"].append(member)
-        for op in member["operations"]:
-            operation = (op["relation"], op["outgoing"])
-            stat = group["operations"].setdefault(operation, {"relation": op["relation"], "outgoing": op["outgoing"], "count": 0, "first_seen": op["first_seen"], "last_seen": op["last_seen"]})
-            stat["count"] += op["count"]
-            stat["first_seen"] = min(stat["first_seen"], op["first_seen"])
-            stat["last_seen"] = max(stat["last_seen"], op["last_seen"])
-    rows = []
-    for index, key in enumerate(sorted(groups)):
-        group = groups[key]
-        member_ref = call_id + "/flow_members/" + str(index)
-        env.overview_groups[member_ref] = {**source, "members": group["members"]}
-        operations = [group["operations"][op] for op in sorted(group["operations"])]
-        rows.append({
-            "network": group["network"],
-            "flow_count": len(group["members"]),
-            "event_count": sum(op["count"] for op in operations),
-            "first_seen": min(op["first_seen"] for op in operations),
-            "last_seen": max(op["last_seen"] for op in operations),
-            "operations": operations,
-            "member_read": {"tool_name": "read_records", "arguments": {"result_ref": member_ref}},
-        })
-    directory_ref = call_id + "/flow_distribution"
-    env.overview_groups[directory_ref] = {**source, "members": rows, "kind": "flow_distribution"}
-    return {"result_ref": directory_ref, "group_by": list(fields), "groups": len(rows), "flows": len(source["members"]), "events": sum(row["event_count"] for row in rows)}
+def file_lineage(env, call, call_id):
+    """分别冻结文件写入者、执行者及执行后双向通信，避免事件组合膨胀。"""
+    args = call.arguments
+    seed, interval = args["node_uuid"], args["time_range"]
+    if env.adapter.node_attributes(seed).node_type != "file":
+        raise ContractError('INVALID_ARGUMENT: file_lineage requires a file; Supply an observed file "node_uuid".')
+    saved = query_state(env, args)
+    if "lineage" not in saved:
+        rows = list(env.adapter.batch_activity(env.query_visible, interval, {seed: interval["start"]}))
+        writers = activity_members(env, rows, peer_kind="subject", relation="EVENT_WRITE", outgoing=False)
+        executors = activity_members(env, rows, peer_kind="subject", relation="EVENT_EXECUTE", outgoing=True)
+        starts = {m["entity"]["node_uuid"]: min(op["first_seen"] for op in m["operations"]) for m in executors}
+        flows = activity_members(env, env.adapter.batch_activity(env.query_visible, interval, starts), peer_kind="netflow") if starts else []
+        groups = {"writers": freeze_group(env, call_id, "writers", seed, interval, writers, "file_lineage"),
+                  "executors": freeze_group(env, call_id, "executors", seed, interval, executors, "file_lineage"),
+                  "flows": freeze_group(env, call_id, "flows", seed, interval, flows, "file_lineage")}
+        groups["flow_distribution"] = flow_distribution(env, call_id, call_id + "/flows")
+        saved["lineage"] = {"query_range": interval, "communication_starts": starts, **groups}
+    return {"records": [], "lineage": saved["lineage"]}, {"truncated": False, "next_page_token": None}, [], []
 
 
-def group_page(env, call, call_id, ref, offset=0):
-    """原文与筛选命中共用冻结列表；只把本页成员和代表事件生成证据。"""
-    source = env.overview_groups[ref]
-    members = source["members"]
-    limit = env.task.tool_limits["read_records"]["record_members_per_page"]
-    shown = members[offset:offset + limit]
-    end = offset + len(shown)
-    args = {"result_ref": ref}
-    env.query_visible = Visibility(source["visible_until"])
-    env.query_sequence = source["sequence"]
-    token = env._page_token(args, offset, "read_records")
-    page = {"query_id": parse_page_token(token)[0], "unit": "source_members", "next_page_token": None, "total": len(members), "start": offset + 1 if shown else 0,
-            "end": end, "truncated": end < len(members), "result_ref": ref,
-            "reread": {"tool_name": "read_records", "arguments": {"page_token": token}}}
-    if page["truncated"]:
-        cursor = env._page_token(args, end, "read_records")
-        page.update(next_page_token=cursor, continuation_tool="read_records",
-                    next_read={"tool_name": "read_records", "arguments": {"page_token": cursor}})
-    if source.get("kind") == "flow_distribution":
-        return {"records": [], "distribution": shown}, page, [], []
-    if not shown:
-        return {"records": []}, page, [], []
-    root = env.adapter.node_attributes(source["node_uuid"]).model_dump()
-    nodes = [root, *(m["entity"] for m in shown if m["entity"]["node_uuid"] != root["node_uuid"])]
-    events = []
-    neighbors = []
-    for member in shown:
-        peer = member["entity"]["node_uuid"]
-        for op in member["operations"]:
-            src, dst = (root["node_uuid"], peer) if op["outgoing"] else (peer, root["node_uuid"])
-            events.append({"event_id": op["event_id"], "src_uuid": src, "dst_uuid": dst,
-                           "relation": op["relation"], "event_ns": op["first_seen"]})
-        neighbors.append({**member, "event_ids": [op["event_id"] for op in member["operations"]]})
-    body = {"neighbors": neighbors, "entities": nodes, "events": events, "query_range": source["time_range"], "result_ref": ref,
-            "node_uuids": [n["node_uuid"] for n in nodes], "edge_ids": [e["event_id"] for e in events]}
-    origin = {"operation": "overview", "node_uuid": source["node_uuid"], "time_range": source["time_range"]}
-    stable = call.model_copy(update={"tool_name": "query_entity_events", "arguments": origin})
-    return evidence_result(env, stable, call_id, body, page, [], event_times=[e["event_ns"] for e in events])
-
-
-def entity_result(env, call, call_id):
-    """读取指定可见实体并形成证据记录。"""
-    a = dict(call.arguments)
-    visible = env.query_visible
-    page = {"next_page_token": None, "truncated": False}
-    node = env.adapter.node(a["node_uuid"], visible)
-    return evidence_result(env, call, call_id, {"entities": [node.model_dump()], "node_uuids": [node.node_uuid], "edge_ids": []}, page, [])
-
-
-def read_event_ids(env, call, call_id):
-    """按已知事件 ID 分页读取，核对事件属于请求时间范围。"""
-    a = dict(call.arguments)
-    visible = env.query_visible
-    tr = a["time_range"]
-    requested = a["event_ids"]
-    offset = env._page_token(a)
-    chosen = requested[offset : offset + a["audit_events_per_page"]]
-    rows = env.adapter.read_edges(chosen, visible)
-    page = result_page(env, a, len(requested), offset, len(chosen), "events")
-    if any(e is None or not tr["start"] <= e.event_ns < tr["end"] for e in rows):
-        raise ContractError("event_outside_visible_query_range")
-    nodes = sorted({n for e in rows for n in (e.src_uuid, e.dst_uuid)})
-    return evidence_result(
-        env,
-        call,
-        call_id,
-        {
-            "entities": [env.adapter.node_attributes(n).model_dump() for n in nodes],
-            "events": [event_view(e) for e in rows],
-            "node_uuids": nodes,
-            "edge_ids": [e.edge_id for e in rows],
-        },
-        page,
-        rows,
-    )
-
-
-def query_neighbors(env, call, call_id):
-    """完整汇总当前范围内邻居活动，分页只读取选中邻居的示例事件。"""
-    a = dict(call.arguments)
-    visible = env.query_visible
-    tr = a["time_range"]
-    saved = query_state(env, a)
-    if "neighbor_groups" not in saved:
-        example_limit = env.task.tool_execution.neighbor_event_example_limit
-        groups = {}
-        for neighbor, relation, count, first, last, examples in env.adapter.neighbor_activity(
-            visible, tr["start"], tr["end"], a["node_uuid"],
-            {"outgoing": "forward", "incoming": "backward"}.get(a.get("direction"), "both"),
-            a.get("relation_types", ()), example_limit, peer_node_uuids=a.get("peer_node_uuids", ()),
-        ):
-            if neighbor not in groups:
-                groups[neighbor] = {
-                    "entity": env.adapter.node_attributes(neighbor).model_dump(),
-                    "relations": {},
-                    "first_seen": first,
-                    "last_seen": last,
-                    "events": [],
-                }
-            group = groups[neighbor]
-            group["relations"][relation] = count
-            group["first_seen"] = min(group["first_seen"], first)
-            group["last_seen"] = max(group["last_seen"], last)
-            group["events"].extend(examples)
-        for group in groups.values():
-            group["events"] = sorted(group["events"], key=lambda edge: (edge["event_ns"], edge["edge_id"]))[:example_limit]
-        saved["neighbor_groups"] = groups
-    offset = env._page_token(a)
-    saved_groups = saved["neighbor_groups"]
-    keys = sorted(saved_groups)[offset : offset + a["neighbors_per_page"]]
-    groups = {key: {**saved_groups[key], "events": [Edge.model_construct(**edge) for edge in saved_groups[key]["events"]]} for key in keys}
-    page = result_page(env, a, len(saved_groups), offset, len(keys), "neighbors")
-    rows = [e for key in keys for e in groups[key]["events"]]
-    neighbors = [
-        {**{k: v for k, v in groups[key].items() if k != "events"}, "event_ids": [e.edge_id for e in groups[key]["events"]]} for key in keys
-    ]
-    nodes = sorted(set(keys) | {a["node_uuid"]})
-    return evidence_result(
-        env,
-        call,
-        call_id,
-        {
-            "neighbors": neighbors,
-            "node_uuids": nodes,
-            "edge_ids": [e.edge_id for e in rows],
-            "entities": [env.adapter.node_attributes(n).model_dump() for n in nodes],
-            "events": [event_view(e) for e in rows],
-            "query_range": tr,
-        },
-        page,
-        rows,
-    )
+def flow_peers(env, call, call_id):
+    """冻结指定流或地址端口集合的通信进程与双向原始关系。"""
+    args, interval = call.arguments, call.arguments["time_range"]
+    saved = query_state(env, args)
+    if "peers" not in saved:
+        if "node_uuid" in args:
+            seeds = {args["node_uuid"]: interval["start"]}
+            if env.adapter.node_attributes(args["node_uuid"]).node_type != "netflow":
+                raise ContractError('INVALID_ARGUMENT: flow_peers requires a netflow; Supply a flow "node_uuid" or "dst_addr" and "dst_port".')
+        else:
+            seeds = {uuid: interval["start"] for uuid in env.adapter.endpoint_flows(
+                env.query_visible, interval, args["dst_addr"], args["dst_port"])}
+        members = activity_members(env, env.adapter.batch_activity(env.query_visible, interval, seeds), peer_kind="subject") if seeds else []
+        saved["peers"] = (freeze_group(env, call_id, "peers", next(iter(seeds)), interval, members, "flow_peers")
+                          if seeds else {"nodes": 0, "events": 0})
+    return {"records": [], "peers": saved["peers"], "query_range": interval}, {"truncated": False, "next_page_token": None}, [], []
 
 
 def query_event_page(env, call, call_id):
@@ -307,6 +182,111 @@ def query_event_page(env, call, call_id):
     return evidence_result(env, call, call_id, payload, page, rows)
 
 
+def flow_distribution(env, call_id, ref):
+    """按原始地址和目的端口生成目录，每行仍指向完整原始流成员。"""
+    source = env.overview_groups[ref]
+    groups = {}
+    fields = ("src_addr", "dst_addr", "dst_port")
+    for member in source["members"]:
+        network = {field: member["entity"]["attributes"].get(field) for field in fields}
+        key = canonical(network)
+        group = groups.setdefault(key, {"network": network, "members": [], "operations": {}})
+        group["members"].append(member)
+        for op in member["operations"]:
+            operation = (op["relation"], op["outgoing"])
+            stat = group["operations"].setdefault(operation, {"relation": op["relation"], "outgoing": op["outgoing"], "count": 0, "first_seen": op["first_seen"], "last_seen": op["last_seen"]})
+            stat["count"] += op["count"]
+            stat["first_seen"] = min(stat["first_seen"], op["first_seen"])
+            stat["last_seen"] = max(stat["last_seen"], op["last_seen"])
+    rows = []
+    for index, key in enumerate(sorted(groups)):
+        group = groups[key]
+        member_ref = call_id + "/flow_members/" + str(index)
+        env.overview_groups[member_ref] = {**source, "members": group["members"]}
+        operations = [group["operations"][op] for op in sorted(group["operations"])]
+        rows.append({
+            "network": group["network"],
+            "flow_count": len(group["members"]),
+            "event_count": sum(op["count"] for op in operations),
+            "first_seen": min(op["first_seen"] for op in operations),
+            "last_seen": max(op["last_seen"] for op in operations),
+            "operations": operations,
+            "member_read": {"tool_name": "read_detail", "arguments": detail_arguments({"result_ref": member_ref})},
+        })
+    directory_ref = call_id + "/flow_distribution"
+    env.overview_groups[directory_ref] = {**source, "members": rows, "kind": "flow_distribution"}
+    return {"result_ref": directory_ref, "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "group", "id": directory_ref}}}, "group_by": list(fields), "groups": len(rows), "flows": len(source["members"]), "events": sum(row["event_count"] for row in rows)}
+
+
+def group_page(env, call, call_id, ref, offset=0):
+    """原文与筛选命中共用冻结列表；只把本页成员和代表事件生成证据。"""
+    source = env.overview_groups[ref]
+    members = source["members"]
+    limit = env.task.tool_limits["read_detail"]["record_members_per_page"]
+    shown = members[offset:offset + limit]
+    end = offset + len(shown)
+    args = {"result_ref": ref}
+    env.query_visible = Visibility(source["visible_until"])
+    env.query_sequence = source["sequence"]
+    token = env._page_token(args, offset, "read_detail")
+    page = {"query_id": parse_page_token(token)[0], "unit": "source_members", "next_page_token": None, "total": len(members), "start": offset + 1 if shown else 0,
+            "end": end, "truncated": end < len(members), "result_ref": ref,
+            "reread": {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": token})}}
+    if page["truncated"]:
+        cursor = env._page_token(args, end, "read_detail")
+        page.update(next_page_token=cursor, continuation_tool="read_detail",
+                    next_read={"tool_name": "read_detail", "arguments": detail_arguments({"page_token": cursor})})
+    if source.get("kind") == "flow_distribution":
+        return {"records": [], "distribution": shown}, page, [], []
+    if not shown:
+        return {"records": []}, page, [], []
+    root = env.adapter.node_attributes(source["node_uuid"]).model_dump()
+    nodes = [root, *(m["entity"] for m in shown if m["entity"]["node_uuid"] != root["node_uuid"])]
+    events = []
+    neighbors = []
+    for member in shown:
+        peer = member["entity"]["node_uuid"]
+        for op in member["operations"]:
+            src, dst = ((op["src_uuid"], op["dst_uuid"]) if "src_uuid" in op else ((root["node_uuid"], peer) if op["outgoing"] else (peer, root["node_uuid"])))
+            events.append({"event_id": op["event_id"], "src_uuid": src, "dst_uuid": dst,
+                           "relation": op["relation"], "event_ns": op["first_seen"]})
+        neighbors.append({**member, "event_ids": [op["event_id"] for op in member["operations"]]})
+    nodes = [env.adapter.node_attributes(uuid).model_dump() for uuid in dict.fromkeys([n["node_uuid"] for n in nodes] + [uuid for event in events for uuid in (event["src_uuid"], event["dst_uuid"])])]
+    body = {"neighbors": neighbors, "entities": nodes, "events": events, "query_range": source["time_range"], "result_ref": ref,
+            "node_uuids": [n["node_uuid"] for n in nodes], "edge_ids": [e["event_id"] for e in events]}
+    origin = {"operation": source.get("operation", "process_overview"), "node_uuid": source["node_uuid"], "time_range": source["time_range"]}
+    stable = call.model_copy(update={"tool_name": "query_entity_events", "arguments": origin})
+    return evidence_result(env, stable, call_id, body, page, [], event_times=[e["event_ns"] for e in events])
+
+
+def activity_members(env, rows, *, peer_kind=None, relation=None, outgoing=None):
+    """把批量聚合行映射为原始实体成员，保留代表事件的真实双端点。"""
+    members = {}
+    for anchor, uuid, kind, op, forward, count, first, last, edge in rows:
+        if peer_kind is not None and kind != peer_kind:
+            continue
+        if relation is not None and op != relation:
+            continue
+        if outgoing is not None and forward != outgoing:
+            continue
+        anchor, peer = "node:" + anchor, "node:" + uuid
+        src, dst = (anchor, peer) if forward else (peer, anchor)
+        member = members.setdefault(peer, {"entity": env.adapter.node_attributes(peer).model_dump(), "operations": []})
+        member["operations"].append({"relation": op, "outgoing": forward, "count": count,
+                                     "first_seen": first, "last_seen": last, "event_id": edge,
+                                     "src_uuid": src, "dst_uuid": dst})
+    return list(members.values())
+
+
+def freeze_group(env, call_id, name, seed, interval, members, operation):
+    """保存复合查询的完整成员及冻结范围，返回可复制读取入口。"""
+    ref = call_id + "/" + name
+    env.overview_groups[ref] = {"members": members, "node_uuid": seed, "operation": operation, "time_range": interval,
+                                "visible_until": env.query_visible.event_ns, "sequence": env.query_sequence}
+    return {"nodes": len(members), "events": sum(op["count"] for m in members for op in m["operations"]),
+            "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "group", "id": ref}}}}
+
+
 def evidence_result(env, call, call_id, payload, page, rows, event_times=None):
     """将原始观察、时间范围和覆盖缺口封装为内容稳定的证据卡。"""
     a = dict(call.arguments)
@@ -340,10 +320,6 @@ def evidence_result(env, call, call_id, payload, page, rows, event_times=None):
         observation=payload,
         raw_refs=payload["node_uuids"] + payload["edge_ids"],
         coverage=page,
-        data_quality=(
-            "comparison_incomplete"
-            if name == "compare_normal_profile" and any(not row["comparison_complete"] for row in payload["reference"].values())
-            else ("source_selection_gap" if page.get("excluded_intervals") else "truncated" if page["truncated"] else "complete")
-        ),
+        data_quality=("source_selection_gap" if page.get("excluded_intervals") else "truncated" if page["truncated"] else "complete"),
     )
     return {"records": [card.model_dump()]}, page, [card], []

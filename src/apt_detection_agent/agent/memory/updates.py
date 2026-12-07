@@ -78,7 +78,7 @@ def update_investigation(memory, case, operation, a, env):
                 views = view if isinstance(view, list) else [view] if view else []
                 selected = next((selected for item in views if (selected := material_member(item, selector)) is not None), None)
                 if selected is None:
-                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is absent from the latest display of this record; Use \"read_records\" to display the member first.")
+                    raise PublicValidationError(f"INVALID_REFERENCE: member {member} is absent from the latest display of this record; Use \"read_detail\" to display the member first.")
                 retained.setdefault(key, {})[identity] = {"reason": a["reason"], "task_id": task_id, "member": member, "record": selected}
             else:
                 if identity not in retained.get(key, {}):
@@ -191,7 +191,7 @@ def update_alert(memory, case, operation, a, env):
                 node.pop("attack_stage", None)
             nr = source_refs(memory, node["sources"], evidence=True)
             if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
-                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_records\" with node_uuid to find its saved evidence, or save a hypothesis if it remains unverified.")
+                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_memory\" with \"operation\":\"evidence\" and \"node_uuid\" to find its saved evidence, or save a hypothesis if it remains unverified.")
             current[node["node_uuid"]] = node
         if not current:
             raise PublicValidationError("STATE_CONFLICT: an active alert requires supported nodes; use retract with a reason to remove the entire alert.")

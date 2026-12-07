@@ -236,7 +236,7 @@ class VLLMPolicy(APIClient):
     def act(self, context):
         """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""
         self.last_raw_response = None
-        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + self.request_index, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
+        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
         self.request_index += 1
         request = urllib.request.Request(
             self.base_url + "/chat/completions",

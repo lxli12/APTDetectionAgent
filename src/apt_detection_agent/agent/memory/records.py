@@ -178,7 +178,7 @@ def rebuild_views(records):
 
 def evidence_view(card, offset=0, limit=None):
     """证据按邻居、事件或实体分页；原始记录保持不变。"""
-    limit = agent_defaults()["tool_limits"]["read_records"]["record_members_per_page"] if limit is None else limit
+    limit = agent_defaults()["tool_limits"]["read_detail"]["record_members_per_page"] if limit is None else limit
     if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
         raise ContractError("invalid_card_page")
     view = copy.deepcopy(card)
@@ -358,7 +358,7 @@ def model_view(value):
         result.pop("node_uuids", None)
     if result.get("events"):
         result.pop("edge_ids", None)
-    # read_records 的证据包装层与 observation 重复保存同一成员目录。
+    # read_detail 的证据包装层与 observation 重复保存同一成员目录。
     # 模型已收到完整实体/事件行时，不再重复列出完全相同的成员 ID；
     # 原始卡、分页、引用资格和持久化记录保持不变。
     observation = value.get("observation")

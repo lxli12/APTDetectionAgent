@@ -55,7 +55,6 @@ class FrozenDetectorRegistry:
         direct_inference=False,
         cache_root=None,
         registry_path=None,
-        normal_profile_path=None,
     ):
         """装配方法能力、冻结产物和推理后端，核对运行身份及计时资格。"""
         if profile not in {"warm_cached", "cold_integrated"}:
@@ -75,7 +74,6 @@ class FrozenDetectorRegistry:
         self.runtime_descriptors = runtime_descriptors or {k: a.get("runtime_backend") for k, a in artifacts.items()}
         self.resource_paths = {
             "registry": str(registry_path) if registry_path is not None else None,
-            "normal_profile": str(normal_profile_path) if normal_profile_path is not None else None,
             "deployments": {key: str(artifact["deployment_manifest"]) for key, artifact in artifacts.items() if artifact.get("deployment_manifest")},
             "detectors": {key: detector_resource_paths(descriptor) for key, descriptor in self.runtime_descriptors.items() if descriptor is not None},
         }

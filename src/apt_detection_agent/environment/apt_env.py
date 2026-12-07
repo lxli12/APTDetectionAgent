@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from apt_detection_agent.environment.tools.interface import detail_arguments
+
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
@@ -19,12 +21,11 @@ from apt_detection_agent.agent.memory.records import evidence_view
 from apt_detection_agent.agent.memory.triggers import TriggerIndex
 from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_deployment
 from apt_detection_agent.detectors.configuration import load_config
-from apt_detection_agent.detectors.inference import validate_reference
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends, load_public_registry
 from apt_detection_agent.environment.event_store import DetectorWindowStore
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, is_contract_error, public_validation_error, action_feedback
-from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall, ToolResult, parse_page_token
-from apt_detection_agent.environment.tools.registry import default_registry
+from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall, ToolResult, parse_page_token, resolve_detail
+from apt_detection_agent.environment.tools.registry import default_registry, restore_page_arguments
 from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar, Visibility, task_inputs, verify_timing_evidence
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
 from apt_detection_agent.preprocessing.events import source_relations
@@ -46,7 +47,6 @@ def build_environment(config, task=None, *, detector_gpu=None):
             templates,
             runtime_descriptors=descriptors,
             registry_path=config["detector_registry"],
-            normal_profile_path=config.get("normal_profiles"),
             profile=execution["profile"],
             hardware_profile=execution["hardware_profile"],
             concurrency_profile=execution["concurrency_profile"],
@@ -55,10 +55,8 @@ def build_environment(config, task=None, *, detector_gpu=None):
             cache_root=execution.get("cache_root"),
             backends=(load_backends(descriptors, adapter, gpu=detector_gpu) if execution["profile"] == "cold_integrated" else None),
         )
-        profile_path = config.get("normal_profiles")
-        profiles = read_json(profile_path) if profile_path else {}
         env = APTStreamEnv(
-            adapter, manager, profiles, registry=default_registry(task.tool_limits, task.partition), prefetch=execution.get("detector_prefetch", True)
+            adapter, manager, registry=default_registry(task.tool_limits, task.partition), prefetch=execution.get("detector_prefetch", True)
         )
         if task.resource_hashes.get("tool_registry") != env.registry.hash:
             raise ValueError("task must pin the actual tool registry hash")
@@ -155,8 +153,6 @@ def prepare_agent_environment(
         detector_registry=digest(templates),
         tool_registry=default_registry(task.tool_limits, task.partition).hash,
     )
-    if settings["normal_profiles"]:
-        validate_reference(read_json(settings["normal_profiles"]), partition)
     job.mkdir(parents=True, exist_ok=True)
     atomic_json(job / "detectors.json", {"templates": templates, "registry_hash": digest(templates)}, indent=2)
     env = {
@@ -165,7 +161,6 @@ def prepare_agent_environment(
         "detector_registry": str(job / "detectors.json"),
         "detector_artifacts": artifacts,
         "detector_backends": descriptors,
-        "normal_profiles": settings["normal_profiles"],
         "dataset": {"date_intervals_ns": intervals, "relations": source_relations(partition), "snapshot_id": source.snapshot_id},
     }
     agent = {
@@ -603,7 +598,7 @@ class APTStreamEnv:
     """协调时间门控、四路检测器、调查工具、预算和可恢复状态。"""
 
 
-    def __init__(self, adapter, detectors, profiles=None, registry=None, *, prefetch=True):
+    def __init__(self, adapter, detectors, registry=None, *, prefetch=True):
         """注入回放、检测器与工具依赖，初始化环境状态容器。"""
         if type(prefetch) is not bool:
             raise ValueError("detector_prefetch must be boolean")
@@ -613,11 +608,6 @@ class APTStreamEnv:
         self._custom_registry = registry
         self.adapter, self.detectors = adapter, detectors
         self._detector_runtime = detectors
-        self.profiles = profiles or {}
-        if self.profiles:
-            validate_reference(self.profiles, adapter.partition)
-            if adapter.production and not self.profiles["source"].get("production_data"):
-                raise ValueError("production baseline cannot use fixture profiles")
         self.registry = registry or default_registry()
         self.memory_reader = None
         self.ablations = {}
@@ -638,10 +628,6 @@ class APTStreamEnv:
         self.detectors = self._detector_runtime
         if task.partition != self.adapter.partition or task.partition != self.detectors.partition:
             raise ValueError("partition mismatch")
-        if self.adapter.production and self.profiles:
-            source = self.profiles["source"]
-            if source["snapshot_id"] != self.adapter.snapshot_id:
-                raise ValueError("normal reference snapshot differs from runtime")
         self.registry = self._custom_registry or default_registry(task.tool_limits, task.partition)
         if self._custom_registry and self._custom_registry.hash != default_registry(task.tool_limits, task.partition).hash:
             raise ValueError("tool registry differs from frozen task limits")
@@ -682,7 +668,6 @@ class APTStreamEnv:
             "available_tools": [name for name, spec in self.registry.specs.items()],
             "catalog": self.detectors.capabilities(),
             "schema": {
-                "normal_reference_available": bool(self.profiles.get("profile")),
                 "node_types": ["subject", "file", "netflow"],
                 # 公开适配器实际返回的字段及其证据含义，供策略确定查询范围。
                 "node_attributes": {
@@ -726,7 +711,7 @@ class APTStreamEnv:
             raw = call.model_dump() if hasattr(call, "model_dump") else call
             try:
                 call = ToolCall.model_validate(raw)
-                self.validate(call, raw)
+                call = self.validate(call, raw).action
             except Exception as exc:
                 if is_contract_error(exc):
                     return self.reject(raw, public_validation_error(exc))
@@ -956,15 +941,25 @@ class APTStreamEnv:
 
     def validate(self, call, requested_action=None):
         """校验工具名称、参数及当前执行条件。"""
-        self.registry.validate(call)
+        if call.tool_name == "read_detail" and requested_action is not None:
+            self.registry.validators["read_detail"].validate(requested_action["arguments"])
+        else:
+            self.registry.validate(call)
+        if call.tool_name == "read_detail" and "ref" in call.arguments:
+            args = resolve_detail(call.arguments)
+            args = restore_page_arguments(args, self.page_queries, "read_detail")
+            if "event_ids" in args:
+                args["time_range"] = {"start": self.replay.history_start, "end": self.visible_until}
+                args.update(self.task.tool_limits["read_audit_events"])
+            call = call.model_copy(update={"arguments": args})
         a = call.arguments
-        if a.get("page_token") and call.tool_name != "read_memory":
+        if a.get("page_token") and (call.tool_name != "read_memory" or a.get("operation") == "evidence"):
             self._page_token(a, tool_name=call.tool_name)
         now = self.replay.visible.event_ns
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
             raise ContractError("event_not_observed")
         if "record_ids" in a and not set(a["record_ids"]) <= (self.evidence.keys() | self.anomalies.keys()):
-            raise PublicValidationError("INVALID_REFERENCE: \"record_ids\" must contain \"ANOM\" or \"EV\" record IDs; Use \"read_audit_events\" with \"event_ids\" for observed edges or \"next_page_token\" to continue a record page.")
+            raise PublicValidationError("INVALID_REFERENCE: \"record_ids\" must contain \"ANOM\" or \"EV\" record IDs; Use \"read_detail\" with an observed \"event\" reference, or copy the returned \"next_read\" for continuation.")
         tr = a.get("time_range")
         if tr and (tr["start"] >= tr["end"] or tr["end"] > now or tr["start"] < self.replay.history_start):
             raise ContractError("invalid_visible_time_range")
@@ -978,7 +973,7 @@ class APTStreamEnv:
         self._query_tool = call.tool_name
         self.query_visible = self.replay.visible
         self.query_sequence = self.replay.sequence
-        if call.arguments.get("page_token") and call.tool_name != "read_memory":
+        if call.arguments.get("page_token") and (call.tool_name != "read_memory" or call.arguments.get("operation") == "evidence"):
             identity, _ = parse_page_token(call.arguments["page_token"])
             descriptor = self.page_queries[identity]
             self.query_visible = Visibility(descriptor["visible_until"])
@@ -999,7 +994,7 @@ class APTStreamEnv:
         name = action["tool_name"]
         arguments = action["arguments"]
         page = shown.get("page", {})
-        if name == "read_memory" or (name == "read_records" and "fragment_ref" in arguments):
+        if (name == "read_memory" and arguments.get("operation") != "evidence") or (name == "read_detail" and "fragment_ref" in arguments):
             return shown  # 记忆页由其控制器持有的冻结结果处理。
 
         def project(env, call, call_id):
@@ -1016,13 +1011,13 @@ class APTStreamEnv:
                     source = env.overview_groups[page["result_ref"]]
                     env.query_visible = Visibility(source["visible_until"])
                     env.query_sequence = source["sequence"]
-                    cursor = env._page_token({"result_ref": page["result_ref"]}, end, "read_records")
-                    page.update(end=end, truncated=True, next_page_token=cursor, continuation_tool="read_records",
-                                next_read={"tool_name": "read_records", "arguments": {"page_token": cursor}})
+                    cursor = env._page_token({"result_ref": page["result_ref"]}, end, "read_detail")
+                    page.update(end=end, truncated=True, next_page_token=cursor, continuation_tool="read_detail",
+                                next_read={"tool_name": "read_detail", "arguments": detail_arguments({"page_token": cursor})})
                 return shown
             if getattr(env, "tool_route", None) and shown.get("payload", {}).get("selection"):
                 return env.tool_route.present(env, shown, limit, action)
-            if name == "read_records" and "node_uuid" in arguments:
+            if name == "read_memory" and arguments.get("operation") == "evidence":
                 if len(records) > limit:
                     offset = env._page_token(arguments)
                     shown["payload"]["records"] = records[:limit]
@@ -1036,8 +1031,8 @@ class APTStreamEnv:
                     if record.get("kind") != "evidence":
                         continue
                     # observation 是已返回的当前页，不从数据源补读，统计画像保持原统计覆盖。
-                    offset = env._page_token(arguments) if name == "read_records" else 0
-                    original = env.evidence[record["record_id"]].model_dump() if name == "read_records" else record
+                    offset = env._page_token(arguments) if name == "read_detail" else 0
+                    original = env.evidence[record["record_id"]].model_dump() if name == "read_detail" else record
                     displayed = record["observation"]
                     displayed_members = displayed.get("neighbors", displayed.get("events") or displayed.get("entities", []))
                     if len(displayed_members) <= limit:
@@ -1046,12 +1041,12 @@ class APTStreamEnv:
                     member_page = view["page"]
                     if member_page["next_offset"] is not None:
                         member_page["next_page_token"] = env._page_token(
-                            {"record_ids": [record["record_id"]]}, member_page["next_offset"], "read_records"
+                            {"record_ids": [record["record_id"]]}, member_page["next_offset"], "read_detail"
                         )
-                        member_page["continuation_tool"] = "read_records"
+                        member_page["continuation_tool"] = "read_detail"
                     view.pop("coverage", None)
                     records[index] = view
-                    if len(records) == 1 and name != "read_records" and page.get("start"):
+                    if len(records) == 1 and name != "read_detail" and page.get("start"):
                         page["end"] = page["start"] + limit - 1
             return shown
 
@@ -1122,7 +1117,7 @@ class APTStreamEnv:
                 "visible_until": self.query_visible.event_ns,
                 "sequence": self.query_sequence,
             }
-            if descriptor["tool_name"] == "read_records" and "node_uuid" in query:
+            if descriptor["tool_name"] == "read_memory" and query.get("operation") == "evidence":
                 descriptor["evidence_count"] = len(self.evidence)
             key = canonical(descriptor)
             identity = self.page_keys.get(key)
