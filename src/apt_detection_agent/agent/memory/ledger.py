@@ -12,8 +12,8 @@ class InvestigationLedger(dict):
     def __init__(self, state=None):
         """初始化账本或从快照重建，不持有环境及记忆的共享引用。"""
         super().__init__(copy.deepcopy(state) if state is not None else {
-            "coverage": {}, "case_calls": {}, "record_calls": {}, "dirty_cases": {},
-            "obligations": {}, "reviews": {}, "approved_alerts": {}, "obligation_alert_reviews": {},
+            "coverage": {}, "case_calls": {}, "record_calls": {}, "reviewed_delivery_counts": {},
+            "dirty_cases": {}, "obligations": {}, "reviews": {}, "approved_alerts": {}, "obligation_alert_reviews": {},
         })
 
     def touch(self, case_ids):
@@ -58,8 +58,8 @@ class InvestigationLedger(dict):
         cid = row["case_id"]
         if cid in memory.cases:
             calls = self["case_calls"].setdefault(cid, [])
-            if call_id not in calls:
-                calls.append(call_id)
+            # 同一调用的新片段也是一次交付，不能被先前通过的处置游标跳过。
+            calls.append(call_id)
             self.touch([cid])
         raw_page = query.get("page") or {}
         for obligation in self["obligations"].values():
@@ -109,9 +109,28 @@ class InvestigationLedger(dict):
             obligation.update(status="resolved", resolution_sources=sources, resolution_call_id=call_id, resolved_at=row["visible_until_exclusive"])
             self.touch([obligation["case_id"]])
 
-    def coverage(self, case_id):
-        """按案件索引返回实际查询交付目录，避免每次复核遍历历史。"""
-        return [self["coverage"][key] for key in self["case_calls"].get(case_id, [])]
+    def coverage(self, case_id, *, unreviewed=False):
+        """按案件索引读取交付目录，处置复核只展开上次通过后新增的交付。"""
+        calls = self["case_calls"].get(case_id, [])
+        start = self["reviewed_delivery_counts"].get(case_id, 0) if unreviewed else 0
+        return [self["coverage"][key] for key in dict.fromkeys(calls[start:])]
+
+    def handoff_coverage(self, queries):
+        """从已有交付账本投影指定查询的覆盖事实，不推断候选已经逐一调查。"""
+        rows = []
+        for query in queries:
+            row = self["coverage"].get(query.get("call_id"))
+            if row is None:
+                continue
+            selection = row["selection"]
+            rows.append({
+                "query_ref": row["call_id"], "action": copy.deepcopy(row["action"]),
+                "page": copy.deepcopy(row["page"]),
+                "selection": {key: copy.deepcopy(selection[key]) for key in (
+                    "source_page", "reading_progress", "selected_count", "source_complete", "selection_complete", "source_continuation",
+                ) if key in selection},
+            })
+        return rows
 
     def evidence_scope(self, sources, memory):
         """展示引用材料的范围，不把材料涉及的实体等同于已验证结论。"""
@@ -189,11 +208,8 @@ class InvestigationLedger(dict):
                    if op.op == "manage_case" and op.arguments.operation == "close" and op.arguments.data.get("outcome") == "benign"}
         if not advancing:
             return sorted(closing)
-        active = {row["case_id"] for row in memory.alerts.values() if row["status"] == "active"}
-        pending = {row["case_id"] for row in memory.tasks.values() if row["state"] in {"ready", "waiting"}}
         return sorted(closing | {cid for cid in self["dirty_cases"]
-                                if cid in memory.cases and memory.cases[cid]["status"] not in CLOSED_CASE_STATUSES
-                                and cid not in active and cid not in pending})
+                                if cid in memory.cases and memory.cases[cid]["status"] not in CLOSED_CASE_STATUSES})
 
     def review_key(self, proposals, coverage):
         """对结论、交付及义务状态共同取键，不把相同记录的新交付误作旧审查。"""
@@ -219,6 +235,7 @@ class InvestigationLedger(dict):
                     if row["case_id"] == cid and row["status"] == "open" and row["completion_kind"] == "judgment":
                         row.update(status="resolved", resolved_at=now, resolution_review=key)
                 self["dirty_cases"].pop(cid, None)
+                self["reviewed_delivery_counts"][cid] = len(self["case_calls"].get(cid, []))
 
 
 def action_key(action):

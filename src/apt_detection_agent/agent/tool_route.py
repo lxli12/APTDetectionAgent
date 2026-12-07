@@ -22,7 +22,7 @@ INFORMATION_NEED = {
     "type": "string",
     "minLength": 1,
     "pattern": r"\S",
-    "description": "State the specific question and the evidence that would resolve it. Describe verified entity attributes and label uncertain roles as hypotheses. Guides relevance selection only; does not expand the hard query scope or establish maliciousness. Required for an initial semantic-selection request; omit for exact ID reads and page_token-only continuation.",
+    "description": "State the full evidence question: observed entity/relationship, unresolved distinction and relevant supporting or contrary observations. Do not presume maliciousness or require old-case indicators. Guides selection within the hard scope, not classification. Required initially; omit for exact reads and page_token-only continuation.",
 }
 COMPLETED = {
     "type": "object",

@@ -44,6 +44,7 @@ class CompactionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     keep_recent_decisions: int = Field(ge=0)
+    keep_recent_decisions_after_compact: int = Field(ge=0)
     trigger_ratio: float = Field(gt=0, le=1)
     batch_target_ratio: float = Field(gt=0, lt=1)
     soft_round_limit: int = Field(ge=1)
@@ -389,7 +390,8 @@ class ContextBuilder:
                 "obligations": memory.ledger.visible_obligations(),
                 "current_task": copy.deepcopy(task),
                 "records": record_rows,
-                "latest_action": (latest_query or {}).get("resolved_action"),
+                "latest_action": ((latest_query or {}).get("requested_decision") or {}).get("action") or
+                                 ({"tool_name": latest_query["tool"], "arguments": latest_query["arguments"]} if latest_query else None),
                 "materials": [
                     copy.deepcopy(value)
                     for pages in (case or {}).get("retained_materials", {}).values()
@@ -491,10 +493,13 @@ class ContextBuilder:
             public["observation"].update(model_view({"status": latest_query["status"], "feedback": latest_query["feedback"], "window_transition": {"status": "opened", "previous": {"visible_until_exclusive": latest_query["visible_until_exclusive"]}, "current": {"visible_until_exclusive": now}}}))
         current = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
         previous = _prepared["history"]
+        history_messages = previous["messages"]
+        if not self.ablations["no_context_deduplication"]:
+            history_messages = deduplicate_history_results(history_messages, public, self._history_cache.setdefault("parsed", {}))
         messages, delivery = conversation_messages(
             system,
             None if self.ablations["no_action_history"] else memory.initial_message,
-            previous["messages"],
+            history_messages,
             None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
             current,
             previous.get("history_summary", []),
@@ -514,9 +519,15 @@ class ContextBuilder:
             def measure():
                 """重新序列化实际消息并计入工具模板。"""
                 content = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
-                feedback_messages = delivery[1:] if len(delivery) > 1 and delivery[0]["role"] == "user" else delivery
-                for message in feedback_messages:
-                    message["content"] = content
+                nonlocal messages, delivery
+                projected_history = previous["messages"]
+                if not self.ablations["no_context_deduplication"]:
+                    projected_history = deduplicate_history_results(projected_history, public, self._history_cache.setdefault("parsed", {}))
+                messages, delivery = conversation_messages(
+                    system, None if self.ablations["no_action_history"] else memory.initial_message,
+                    projected_history, None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
+                    content, previous.get("history_summary", []),
+                )
                 return self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
 
             if reading:
@@ -690,7 +701,7 @@ class ContextBuilder:
         return context
 
     def _build_paged(self, observation, memory, registry, result_presenter, prepared):
-        """估算一次展示规模；硬上限内直接接受，真实超限才缩页重试。"""
+        """先估算再按真实输入软目标缩页，最小页仍过大时交给历史压缩。"""
         payload = (observation.get("last_result") or {}).get("payload", {})
         if "fragment" in payload:
             return self.build(observation, memory, registry, result_presenter=result_presenter, page_limit=1, _prepared=prepared)
@@ -709,9 +720,12 @@ class ContextBuilder:
         limit = high if fixed + variable <= target else max(1, min(high, int(high * max(0, target - fixed) / max(1, variable))))
         while True:
             try:
-                if limit == high:
-                    return self._finish_candidate(estimate["candidate"])
-                return self.build(observation, memory, registry, result_presenter=result_presenter, page_limit=limit, _prepared=prepared)
+                context = (self._finish_candidate(estimate["candidate"]) if limit == high else
+                           self.build(observation, memory, registry, result_presenter=result_presenter, page_limit=limit, _prepared=prepared))
+                actual = context["serialized_token_count"]
+                if actual <= target or limit == 1:
+                    return context
+                limit = max(1, min(limit - 1, int(limit * target / actual)))
             except ContextBudgetExceeded:
                 if limit == 1:
                     raise
@@ -737,7 +751,8 @@ class ContextBuilder:
             protocol_bytes = len(canonical(declared_tools).encode("utf-8"))
             cached["variants"][needs_detector] = (tools, declared_tools, protocol_bytes)
         tools, declared_tools, protocol_bytes = cached["variants"][needs_detector]
-        history = history_view(memory, None, self.ablations["no_action_history"], self._history_cache)
+        history = history_view(memory, None, self.ablations["no_action_history"], self._history_cache,
+                               keep_recent=self.compaction["keep_recent_decisions"])
         history_bytes = history["bytes"]
         if memory.initial_message is not None and not self.ablations["no_action_history"]:
             history_bytes += len(canonical(memory.initial_message).encode("utf-8"))
@@ -759,13 +774,13 @@ class ContextBuilder:
         protocol = load_prompt("state_protocol").replace("{{collections}}", collections)
         return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
 
-    def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False):
+    def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False, allow_summary_only=False):
         """合并累计摘要、已交付的完整消息批次和本批涉及的调查状态。"""
         original_covered = memory.summaries.get("history", {}).get("count", 0)
         covered = original_covered
         summaries = memory.summaries.get("history", {}).get("segments", [])
-        end = len(memory.queries) - (1 if window_boundary else max(1, self.compaction["keep_recent_decisions"]))
-        if end <= covered and not any(row["text"] for row in summaries):
+        end = len(memory.queries) - (1 if window_boundary else max(1, self.compaction["keep_recent_decisions_after_compact"]))
+        if end <= covered and (not allow_summary_only or not any(row["text"] for row in summaries)):
             return None
         end = max(covered, end)
         actions = history_view(memory, None, False, self._history_cache)["history"][covered - original_covered : end - original_covered]
@@ -815,6 +830,8 @@ class ContextBuilder:
                         "last_decision_id": batch[-1]["decision_id"] if batch else summaries[-1]["scope"]["last_decision_id"],
                         "case_ids": sorted(ids),
                         "visible_until_exclusive": observation["visible_until_exclusive"],
+                        "coverage_window": observation.get("window"),
+                        "query_coverage": memory.ledger.handoff_coverage(memory.queries[memory.window_start_index : covered + count]),
                     },
                     "retained_memory": retained,
                     "relevant_summaries": [{"scope": row["scope"], "summary": row["text"]} for row in summaries],
@@ -860,22 +877,32 @@ class ContextBuilder:
 
     def build_case_disposition(self, memory, case_ids, data_scope, query_contracts):
         """为结案及切窗构造独立证据视图，不沿用主模型私有推理。"""
-        proposals, coverage, refs = [], {}, set()
+        proposals, coverage, refs, source_queries = [], {}, set(), set()
         for cid in case_ids:
             case = memory.cases[cid]
             notes = [copy.deepcopy(row) for row in memory.notes.values() if row["case_id"] == cid]
             tasks = [copy.deepcopy(row) for row in memory.tasks.values() if row["case_id"] == cid]
-            rows = memory.ledger.coverage(cid)
+            obligations = [row for row in memory.ledger.visible_obligations() if row["case_id"] == cid]
+            rows = memory.ledger.coverage(cid, unreviewed=True)
             reviewed_alerts = memory.ledger.approved_alerts(memory, cid)
             refs.update(key for alert in reviewed_alerts for key in alert["evidence_refs"])
             refs.update(memory.case_record_ids(cid))
             refs.update(key for row in rows for key in row["record_ids"])
+            for row in [case, *notes, *tasks, *obligations]:
+                for source in row.get("sources", row.get("basis_sources", row.get("conclusion_sources", []))):
+                    if "record_id" in source:
+                        refs.add(source["record_id"])
+                    elif "query_ref" in source:
+                        key = source["query_ref"]
+                        source_queries.add(key)
+                        refs.update(memory.ledger["coverage"].get(key, {}).get("record_ids", []))
             proposals.append({"case": copy.deepcopy(case), "notes": notes, "tasks": tasks, "reviewed_alerts": reviewed_alerts,
-                              "obligations": [row for row in memory.ledger.visible_obligations() if row["case_id"] == cid]})
+                              "reviewed_delivery_count": memory.ledger["reviewed_delivery_counts"].get(cid, 0),
+                              "obligations": obligations})
             coverage[cid] = rows
         deliveries = memory.evidence_deliveries(refs)
         record_ids = sorted(refs & memory.presented_records)
-        query_ids = sorted({row["call_id"] for rows in coverage.values() for row in rows} & memory._query_receipts.keys())
+        query_ids = sorted(({row["call_id"] for rows in coverage.values() for row in rows} | source_queries) & memory._query_receipts.keys())
         sources = []
         for name, ids in (("record_id", record_ids), ("query_ref", query_ids)):
             if ids:
@@ -1100,30 +1127,152 @@ def has_window_detector_result(queries: list[dict], window: dict, visible_until:
     return False
 
 
-def history_view(memory, last, disabled, cache=None):
-    """增量缓存已交付的完整交互；压缩边界变化时重建保留后缀。"""
+def history_view(memory, last, disabled, cache=None, *, keep_recent=None):
+    """增量保存原始摘要单元，工作消息另行清理过期正文而不覆盖交付原文。"""
     if disabled:
         return {"history": [], "messages": [], "bytes": 0}
     summary = memory.summaries.get("history")
     covered = max(memory.window_start_index, summary["count"] if summary else 0)
     queries = memory.queries
     cache = {} if cache is None else cache
-    if cache.get("queries") is not queries or cache.get("covered") != covered or covered + len(cache.get("rows", ())) > max(covered, len(queries) - 1):
+    # 原子预演会复制容器，但已交付前缀不变；运行、摘要边界或回退才使缓存失效。
+    if cache.get("run_id") != memory.run_id or cache.get("covered") != covered or covered + len(cache.get("rows", ())) > max(covered, len(queries) - 1):
         cache.clear()
-        cache.update(queries=queries, covered=covered, rows=[], messages=[], bytes=0)
+        cache.update(run_id=memory.run_id, covered=covered, rows=[], messages=[], bytes=0, row_bytes=[], cleared={}, parsed={})
     for index in range(covered + len(cache["rows"]), len(queries) - 1):
         item = history_entry(queries[index], index, len(queries))
+        size = len(canonical(item["messages"]).encode("utf-8"))
         cache["rows"].append(item)
+        cache["row_bytes"].append(size)
         cache["messages"].extend(item["messages"])
-        cache["bytes"] += len(canonical(item["messages"]).encode("utf-8"))
+        cache["bytes"] += size
     rows = list(cache["rows"])
     tail = history_entry(queries[-1], len(queries) - 1, len(queries), last) if len(queries) > covered else None
     if tail:
         rows.append(tail)
-    result = {"history": rows, "messages": cache["messages"], "bytes": cache["bytes"] + (len(canonical(tail["messages"]).encode("utf-8")) if tail else 0)}
+    messages, size = cache["messages"], cache["bytes"]
+    if keep_recent is not None:
+        cutoff = len(queries) - max(1, keep_recent)
+        messages, size = [], 0
+        for offset, row in enumerate(cache["rows"]):
+            index = covered + offset
+            if index < cutoff:
+                if index not in cache["cleared"]:
+                    compact = clear_history_result(row)
+                    cache["cleared"][index] = compact, len(canonical(compact).encode("utf-8"))
+                projected, length = cache["cleared"][index]
+            else:
+                projected, length = row["messages"], cache["row_bytes"][offset]
+            messages.extend(projected)
+            size += length
+    result = {"history": rows, "messages": messages,
+              "bytes": size + (len(canonical(tail["messages"]).encode("utf-8")) if tail else 0)}
     if summary:
         result["history_summary"] = [{"scope": row["scope"], "summary": row["text"]} for row in summary["segments"]]
     return result
+
+
+def clear_history_result(query):
+    """把已消费成功查询改为可回读目录，保留原生消息配对和原始范围。"""
+    if query.get("status") != "ok" or query.get("tool") not in {
+        "query_detector", "query_entity_events", "read_audit_events", "read_detail", "search_observed_entities",
+    }:
+        return query["messages"]
+    messages = []
+    for message in query["messages"]:
+        if message.get("role") not in {"tool", "user"}:
+            messages.append(message)
+            continue
+        body = json.loads(message["content"])
+        observed = body.get("observation")
+        if not isinstance(observed, dict):
+            messages.append(message)
+            continue
+        payload = observed.get("payload", {})
+        records = payload.get("records", [])
+        if not isinstance(records, list):
+            # 未完整交付的分片仍保留原有冻结入口，不把其存在误写为已读正文。
+            messages.append(message)
+            continue
+        locators = []
+        for record in records:
+            key = record.get("record_id")
+            if key is None:
+                continue
+            locators.append({"record_id": key, "kind": record.get("kind"),
+                             "shown_nodes": len(record.get("node_uuids", [])), "shown_events": len(record.get("edge_ids", [])),
+                             "page": record.get("page", {}),
+                             "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": key}}}})
+        projected = {key: value for key, value in payload.items() if key not in {"records", "events", "entities", "neighbors", "scores", "node_uuids", "edge_ids"}}
+        projected.update(records=locators, history_body="cleared_after_delivery")
+        fragment = projected.get("fragment")
+        if isinstance(fragment, dict) and "json_text" in fragment:
+            projected["fragment"] = {key: value for key, value in fragment.items() if key != "json_text"}
+            projected["fragment"]["shown_characters"] = len(fragment["json_text"])
+        for key in ("events", "entities", "neighbors", "scores", "node_uuids", "edge_ids"):
+            if key in payload:
+                projected[key + "_count"] = len(payload[key])
+        body = {**body, "observation": {**observed, "payload": projected}}
+        messages.append({**message, "content": canonical(body)})
+    return messages
+
+
+def deduplicate_history_results(messages, latest, cache):
+    """只精确去重观察正文，保留每次调用、状态、分页以及正式状态增量。"""
+    records = latest.get("observation", {}).get("payload", {}).get("records", [])
+    records = list(records) if isinstance(records, list) else []
+    materials = latest.get("investigation", {}).get("materials", [])
+    if isinstance(materials, list):
+        records.extend(row["record"] for row in materials if isinstance(row, dict) and isinstance(row.get("record"), dict))
+    latest_call = latest.get("observation", {}).get("call_id")
+    seen = {}
+    for row in records:
+        signature = evidence_body_signature(row)
+        if signature is not None:
+            seen[signature] = latest_call
+    result = []
+    for message in reversed(messages):
+        if message.get("role") not in {"tool", "user"}:
+            result.append(message)
+            continue
+        identity = id(message)
+        if identity not in cache:
+            body = json.loads(message["content"])
+            observed = body.get("observation", {})
+            rows = observed.get("payload", {}).get("records", [])
+            signatures = [(evidence_body_signature(row), row.get("record_id") if isinstance(row, dict) else None) for row in rows] if isinstance(rows, list) else []
+            cache[identity] = message, body, signatures
+        _, body, signatures = cache[identity]
+        if not signatures:
+            result.append(message)
+            continue
+        observed = body["observation"]
+        rows = observed["payload"]["records"]
+        updated = []
+        changed = False
+        for row, (signature, record_id) in zip(rows, signatures):
+            if signature is not None and record_id and signature in seen:
+                changed = True
+                updated.append({"record_id": record_id, "same_content_as": {"call_id": seen[signature]},
+                                "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": record_id}}}})
+            else:
+                if signature is not None:
+                    seen[signature] = observed.get("call_id")
+                updated.append(row)
+        if changed:
+            projected = {**body, "observation": {**observed, "payload": {**observed["payload"], "records": updated}}}
+            result.append({**message, "content": canonical(projected)})
+        else:
+            result.append(message)
+    return list(reversed(result))
+
+
+def evidence_body_signature(record):
+    """只对有正文的原始记录取精确摘要，不把笔记或纯定位视为证据正文。"""
+    if not isinstance(record, dict) or len(record) <= 1:
+        return None
+    key = record.get("record_id")
+    return digest(record) if isinstance(key, str) and key.startswith(("EV-", "ANOM-")) else None
 
 
 def history_entry(query, index, total, last=None):
@@ -1228,7 +1377,7 @@ def deduplicate_records(value):
             None,
         )
         if identity and len(item) > 1:
-            signature = digest({k: v for k, v in item.items() if not (k == "kind" and identity in {"task_id", "alert_id"})})
+            signature = digest(item)
             if signature in seen:
                 return {identity: item[identity]}
             seen.add(signature)

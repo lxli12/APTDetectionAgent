@@ -223,12 +223,14 @@ class APTDetectionAgent:
         compaction_before = run.compaction_seconds
         review_before = run.alert_review_seconds
         disposition_before = run.case_disposition_seconds
+        compacted = False
         try:
             context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
         except ContextBudgetExceeded as exceeded:
             failure = str(exceeded)
             before_tokens = exceeded.serialized_token_count
             while self._summarize_context(run):
+                compacted = True
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
                     self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
@@ -247,8 +249,8 @@ class APTDetectionAgent:
                 env.stop("context_budget", "token")
                 return
         if (
-            not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and max(context["serialized_token_count"], context.get("before_fragment_tokens", 0)) >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+            not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
+            and context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
         ):
             if self._summarize_context(run, soft=True):
                 before_tokens = context["serialized_token_count"]
@@ -505,7 +507,7 @@ class APTDetectionAgent:
             return
         contracts = {name: {"description": spec.description, "parameters": spec.input_schema}
                      for name, spec in self.env.registry.specs.items()
-                     if name in {"query_entity_events", "read_detail", "read_memory", "search_observed_entities", "read_audit_events"}}
+                     if name in {"query_detector", "query_entity_events", "read_detail", "read_memory", "search_observed_entities", "read_audit_events"}}
         context = self.builder.build_case_disposition(memory, case_ids, run.observation["schema"], contracts)
         key = memory.ledger.review_key(context["body"]["proposals"], context["body"]["coverage"])
         cached = run.memory.ledger["reviews"].get(key)
@@ -624,6 +626,7 @@ class APTDetectionAgent:
             self.env.registry,
             result_presenter=self.env.present_result,
             window_boundary=window_boundary,
+            allow_summary_only=not soft and not window_boundary,
         )
         if prepared is None:
             return False

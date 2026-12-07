@@ -230,7 +230,7 @@ assistant: native tool call B
 - 软触发阈值为输入预算的 80%。
 - 单批目标为本批初始动作消息及旧摘要正文的 50%；不是把整个 context 压到 50%。
 - 软压缩最多 3 轮，retry_limit 为 3，即每轮首次调用后最多纠正 3 次。
-- keep_recent_decisions 默认为 1；即使显式配置为 0，也保留最新尚待交付反馈的调用，避免孤立 tool 消息。
+- 普通正文 keep_recent_decisions 默认5，摘要后保护 keep_recent_decisions_after_compact 默认1；即使显式配置为0，也保留最新尚待交付反馈，避免孤立 tool 消息。
 - 摘要只覆盖已完成的调用与反馈单元。超大单元沿用既有顺序分段摘要，最后一段通过前不推进该决策的完整覆盖边界。
 - 新摘要验收成功后才更新覆盖边界；失败保留原文，后续轮失败保留此前已经接受的摘要。
 - 活动累计摘要以 historical_handoff 交接消息进入输入，不再额外复制 recent_decisions 索引。底层原始查询和调用产物不因压缩删除。
@@ -609,3 +609,15 @@ KV缓存不能任意从正文中挑选片段并拼装。精确前缀一致才可
 官方来源：https://arxiv.org/html/2608.01964v1 、https://arxiv.org/html/2611.14326v1 、https://arxiv.org/html/2612.03206v1 、https://arxiv.org/html/2610.10608v1 。这些原文支持机制取舍，不证明本项目的固定溯源规则或检测增益。
 
 已确认的补充语义：良性排除义务建立后出现通过告警复核的有效告警，切窗（或再次良性结案）可重审原义务。账本保存具体告警版本的复核凭据；仅有 active 状态不构成凭据。复核必须在 release_obligations 中明确列出不再影响结论的义务、理由和已展示来源，状态保存为 waived，区别于实际执行后的 resolved。仍有必要的义务继续保留；同一已复核告警不反复触发重审，纯摘要修改沿用原参与节点批准身份。独立发布有效告警不额外经过这道处置门控，旧义务在下次切窗检查；混合提交仍保持原子性，失败不能把尚未提交告警支持的豁免写入真实状态。
+
+## 2026-12-08：旧工具正文清理与双保留范围
+
+依据35B r10截至第177次调查的完整请求和已落盘压缩记录，窗口1–18共30次摘要，其中7组摘要之间只隔一次调查决策。根因不能归结为摘要文本太长：大块检测器候选页继续占据原生消息历史；首次装页按估算后只检查硬上限，接近硬上限的页立即触发软压缩；触发又使用分片前大小，并且软路径允许没有新历史时重复压旧摘要。
+
+用户确认普通工作区 `keep_recent_decisions=5`，真正摘要后保护 `keep_recent_decisions_after_compact=1`；两者属于不同阶段，分别配置。窗口边界继续通过既有交接机制保存历史，不能把未摘要的窗口原文静默丢弃。其余阈值和预算比例不变。
+
+超过普通保护范围、已经交付的成功工具正文在模型工作消息里改为范围、数量、分页/选择进度和精确read_detail入口。原始 queries/public_messages、来源交付定位、trace、复核取证与摘要原文输入保持不变；显式retain_material及最新结果仍保留。完全相同的记录正文在同一请求中只保留一份，保留原生call/result配对，不合并不同范围、成员页或不同行为。清理/去重结果缓存到本窗口派生视图，每段历史只在跨出保护范围时解析一次。
+
+软压缩只按最终实际请求触发；没有新可压历史则不重复处理旧摘要，同一步已发生硬压缩后不再额外软压一次。首次展示按既有input_fill_ratio回调页大小，避免把当前页装到硬上限再压历史；未展示部分继续使用已有精确回读/续页，不重新运行mini。若最小页和保留工作集仍达到阈值，正常调用摘要释放真实历史，不能承诺所有大页之间都绝不需要摘要。
+
+官方依据：Anthropic《Effective context engineering for AI agents》（2025-09-29）Compaction/Structured note-taking，https://www.anthropic.com/research/effective-context-engineering-for-ai-agents ，明确提出清理旧工具正文与按需回读。OpenAI Agents SDK 主分支（本次读取于2026-12-08）memory/openai_responses_compaction_session.py 的 select_compaction_candidate_items/_run_compaction_locked 将候选选择、触发和原子后缀替换分开，并保持工具组完整；本项目沿用这些边界，不接入其仅限Responses API的压缩端点，不照搬其计数阈值。

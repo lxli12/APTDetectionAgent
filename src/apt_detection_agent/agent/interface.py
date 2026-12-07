@@ -65,6 +65,7 @@ class Formatter(Protocol):
 class Memory(Protocol):
     """当前调查读模型与事务合同；存储实现负责维护这些版本化视图。"""
 
+    run_id: str
     version: int
     focus: str | None
     cases: dict

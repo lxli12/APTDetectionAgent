@@ -1077,8 +1077,36 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 ### 调查处置回归
 
+2026-12-08 r10第9–10窗漏报后的本地修正：切窗处置候选保留所有本轮发生变化的开放案件，不再因已有active告警或ready/waiting任务而豁免。沿用一次批量复核、原有共享预算及重试配置；因此原先跳过的切窗会增加处置模型调用，无变化案件不重复调用。复核可提出实际合同支持的query_detector来源续页，仍只执行指定有界动作，不强制遍历全部候选。
+
+账本以reviewed_delivery_counts记录每案上次通过处置时的查询交付前缀（同一调用的新片段追加交付，复核按查询去重展开）；后续复核展开新增交付，并保留案件、笔记、任务、义务与已审告警引用的历史原文。拒绝不移动前缀，前缀随现有Memory快照恢复。摘要scope中的coverage_window和query_coverage由账本投影，单独保留当前窗至摘要批次末端的动作、页及筛选进度，经save_summary和history_view进入后续模型请求；不把返回或选中候选当作逐实体调查，也不把当前窗元数据当作全历史覆盖。没有新增节点、事件扫描或全量候选检查。
+
+主调查、处置复核和交接要求将样本结论限定于实际实体与查询范围，针对有实质影响的落地执行线索利用已有写入者、执行者和后续活动查询。跨detector比较需先说明分数定义、方向、尺度及校准的可比依据；允许有依据的比较，不以不具可比性的数值大小判为更良性。提示词是模型判断约束，不保证真实模型不再误判。
+
+本次验证：96项离线检查通过（原有57项加39项针对本次变更的检查），报告`/tmp/apt_r10_focused_regression_report.json`。r10已归档的9–10窗实际交付经正式Memory.record_display、处置上下文、动作解析与环境合同验证，覆盖已有告警和等待任务的空推进、profile执行原文、有界补查阻断、原来源续页、同调用后续片段、已审前缀恢复、历史引用及结构化交接进入实际消息和训练适配。独立裁决使用明确的测试替身；不代表真实35B生成结果或检测率改善。118个Python文件的语法检查及git diff --check通过。使用已有`.venv-core`，未修改依赖、服务器或运行中的实验；工作区同时存在的摘要触发改动保留。
+
+实现基础继续沿用[OpenAI Agents SDK 965a50b0工具执行链](https://github.com/openai/openai-agents-python/blob/965a50b0a0889c6e8907001a5dff6b0bb68aa167/src/agents/run_internal/tool_execution.py)的执行前拦截、拒绝反馈与后续执行顺序；对照[LangGraph 0.6.7 chat_agent_executor.py](https://github.com/langchain-ai/langgraph/blob/0.6.7/libs/prebuilt/langgraph/prebuilt/chat_agent_executor.py)的should_continue/post_model_hook_router结束路由，以及[Anthropic 2025-09-29上下文工程报告](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)的Compaction/Structured note-taking章节。APT覆盖账本与有界义务是本项目领域适配；本轮未迁移框架、改变调查工具协议或采样预算，SFT/RL继续消费实际模型请求及既有独立处置span，不新增主调查监督目标。
+
 处置复核复用主模型输入/输出预算、alert_review.enabled/retry_limit，不新增阻断次数、阈值或比例。no_alert_review 关闭该审查；mini、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
 
 回归覆盖空切窗、嵌套更新后的审查、拒绝回滚、无task义务、重复裁决缓存、指定页/mini完成、未决延期/重开、JSON快照、增量remove、结构化模型适配及真实历史trace的路由/交付重放。离线回归不证明在线模型会改善检测率，必须另做新实验评估；本轮没有操作服务器。
 
 2026-12-08 本地验证记录：57项离线状态/合同/存储/适配检查通过，报告 `/tmp/apt_disposition_regression_report.json`；r08窗口9/10实际动作的路由核对位于 `/tmp/apt_disposition_trace_routing.json`，不代表新模型输出或检测率提升。执行环境为已有 `.venv-core`（Python 3.13）；默认 `.venv`（Python 3.9.6）在原有 `environment/tools/interface.py` 的 TypedDict 联合类型注解处即导入失败，`.venv-dev`（Python 3.12）缺少 duckdb，均未修改。完整源码编译和 git diff --check 通过，未启动服务器或真实模型实验。
+
+### 2026-12-08 上下文压缩回归
+
+本地修正普通正文保留5次、窗内摘要后保护1次（用户确认），旧成功工具正文改为可回读目录，完全一致的EV/ANOM正文只保留一份，不删除原生调用或原始交付。软触发只使用最终实际输入，无新历史不重压旧摘要，同一步硬压缩后不再追加软压缩；首次装页在真实计数后满足既有input_fill_ratio。事务预演复制queries容器不再使不可变历史缓存反复失效。
+
+验证：32项上下文工程检查、96项现有调查回归通过；使用下载到指定development目录的35B tokenizer与官方模板，对35B 177次、9B 101次冻结请求全部精确复现原始token数。只改变历史投影，最新消息及原生调用配对不变：35B最大单请求减少57,450 token，9B最大减少76,659 token。35B快照共有30次摘要，其中18次跨窗交接、12次窗内压力触发，7组只隔一次决策。真实大页隔离分页回归保留原候选和续页定位。
+
+产物位于 `/Users/llliiix/Library/Mobile Documents/com~apple~CloudDocs/科研/APT-Agent/development/context-compaction-20261208/`，包括 replay-summary.json、replay-35b.json、replay-9b.json、real-page-fit.json 和 context-regression.json。固定请求回放不能证明新实验的压缩次数或检测率，需另行在线运行验证。本轮只读服务器并在本地修改源码，未上传、重启实验或修改环境。
+
+### 2026-12-08 提示词精简与三模型新调查
+
+本轮仅精简提示词、工具及字段说明，不新增执行校验、判断阈值、工具字段或编排机制。沿用当前消息、事务、告警复核和 disposition 合同。system 明确观察、解释、提交状态的区别；检测器原始分数按各自定义和校准解释，不跨量纲排列恶意程度；未知保持未决，良性与恶意解释均需适合已观测序列。问题描述具体到对象、时间、未决区别和可取得的观察，note 随同一发现的证据变化修订。
+
+告警与 disposition reviewer 审查提交理由及覆盖是否充分，不替调查者形成最终节点预测或案件标签；保留原 allow/needs_evidence、assessment、issues、corrections、followups 和 obligations 输出消费语义。摘要保留来源范围、反证、修订原因、真实执行/提交状态、完整续页动作和未决问题；不把候选交付改写为逐实体调查。参考 DeepSeek 历史第9窗记录的通用结构：明确覆盖和时序、区分参与作用、列明未观察环节，并随新证据更新；不复制其实验实体、指标、结论或标签进入提示词。
+
+官方依据：[Anthropic Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) 的 The anatomy of effective context／Compaction，要求简明职责、恰当抽象层次和高信息密度上下文，避免不断堆积特例；[Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 的工具描述与有效返回机制；[OpenAI A practical guide to building agents](https://openai.com/business/guides-and-resources/a-practical-guide-to-building-ai-agents/) 的 Configuring instructions，强调明确动作、依据已有流程及处理缺失信息。本项目复用其指导结构，不引入框架或复制示例业务。
+
+以本轮开始时的工作区为基线，system 英文词数1966→883、alert_review 1526→674、history_compaction 901→543、case_disposition 759→477；词数不是实际模板token。现有工作区包含已进行的覆盖账本与 disposition 改动，全部保留并随本轮提交；本轮不将历史冻结版本的行为直接当作最新源码效果。
