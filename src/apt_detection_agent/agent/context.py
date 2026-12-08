@@ -957,7 +957,7 @@ def has_window_detector_result(queries: list[dict], window: dict, visible_until:
         if query.get("tool") != "query_detector" or query.get("status") != "ok":
             continue
         arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
-        if not arguments.get("page_token") and not arguments.get("node_uuids") and arguments.get("time_range") == interval:
+        if not arguments.get("page_token") and arguments.get("time_range") == interval:
             return True
     return False
 

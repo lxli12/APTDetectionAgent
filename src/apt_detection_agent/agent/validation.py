@@ -32,14 +32,28 @@ class ActionValidator:
             raise PublicValidationError(
                 "UNAVAILABLE: tool cannot run now; Choose \"tool_name\" from " + ", ".join(json.dumps(name) for name in context.get("available_tool_names", env.registry.specs))
             )
-        try:
-            jsonschema.validate(response, context["decision_schema"])
-        except jsonschema.ValidationError as exc:
-            raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         if memory is None and "resolution_state" in context:
             memory = SimpleNamespace(**context["resolution_state"])
-        # 公共提议保持原样用于审计，下面只在副本上补内部字段。
-        proposed = deepcopy(response)
+        # 公共提议保持原样用于审计，下面只在副本上做机械归一与内部字段补全。
+        proposed = deepcopy(response) if isinstance(response, dict) else response
+        if isinstance(proposed, dict) and isinstance(proposed.get("action"), dict):
+            raw_action = proposed["action"]
+            raw_args = raw_action.get("arguments")
+            if (
+                raw_action.get("tool_name") in {"query_detector", "query_entity_events", "read_audit_events", "search_observed_entities"}
+                and isinstance(raw_args, dict)
+                and isinstance(raw_args.get("page_token"), str)
+                and len(raw_args) > 1
+            ):
+                pages = ChainMap(env.page_queries, getattr(memory, "query_pages", {}))
+                identity = raw_args["page_token"].rsplit(":", 1)[0]
+                descriptor = pages.get(identity)
+                if descriptor and descriptor.get("tool_name") == raw_action["tool_name"]:
+                    raw_action["arguments"] = {"page_token": raw_args["page_token"]}
+        try:
+            jsonschema.validate(proposed, context["decision_schema"])
+        except jsonschema.ValidationError as exc:
+            raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
         action = proposed["action"]
         name, args = action["tool_name"], action["arguments"]
         if name == "read_detail":
@@ -73,8 +87,8 @@ class ActionValidator:
                     operations.extend(child.memory_ops)
                 except (PublicValidationError, ValueError) as exc:
                     wrapped = PublicValidationError(exc, field=f"action.arguments.updates[{index}]")
-                    detail = wrapped.feedback.partition(":")[2].strip()
-                    hint = ' If no case update is needed, call "advance_time" with {}.'
+                    detail = wrapped.feedback.partition(":")[2].strip().rstrip(".")
+                    hint = ', or call "advance_time" with {} when no case update is needed.'
                     raise PublicValidationError(FeedbackText(wrapped.feedback.code, detail + hint, wrapped.feedback.field)) from exc
             return InternalDecisionEnvelope.model_validate(
                 {
@@ -173,7 +187,6 @@ class ActionValidator:
             if (
                 name != "query_detector"
                 or continuation
-                or args.get("node_uuids")
                 or args.get("time_range") != {"start": window["window_start"], "end": window["window_end"]}
             ):
                 raise PublicValidationError(

@@ -6,7 +6,7 @@
 
 query_detector 发现指定检测器的冻结线索；提供 node_uuids 时精确返回这些实体的分数与状态，不筛除低分或不可评分实体。不同检测器的粒度和评分保持原定义，不融合分数。
 
-search_observed_entities 按公开属性名和值精确匹配，并限定请求时间内存在可见活动的实体。read_audit_events 按时间、关系、实体类别和已有网络条件检索时间线。二者独立，均不能用自然语言代替硬过滤。已知事件通过 read_detail 精确读取。
+search_observed_entities 按公开属性名和值精确匹配，并限定请求时间内存在可见活动的实体（默认每页 100）。read_audit_events 按时间、关系、实体类别和已有网络条件检索时间线（默认每页 100）。二者独立，均不能用自然语言代替硬过滤。已知事件通过 read_detail 精确读取（默认每页 50 成员）。
 
 ## 实体调查
 
@@ -17,7 +17,7 @@ query_entity_events 提供四种操作。
 | process_overview | 进程 node_uuid、可选 time | 完整子进程、文件、通信分布；首屏附带 `files/EVENT_EXECUTE`、`writers` 与 `children` 的有界预览，执行文件写入者另查已释放历史并返回 writer_lookup_range。 |
 | file_lineage | 文件 node_uuid、可选 time | 写入者与执行者分别聚合；从每个执行者首次匹配执行起统计双向通信，不展开事件组合。 |
 | flow_peers | flow node_uuid，或 dst_addr 与整数 dst_port；可选 time | 完整参与进程目录、方向、计数、首末时间和原始流定位。 |
-| timeline | node_uuid，可选 time、peer_node_uuids、direction、relation_types | 硬过滤后的原始时序事件，按配置页大小直接分页，绕过 mini。 |
+| timeline | node_uuid，可选 time、peer_node_uuids、direction、relation_types | 硬过滤后的原始时序事件，按配置页大小（默认 100）直接分页，绕过 mini。 |
 
 time 默认当前窗口，显式范围遵守左闭右开、源日期和冻结可见边界。写入者目录保留真实时间，不把执行后写入自动解释为执行来源。通信分布按 src_addr、dst_addr、dst_port 分组，保留原始进程、流 UUID、源端口和操作。目录统计及代表事件不是完整时间线，不推断内外网或恶意性。
 
@@ -35,7 +35,7 @@ read_detail 只接受单个 ref，复制返回的 read、member_read 或 next_re
 
 fragment.path 使用对象键或零基数组索引；offset 为序列化 JSON 的零基 Unicode 字符位置。跟随 next_read 直到完成。读取元数据和事件，不提供文件字节、网络正文或信誉。
 
-精确回读、实体组合目录与 timeline 均绕过 mini。使用 `read_detail` 展开含原始事件或实体的 `ANOM` 记录时，同步生成可引用的 `EV` 证据卡。成员实际展示后才进入可引用集合，后台保存与目录计数不构成已展示证据。续页冻结原查询范围、可见边界和顺序。发现、狩猎、属性搜索和记忆列表仍使用各自 page_token-only 续页；read_detail 的 page 引用用于其自身回读分页。
+窗口打开时已在 `detector_discovery` 展示的跨检测器重合节点与各检测器首条节点自动进入可见观察集合，首步即可直接调用 `query_detector`（含定向 `node_uuids`）。精确回读、实体组合目录与 timeline 均绕过 mini。使用 `read_detail` 展开含原始事件或实体的 `ANOM` 记录时，同步生成可引用的 `EV` 证据卡。成员实际展示后才进入可引用集合，后台保存与目录计数不构成已展示证据。续页冻结原查询范围、可见边界和顺序。发现、狩猎、属性搜索和记忆列表仍使用各自 page_token-only 续页；read_detail 的 page 引用用于其自身回读分页。
 
 ## 调查记忆
 

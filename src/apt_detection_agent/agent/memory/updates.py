@@ -169,8 +169,13 @@ def update_alert(memory, case, operation, a, env):
     cid, now = case["case_id"], env.visible_until
     aid = a.get("alert_id") or f"ALERT-{env.decisions:06}-{len(memory.alerts):06}"
     prior = memory.alerts.get(aid)
-    if operation != "publish" and (not prior or prior["case_id"] != cid or prior["status"] != "active"):
-        raise PublicValidationError("invalid_alert_transition")
+    if operation != "publish":
+        if not prior:
+            raise PublicValidationError(f'INVALID_REFERENCE: alert "{aid}" does not exist; Call "read_memory" with {{"operation":"case","case_id":"{cid}"}} to inspect active alerts or use "operation":"publish" to create one.')
+        if prior["case_id"] != cid:
+            raise PublicValidationError(f'STATE_CONFLICT: alert "{aid}" belongs to case "{prior["case_id"]}", not "{cid}"; Supply "case_id":"{prior["case_id"]}" or target an active alert in "{cid}".')
+        if prior["status"] != "active":
+            raise PublicValidationError(f'STATE_CONFLICT: alert "{aid}" is already "{prior["status"]}" and cannot be modified or retracted; Inspect active alerts via "read_memory" or publish a new alert if needed.')
     if operation == "retract":
         alert = {**prior, "status": "retracted", "updated_at": now, "version": prior["version"] + 1, "retraction_reason": a["reason"]}
     else:

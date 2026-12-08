@@ -1076,6 +1076,16 @@ class APTStreamEnv:
         self.manifest, self.replay, self.detectors, telemetry = prepared
         self.window_started_monotonic = time.perf_counter()
         self.detector_window_timings.append({**telemetry, "publication_wait_ms": (self.window_started_monotonic - started) * 1000})
+        discovery = telemetry.get("discovery") or {}
+        limit = self.task.tool_limits["read_detail"]["record_members_per_page"]
+        for row in discovery.get("cross_detector_overlaps", [])[:limit]:
+            if isinstance(row, dict) and isinstance(row.get("node_uuid"), str):
+                self.observed_nodes.add(row["node_uuid"])
+        for key, entry in discovery.items():
+            if key != "cross_detector_overlaps" and isinstance(entry, dict):
+                first = (entry.get("first_candidate") or {}).get("first_node_uuid")
+                if isinstance(first, str):
+                    self.observed_nodes.add(first)
         if self.prefetch and (self.task.window_count is None or self.replay.sequence < self.task.start_window + self.task.window_count - 1):
             self._window_pipeline.advance(self.replay.sequence + 1)
 

@@ -25,7 +25,7 @@ from apt_detection_agent.environment.tools.registry import ToolRegistry
 from apt_detection_agent.models.messages import CONTEXT_PROTOCOL, history_assistant
 from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings
 from apt_detection_agent.utils.runtime import ResourceMeter
-from apt_detection_agent.utils.storage import digest, durable_json, utc_time
+from apt_detection_agent.utils.storage import digest, durable_json, utc_time, canonical
 
 logger = logging.getLogger("apt_detection_agent.agent")
 
@@ -216,6 +216,12 @@ class APTDetectionAgent:
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
         run.loop_control.route(env.visible_until)
+        paused_tool = run.loop_control.blocked_tool(task.budgets)
+        available_tools = observation.get("available_tools")
+        if paused_tool and isinstance(available_tools, list):
+            filtered = [name for name in available_tools if name != paused_tool]
+            if filtered:
+                observation = {**observation, "available_tools": filtered}
         observation = {**observation, "loop_control": run.loop_control.observation(task.budgets)}
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
@@ -248,7 +254,10 @@ class APTDetectionAgent:
                 return
         if (
             not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+            and (
+                context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+                or run.loop_control.identical_loop_triggered(task.budgets)
+            )
         ):
             if self._summarize_context(run, soft=True):
                 before_tokens = context["serialized_token_count"]
@@ -314,7 +323,8 @@ class APTDetectionAgent:
                 else:
                     run.loop_control.record_success()
             elif result.status in {"invalid", "not_ready"}:
-                run.loop_control.record_rejection()
+                sig = digest([decision.action.tool_name, canonical(decision.action.arguments), result.feedback.get("code")])
+                run.loop_control.record_rejection(decision.action.tool_name, sig)
             if result.status == "tool_error":
                 env.stop("tool_error")
             if decision.focus_case_id and result.status == "ok":
@@ -326,7 +336,11 @@ class APTDetectionAgent:
                 intended = response.get("action") if isinstance(response, dict) else None
                 error = public_validation_error(exc)
                 observation = env.reject(intended, error)
-                run.loop_control.record_rejection()
+                if isinstance(intended, dict) and isinstance(intended.get("tool_name"), str):
+                    sig = digest([intended["tool_name"], canonical(intended.get("arguments")), getattr(error, "code", str(error))])
+                    run.loop_control.record_rejection(intended["tool_name"], sig)
+                else:
+                    run.loop_control.record_rejection()
                 result = env.last_result
                 recorder.append("validation_error", {"error_type": type(exc).__name__, "error": public_validation_error(exc)}, parent)
             else:

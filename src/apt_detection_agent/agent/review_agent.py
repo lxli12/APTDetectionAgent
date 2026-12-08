@@ -542,6 +542,15 @@ class ReviewAgent:
                     self.env, memory,
                 )
                 prepared = self.env.validate(resolved.action, action)
+                act_args = prepared.action.arguments
+                if (
+                    prepared.action.tool_name == "query_entity_events"
+                    and act_args.get("operation") == "timeline"
+                    and action.get("arguments", {}).get("page_token")
+                    and not act_args.get("relation_types")
+                    and not act_args.get("peer_node_uuids")
+                ):
+                    raise PublicValidationError('INVALID_REVIEW: action obligation cannot require paging an unfiltered timeline; Use a bounded inventory ("process_overview", "file_lineage", "flow_peers") or a filtered timeline with "relation_types" or "peer_node_uuids".')
                 actions.append(prepared.action.model_dump())
             expected[row["case_id"]] = actions
         return expected

@@ -36,37 +36,74 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    """保存当前窗口的连续失败数，并提供非强制纠错提醒。"""
+    """保存当前窗口的连续失败与同动作复读计数，提供纠错提醒与单步破环控制。"""
 
     window_end_ns: int | None = None
     consecutive_rejection_count: int = 0
+    last_rejection_signature: str | None = None
+    last_rejected_tool: str | None = None
+    identical_rejection_count: int = 0
 
     def route(self, window_end_ns):
-        """进入新窗口时重置提醒计数，不自动提交或推进窗口。"""
+        """进入新窗口时重置失败与复读计数，不自动提交或推进窗口。"""
         if self.window_end_ns != window_end_ns:
             self.window_end_ns = window_end_ns
             self.consecutive_rejection_count = 0
+            self.last_rejection_signature = None
+            self.last_rejected_tool = None
+            self.identical_rejection_count = 0
 
-    def record_rejection(self):
-        """登记一次需要模型修正的失败。"""
+    def record_rejection(self, tool_name=None, signature=None):
+        """登记一次需要模型修正的失败，并区分完全相同失败动作的连续复读。"""
         self.consecutive_rejection_count += 1
+        if signature is not None and signature == self.last_rejection_signature:
+            self.identical_rejection_count += 1
+        elif signature is not None:
+            self.last_rejection_signature = signature
+            self.last_rejected_tool = tool_name
+            self.identical_rejection_count = 1
+        else:
+            self.last_rejection_signature = None
+            self.last_rejected_tool = None
+            self.identical_rejection_count = 0
 
     def record_success(self):
-        """成功执行后清空连续失败计数。"""
+        """成功执行后清空连续失败与复读计数。"""
         self.consecutive_rejection_count = 0
+        self.last_rejection_signature = None
+        self.last_rejected_tool = None
+        self.identical_rejection_count = 0
+
+    def identical_loop_triggered(self, budgets):
+        """判断完全相同的失败动作是否已达到连续复读破环阈值。"""
+        return self.identical_rejection_count >= budgets.consecutive_rejection_reminder_interval
+
+    def blocked_tool(self, budgets):
+        """达到复读阈值时返回需临时暂停一步的工具名，从不屏蔽 advance_time。"""
+        if self.identical_loop_triggered(budgets) and self.last_rejected_tool and self.last_rejected_tool != "advance_time":
+            return self.last_rejected_tool
+        return None
 
     def snapshot(self):
         """导出运行报告使用的当前窗口和连续失败计数。"""
         return asdict(self)
 
     def observation(self, budgets):
-        """达到提醒间隔后要求核对完整工具定义，仍保留所有可用动作。"""
+        """达到提醒或复读阈值后要求核对合同并切换动作，不强制推进窗口。"""
         result = {"consecutive_rejections": self.consecutive_rejection_count}
+        if self.identical_rejection_count > 1:
+            result["identical_rejections"] = self.identical_rejection_count
+        paused = self.blocked_tool(budgets)
+        if paused:
+            result["temporarily_paused_tool"] = paused
         if self.consecutive_rejection_count >= budgets.consecutive_rejection_reminder_interval:
-            result["correction_reminder"] = (
+            reminder = (
                 "Repeated actions have failed. Before retrying, read the complete description and JSON parameter schema "
                 "of the intended tool in the supplied tools, including operation-specific requirements, and compare them "
                 "with the latest feedback. Correct the request or choose another available tool/action. "
                 "This reminder does not require calling 'advance_time' or abandoning the investigation."
             )
+            if paused:
+                reminder += f' Tool "{paused}" is temporarily paused for one step due to repeated identical failures; inspect state with another tool (such as "read_memory") or choose a different action.'
+            result["correction_reminder"] = reminder
         return result
