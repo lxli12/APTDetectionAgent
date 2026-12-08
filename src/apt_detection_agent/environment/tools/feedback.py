@@ -292,14 +292,18 @@ def public_validation_error(exc, prefix=("action", "arguments")):
                     correction = f"remove undeclared {extra} and " if extra else ""
                     return FeedbackText("INVALID_ARGUMENT", f"field {json.dumps(path)} does not select a declared operation; In {json.dumps(path)}, {correction}submit one \"operation\" directly with its required fields: {choices}.", path)
                 declared = {key for b in branches for key in b.get("properties", {})}
-                if declared and not declared.intersection(exc.instance) and all("properties" in b for b in branches):
-                    extra = ", ".join(json.dumps(_field_path([key])) for key in exc.instance)
-                    forms = [" + ".join(map(json.dumps, b["required"])) for b in branches if b.get("required")]
-                    if forms:
-                        drop = f"remove {extra} and " if extra else ""
-                        choices = " or ".join(dict.fromkeys(forms))
-                        return rejection("INVALID_ARGUMENT", f"no query form selected in {json.dumps(path)}",
-                                         f"In {json.dumps(path)}, {drop}supply the fields for the intended form: {choices}.", path)
+                if declared and all("properties" in b for b in branches):
+                    req_sets = [set(b.get("required", ())) for b in branches if b.get("required")]
+                    shared = set.intersection(*req_sets) if len(req_sets) > 1 else set()
+                    distinguishing = {key for keys in req_sets for key in keys - shared}
+                    if (not declared.intersection(exc.instance)) or (distinguishing and not distinguishing.intersection(exc.instance)):
+                        extra = ", ".join(json.dumps(_field_path([key])) for key in exc.instance if key not in declared)
+                        forms = [" + ".join(map(json.dumps, b["required"])) for b in branches if b.get("required")]
+                        if forms:
+                            drop = f"remove {extra} and " if extra else ""
+                            choices = " or ".join(dict.fromkeys(forms))
+                            return rejection("INVALID_ARGUMENT", f"no valid form selected in {json.dumps(path)}",
+                                             f"In {json.dumps(path)}, {drop}supply the fields for one valid form: {choices}.", path)
                 break
             errors = [e for e in exc.context if e.schema_path and e.schema_path[0] == matches[0]]
             direct = [e for e in errors if not e.path and e.validator in {"required", "additionalProperties"}]

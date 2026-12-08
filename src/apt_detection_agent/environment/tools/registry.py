@@ -343,7 +343,7 @@ def default_registry(limits=None, partition=None):
                     }
                 }
             ),
-            "Purpose: when investigation of the current window is complete, commit it and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; {} is valid when no state changes are needed. Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime saves window statistics before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
+            "Purpose: when investigation of the current window is complete, commit it and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; call with {} when no open case needs updates (nested updates require an explicit case_id when no focus case is open). Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime saves window statistics before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
         ),
     }
     for name, schema in memory_schemas().items():

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import jsonschema
 
 from apt_detection_agent.agent.interface import InternalDecisionEnvelope
-from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, public_validation_error, utc_ns
+from apt_detection_agent.environment.tools.feedback import FeedbackText, PublicValidationError, generation_error, public_validation_error, utc_ns
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, restore_page_arguments
 from apt_detection_agent.environment.tools.interface import resolve_detail
 
@@ -72,7 +72,10 @@ class ActionValidator:
                             raise PublicValidationError("hypothesis_must_exist_before_submission")
                     operations.extend(child.memory_ops)
                 except (PublicValidationError, ValueError) as exc:
-                    raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]") from exc
+                    wrapped = PublicValidationError(exc, field=f"action.arguments.updates[{index}]")
+                    detail = wrapped.feedback.partition(":")[2].strip()
+                    hint = ' If no case update is needed, call "advance_time" with {}.'
+                    raise PublicValidationError(FeedbackText(wrapped.feedback.code, detail + hint, wrapped.feedback.field)) from exc
             return InternalDecisionEnvelope.model_validate(
                 {
                     **proposed,
