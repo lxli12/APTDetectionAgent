@@ -57,7 +57,7 @@ _REASONS = {
     'duplicate_source': ('INVALID_ARGUMENT', '"sources" repeats a record; Include each "record_id" only once.'),
     'source_not_found': ('INVALID_REFERENCE', 'source record does not exist; Use an evidence or anomaly "record_id" from this investigation.'),
     'source_not_loaded': ('INVALID_REFERENCE', 'source contents have not been presented; Read the record before citing it.'),
-    'source_type_insufficient': ('INVALID_REFERENCE', 'sources lack original evidence; Cite event or entity evidence rather than anomaly records alone.'),
+    'source_type_insufficient': ('INVALID_REFERENCE', 'sources lack original evidence; Call "query_entity_events" ("process_overview", "file_lineage", or "flow_peers") and "read_detail" on its member groups, or call "read_detail" on an "ANOM" record to produce an "EV" record, then cite that "EV" record_id.'),
     'wake_node_not_observed': ('INVALID_REFERENCE', '"wake.node_uuid" is unobserved; Copy an entity ID already observed in this run.'),
     'wake_must_be_future': ('INVALID_ARGUMENT', '"wake.after" is not in the future; Choose a UTC time after the visible event-time boundary rather than wall-clock time.'),
     'waiting_requires_wake_and_reason': ('INVALID_ARGUMENT', '"state" equal to "waiting" requires "reason" and "wake"; Supply "reason" and "wake" with a future "after" time or an observed "node_uuid".'),

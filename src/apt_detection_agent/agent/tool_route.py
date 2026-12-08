@@ -56,7 +56,6 @@ def uses_selection(name, arguments):
     return (
         name == "query_detector" and not arguments.get("node_uuids")
         or name == "read_audit_events"
-        or name == "query_entity_events" and arguments.get("operation") == "timeline"
         or name == "search_observed_entities"
     )
 
@@ -67,7 +66,7 @@ def route_specs(specs):
     for spec in specs:
         schema = deepcopy(spec.input_schema)
         branches = schema.get("oneOf", [])
-        if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
+        if spec.name in {"query_detector", "read_audit_events", "search_observed_entities"}:
             initial = branches[0]
             routed = deepcopy(initial)
             routed["properties"]["information_need"] = INFORMATION_NEED
@@ -77,25 +76,22 @@ def route_specs(specs):
                 key = "node_uuids"
                 direct["required"] = [*direct.get("required", []), key]
                 routed["not"] = {"required": [key]}
-            elif spec.name == "query_entity_events":
-                direct = None
-                routed["properties"]["operation"] = {"const": "timeline"}
             else:
                 direct = None
             schema["oneOf"] = [routed, *([direct] if direct else []), *branches[1:]]
         output = deepcopy(spec.output_schema)
-        if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities", "read_detail"}:
+        if spec.name in {"query_detector", "read_audit_events", "search_observed_entities", "read_detail"}:
             for branch in output.get("oneOf", [output]):
                 branch.setdefault("properties", {})["selection"] = {"type": "object"}
                 if spec.name == "read_detail":
                     branch["properties"]["processing"] = {"type": "object"}
         description = spec.description
-        if spec.name in {"query_detector", "read_audit_events", "query_entity_events", "search_observed_entities"}:
+        if spec.name in {"query_detector", "read_audit_events", "search_observed_entities"}:
             description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
             description += " Semantic-selection branches require information_need. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Use source_page, selected_count and reading_progress to decide what remains unresolved. For resume_selection (this page), source_continuation (next source page) or raw_read (unfiltered page), call the indicated tool with only the fields inside its arguments. These are distinct actions; do not treat partial or empty delivery as complete coverage."
             description += " Repeating a completed selection returns a reuse receipt without repeating original members or advancing its cursor. Copy selection.source_continuation exactly to read new source members; raw_read only reopens the already produced page."
         if spec.name == "query_entity_events":
-            description += ' Only timeline uses semantic selection; process_overview, file_lineage and flow_peers return deterministic inventories. Initial timeline: supply operation, node_uuid and information_need. For a continuation, submit only {"page_token":"<returned cursor>"}.'
+            description += ' All operations bypass semantic selection and return deterministic inventories or bounded chronological pages. For a timeline continuation, submit only {"page_token":"<returned cursor>"}.'
         result.append(spec.model_copy(update={"input_schema": schema, "output_schema": output, "description": description}))
     return result
 
@@ -175,15 +171,16 @@ class ToolRoute:
     def collect_candidate_page(self, env, call, call_id, executor, raw):
         """按完整请求token容量合并底层读取块，超出容量的下一块留给查询续页。"""
         payload, page, evidence, anomalies = raw
+        cap = env.task.tool_limits["read_detail"]["record_members_per_page"]
         while page.get("next_page_token"):
-            context = self.request(call.arguments["information_need"], candidates(payload), scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0})
+            context = self.request(call.arguments["information_need"], candidates(payload), scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0}, max_selected=cap)
             if context["serialized_token_count"] > self.builder.token_budget:
                 break
             next_call = call.model_copy(update={"arguments": {**call.arguments, "page_token": page["next_page_token"]}})
             more, next_page, more_evidence, more_anomalies = env.execute_query(next_call, call_id, executor)
             combined = {**payload, "records": [*payload.get("records", []), *more.get("records", [])]}
             combined_page = {**next_page, "start": page["start"]}
-            context = self.request(call.arguments["information_need"], candidates(combined), scope={"source_page": combined_page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0})
+            context = self.request(call.arguments["information_need"], candidates(combined), scope={"source_page": combined_page, "query": call.arguments, "visible_until_exclusive": env.page_queries[page["query_id"]]["visible_until"], "candidate_start": 0}, max_selected=cap)
             if context["serialized_token_count"] > self.builder.token_budget:
                 break
             payload, page = combined, combined_page
@@ -300,16 +297,17 @@ class ToolRoute:
     def select_batches(self, env, call, call_id, items, page, boundary, start, selected_indices, requested_action):
         """按实际请求容量筛选完整成员，保留成功批次的全局位置。"""
         feedback = None
+        cap = env.task.tool_limits["read_detail"]["record_members_per_page"]
         while start < len(items):
             end = len(items)
             while end > start:
-                context = self.request(call.arguments["information_need"], items[start:end], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start})
+                context = self.request(call.arguments["information_need"], items[start:end], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start}, max_selected=cap)
                 if context["serialized_token_count"] <= self.builder.token_budget:
                     break
                 end = start + (end - start) // 2
             try:
                 if end == start:
-                    empty = self.request(call.arguments["information_need"], [], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start})
+                    empty = self.request(call.arguments["information_need"], [], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start}, max_selected=cap)
                     if empty["serialized_token_count"] > self.builder.token_budget:
                         raise PublicValidationError("LENGTH_LIMIT: requirement and query scope alone exceed mini-agent input capacity. Shorten information_need or narrow the query; raw_read remains available.")
                     raise PublicValidationError(f"LENGTH_LIMIT: the complete source candidate at zero-based offset {start} exceeds mini-agent input capacity. Use raw_read to inspect it, following fragment next_read when present.")
@@ -327,21 +325,41 @@ class ToolRoute:
             start = end
         return start, feedback
 
-    def request(self, need, items, feedback=None, scope=None):
-        """用mini-agent自己的模板计完整输入，输出预算由筛选角色决定。"""
+    def request(self, need, items, feedback=None, scope=None, *, max_selected=None):
+        """用mini-agent自己的模板计完整输入，去重批次实体并约束单批最大选出数。"""
+        entity_catalog = {}
+        compact_candidates = []
+        for index, item in enumerate(items):
+            content = item["content"]
+            if isinstance(content, dict) and isinstance(content.get("entities"), list):
+                entity_ids = []
+                for entity in content["entities"]:
+                    if isinstance(entity, dict) and isinstance(entity.get("node_uuid"), str):
+                        entity_catalog.setdefault(entity["node_uuid"], entity)
+                        entity_ids.append(entity["node_uuid"])
+                if entity_ids:
+                    content = {**content, "entities": entity_ids}
+            compact_candidates.append({"candidate_index": index, "content": content})
+        limit = min(max_selected, len(items)) if max_selected is not None else len(items)
         selection = {
             "candidate_count": len(items),
+            "max_selected": limit,
             "valid_indices": list(range(len(items))),
             "index_rule": load_prompt("selection_index"),
         }
-        body = model_view({"information_need": need, "selection_contract": selection, "scope": scope or {}, "candidates": [{"candidate_index": index, "content": item["content"]} for index, item in enumerate(items)]})
+        payload = {"information_need": need, "selection_contract": selection, "scope": scope or {}}
+        if entity_catalog:
+            payload["entity_catalog"] = entity_catalog
+        payload["candidates"] = compact_candidates
+        body = model_view(payload)
         messages = chat_messages(self.system, body)
         if feedback:
             messages.append({"role": "user", "content": feedback})
         count = self.builder.message_counter(messages, thinking=False) if self.builder.message_counter else self.builder.count(canonical(messages))
         schema = deepcopy(COMPLETED)
-        schema["properties"]["selected_indices"]["items"]["maximum"] = len(items) - 1
-        return {"purpose": "material_selection", "thinking": False, "messages": messages, "decision_schema": {"oneOf": [schema, CLARIFICATION]}, "information_need": need, "max_output_tokens": self.builder.model_context["max_output_tokens"], "serialized_token_count": count, "candidate_count": len(items)}
+        schema["properties"]["selected_indices"]["items"]["maximum"] = max(0, len(items) - 1)
+        schema["properties"]["selected_indices"]["maxItems"] = limit
+        return {"purpose": "material_selection", "thinking": False, "messages": messages, "decision_schema": {"oneOf": [schema, CLARIFICATION]}, "information_need": need, "max_output_tokens": self.builder.model_context["max_output_tokens"], "serialized_token_count": count, "candidate_count": len(items), "max_selected": limit}
 
     def select(self, env, context, parent, start):
         """记录有界格式纠正与真实用量，失败不会伪装为空选择。"""
@@ -368,7 +386,7 @@ class ToolRoute:
             value = output.decision
             indices = value.get("selected_indices") if isinstance(value, dict) else None
             valid = isinstance(value, dict) and set(value) == {"status", "selected_indices"} and value["status"] == "completed" and isinstance(indices, list)
-            valid = valid and all(type(index) is int and 0 <= index < context["candidate_count"] for index in indices) and len(set(indices)) == len(indices)
+            valid = valid and len(indices) <= context.get("max_selected", context["candidate_count"]) and all(type(index) is int and 0 <= index < context["candidate_count"] for index in indices) and len(set(indices)) == len(indices)
             clarification = (isinstance(value, dict) and set(value) == {"status", "issue"}
                              and value["status"] == "needs_clarification" and valid_issue(value["issue"], context["information_need"]))
             reason = output.provider_metadata.get("finish_reason")

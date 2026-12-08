@@ -1033,7 +1033,7 @@ class APTStreamEnv:
                     if record.get("kind") != "evidence":
                         continue
                     # observation 是已返回的当前页，不从数据源补读，统计画像保持原统计覆盖。
-                    offset = env._page_token(arguments) if name == "read_detail" else 0
+                    offset = env._page_token(arguments) if name == "read_detail" and record["record_id"] in arguments.get("record_ids", ()) else 0
                     original = env.evidence[record["record_id"]].model_dump() if name == "read_detail" else record
                     displayed = record["observation"]
                     displayed_members = displayed.get("neighbors", displayed.get("events") or displayed.get("entities", []))

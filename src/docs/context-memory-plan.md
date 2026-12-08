@@ -276,7 +276,7 @@ Memory 快照能够恢复本次消息状态，调用轨迹能够读回完整请�
 
 # Context、Memory、推理缓存与反馈调整方案
 
-当前执行配置按 `configs/agent.yaml` 冻结。主调查的输出比例为 20%，输入装入目标由 `context.input_fill_ratio` 独立设置为 80%；mini-agent 输出比例为 10%，关闭 thinking。历史摘要使用自己的输出额度与重试配置。本文早期方案中的算例保留作设计记录，当前生命周期与参数见 [调查记忆](memory.md) 和 [工具合同](tools.md)。
+当前执行配置按 `configs/agent.yaml` 冻结。主调查的输出比例为 15%，输入装入目标由 `context.input_fill_ratio` 独立设置为 65%，软压缩触发比例 `compaction.trigger_ratio` 为 55%；mini-agent 输出比例为 10%，关闭 thinking。历史摘要使用自己的输出额度与重试配置。本文早期方案中的算例保留作设计记录，当前生命周期与参数见 [调查记忆](memory.md) 和 [工具合同](tools.md)。
 
 
 历史说明日期：2026-12-02；其中恢复设计不等于本目录的完整进程恢复能力，具体实现边界见本页首部。新实验主Agent默认256K、mini-agent默认128K；第5节保留此前256K容量设计及算例，属于历史说明。服务器保持只读，未部署新源码或修改环境。

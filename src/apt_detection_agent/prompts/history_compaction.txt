@@ -8,7 +8,7 @@ retained_memory confirms what was saved, not whether an interpretation is true; 
 # Compression
 Merge identical reads only when target, interval, filters, page and outcome match. Collapse repeated failures while retaining the obstacle and any verified recovery. Omit unchanged formal-memory detail and duplicate bodies, preserving exact recovery locators.
 
-scope.query_coverage separately records delivered queries for its current-window scope. Preserve the distinction between queried sources, delivered pages, selected candidates and individually investigated entities. A quiet sample, failed call, empty selection or missing earlier indicator cannot support broader exclusion. Keep historical gaps outside the ledger's scope visible.
+scope.query_coverage and scope.detector_discovery separately record delivered queries, unqueried detectors and cross-detector overlaps for the current-window scope. Preserve the distinction between queried sources, delivered pages, selected candidates and individually investigated entities. A quiet sample, failed call, empty selection or missing earlier indicator cannot support broader exclusion. Keep historical gaps outside the ledger's scope visible.
 
 Copy needed IDs and complete tool_name/arguments continuation objects exactly. Source continuation reads new members; raw_read and selected groups reopen produced members. Do not combine group refs with source cursors or treat initial-query repetition as coverage progress. Preserve the last verified boundary, unread pages and interrupted selection.
 

@@ -20,7 +20,7 @@ def read_detail(env, call, call_id):
         return payload, {"next_page_token": None, "truncated": False}, [], []
     offset = env._page_token(a)
     limit = env.task.tool_limits["read_detail"]["record_members_per_page"]
-    cards = []
+    cards, evidence = [], []
     more = False
     for key in a["record_ids"]:
         card = env.evidence.get(key) or env.anomalies.get(key)
@@ -37,11 +37,23 @@ def read_detail(env, call, call_id):
             continue
         more |= view.get("page", {}).get("next_offset") is not None
         cards.append(view)
+        if raw["kind"] == "anomaly" and (view.get("events") or view.get("entities")):
+            body = {
+                "source_anomaly_id": key,
+                "entities": view.get("entities", []),
+                "events": view.get("events", []),
+                "node_uuids": view.get("node_uuids", []),
+                "edge_ids": view.get("edge_ids", []),
+            }
+            ev_page = {**view["page"], "truncated": view["page"].get("next_offset") is not None}
+            ev_payload, _, ev_cards, _ = evidence_result(env, call, call_id, body, ev_page, [], event_times=[e["event_ns"] for e in body["events"]])
+            evidence.extend(ev_cards)
+            cards.extend(ev_payload["records"])
     token = env._page_token(a, offset + limit) if more else None
     page = {"next_page_token": token, "truncated": more}
     if token:
         page["next_read"] = {"tool_name": "read_detail", "arguments": {"ref": {"kind": "page", "id": token}}}
-    return {"records": cards}, page, [], []
+    return {"records": cards}, page, evidence, []
 
 
 def read_memory(env, call, call_id):

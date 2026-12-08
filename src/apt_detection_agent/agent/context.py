@@ -834,6 +834,7 @@ class ContextBuilder:
                         "case_ids": sorted(ids),
                         "visible_until_exclusive": observation["visible_until_exclusive"],
                         "coverage_window": observation.get("window"),
+                        "detector_discovery": ({} if self.ablations["no_detector"] else detector_discovery(memory, observation)),
                         "query_coverage": memory.ledger.handoff_coverage(memory.queries[memory.window_start_index : covered + count]),
                     },
                     "retained_memory": retained,
@@ -920,8 +921,9 @@ class ContextBuilder:
 
 
 def detector_discovery(memory, observation):
-    """按当前整窗、无限定实体的实际查询展示各来源最近一次交付进度。"""
-    state = {row["detector_id"]: {**observation.get("detector_overview", {}).get(row["detector_id"], {}), "delivery": "unqueried"} for row in observation.get("catalog", []) if row.get("ready")}
+    """按当前整窗、无限定实体的实际查询展示各来源交付进度及跨检测器重合实体。"""
+    overview = observation.get("detector_overview", {})
+    state = {row["detector_id"]: {**overview.get(row["detector_id"], {}), "delivery": "unqueried"} for row in observation.get("catalog", []) if row.get("ready")}
     window = observation.get("window") or {}
     interval = {"start": window.get("window_start"), "end": window.get("window_end")}
     for query in reversed(memory.queries[memory.window_start_index:]):
@@ -937,6 +939,12 @@ def detector_discovery(memory, observation):
             state[key].update({k: progress[k] for k in ("source_page", "source_complete", "selection_complete") if k in progress})
         elif query.get("page"):
             state[key]["delivery_page"] = query["page"]
+    overlaps = overview.get("cross_detector_overlaps", [])
+    if overlaps:
+        limit = agent_defaults()["tool_limits"]["read_detail"]["record_members_per_page"]
+        state["cross_detector_overlaps"] = overlaps[:limit]
+        if len(overlaps) > limit:
+            state["cross_detector_overlap_total"] = len(overlaps)
     return state
 
 

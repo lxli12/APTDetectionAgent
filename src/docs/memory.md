@@ -124,13 +124,14 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 
 ## 预算、触发与失败处理
 
-新实验主Agent总容量默认262144 token，mini-agent独立默认131072 token，安全余量1024。设A为总容量减安全余量；普通调查输出占A的20%，摘要输出占A的5%，其余分别作为对应输入预算。实际模型容量仍是上限。thinking属于本轮输出，不作为上一轮历史加入下一轮输入。
+新实验主Agent总容量默认262144 token，mini-agent独立默认131072 token，安全余量1024。设A为总容量减安全余量；普通调查输出占A的15%，摘要输出占A的5%，其余分别作为对应输入预算。实际模型容量仍是上限。thinking属于本轮输出，不作为上一轮历史加入下一轮输入。
 
 | 配置／规则 | 当前值与实际消费者 |
 |---|---|
-| context.output_ratio | 0.20；调查输出52224，输入208896 |
+| context.output_ratio | 0.15；调查输出39168，输入221952 |
+| context.input_fill_ratio | 0.65；主调查单步装入软目标，避免单次返回顶满输入上限 |
 | compaction.output_ratio | 0.05；摘要输出13056，输入248064，包含摘要提示词和模板包装 |
-| trigger_ratio／batch_target_ratio | 0.8／0.5；按调查输入预算触发，按本批最初的旧摘要正文与新动作长度计算停止目标 |
+| trigger_ratio／batch_target_ratio | 0.55／0.5；按调查输入预算触发，按本批最初的旧摘要正文与新动作长度计算停止目标；压缩 scope 同步透传确定性 `detector_discovery` 与 `query_coverage` |
 | summary_target_ratio／summary_limit_ratio | 0.8／0.9；正文目标略低于正文硬限制，显式缩小硬限制时同步缩小提示目标 |
 | retry_limit | 3；每轮首次加最多三次纠正，重试不占成功轮数 |
 | keep_recent_decisions | 5；普通运行滚动保留完整工具正文的近期交互数，更早成功查询改为可回读目录 |

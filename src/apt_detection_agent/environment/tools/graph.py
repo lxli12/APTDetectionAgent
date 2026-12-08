@@ -94,6 +94,12 @@ def process_overview(env, call, call_id):
         writers = activity_members(env, writer_rows, peer_kind="subject", relation="EVENT_WRITE", outgoing=False) if executed else []
         overview["writers"] = freeze_group(env, call_id, "writers", seed, writer_interval, writers, "process_overview")
         overview["writer_lookup_range"] = writer_interval
+        preview_limit = env.task.tool_limits["read_detail"]["record_members_per_page"]
+        for key in ("files/EVENT_EXECUTE", "writers", "children"):
+            entry = overview.get(key)
+            if isinstance(entry, dict) and entry.get("nodes"):
+                ref = entry.get("result_ref") or entry["read"]["arguments"]["ref"]["id"]
+                entry["preview"] = member_preview(env.overview_groups[ref]["members"], preview_limit)
         saved["overview"] = overview
     overview = saved["overview"]
     payload, page, cards, anomalies = group_page(env, call, call_id, overview["flow_distribution"]["result_ref"])
@@ -276,6 +282,24 @@ def activity_members(env, rows, *, peer_kind=None, relation=None, outgoing=None)
                                      "first_seen": first, "last_seen": last, "event_id": edge,
                                      "src_uuid": src, "dst_uuid": dst})
     return list(members.values())
+
+
+def member_preview(members, limit):
+    """按事件时间顺序截取成员首屏摘要，不替代精确回读与证据引用。"""
+    ordered = sorted(members, key=lambda m: (min(op["first_seen"] for op in m["operations"]), m["entity"]["node_uuid"]))
+    rows = []
+    for member in ordered[:limit]:
+        entity = member["entity"]
+        ops = member["operations"]
+        rows.append({
+            "node_uuid": entity["node_uuid"],
+            "node_type": entity["node_type"],
+            "attributes": entity["attributes"],
+            "events": sum(op["count"] for op in ops),
+            "first_seen": min(op["first_seen"] for op in ops),
+            "last_seen": max(op["last_seen"] for op in ops),
+        })
+    return rows
 
 
 def freeze_group(env, call_id, name, seed, interval, members, operation):

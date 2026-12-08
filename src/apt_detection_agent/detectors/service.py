@@ -320,10 +320,11 @@ class FrozenDetectorRegistry:
         return (cards, len(candidates)) if include_total else cards
 
     def prepare_discovery(self, start, end, history_start):
-        """为独立窗口视图建立整窗索引，概览仅取各来源的首条定位信息。"""
+        """为独立窗口视图建立整窗索引，汇总首条定位及跨检测器重合实体。"""
         self._query_boundary = end
         self._query_candidates = {}
         overview = {}
+        node_hits = {}
         for key, rows in self.rows.items():
             if history_start is not None:
                 rows = (row for row in rows if row.get("event_time_min", row["event_ns"]) >= history_start)
@@ -333,7 +334,17 @@ class FrozenDetectorRegistry:
             if ranked:
                 _, record_id, row = ranked[0]
                 entry["first_candidate"] = {"record_id": record_id, "score": row["score"], "first_node_uuid": next(iter(row["node_uuids"]), None)}
+                for _, _, item in ranked:
+                    for node in item["node_uuids"]:
+                        node_hits.setdefault(node, set()).add(key)
             overview[key] = entry
+        overlaps = [
+            {"node_uuid": node, "detectors": sorted(detectors)}
+            for node, detectors in node_hits.items()
+            if len(detectors) >= 2
+        ]
+        overlaps.sort(key=lambda item: (-len(item["detectors"]), item["node_uuid"]))
+        overview["cross_detector_overlaps"] = overlaps
         return overview
 
     def _rank_candidates(self, detector_id, rows, start, end, boundary, entity_types=None, node_type=None):
