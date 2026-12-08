@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
-from apt_detection_agent.agent.context import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import AlertReviewConfig
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.utils.configuration import agent_defaults, context_settings, MethodPaths, load_configuration
 

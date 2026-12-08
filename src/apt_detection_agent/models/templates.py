@@ -64,20 +64,16 @@ def tool_argument_messages(messages, *, serialized=False):
 def template_messages(messages, *, training=False, serialized_arguments=False):
     """按Qwen用户轮次转换思考，HTTP使用字符串参数，模板使用对象参数。"""
     result = tool_argument_messages(messages, serialized=serialized_arguments)
-    last_user = next((i for i in range(len(result) - 1, -1, -1) if result[i]["role"] == "user"), -1)
-    for index, message in enumerate(result):
+    for message in result:
         if message.get("role") != "assistant":
             continue
         if training:
             message["loss"] = False
-        reasoning = message.pop("reasoning_content", message.get("reasoning"))
+        message.pop("reasoning_content", None)
         message.pop("reasoning", None)
-        if index < last_user:
-            content = message.get("content") or ""
-            if isinstance(content, str) and "</think>" in content:
-                message["content"] = content.split("</think>")[-1].lstrip("\n")
-        elif reasoning is not None:
-            message["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + (message.get("content") or "")
+        content = message.get("content") or ""
+        if isinstance(content, str) and "</think>" in content:
+            message["content"] = content.split("</think>")[-1].lstrip("\n")
     return result
 
 

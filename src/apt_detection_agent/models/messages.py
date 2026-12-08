@@ -14,8 +14,10 @@ STRUCTURED_PURPOSES = frozenset({"history_compaction", "material_selection", "al
 
 @cache
 def load_prompt(name):
-    """从统一提示词目录缓存读取文本，保留模板本身的空格。"""
-    return (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text().rstrip("\n")
+    """从统一提示词目录缓存读取文本，过滤模板注释块并保留正文空格。"""
+    raw = (resource_root() / "apt_detection_agent/prompts" / f"{name}.txt").read_text()
+    cleaned = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).rstrip("\n")
 
 
 def chat_messages(system, body):

@@ -35,7 +35,7 @@ Memory 保存案件、笔记、任务、告警、证据引用、查询覆盖和�
 | 独立 tools | 工具对象数组；每项为 name、description、parameters。由注册表提供本阶段可用合同，用于选择并填写动作 |
 | 1. environment | 对象；时间语义、可见数据的字段说明、OS、detector 能力目录。解释证据，不含数据集名称和标签 |
 | 2. scope | 对象；当前 window、visible_until_exclusive、结束状态及连续失败提醒。明确本次调查边界 |
-| 3. investigation | 对象；固定为 focus_case、current_task、notes、alerts、related_cases、open_questions，具体格式见下表 |
+| 3. investigation | 对象；固定为 focus_case、current_task、notes、alerts、related_cases、open_questions、materials、pending_alert_reviews、obligations、detector_queries（分页时附 pages），具体格式见下表 |
 | 4. observation | 对象；本次最新反馈，包括动作、status、feedback、payload、page。原始记录正文统一放在 payload 中，供下一动作解释与纠错 |
 
 固定位置不等于全量填充。无焦点或任务使用 null，无记录使用空数组；同一类内容不因调用工具不同而换位置。分页信息随所属内容保存，不另建重复的“补充上下文”。序列化器必须保留展示顺序，不能用按键名排序的序列化改变上述布局；存储身份计算与模型输入展示分别处理。
@@ -169,6 +169,9 @@ observation 中供下一步处理的最新结果或错误反馈始终独立保�
 | no_action_history | 操作历史及其摘要进入输入；不再发起服务于该历史视图的摘要 | 最新观察及正式调查记忆 |
 | no_history_compaction | LLM历史摘要调用 | 原始操作历史，超限明确停止 |
 | no_detector | 检测器线索工具和对应模型视图 | 原始溯源查询与调查记忆；不代表删除训练产物 |
+| no_mini_agent | mini-agent 语义筛选路由 | 原始工具查询、精确分页与回读 |
+| no_alert_review | 告警批量证据复核 | 案件处置复核、覆盖账本与主调查记忆 |
+| no_disposition_review | 正式良性结案与切窗处置复核及义务阻断 | 告警批量复核、覆盖账本与主调查记忆 |
 
 重复传入--ablation按AND组合。没有no_case_links总开关，显式案件关联保持可用。组件集合在首次运行前冻结；resume及源检查点续跑不允许切换集合，防止把full组状态带入无笔记等组。原始实验账本始终保留。
 
@@ -234,7 +237,7 @@ pending_alert_reviews 保存尚未通过复核或等待显式确认修正的完�
 
 显式 `inconclusive` 关闭会延期未决义务，保留原因和来源；原有 ready/waiting 任务仍必须完成或明确取消。等待未来证据继续使用开放案件与 waiting/wake。延期事项在全局工作视图和 `read_memory(operation="case")` 中提供重开入口，重开恢复未决义务；不会依靠时间推进自动将其判为良性。
 
-账本作为可序列化状态随快照保存，预演通过 snapshot/restore 隔离，失败不提交普通事务；独立复核产生的义务单独保留。已解除义务只从工作视图移除，持久账本与复核trace保留。`no_alert_review` 关闭告警和处置复核及义务阻断，不关闭覆盖记账、笔记、任务或现有唤醒。
+账本作为可序列化状态随快照保存，预演通过 snapshot/restore 隔离，失败不提交普通事务；独立复核产生的义务单独保留。已解除义务只从工作视图移除，持久账本与复核trace保留。`no_alert_review` 仅关闭告警批量复核，`no_disposition_review` 独立关闭案件处置复核及义务阻断；二者均不关闭覆盖记账、笔记、任务或现有唤醒。
 
 已确认的补充语义：良性排除义务建立后出现通过告警复核的有效告警，切窗（或再次良性结案）可重审原义务。账本保存具体告警版本的复核凭据；仅有 active 状态不构成凭据。复核必须在 release_obligations 中明确列出不再影响结论的义务、理由和已展示来源，状态保存为 waived，区别于实际执行后的 resolved。仍有必要的义务继续保留；同一已复核告警不反复触发重审，纯摘要修改沿用原参与节点批准身份。独立发布有效告警不额外经过这道处置门控，旧义务在下次切窗检查；混合提交仍保持原子性，失败不能把尚未提交告警支持的豁免写入真实状态。
 

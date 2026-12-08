@@ -13,7 +13,7 @@ from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_s
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.agent.experiments import model_settings, configure_mini_context, apply_setting_overrides
 from apt_detection_agent.agent.factory import get_model
-from apt_detection_agent.agent.context import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import AlertReviewConfig
 from apt_detection_agent.agent.vllm import local_execution_policy
 
 TRAINING_SCHEMA_VERSION = "2.0"

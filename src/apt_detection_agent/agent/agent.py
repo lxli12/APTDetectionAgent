@@ -11,22 +11,19 @@ from pathlib import Path
 import time
 from urllib.error import HTTPError
 
-import jsonschema
-
-from apt_detection_agent.agent.context import AlertReviewConfig, ContextBudgetExceeded
-from apt_detection_agent.models.messages import CONTEXT_PROTOCOL, history_assistant
-from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
+from apt_detection_agent.agent.context import ContextBudgetExceeded
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
-from apt_detection_agent.environment.tools.interface import model_schema
-from apt_detection_agent.agent.memory.retrieval import freeze_fragment
+from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
 from apt_detection_agent.agent.policy import Model
+from apt_detection_agent.agent.review_agent import ReviewAgent
 from apt_detection_agent.agent.runner import LoopControl
+from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.agent.trace import detector_resources, durations, preparation_resources, tool_use_report, window_report, write_alert_versions
 from apt_detection_agent.environment.event_store import EventRecorder
-from apt_detection_agent.agent.tool_route import route_specs
+from apt_detection_agent.environment.tools.feedback import generation_error, is_contract_error, public_validation_error
 from apt_detection_agent.environment.tools.registry import ToolRegistry
+from apt_detection_agent.models.messages import CONTEXT_PROTOCOL, history_assistant
 from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings
-from apt_detection_agent.environment.tools.feedback import is_contract_error, public_validation_error, generation_error, PublicValidationError
 from apt_detection_agent.utils.runtime import ResourceMeter
 from apt_detection_agent.utils.storage import digest, durable_json, utc_time
 
@@ -75,7 +72,6 @@ class APTDetectionAgent:
         self.memory_factory = memory_factory
         self.validator = validator
         self.memory_config = memory_config or {}
-        self.alert_review = AlertReviewConfig.model_validate(alert_review or {}).model_dump()
         self.model_name = model_name or getattr(policy, "model", type(policy).__name__)
         self.state = None
         self._recorder = None
@@ -85,8 +81,10 @@ class APTDetectionAgent:
         self._logged_queries = set()
         self._logged_window = None
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
-        self.alert_review["enabled"] = self.alert_review["enabled"] and not self.ablations["no_alert_review"]
-        self.builder.alert_review_enabled = self.alert_review["enabled"]
+        self.reviewer = ReviewAgent(policy, context_builder, validator, env, config=alert_review, ablations=self.ablations)
+        self.alert_review = {**self.reviewer.config, "enabled": self.reviewer.alert_review_enabled, "disposition_enabled": self.reviewer.disposition_review_enabled}
+        self.builder.alert_review_enabled = self.reviewer.alert_review_enabled
+        self.builder.disposition_review_enabled = self.reviewer.disposition_review_enabled
         self.builder.ablations = self.ablations
 
     def reset(self, task):
@@ -298,8 +296,8 @@ class APTDetectionAgent:
             env.record_input_tokens(context["serialized_token_count"] if charged_input is None else charged_input)
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
-            review = self._review_alerts(run, decision, parent)
-            self._review_disposition(run, decision, parent)
+            review = self.reviewer.review_alerts(run, decision, parent)
+            self.reviewer.review_disposition(run, decision, parent)
             # 合同、事务预演和必要的告警复核通过后才允许真实记忆提交。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
@@ -374,233 +372,6 @@ class APTDetectionAgent:
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
             run.compaction_seconds - compaction_before, alert_versions, run.alert_review_seconds - review_before, run.case_disposition_seconds - disposition_before,
         )
-
-    def _review_alerts(self, run, decision, parent):
-        """复核预演中实际会保存的新增及改判版本，避免同批中间版本绕过复核。"""
-        if not self.alert_review["enabled"] or decision._prepared_memory is None:
-            return
-        proposals = []
-        changes = decision._prepared_memory.alert_history[len(run.memory.alert_history):]
-        previous = dict(run.memory.alerts)
-        for alert in changes:
-            aid = alert["alert_id"]
-            prior = previous.get(aid, {})
-            previous[aid] = alert
-            if alert["status"] != "active":
-                continue
-            existing = {node["node_uuid"]: node for node in prior.get("nodes", [])}
-            changed = [node for node in alert["nodes"] if node["node_uuid"] not in existing or any(node[field] != existing[node["node_uuid"]][field] for field in ("reason", "sources"))]
-            if changed:
-                proposals.append({"case_id": alert["case_id"], "alert_id": aid, "alert_version": alert["version"], "operation": "update" if prior else "publish", "summary": alert["summary"], "review_nodes": changed})
-        if not proposals:
-            for alert in changes:
-                approved = decision._prepared_memory.ledger["approved_alerts"].get(alert["alert_id"])
-                if alert["status"] == "active" and approved and approved["version"] == alert["version"] - 1:
-                    decision._prepared_memory.ledger.confirm_alerts([alert], approved["review_key"])
-            return
-        context = self.builder.build_alert_review(run.memory, proposals, run.observation["schema"],
-                                                  {name: {"description": spec.description, "parameters": spec.input_schema} for name, spec in self.env.registry.specs.items()
-                                                   if name in {"query_entity_events", "read_detail", "read_memory", "search_observed_entities"}})
-        def proposal_key(items):
-            """忽略本次自动生成的告警版本标识，严格比较提交内容和依据。"""
-            return digest([{k: v for k, v in item.items() if k != "alert_version" and (k != "alert_id" or item["operation"] == "update")} for item in items])
-
-        key = proposal_key(proposals)
-        cached = run.memory.pending_alert_reviews.get(key)
-        output = None
-        started = time.perf_counter()
-        error = None
-        accepted = False
-        requested = False
-        attempts = []
-        review = None
-        reuse = bool(cached and cached.get("status") in {"correction_ready", "awaiting_correction"} and (cached.get("review") or {}).get("verdict") == "allow")
-        if reuse:
-            review = cached["review"]
-        else:
-            for attempt in range(self.alert_review["retry_limit"] + 1):
-                try:
-                    if context["serialized_token_count"] > context["token_budget"]:
-                        error = "EVIDENCE_REVIEW_UNAVAILABLE: evidence exceeds the shared input budget; Retain the proposal and retrieve bounded exact evidence before retrying."
-                        break
-                    requested = True
-                    output = self.policy.act(context)
-                    failure = generation_error(output.decision)
-                    attempts.append({"attempt": attempt + 1, "response": output.decision, "raw_response": output.raw_response,
-                                     "usage": output.usage, "provider_metadata": output.provider_metadata, "generation_error": failure})
-                    if failure:
-                        error = "EVIDENCE_REVIEW_UNAVAILABLE: " + str(failure) + " The proposal remains pending review."
-                        continue
-                    errors = list(jsonschema.Draft202012Validator(context["decision_schema"]).iter_errors(output.decision))
-                    if errors:
-                        feedback = " ".join(dict.fromkeys(str(public_validation_error(exc, prefix=("review",))) for exc in errors))
-                        error = "EVIDENCE_REVIEW_UNAVAILABLE: invalid reviewer result; " + feedback + " Retry the same proposal."
-                        context = self.builder.alert_review_retry(context, feedback)
-                        continue
-                    review = output.decision
-                    error = None
-                    break
-                except Exception as exc:
-                    error = "EVIDENCE_REVIEW_UNAVAILABLE: reviewer request failed; Retry the pending proposal after resolving the reported service failure."
-                    attempts.append({"attempt": attempt + 1, "error_type": type(exc).__name__, "error": str(exc)})
-        if review is not None:
-            accepted = review["verdict"] == "allow" and (not review["corrections"] or reuse)
-            if not accepted:
-                error = "EVIDENCE_REVIEW: proposal requires evidence or explicit correction; " + json.dumps(review, ensure_ascii=False, separators=(",", ":")) + " Resolve participation gaps with cited observations. For allow with wording suggestions, resubmit the unchanged proposal to commit your wording, or submit the exact corrections to adopt them."
-        if accepted:
-            run.memory.pending_alert_reviews.pop(key, None)
-            for sibling in ("original_key", "corrected_key"):
-                if cached and cached.get(sibling):
-                    run.memory.pending_alert_reviews.pop(cached[sibling], None)
-            decision._prepared_memory.pending_alert_reviews = copy.deepcopy(run.memory.pending_alert_reviews)
-            decision._prepared_memory.ledger.confirm_alerts([decision._prepared_memory.alerts[proposal["alert_id"]] for proposal in proposals], key)
-        else:
-            pending = {"status": ("awaiting_correction" if review["verdict"] == "allow" else "needs_evidence") if review is not None else "unavailable",
-                       "proposals": proposals, "review": review, "retry": "Resubmit the complete proposal after following the review feedback."}
-            pending["read"] = freeze_fragment(run.memory, pending)["read"]
-            run.memory.pending_alert_reviews[key] = pending
-            if review is not None and review["verdict"] == "allow" and review["corrections"]:
-                corrected = copy.deepcopy(proposals)
-                replacements = {item["node_uuid"]: item["replacement_reason"] for item in review["corrections"]}
-                for proposal in corrected:
-                    for node in proposal["review_nodes"]:
-                        if node["node_uuid"] in replacements:
-                            node["reason"] = replacements[node["node_uuid"]]
-                confirmation = {**copy.deepcopy(review), "corrections": []}
-                confirmed = {
-                    "status": "correction_ready", "original_key": key, "proposals": corrected, "review": confirmation,
-                    "retry": "Submit these exact corrected reasons with the same participants, summary and sources to confirm the correction.",
-                }
-                confirmed["read"] = freeze_fragment(run.memory, confirmed)["read"]
-                corrected_key = proposal_key(corrected)
-                pending["corrected_key"] = corrected_key
-                run.memory.pending_alert_reviews[corrected_key] = confirmed
-        elapsed = time.perf_counter() - started
-        run.alert_review_seconds += elapsed
-        run.recorder.append("alert_review", {"context": context, "proposals": proposals, "accepted": accepted, "model_requested": requested,
-                            "response": review if review is not None else output.decision if output is not None else None, "raw_response": output.raw_response if output is not None else getattr(self.policy, "last_raw_response", None) if requested else None,
-                            "usage": output.usage if output is not None else {}, "provider_metadata": output.provider_metadata if output is not None else {},
-                            "error": error, "policy_seconds": elapsed, "attempts": attempts, "reused_review": reuse}, parent)
-        logger.info("告警批量复核%s｜告警提案=%s｜耗时=%.2f秒", "通过" if accepted else "未通过", len(proposals), elapsed)
-        if not accepted:
-            raise PublicValidationError(error)
-        return review
-
-    def _review_disposition(self, run, decision, parent):
-        """在真实提交前统一检查正式良性结案与本轮有变化的开放案件交接。"""
-        if not self.alert_review["enabled"]:
-            return
-        memory = decision._prepared_memory or run.memory
-        advancing = decision.action.tool_name == "advance_time"
-        closing = {op.arguments.case_id for op in decision.memory_ops
-                   if op.op == "manage_case" and op.arguments.operation == "close" and op.arguments.data.get("outcome") == "benign"}
-        reconsider = memory.ledger.reconsider_cases(memory) if advancing or closing else set()
-        if not advancing:
-            reconsider &= closing
-        case_ids = sorted(set(memory.ledger.candidates(memory, advancing, decision.memory_ops)) | reconsider)
-        blockers = memory.ledger.blockers(self.env.visible_until, None if advancing else closing) if advancing or closing else []
-        blockers = [row for row in blockers if row["case_id"] not in reconsider]
-        if blockers:
-            public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
-            raise PublicValidationError("STATE_CONFLICT: current released data has open action obligations " + json.dumps(public, ensure_ascii=False) + '; Execute the listed bounded actions, or explicitly close the owning case with "outcome":"inconclusive", a conclusion and sources after resolving or cancelling its tasks, then retry.')
-        if not case_ids:
-            return
-        contracts = {name: {"description": spec.description, "parameters": spec.input_schema}
-                     for name, spec in self.env.registry.specs.items()
-                     if name in {"query_detector", "query_entity_events", "read_detail", "read_memory", "search_observed_entities", "read_audit_events"}}
-        context = self.builder.build_case_disposition(memory, case_ids, run.observation["schema"], contracts)
-        key = memory.ledger.review_key(context["body"]["proposals"], context["body"]["coverage"])
-        cached = run.memory.ledger["reviews"].get(key)
-        started = time.perf_counter()
-        attempts, output, error = [], None, None
-        review, expected = (cached["review"], cached["expected_actions"]) if cached else (None, None)
-        if not cached:
-            for attempt in range(self.alert_review["retry_limit"] + 1):
-                if context["serialized_token_count"] > context["token_budget"]:
-                    error = "DISPOSITION_REVIEW_UNAVAILABLE: actual delivered evidence exceeds the shared input budget; Preserve the case as unresolved or explicitly close it as inconclusive with sources rather than declaring it benign."
-                    break
-                try:
-                    output = self.policy.act(context)
-                    attempts.append({"attempt": attempt + 1, "response": output.decision, "raw_response": output.raw_response,
-                                     "usage": output.usage, "provider_metadata": output.provider_metadata})
-                    failure = generation_error(output.decision)
-                    if failure:
-                        raise PublicValidationError(str(failure))
-                    jsonschema.Draft202012Validator(context["decision_schema"]).validate(output.decision)
-                    expected = self._disposition_actions(output.decision, case_ids, memory, contracts, run.observation)
-                    review = output.decision
-                    error = None
-                    break
-                except Exception as exc:
-                    feedback = str(public_validation_error(exc)) if is_contract_error(exc) else type(exc).__name__ + ": " + str(exc)
-                    attempts.append({"attempt": attempt + 1, "error": feedback})
-                    error = "DISPOSITION_REVIEW_UNAVAILABLE: no valid independent disposition was produced; Retry after resolving the reported generation or service failure, or explicitly retain an inconclusive disposition. " + feedback
-                    context = self.builder.case_disposition_retry(context, feedback)
-        accepted = review is not None and all(row["verdict"] == "allow" for row in review["cases"])
-        if review is not None:
-            memory.ledger.apply_review(review, expected, key, self.env.visible_until)
-            for cid in reconsider:
-                memory.ledger["obligation_alert_reviews"][cid] = memory.ledger.alert_profile(memory, cid)
-            entry = {"review": copy.deepcopy(review), "expected_actions": copy.deepcopy(expected)}
-            memory.ledger["reviews"][key] = entry
-            # 新义务也是状态变化；同一裁决后的重复请求应命中缓存而非再次请求模型。
-            updated = copy.deepcopy(context["body"]["proposals"])
-            for proposal in updated:
-                proposal["obligations"] = [row for row in memory.ledger.visible_obligations() if row["case_id"] == proposal["case"]["case_id"]]
-            memory.ledger["reviews"][memory.ledger.review_key(updated, context["body"]["coverage"])] = entry
-            if not accepted:
-                memory.ledger.touch(case_ids)
-            if memory is not run.memory:
-                # 拒绝只保留独立裁决，不提交本次普通笔记、任务及告警更新。
-                run.memory.ledger["reviews"].update(copy.deepcopy(memory.ledger["reviews"]))
-                if not accepted:
-                    run.memory.ledger["obligations"].update({oid: copy.deepcopy(row) for oid, row in memory.ledger["obligations"].items() if row["status"] == "open"})
-                    for cid in reconsider:
-                        if run.memory.ledger.alert_profile(run.memory, cid) == memory.ledger.alert_profile(memory, cid):
-                            run.memory.ledger["obligation_alert_reviews"][cid] = memory.ledger.alert_profile(memory, cid)
-                    run.memory.ledger.touch(case_ids)
-        elapsed = time.perf_counter() - started
-        run.case_disposition_seconds += elapsed
-        run.recorder.append("case_disposition", {"context": context, "accepted": accepted, "reused_review": bool(cached),
-                            "response": review, "attempts": attempts, "policy_seconds": elapsed,
-                            "usage": output.usage if output else {}, "error": error}, parent)
-        logger.info("案件处置复核%s｜案件=%s｜复用=%s｜耗时=%.2f秒", "通过" if accepted else "未通过", len(case_ids), bool(cached), elapsed)
-        if not accepted:
-            if review is not None:
-                error = "DISPOSITION_REVIEW: material investigation questions remain; " + json.dumps(review, ensure_ascii=False, separators=(",", ":")) + '; Execute the indicated actions or reassess the cited observations; alternatively explicitly close as "inconclusive" with conclusion and sources after resolving or cancelling unfinished tasks, preserving deferred obligations.'
-            raise PublicValidationError(error)
-
-    def _disposition_actions(self, review, case_ids, memory, contracts, observation):
-        """复用主调查合同解析复核动作，拒绝当前数据与工具无法执行的建议。"""
-        rows = review["cases"]
-        if sorted(row["case_id"] for row in rows) != case_ids:
-            raise PublicValidationError('INVALID_REVIEW: cases are missing or repeated; Return every supplied "case_id" exactly once.')
-        expected = {}
-        schema = model_schema([{"name": name, "parameters": contract["parameters"]} for name, contract in contracts.items()])
-        for row in rows:
-            if (row["verdict"] == "allow") != (not row["obligations"]):
-                raise PublicValidationError('INVALID_REVIEW: verdict conflicts with obligations; Use "allow" with no obligations or "needs_evidence" with specific supported obligations.')
-            released = [item["obligation_id"] for item in row["release_obligations"]]
-            owned = {oid for oid, item in memory.ledger["obligations"].items() if item["case_id"] == row["case_id"] and item["status"] == "open"}
-            if len(released) != len(set(released)) or not set(released) <= owned or (released and row["case_id"] not in memory.ledger.reconsider_cases(memory)):
-                raise PublicValidationError('INVALID_ARGUMENT: obligation release lacks a changed reviewed alert or names another case; Release only current-case open obligations after examining the supplied reviewed alert.')
-            remaining = [item for oid, item in memory.ledger["obligations"].items() if oid in owned - set(released) and item["completion_kind"] == "action"]
-            if row["verdict"] == "allow" and remaining:
-                raise PublicValidationError('INVALID_ARGUMENT: open action obligations remain; Explicitly justify their release, or return "needs_evidence" with the still-required bounded action.')
-            actions = []
-            for item in row["obligations"]:
-                action = item["next_action"]
-                if (item["completion_kind"] == "action") != (action is not None):
-                    raise PublicValidationError('INVALID_REVIEW: obligation kind conflicts with next_action; Supply an executable "next_action" for action obligations and null for judgment obligations.')
-                if action is None:
-                    actions.append(None)
-                    continue
-                resolved = self.validator.resolve({"action": action}, {"decision_schema": schema, "available_tool_names": list(contracts),
-                                                  "focus_case_id": row["case_id"], "window": observation["window"]}, self.env, memory)
-                prepared = self.env.validate(resolved.action, action)
-                actions.append(prepared.action.model_dump())
-            expected[row["case_id"]] = actions
-        return expected
 
     def _record_compaction_effect(self, run, before_tokens, after_tokens):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""

@@ -29,7 +29,7 @@ CUDA_BOUND_ENV = "APT_CUDA_BOUND"
 
 ABLATION_FLAGS = (
     "no_note_memory", "no_task_memory", "no_memory_retrieval", "no_event_wakeup",
-    "no_case_context", "no_alert_context", "no_context_deduplication", "no_action_history", "no_history_compaction", "no_detector", "no_mini_agent", "no_alert_review",
+    "no_case_context", "no_alert_context", "no_context_deduplication", "no_action_history", "no_history_compaction", "no_detector", "no_mini_agent", "no_alert_review", "no_disposition_review",
 )
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from apt_detection_agent.agent.context import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import AlertReviewConfig
 from apt_detection_agent.environment.apt_env import cached_environment
 from apt_detection_agent.learning.commands import launch_swift, prepare_swift, run_training_cli, swift_arguments, training_paths
 from apt_detection_agent.utils.configuration import context_settings

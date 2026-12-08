@@ -46,7 +46,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 ## 上下文与语义摘要
 
-正常决策消息为 system 与 user，tools 独立声明，user 固定顺序为 environment → scope → investigation → history → observation。静态合同在前、当前边界和工作集居中、最新反馈在后。按需读取内容填入相应分区，不任意追加新区域；investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions；具体格式与按需读取位置唯一规定在 memory.md。
+正常决策消息为首次 system + user，随后按窗内追加 assistant 原生调用与 tool 反馈，tools 独立声明；状态正文固定顺序为 state_mode → environment → scope → investigation → observation（无独立 history 字段，压缩交接通过 historical_handoff 传递）。investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions → materials → pending_alert_reviews → obligations → detector_queries（分页时附 pages）；具体格式与按需读取位置唯一规定在 memory.md。
 
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 
@@ -63,7 +63,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 | alert_id | 案件内正式告警的身份；版本更新、撤回和最终节点提交以此为准 |
 | Attack N | 已形成告警的案件在可读报告中的稳定标题；不是 campaign_id，也不按标签编号匹配 |
 
-报告编号的持久化归属见 memory.md。Agent 通过现有动作维护案件和告警，运行结束时由已提交状态确定性生成 `predictions/agent/report.md`，按 `# Attack N` 展示范围、结论、节点角色与证据、案件关联和未决问题。`investigation.json` 是结构化调查结果，report.md 是其关联记忆的可读投影，不是另一份可独立编辑的状态，也不额外调用 LLM 重写报告。未形成告警的问题列入未决调查；已撤回的章节明确标记，不冒充有效检测。
+报告编号的持久化归属见 memory.md。Agent 通过现有动作维护案件和告警，运行结束时由已提交状态确定性写出 `predictions/agent/investigation/cases.json` 与 `predictions/agent/investigation/alert_history/<alert_id>/version-*.json`（系统 baseline 另行产出 `investigation.json` 与 `report.md`）。未形成告警的问题保留在案件与任务记录中；已撤回的告警保留版本历史但不计入有效预测。
 
 `evaluation/eval_agent.py` 读取结构化产物而非解析 Markdown。节点级主指标使用整个数据集运行结束时最终 active 告警的节点 UUID 并集 P，与固定测试节点总体 U 内的恶意标签集合 G=(∪G_c)∩U 比较，其中 G_c 为各 campaign_id 的原始标签节点集合：TP=|P∩G|、FP=|P−G|、FN=|G−P|、TN=|U−(P∪G)|。沿用统一节点身份表示，Agent 与独立 detector 均通过 evaluation_scope 将节点级真值限制在 U 内；图外标签不参与节点级 TP、FN 或其他混淆计数。预测集合必须属于 U，不静默丢弃范围外预测。现有范围元数据仅供离线说明标签范围，不属于 Agent 可见信息或检测结果。跨窗口、跨告警或跨案件重复 UUID 只计一次；撤回或移除的节点不计入，除非仍在其他有效告警中。历史上曾经告警过的节点并集不是 P。结案不等于撤回，不要求正确拆分案件才能计算节点指标。
 
@@ -109,7 +109,7 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 告警复核同时输出提交裁决与未完成调查建议。裁决维持原事务门控；建议通过同一结果消息进入主模型、历史和交接，由主模型使用既有任务机制处理。同案件跨窗已展示记录目录在复核请求构建时从查询回执取得，不遍历节点或事件，也不把目录定位当作证据正文。依据恶意执行链评估共享角色时同时考虑可解释的正常行为，避免把缺少独立外联误作无参与依据。
 
-复核预算直接复用主 Agent 的 max_input_tokens 与 max_output_tokens（含思考和最终输出），配置中不再维护独立 output_ratio。生成失败先于业务 schema 判断，同一提案和证据最多两次尝试，保持模型原思考设置。pending_alert_reviews 保存完整未提交提案和处理状态，并进入上下文、历史及恢复快照。跨窗目录复用案件历史查询回执，既有告警来源提供原始交付正文。非阻断措辞修正由 corrections 给出完整 replacement_reason，主模型明确重提完全相同的修正提案时复用裁决，实质变化重新复核；缺少参与证据仍阻断，不能凭措辞降格放行。
+复核预算直接复用主 Agent 的 max_input_tokens 与 max_output_tokens（含思考和最终输出），配置中不再维护独立 output_ratio。生成失败先于业务 schema 判断，同一提案和证据最多两次尝试，保持模型原思考设置。pending_alert_reviews 保存完整未提交提案和处理状态，并进入上下文、历史及恢复快照。跨窗目录复用案件历史查询回执，既有告警来源提供原始交付正文。verdict 为 allow 时非阻断放行，corrections 作为非阻断措辞建议随结果反馈返回主模型；缺少参与证据时返回 needs_evidence 阻断提交，不得仅因不可获取的遥测（文件内容、网络载荷、IP 信誉）孤立拆解并阻断具备联合行为链的提案。
 
 复核输入使用注册工具的原描述和参数合同，并明确数据源不提供的观察类别。issues.next_action 为可执行的现有查询动作或 null；investigation_followups.next_action 必须符合现有查询合同，仍由主模型决定何时调用。原有响应 schema 校验同时检查这些动作，不逐节点增加检查。校验失败的具体反馈进入同一复核的下一次已批准尝试。missing operation 可确定且其他必需字段齐全时，误用反馈给出保留原参数的完整修正 JSON，由模型显式重提。
 
@@ -117,6 +117,6 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 ### 调查处置阶段
 
-`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/context.py` 构造证据作用域、义务增量视图与独立处置输入；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前，复核正式良性结案及切窗时本轮有变化的无告警、无未决任务案件；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
+`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/review_agent.py` 统一承接告警批量复核与案件处置复核，按 `no_alert_review` 与 `no_disposition_review` 两个独立消融开关分别控制；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警发布/更新/撤回由告警复核负责，不标记处置变更）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
 
 先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 alert_review 与主模型配置，不引入独立比例或阻断次数阈值。

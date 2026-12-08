@@ -361,6 +361,14 @@ def model_view(value):
         result.pop("node_uuids", None)
     if result.get("events"):
         result.pop("edge_ids", None)
+    if result.get("kind") == "anomaly":
+        if result.get("template_id") == result.get("detector_id"):
+            result.pop("template_id", None)
+        target = result.get("score_target")
+        if isinstance(target, dict) and result.get("entities") and target.get("granularity") == result.get("granularity"):
+            entity_ids = {row.get("node_uuid") for row in result["entities"] if isinstance(row, dict)}
+            if isinstance(target.get("members"), list) and set(target["members"]) == entity_ids:
+                result.pop("score_target", None)
     # read_detail 的证据包装层与 observation 重复保存同一成员目录。
     # 模型已收到完整实体/事件行时，不再重复列出完全相同的成员 ID；
     # 原始卡、分页、引用资格和持久化记录保持不变。

@@ -119,4 +119,4 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 
 registry.py 只注册合同与执行器；interface.py 定义工具类型、分页与 ref 投影；graph.py 执行组合调查并冻结目录；read.py 分派精确引用读取及已存证据检索；detector.py 查询冻结线索。数据库过滤与批量聚合位于 preprocessing/dataset.py。mini 路由在 agent/tool_route.py，上下文分片与 reviewer 材料在 agent/context.py。已删除 tools/reference.py 及正常画像比较、专用参考生成入口。
 
-调查处置新增职责：`apt_detection_agent/agent/memory/ledger.py` 保存确定性覆盖与义务状态；`apt_detection_agent/prompts/case_disposition.txt` 保存独立处置提示词。调用顺序为实际交付记账 → 隔离预演 → 处置门控/复核 → 普通记忆提交 → 工具执行/窗口推进，继续沿用现有 agent、context、memory 和 event_store 模块。
+独立复核与调查处置职责：`apt_detection_agent/agent/review_agent.py` 统一承接告警批量复核与案件处置复核（由 `no_alert_review` 与 `no_disposition_review` 独立控制）；`apt_detection_agent/agent/memory/ledger.py` 保存确定性覆盖与义务状态；`apt_detection_agent/prompts/alert_review.txt` 与 `case_disposition.txt` 维护复核提示词。调用顺序为实际交付记账 → 隔离预演 → 告警复核 → 处置门控/复核 → 普通记忆提交 → 工具执行/窗口推进。

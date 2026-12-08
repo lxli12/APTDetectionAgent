@@ -180,6 +180,10 @@ def update_alert(memory, case, operation, a, env):
         current = {node["node_uuid"]: deepcopy(node) for node in (prior or {}).get("nodes", [])}
         if len(nodes) != len(set(nodes)) or not set(nodes) <= env.observed_nodes:
             raise PublicValidationError("invalid_alert_nodes")
+        if operation == "publish":
+            for existing_id, existing_alert in memory.alerts.items():
+                if existing_alert["case_id"] == cid and existing_alert["status"] == "active" and set(nodes) <= set(existing_alert["predicted_malicious_nodes"]):
+                    raise PublicValidationError(f'STATE_CONFLICT: active alert "{existing_id}" in this case already covers all proposed nodes; Use manage_alert with "operation":"update" and "alert_id":"{existing_id}" instead of publishing a duplicate alert.')
         if len(removed) != len(set(removed)) or set(removed) & set(nodes) or not set(removed) <= current.keys():
             raise PublicValidationError("INVALID_ARGUMENT: invalid alert removals; Supply distinct current nodes in \"remove_nodes\" and remove any overlap with \"upsert_nodes\".")
         for key in removed:

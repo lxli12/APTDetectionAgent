@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from apt_detection_agent.environment.tools.interface import detail_arguments
-
 import copy
 import json
 from math import isfinite
@@ -11,32 +9,17 @@ from math import isfinite
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apt_detection_agent.agent.interface import Formatter
-from apt_detection_agent.models.messages import load_prompt, chat_messages, conversation_messages, tool_definitions
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
-from apt_detection_agent.environment.tools.interface import model_schema
+from apt_detection_agent.agent.review_agent import AlertReviewConfig
+from apt_detection_agent.environment.tools.interface import detail_arguments, model_schema
 from apt_detection_agent.environment.tools.registry import model_tools
-from apt_detection_agent.utils.configuration import agent_defaults, context_settings, context_budgets, ablation_settings, summary_target_tokens
+from apt_detection_agent.models.messages import chat_messages, conversation_messages, load_prompt, tool_definitions
+from apt_detection_agent.utils.configuration import ablation_settings, agent_defaults, context_budgets, context_settings, summary_target_tokens
 from apt_detection_agent.utils.storage import canonical, digest
 
 
 STATE_RECORD_KEYS = {"notes": "note_id", "alerts": "alert_id", "related_cases": "case_id", "open_questions": "task_id", "nodes": "node_uuid", "obligations": "obligation_id"}
-
-
-class AlertReviewConfig(BaseModel):
-    """冻结告警复核开关与用户批准的生成重试次数。"""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    enabled: bool = Field(default_factory=lambda: agent_defaults()["alert_review"]["enabled"])
-    retry_limit: int = Field(default_factory=lambda: agent_defaults()["alert_review"]["retry_limit"], ge=0)
-
-    @model_validator(mode="before")
-    @classmethod
-    def shared_budget(cls, value):
-        """读取旧冻结配置时移除已撤销的复核比例，预算统一由主调查提供。"""
-        if isinstance(value, dict) and "output_ratio" in value:
-            return {k: v for k, v in value.items() if k != "output_ratio"}
-        return value
 
 
 class CompactionConfig(BaseModel):
@@ -95,7 +78,7 @@ class JSONFormatter:
             state = body["investigation"]
             body["investigation"] = {
                 k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations")
+                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations", "detector_queries")
             }
             if "pages" in state:
                 body["investigation"]["pages"] = state["pages"]
@@ -125,13 +108,14 @@ def decision_view(body):
     observed = state["observation"]
     result = {"action": state.get("latest_action")}
     result.update(copy.deepcopy(observed.get("last_result") or {}))
-    result.setdefault("payload", {})["records"] = state.get("records", [])
-    for key in ("detector_queries",):
-        if key in state:
-            result["payload"][key] = state[key]
+    records = state.get("records", [])
+    records, detector_meta = compact_anomaly_records(records)
+    result.setdefault("payload", {})["records"] = records
+    if detector_meta:
+        result["payload"]["detector_meta"] = detector_meta
     investigation = {
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations")
+        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations", "detector_queries")
     }
     page = result.get("page") or {}
     if page.get("newly_displayed_members") == 0 and page.get("start"):
@@ -147,6 +131,24 @@ def decision_view(body):
         "investigation": investigation,
         "observation": result,
     }
+
+
+
+
+def compact_anomaly_records(records):
+    """提取同批异常卡的公共检测器元数据，消除逐卡重复样板字段。"""
+    if not isinstance(records, list) or len(records) <= 1 or not all(isinstance(r, dict) and r.get("kind") == "anomaly" for r in records):
+        return records, None
+    shared_fields = ("detector_id", "granularity", "anomaly_view", "visible_until_exclusive", "is_anomalous", "threshold", "observation", "known_limits")
+    meta = {}
+    for field in shared_fields:
+        values = [r[field] for r in records if field in r]
+        if len(values) == len(records) and all(v == values[0] for v in values):
+            meta[field] = values[0]
+    if not meta:
+        return records, None
+    compacted = [{k: v for k, v in r.items() if k not in meta} for r in records]
+    return compacted, meta
 
 
 def record_delta(current, previous, identity):
@@ -268,6 +270,7 @@ class ContextBuilder:
         self._history_cache = {}
         self._tool_cache = None
         self.alert_review_enabled = AlertReviewConfig().enabled
+        self.disposition_review_enabled = self.alert_review_enabled
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
@@ -769,7 +772,7 @@ class ContextBuilder:
             rules = load_prompt("history_uncompacted")
         else:
             rules = load_prompt("history_handoff")
-        rules += load_prompt("review_enabled") if self.alert_review_enabled else load_prompt("review_disabled")
+        rules += load_prompt("review_enabled") if (self.alert_review_enabled or self.disposition_review_enabled) else load_prompt("review_disabled")
         collections = ", ".join(f"{field} by {key}" for field, key in STATE_RECORD_KEYS.items() if field != "nodes")
         protocol = load_prompt("state_protocol").replace("{{collections}}", collections)
         return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
@@ -874,182 +877,6 @@ class ContextBuilder:
                 return None
             count //= self.compaction["batch_shrink_factor"]
         return None
-
-    def build_case_disposition(self, memory, case_ids, data_scope, query_contracts):
-        """为结案及切窗构造独立证据视图，不沿用主模型私有推理。"""
-        proposals, coverage, refs, source_queries = [], {}, set(), set()
-        for cid in case_ids:
-            case = memory.cases[cid]
-            notes = [copy.deepcopy(row) for row in memory.notes.values() if row["case_id"] == cid]
-            tasks = [copy.deepcopy(row) for row in memory.tasks.values() if row["case_id"] == cid]
-            obligations = [row for row in memory.ledger.visible_obligations() if row["case_id"] == cid]
-            rows = memory.ledger.coverage(cid, unreviewed=True)
-            reviewed_alerts = memory.ledger.approved_alerts(memory, cid)
-            refs.update(key for alert in reviewed_alerts for key in alert["evidence_refs"])
-            refs.update(memory.case_record_ids(cid))
-            refs.update(key for row in rows for key in row["record_ids"])
-            for row in [case, *notes, *tasks, *obligations]:
-                for source in row.get("sources", row.get("basis_sources", row.get("conclusion_sources", []))):
-                    if "record_id" in source:
-                        refs.add(source["record_id"])
-                    elif "query_ref" in source:
-                        key = source["query_ref"]
-                        source_queries.add(key)
-                        refs.update(memory.ledger["coverage"].get(key, {}).get("record_ids", []))
-            proposals.append({"case": copy.deepcopy(case), "notes": notes, "tasks": tasks, "reviewed_alerts": reviewed_alerts,
-                              "reviewed_delivery_count": memory.ledger["reviewed_delivery_counts"].get(cid, 0),
-                              "obligations": obligations})
-            coverage[cid] = rows
-        deliveries = memory.evidence_deliveries(refs)
-        record_ids = sorted(refs & memory.presented_records)
-        query_ids = sorted(({row["call_id"] for rows in coverage.values() for row in rows} | source_queries) & memory._query_receipts.keys())
-        sources = []
-        for name, ids in (("record_id", record_ids), ("query_ref", query_ids)):
-            if ids:
-                sources.append({"type": "object", "properties": {name: {"enum": ids}}, "required": [name], "additionalProperties": False})
-        action_schema = model_schema([{"name": name, "parameters": copy.deepcopy(contract["parameters"])} for name, contract in query_contracts.items()])["properties"]["action"]
-        obligation = {
-            "type": "object", "properties": {
-                "question": {"type": "string", "minLength": 1},
-                "decision_relevance": {"type": "string", "minLength": 1},
-                "basis_sources": {"type": "array", "items": {"anyOf": sources}, "minItems": 1},
-                "completion_kind": {"enum": ["action", "judgment"]},
-                "next_action": {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]},
-            }, "required": ["question", "decision_relevance", "basis_sources", "completion_kind", "next_action"], "additionalProperties": False,
-        }
-        result = {"type": "object", "properties": {
-            "case_id": {"enum": case_ids}, "verdict": {"enum": ["allow", "needs_evidence"]},
-            "reason": {"type": "string", "minLength": 1}, "obligations": {"type": "array", "items": obligation},
-        }, "required": ["case_id", "verdict", "reason", "obligations"], "additionalProperties": False}
-        obligation_ids = [row["obligation_id"] for row in memory.ledger.visible_obligations() if row["case_id"] in case_ids and row["status"] == "open"]
-        releases = {"type": "array", "items": {"type": "object", "properties": {
-            "obligation_id": {"enum": obligation_ids}, "reason": {"type": "string", "minLength": 1},
-            "basis_sources": {"type": "array", "items": {"anyOf": sources}, "minItems": 1},
-        }, "required": ["obligation_id", "reason", "basis_sources"], "additionalProperties": False}} if obligation_ids else {"type": "array", "maxItems": 0}
-        result["properties"]["release_obligations"] = releases
-        result["required"].append("release_obligations")
-        schema = {"type": "object", "properties": {"cases": {"type": "array", "items": result, "minItems": len(case_ids), "maxItems": len(case_ids)}},
-                  "required": ["cases"], "additionalProperties": False, "$defs": {"investigation_action": action_schema}}
-        body = {"proposals": proposals, "coverage": coverage, "evidence_deliveries": deliveries,
-                "data_scope": data_scope, "query_contracts": query_contracts}
-        messages = chat_messages(load_prompt("case_disposition").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema), body)
-        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
-        limits = context_budgets(context_settings())
-        return {"purpose": "case_disposition", "messages": messages, "body": body, "decision_schema": schema,
-                "serialized_token_count": count, "token_budget": self.token_budget,
-                "max_output_tokens": self.model_context.get("max_output_tokens", limits["max_output_tokens"])}
-
-    def case_disposition_retry(self, context, feedback):
-        """只修正独立处置响应合同，不把失败生成当作证据裁决。"""
-        retry = load_prompt("case_disposition").partition("--- RETRY ---")[2].replace("{{error}}", feedback)
-        messages = [*context["messages"], {"role": "user", "content": retry}]
-        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
-        return {**context, "messages": messages, "serialized_token_count": count}
-
-    def build_alert_review(self, memory, proposals, data_scope, query_contracts):
-        """仅为告警级提案收集实际交付来源，不展开后台卡片或未读成员。"""
-        wanted = {source["record_id"] for proposal in proposals for node in proposal["review_nodes"] for source in node["sources"]}
-        prior_sources = {
-            source["record_id"] for proposal in proposals
-            for node in memory.alerts.get(proposal["alert_id"], {}).get("nodes", [])
-            for source in node["sources"]
-        }
-        deliveries = memory.evidence_deliveries(wanted | prior_sources)
-        body = {"query_contracts": query_contracts, "data_scope": data_scope, "proposals": proposals, "evidence_deliveries": deliveries, "authority": "Proposed reasons are unverified assessments. Only the supplied original deliveries establish observed facts. A missing body is not permission to reconstruct it from backend candidates."}
-        cases = {proposal["case_id"] for proposal in proposals}
-        related = {}
-        for index, query in enumerate(memory.queries):
-            if query.get("case_id") in cases and query.get("status") == "ok":
-                arguments = (query.get("resolved_action") or {}).get("arguments", query.get("arguments", {}))
-                locator = {"call_id": query.get("call_id"), "tool_name": query.get("tool"),
-                           "scope": {k: arguments[k] for k in ("operation", "node_uuid", "time", "time_range", "direction", "relation_types") if k in arguments}}
-                for record_id in query.get("displayed_record_ids", []):
-                    related[record_id] = (index, locator)
-        directory = {}
-        for record_id, (index, locator) in related.items():
-            group = directory.setdefault(index, {**locator, "submitted_record_ids": [],
-                                                  "record_reads": []})
-            group["record_reads"].append({"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": record_id}}})
-            if record_id in wanted:
-                group["submitted_record_ids"].append(record_id)
-        body["delivered_record_directory"] = list(directory.values())
-        body["directory_scope"] = "Records actually displayed across released windows for the proposed cases, grouped by original query. record_reads contains exact read_detail actions for original IDs; submitted_record_ids marks those cited in this proposal. Choose relevant IDs to read. Directory entries are locators, not evidence bodies."
-        nodes = sorted({node["node_uuid"] for proposal in proposals for node in proposal["review_nodes"]})
-        issue = {"type": "object", "properties": {"node_uuid": {"enum": nodes}, "reason": {"type": "string", "minLength": 1}, "issue_type": {"enum": ["participation", "claim_precision"]}, "next_step": {"type": "string", "minLength": 1}, "gap_type": {"enum": ["queryable", "uncited_record", "unavailable"]}, "missing_evidence": {"type": "string", "minLength": 1}}, "required": ["node_uuid", "reason", "issue_type", "gap_type", "missing_evidence", "next_step"], "additionalProperties": False}
-        schema = {"type": "object", "properties": {"verdict": {"enum": ["allow", "needs_evidence"]}, "reason": {"type": "string", "minLength": 1}, "issues": {"type": "array", "items": issue}}, "required": ["verdict", "reason", "issues"], "additionalProperties": False,
-                  "oneOf": [{"properties": {"verdict": {"const": "allow"}, "issues": {"maxItems": 0}}}, {"properties": {"verdict": {"const": "needs_evidence"}, "issues": {"minItems": 1}}}]}
-        schema["properties"]["investigation_followups"] = {
-            "type": "array", "items": {
-                "type": "object", "properties": {
-                    "case_id": {"enum": sorted(cases)},
-                    "basis_record_ids": {"type": "array", "items": {"enum": sorted(wanted | prior_sources | related.keys())}, "minItems": 1},
-                    "question": {"type": "string", "minLength": 1},
-                    "next_step": {"type": "string", "minLength": 1},
-                },
-                "required": ["case_id", "basis_record_ids", "question", "next_step"], "additionalProperties": False,
-            },
-        }
-        schema["required"].append("investigation_followups")
-        schema["properties"]["corrections"] = {
-            "type": "array", "items": {
-                "type": "object", "properties": {
-                    "node_uuid": {"enum": nodes}, "reason": {"type": "string", "minLength": 1},
-                    "replacement_reason": {"type": "string", "minLength": 1},
-                },
-                "required": ["node_uuid", "reason", "replacement_reason"], "additionalProperties": False,
-            },
-        }
-        schema["required"].append("corrections")
-        schema["properties"]["assessment"] = {
-            "type": "object", "properties": {
-                "observed_chain": {"type": "string", "minLength": 1},
-                "attack_basis": {"type": "array", "items": {
-                    "type": "object", "properties": {
-                        "basis_record_ids": {"type": "array", "items": {"enum": sorted(wanted | prior_sources)}, "minItems": 1},
-                        "finding": {"type": "string", "minLength": 1},
-                    }, "required": ["basis_record_ids", "finding"], "additionalProperties": False,
-                }},
-                "alternative_and_limits": {"type": "string", "minLength": 1},
-            }, "required": ["observed_chain", "attack_basis", "alternative_and_limits"], "additionalProperties": False,
-        }
-        schema["required"].append("assessment")
-        schema["oneOf"][0]["properties"]["assessment"] = {"properties": {"attack_basis": {"minItems": 1}}}
-        schema["$defs"] = {
-            "investigation_action": model_schema([
-                {"name": name, "parameters": copy.deepcopy(contract["parameters"])}
-                for name, contract in query_contracts.items()
-            ])["properties"]["action"]
-        }
-        for tool in schema["$defs"]["investigation_action"]["oneOf"]:
-            if tool["properties"]["tool_name"].get("const") == "read_detail":
-                reference = tool["properties"]["arguments"]["properties"]["ref"]
-                reference["oneOf"] = [
-                    {"type": "object", "properties": {"kind": {"const": "record"}, "id": {"enum": sorted(wanted | prior_sources | related.keys())}},
-                     "required": ["kind", "id"], "additionalProperties": False},
-                    *[{**branch, "properties": {**branch["properties"], "kind": {"enum": [kind for kind in branch["properties"]["kind"].get("enum", []) if kind != "record"]}}}
-                      if "enum" in branch["properties"]["kind"] else branch
-                      for branch in reference["oneOf"]],
-                ]
-        action = {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]}
-        issue["properties"]["next_action"] = action
-        issue["required"].append("next_action")
-        followup = schema["properties"]["investigation_followups"]["items"]
-        followup["properties"]["next_action"] = {"$ref": "#/$defs/investigation_action"}
-        followup["required"].append("next_action")
-        limits = context_budgets(context_settings())
-        output = self.model_context.get("max_output_tokens", limits["max_output_tokens"])
-        input_limit = self.token_budget
-        messages = chat_messages(load_prompt("alert_review").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema), body)
-        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
-        return {"purpose": "alert_review", "messages": messages, "body": body, "decision_schema": schema,
-                "serialized_token_count": count, "token_budget": input_limit, "max_output_tokens": output}
-
-    def alert_review_retry(self, context, feedback):
-        """将已有输出校验错误反馈给复核模型，不改动原提案和证据包。"""
-        retry = load_prompt("alert_review").partition("--- RETRY ---")[2].replace("{{error}}", feedback)
-        messages = [*context["messages"], {"role": "user", "content": retry}]
-        count = self.message_counter(messages) if self.message_counter else self.count(canonical(messages))
-        return {**context, "messages": messages, "serialized_token_count": count}
 
     @property
     def compaction_input_limit(self):
@@ -1175,7 +1002,7 @@ def history_view(memory, last, disabled, cache=None, *, keep_recent=None):
 def clear_history_result(query):
     """把已消费成功查询改为可回读目录，保留原生消息配对和原始范围。"""
     if query.get("status") != "ok" or query.get("tool") not in {
-        "query_detector", "query_entity_events", "read_audit_events", "read_detail", "search_observed_entities",
+        "query_detector", "query_entity_events", "read_audit_events", "read_detail", "search_observed_entities", "read_memory",
     }:
         return query["messages"]
     messages = []
@@ -1203,14 +1030,15 @@ def clear_history_result(query):
                              "shown_nodes": len(record.get("node_uuids", [])), "shown_events": len(record.get("edge_ids", [])),
                              "page": record.get("page", {}),
                              "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": key}}}})
-        projected = {key: value for key, value in payload.items() if key not in {"records", "events", "entities", "neighbors", "scores", "node_uuids", "edge_ids"}}
+        cleared_fields = {"records", "events", "entities", "neighbors", "scores", "node_uuids", "edge_ids", "overview", "lineage", "peers", "distribution", "detector_queries", "detector_meta"}
+        projected = {key: value for key, value in payload.items() if key not in cleared_fields}
         projected.update(records=locators, history_body="cleared_after_delivery")
         fragment = projected.get("fragment")
         if isinstance(fragment, dict) and "json_text" in fragment:
             projected["fragment"] = {key: value for key, value in fragment.items() if key != "json_text"}
             projected["fragment"]["shown_characters"] = len(fragment["json_text"])
-        for key in ("events", "entities", "neighbors", "scores", "node_uuids", "edge_ids"):
-            if key in payload:
+        for key in ("events", "entities", "neighbors", "scores", "node_uuids", "edge_ids", "distribution"):
+            if key in payload and isinstance(payload[key], list):
                 projected[key + "_count"] = len(payload[key])
         body = {**body, "observation": {**observed, "payload": projected}}
         messages.append({**message, "content": canonical(body)})

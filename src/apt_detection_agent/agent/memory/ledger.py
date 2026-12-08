@@ -139,7 +139,8 @@ class InvestigationLedger(dict):
         for source in sources:
             if "record_id" in source:
                 key = source["record_id"]
-                records.append({"record_id": key, **copy.deepcopy(memory.presented_members.get(key, {}))})
+                members = memory.presented_members.get(key, {})
+                records.append({"record_id": key, "displayed_nodes": len(members.get("node_uuids", [])), "displayed_events": len(members.get("edge_ids", []))})
                 calls.update(self["record_calls"].get(key, []))
             elif "query_ref" in source:
                 calls.add(source["query_ref"])

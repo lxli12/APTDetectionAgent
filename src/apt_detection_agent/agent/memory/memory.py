@@ -97,12 +97,15 @@ class MemoryController:
                 raise ContractError("decision_id_reused_with_different_memory_operations")
             return
         before = self.snapshot()
-        affected_cases = set()
+        affected_cases, disposition_cases = set(), set()
         try:
             for index, op in enumerate(operations):
                 try:
                     self._refs(op, context_ids)
-                    affected_cases.update(apply_public(self, op, env))
+                    touched = apply_public(self, op, env)
+                    affected_cases.update(touched)
+                    if op.op != "manage_alert":
+                        disposition_cases.update(touched)
                 except (ContractError, PublicValidationError) as exc:
                     raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]" if len(operations) > 1 else None) from exc
                 self.version += 1
@@ -112,7 +115,7 @@ class MemoryController:
                     list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
                 )
             self._publish_views(decision_id, env.visible_until, affected_cases)
-            self.ledger.touch(affected_cases)
+            self.ledger.touch(disposition_cases)
             self.committed_decisions[decision_id] = operation_hash
             if operations:
                 self.provisional_snapshots.append(
