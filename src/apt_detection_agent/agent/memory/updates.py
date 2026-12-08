@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from apt_detection_agent.agent.memory.records import IncidentAlert, material_member
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, IncidentAlert, material_member
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
 from apt_detection_agent.utils.storage import digest
 
@@ -56,9 +56,14 @@ def update_case(memory, case, operation, a, env):
         if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
             raise PublicValidationError("STATE_CONFLICT: the case has unresolved tasks; Finish or explicitly cancel its unresolved tasks before closing it.")
         source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
-        if a["outcome"] == "malicious" and not any(x["case_id"] == cid and x["status"] == "active" for x in memory.alerts.values()):
+        active_alerts = sorted(aid for aid, x in memory.alerts.items() if x["case_id"] == cid and x["status"] == "active")
+        if a["outcome"] == "malicious" and not active_alerts:
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
+            )
+        if a["outcome"] == "benign" and active_alerts:
+            raise PublicValidationError(
+                f'STATE_CONFLICT: case "{cid}" still has active alert(s) {", ".join(active_alerts)}; Retract active alerts with "manage_alert" ("operation":"retract") before closing this case as benign.'
             )
         case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
     memory.ledger.transition(cid, operation, a.get("outcome"), a.get("conclusion"))
@@ -228,7 +233,11 @@ def update_alert(memory, case, operation, a, env):
         case["report_number"] = 1 + max((c.get("report_number", 0) for c in memory.cases.values()), default=0)
     memory.alerts[aid] = alert
     memory.alert_history.append(deepcopy(alert))
-    case["status"] = "alerted" if operation != "retract" else "investigating"
+    has_active = any(x["case_id"] == cid and x["status"] == "active" for x in memory.alerts.values())
+    if operation != "retract":
+        case["status"] = "alerted"
+    elif case["status"] not in CLOSED_CASE_STATUSES:
+        case["status"] = "alerted" if has_active else "investigating"
     case["provisional_malicious_nodes"] = sorted(
         {n for x in memory.alerts.values() if x["case_id"] == cid and x["status"] == "active" for n in x["predicted_malicious_nodes"]}
     )

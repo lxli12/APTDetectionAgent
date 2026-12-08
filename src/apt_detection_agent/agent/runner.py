@@ -79,8 +79,8 @@ class LoopControl:
         return self.identical_rejection_count >= budgets.consecutive_rejection_reminder_interval
 
     def blocked_tool(self, budgets):
-        """达到复读阈值时返回需临时暂停一步的工具名，从不屏蔽 advance_time。"""
-        if self.identical_loop_triggered(budgets) and self.last_rejected_tool and self.last_rejected_tool != "advance_time":
+        """达到复读阈值时返回需临时暂停一步的工具名，从不屏蔽 advance_time 或 query_detector。"""
+        if self.identical_loop_triggered(budgets) and self.last_rejected_tool and self.last_rejected_tool not in {"advance_time", "query_detector"}:
             return self.last_rejected_tool
         return None
 

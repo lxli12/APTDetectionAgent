@@ -100,6 +100,7 @@ def process_overview(env, call, call_id):
             if isinstance(entry, dict) and entry.get("nodes"):
                 ref = entry.get("result_ref") or entry["read"]["arguments"]["ref"]["id"]
                 entry["preview"] = member_preview(env.overview_groups[ref]["members"], preview_limit)
+                env.observed_nodes.update(row["node_uuid"] for row in entry["preview"])
         saved["overview"] = overview
     overview = saved["overview"]
     payload, page, cards, anomalies = group_page(env, call, call_id, overview["flow_distribution"]["result_ref"])

@@ -342,7 +342,7 @@ class APTDetectionAgent:
                 else:
                     run.loop_control.record_rejection()
                 result = env.last_result
-                recorder.append("validation_error", {"error_type": type(exc).__name__, "error": public_validation_error(exc)}, parent)
+                recorder.append("validation_error", {"error_type": type(exc).__name__, "error": error}, parent)
             else:
                 if stage == "policy" and self.policy.last_raw_response is not None:
                     recorder.append(

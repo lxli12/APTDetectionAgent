@@ -941,7 +941,7 @@ def detector_discovery(memory, observation):
             state[key]["delivery_page"] = query["page"]
     overlaps = overview.get("cross_detector_overlaps", [])
     if overlaps:
-        limit = agent_defaults()["tool_limits"]["read_detail"]["record_members_per_page"]
+        limit = (observation.get("tool_limits") or agent_defaults()["tool_limits"])["read_detail"]["record_members_per_page"]
         state["cross_detector_overlaps"] = overlaps[:limit]
         if len(overlaps) > limit:
             state["cross_detector_overlap_total"] = len(overlaps)
