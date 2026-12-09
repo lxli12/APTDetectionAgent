@@ -305,7 +305,7 @@ def default_registry(limits=None, partition=None):
                                "path": {"type": "array", "items": {"anyOf": [STRING, {"type": "integer", "minimum": 0}]}},
                                "offset": {"type": "integer", "minimum": 0}}, ("kind", "id")),
             ]}}, ("ref",)),
-            "Read one frozen reference exactly. Copy a returned read action. record reads EV/ANOM members, event reads an observed event, group reads a frozen member directory or raw result, page continues its original frozen query, and fragment reads serialized JSON with optional path and character offset. No relevance selection or new entity search occurs. Use read_memory operation=evidence to search saved evidence by node_uuid.",
+            "Read one frozen reference exactly. Copy a returned read action. record reads EV/ANOM members, event reads an observed event, group reads a frozen member directory or raw result, page continues its original frozen query, and fragment reads serialized JSON with optional path and character offset. same_content_as marks an identical earlier delivery and preserves its read locator, not proof of further investigation. No relevance selection or new entity search occurs. Use read_memory operation=evidence to search saved evidence by node_uuid.",
         ),
         "read_memory": (
             "memory_read",
