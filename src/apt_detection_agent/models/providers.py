@@ -6,7 +6,7 @@ import time
 
 from apt_detection_agent.models.configuration import history_reasoning_policy
 from apt_detection_agent.models.messages import STRUCTURED_PURPOSES, grammar_schema, tools_for_context
-from apt_detection_agent.models.templates import history_reasoning_messages, template_messages, template_options, tool_argument_messages
+from apt_detection_agent.models.templates import history_reasoning_messages, local_template_messages, template_options, tool_argument_messages
 
 
 def provider_generation_usage(usage):
@@ -45,7 +45,7 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
         response_format = {"response_format": {"type": "json_schema", "json_schema": {"name": context["purpose"], "schema": schema}}}
     return {
         "model": model,
-        "messages": template_messages(context["messages"], serialized_arguments=True),
+        "messages": local_template_messages(context["messages"], serialized_arguments=True, wire=True),
         **sampling_options(temperature, generation, non_thinking_generation, template_options(options, context.get("thinking")).get("enable_thinking", True)),
         "max_tokens": context.get("max_output_tokens", max_tokens),
         "seed": seed,

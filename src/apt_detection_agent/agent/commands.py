@@ -150,7 +150,7 @@ def agent_setup_main(argv=None):
         if command in {"prepare", "run"}:
             sub.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS, help="关闭一个组件；重复该选项可同时关闭多个组件")
             sub.add_argument("--thinking", choices=("on", "off"))
-            sub.add_argument("--reasoning-effort", choices=("low", "high", "max"))
+            sub.add_argument("--reasoning-effort", choices=("low", "medium", "high", "max", "xhigh"))
             sub.add_argument("--set", dest="overrides", action="append", default=[])
             sub.add_argument("--detector-gpu", type=int, help="本次所有原生检测器使用的物理 GPU 编号；run 中实际启动检测器时必填")
         if command in {"check-model", "run", "serve-model"}:

@@ -28,7 +28,7 @@ models:
         temperature: 0.0
         top_p: 0.95
       generation_options:
-        # Flash 官方默认思考强度；思考模式不发送无效的温度参数。
+        # 官方档位为 low/high/max，中档取 high（medium 是映射到 high 的兼容别名）。
         reasoning_effort: high
         top_p: 0.95
       version_evidence:
@@ -74,7 +74,8 @@ models:
         top_p: 0.95
       # GLM-5.3 始终启用思考，输出预算同时覆盖思考与回答。
       generation_options:
-        reasoning_effort: max
+        # 官方档位为 low/high/max，中档取 high；GLM-5.3 不支持 medium。
+        reasoning_effort: high
         top_p: 0.95
       version_evidence:
         source_url: https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
@@ -155,6 +156,10 @@ models:
         max_num_seqs: 1
         # 分块预填充每步调度token额度，不是总context容量。
         max_num_batched_tokens: 8192
+        # 本地Qwen统一使用模型自带MTP层做投机解码；1个draft token。
+        speculative_config:
+          method: mtp
+          num_speculative_tokens: 1
         enable_prefix_caching: true
         # Qwen3.5混合状态缓存采用官方recipe说明的align模式。
         mamba_cache_mode: align
@@ -187,16 +192,25 @@ models:
       non_thinking_generation_options:
         temperature: 0.0
         top_p: 0.95
+  qwen3.8-27b:
+    <<: *local_model
+    policy:
+      <<: *qwen35_policy
+      base_model_path: '@models.qwen38_27b'
+      # 本地模板原生思考档位；项目默认取中档 medium，不伪造 high。
+      reasoning_effort_levels: [low, medium, xhigh]
+    context:
+      tokenizer:
+        chat_template_kwargs:
+          enable_thinking: true
+          reasoning_effort: medium
+          # 与Qwen3.5一致，只保留当前user轮次的思考，旧轮次不携带。
+          preserve_thinking: false
   qwen3.5-9b:
     <<: *local_model
     policy:
       <<: *qwen35_policy
       base_model_path: '@models.student'
-  qwen3.5-35b-a3b:
-    <<: *local_model
-    policy:
-      <<: *qwen35_policy
-      base_model_path: '@models.qwen35_35b'
   qwen3.5-4b:
     <<: *local_model
     policy:

@@ -5,6 +5,13 @@ from .feedback import ContractError
 from .interface import parse_page_token, query_state, result_page
 from apt_detection_agent.environment.windows import Visibility
 
+def _entity_type_mismatch_error(op: str, required: str, node_uuid: str, actual_type: str) -> ContractError:
+    rec = {"subject": '"process_overview"', "file": '"file_lineage"', "netflow": '"flow_peers"'}.get(actual_type, '"timeline"')
+    return ContractError(
+        f'INVALID_ARGUMENT: {op} requires a {required}, but "{node_uuid}" has node_type="{actual_type}"; '
+        f'Use {rec} (or "timeline") for this node instead.'
+    )
+
 from apt_detection_agent.agent.memory.records import EvidenceCard
 from apt_detection_agent.preprocessing.events import event_view
 from apt_detection_agent.utils.storage import canonical, digest
@@ -50,8 +57,9 @@ def process_overview(env, call, call_id):
     """冻结同范围的成员、代表事件和操作子组，首屏展示可下钻通信分布。"""
     args = call.arguments
     seed = args["node_uuid"]
-    if env.adapter.node_attributes(seed).node_type != "subject":
-        raise ContractError("INVALID_ARGUMENT: process_overview requires a process; Use \"process_overview\" with a process \"node_uuid\", \"file_lineage\" for a file, or \"flow_peers\" for a flow.")
+    actual_type = env.adapter.node_attributes(seed).node_type
+    if actual_type != "subject":
+        raise _entity_type_mismatch_error("process_overview", "process (subject)", seed, actual_type)
     saved = query_state(env, {"operation": "process_overview", "node_uuid": seed, "time_range": args["time_range"]})
     if "overview" not in saved:
         groups = {"children": {}, "flows": {}, "files": {}}
@@ -111,8 +119,9 @@ def file_lineage(env, call, call_id):
     """分别冻结文件写入者、执行者及执行后双向通信，避免事件组合膨胀。"""
     args = call.arguments
     seed, interval = args["node_uuid"], args["time_range"]
-    if env.adapter.node_attributes(seed).node_type != "file":
-        raise ContractError('INVALID_ARGUMENT: file_lineage requires a file; Supply an observed file "node_uuid".')
+    actual_type = env.adapter.node_attributes(seed).node_type
+    if actual_type != "file":
+        raise _entity_type_mismatch_error("file_lineage", "file", seed, actual_type)
     saved = query_state(env, args)
     if "lineage" not in saved:
         rows = list(env.adapter.batch_activity(env.query_visible, interval, {seed: interval["start"]}))
@@ -135,8 +144,9 @@ def flow_peers(env, call, call_id):
     if "peers" not in saved:
         if "node_uuid" in args:
             seeds = {args["node_uuid"]: interval["start"]}
-            if env.adapter.node_attributes(args["node_uuid"]).node_type != "netflow":
-                raise ContractError('INVALID_ARGUMENT: flow_peers requires a netflow; Supply a flow "node_uuid" or "dst_addr" and "dst_port".')
+            actual_type = env.adapter.node_attributes(args["node_uuid"]).node_type
+            if actual_type != "netflow":
+                raise _entity_type_mismatch_error("flow_peers", "netflow", args["node_uuid"], actual_type)
         else:
             seeds = {uuid: interval["start"] for uuid in env.adapter.endpoint_flows(
                 env.query_visible, interval, args["dst_addr"], args["dst_port"])}

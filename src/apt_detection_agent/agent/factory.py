@@ -244,8 +244,21 @@ def resolve_context(config, policy_config, tokenizer=None, model=None, **compone
             tokenizer = AutoTokenizer.from_pretrained(name, revision=token_options.get("revision"), trust_remote_code=False)
         name = getattr(tokenizer, "name_or_path", token_options.get("name", "local"))
         kwargs = token_options.get("chat_template_kwargs", defaults["tokenizer"]["chat_template_kwargs"])
-        if model is not None and (set(kwargs) != {"enable_thinking"} or type(kwargs["enable_thinking"]) is not bool):
-            raise ValueError("local context template requires boolean enable_thinking")
+        if model is not None:
+            allowed = {"enable_thinking"}
+            levels = policy_config.get("reasoning_effort_levels") or ()
+            if "reasoning_effort" in kwargs:
+                allowed.add("reasoning_effort")
+                if kwargs["reasoning_effort"] not in levels:
+                    raise ValueError("local context reasoning_effort must be declared by the model")
+            if "preserve_thinking" in kwargs:
+                if not levels:
+                    raise ValueError("local context preserve_thinking requires declared reasoning effort")
+                allowed.add("preserve_thinking")
+                if type(kwargs["preserve_thinking"]) is not bool:
+                    raise ValueError("local context preserve_thinking must be boolean")
+            if set(kwargs) - allowed or type(kwargs.get("enable_thinking")) is not bool:
+                raise ValueError("local context template requires boolean enable_thinking and declared reasoning effort")
         if getattr(tokenizer, "chat_template", None):
 
             def counter(messages, thinking=None, tools=None):

@@ -534,7 +534,7 @@ KV缓存不能任意从正文中挑选片段并拼装。精确前缀一致才可
 | 混合缓存限制 | 注意力KV与循环状态必须匹配同一前缀位置；align等模式依赖可恢复状态检查点和块对齐，不能只命中注意力KV就直接复用；命中率可能低于文本公共前缀比例 |
 | 版本差异 | recipe仍提示混合prefix实验性，最新引擎又在演进；应以将要安装的固定版本核对，不照搬最新flag到旧环境 |
 | 资源边界 | 缓存池必须给同卡检测器留余量，只能使用指定设备；不使用示例中的所有GPU配置 |
-| Qwen3.8补充 | ms-swift4.6文档称其模板支持xhigh/medium/low，与Qwen3.5只有thinking开关不同；当前通用local路径未据此完成3.8强度适配，需实际模型与模板验证 |
+| Qwen3.8补充 | 模型模板支持xhigh/medium/low；本地注册表由`policy.reasoning_effort_levels`声明，默认`medium`，CLI `--reasoning-effort`按模型校验；实际权重与模板仍需在服务器验证 |
 
 资料：[ms-swift4.6 Qwen系列实践](https://swift.readthedocs.io/en/v4.6/BestPractices/Qwen3_8-Best-Practice.html)、[vLLM混合缓存设计](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager/)。不以模型可导入代替CUDA生成及完整实验验证，不在学校服务器反复访问GitHub或Hugging Face安装依赖。
 

@@ -79,9 +79,9 @@ bash scripts/run_agent.sh run \
   --exp_name qwen_full --llm-gpu 4 --detector-gpu 5
 ```
 
-模型默认路径只在路径配置维护。首次prepare／run可用`--thinking on|off`和真实支持的`--reasoning-effort`设置模型行为；不为只有开关的本地Qwen3.5伪造强度档位。
+模型默认路径只在路径配置维护。首次prepare／run可用`--thinking on|off`和模型真实支持的`--reasoning-effort`设置模型行为。本地Qwen3.5只有思考开关；Qwen3.8-27B的原生档位为`low`、`medium`、`xhigh`，项目默认中档`medium`，不伪造`high`。本地Qwen默认启用模型自带MTP（`num_speculative_tokens: 1`）；旧实验配置不含该字段，不会自动启用。
 
-本地模型统一使用vLLM，默认由项目自动启动单卡服务；`policy.vllm.tensor_parallel_size`可配置TP，`--llm-gpu 5 6`明确指定分片物理卡。跨实验共享mini-agent时配置`service_url`，使用独立`serve-model`命令启动一次；调查只连接服务。三卡双实验完整流程见[开发说明](docs/development.md#三卡双实验与共享mini-agent)。默认自管单卡示例：
+本地模型统一使用vLLM，默认由项目自动启动单卡服务；`policy.vllm.tensor_parallel_size`可配置TP，`--llm-gpu 5 6`明确指定分片物理卡。跨实验共享mini-agent时配置`service_url`，使用独立`serve-model`命令启动一次；调查只连接服务。三卡调查完整流程见[开发说明](docs/development.md#三卡调查与共享mini-agent)。默认自管单卡示例：
 
 ```bash
 bash scripts/run_agent.sh prepare \

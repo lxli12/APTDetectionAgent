@@ -71,16 +71,41 @@ def history_reasoning_messages(messages, policy):
 def template_messages(messages, *, training=False, serialized_arguments=False):
     """按Qwen用户轮次转换思考，HTTP使用字符串参数，模板使用对象参数。"""
     result = tool_argument_messages(messages, serialized=serialized_arguments)
-    for message in result:
+    last_user = max((i for i, m in enumerate(result) if m.get("role") == "user"), default=-1)
+    for index, message in enumerate(result):
         if message.get("role") != "assistant":
             continue
         if training:
             message["loss"] = False
-        message.pop("reasoning_content", None)
-        message.pop("reasoning", None)
+        if index < last_user:
+            message.pop("reasoning_content", None)
+            message.pop("reasoning", None)
+            content = message.get("content") or ""
+            if isinstance(content, str) and "</think>" in content:
+                message["content"] = content.split("</think>")[-1].lstrip("\n")
+        else:
+            reasoning = message.pop("reasoning", None)
+            if message.get("reasoning_content") is None and reasoning is not None:
+                message["reasoning_content"] = reasoning
+    return result
+
+
+def local_template_messages(messages, *, serialized_arguments=False, wire=False):
+    """转换本地vLLM输入；wire使用API的reasoning字段，否则使用模板的reasoning_content。"""
+    result = tool_argument_messages(messages, serialized=serialized_arguments)
+    for message in result:
+        if message.get("role") != "assistant":
+            continue
+        reasoning = message.pop("reasoning_content", None)
+        reasoning = message.pop("reasoning", None) or reasoning
         content = message.get("content") or ""
         if isinstance(content, str) and "</think>" in content:
-            message["content"] = content.split("</think>")[-1].lstrip("\n")
+            prefix, _, content = content.partition("</think>")
+            reasoning = reasoning or prefix.split("<think>")[-1].lstrip("\n")
+            message["content"] = content.lstrip("\n")
+        if reasoning:
+            # vLLM只从请求的reasoning字段派生模板变量reasoning_content；直接传后者会被丢弃。
+            message["reasoning" if wire else "reasoning_content"] = reasoning
     return result
 
 
@@ -92,7 +117,7 @@ def template_options(options, thinking=None):
 def render_chat(tokenizer, messages, options, *, tokenize, tools=None, local=True):
     """本地Qwen复用发送转换；云服务计数仅使用相应分词器的官方模板。"""
     return tokenizer.apply_chat_template(
-        template_messages(messages) if local else tool_argument_messages(messages),
+        local_template_messages(messages) if local else tool_argument_messages(messages),
         tools=tools or [],
         tokenize=tokenize,
         add_generation_prompt=True,

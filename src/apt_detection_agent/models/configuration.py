@@ -15,17 +15,27 @@ def history_reasoning_policy(model):
 
 
 def configure_thinking(settings, thinking=None, effort=None):
-    """首次运行前绑定真实模型支持的思考选项，不为本地模型伪造强度。"""
+    """首次运行前绑定真实模型支持的思考选项，不伪造未声明的强度档位。"""
     if thinking not in {None, "on", "off"}:
         raise ValueError("INVALID_ARGUMENT: thinking must be on or off.")
     policy = settings["policy"]
     local = policy.get("kind", "api") == "local"
     glm = str(policy.get("wire_model", policy.get("model", ""))).lower().startswith("glm-5.3")
     if local:
+        kwargs = settings["context"]["tokenizer"]["chat_template_kwargs"]
+        levels = policy.get("reasoning_effort_levels") or ()
         if effort is not None:
-            raise ValueError("UNAVAILABLE: local Qwen supports a thinking switch, not reasoning-effort levels.")
+            if not levels:
+                raise ValueError("UNAVAILABLE: local Qwen supports a thinking switch, not reasoning-effort levels.")
+            if effort not in levels:
+                raise ValueError("INVALID_ARGUMENT: reasoning-effort must be one of " + ", ".join(levels) + ".")
+            if thinking == "off":
+                raise ValueError("INVALID_ARGUMENT: reasoning-effort requires thinking on.")
+            kwargs["reasoning_effort"] = effort
         if thinking is not None:
-            settings["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = thinking == "on"
+            kwargs["enable_thinking"] = thinking == "on"
+            if thinking == "off":
+                kwargs.pop("reasoning_effort", None)
         return
     options = policy.setdefault("generation_options", {})
     if glm:

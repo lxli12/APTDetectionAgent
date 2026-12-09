@@ -360,7 +360,7 @@ def default_registry(limits=None, partition=None):
         "query_detector": {
             "oneOf": [
                 object_schema({"records": {"type": "array"}, "processing": {"type": "object"}}, ("records", "processing")),
-                object_schema({"scores": {"type": "array"}, "score_status": STRING}, ("scores", "score_status")),
+                object_schema({"scores": {"type": "array"}, "entities": {"type": "array"}, "score_status": STRING}, ("scores", "score_status")),
             ]
         },
         "read_detail": object_schema({"records": {"type": "array"}, "fragment": {"type": "object"}, "distribution": {"type": "array"}}, ("records",)),

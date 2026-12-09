@@ -970,12 +970,13 @@ class APTStreamEnv:
         if call.tool_name == "query_entity_events" and "node_uuid" in a:
             node_type = self.adapter.node_attributes(a["node_uuid"]).node_type
             operation = a.get("operation")
-            if operation == "process_overview" and node_type != "subject":
-                raise ContractError('INVALID_ARGUMENT: process_overview requires a process; Use "process_overview" with a process "node_uuid", "file_lineage" for a file, or "flow_peers" for a flow.')
-            if operation == "file_lineage" and node_type != "file":
-                raise ContractError('INVALID_ARGUMENT: file_lineage requires a file; Supply an observed file "node_uuid".')
-            if operation == "flow_peers" and node_type != "netflow":
-                raise ContractError('INVALID_ARGUMENT: flow_peers requires a netflow; Supply a flow "node_uuid" or "dst_addr" and "dst_port".')
+            expected = {"process_overview": ("subject", "process (subject)"), "file_lineage": ("file", "file"), "flow_peers": ("netflow", "netflow")}.get(operation)
+            if expected is not None and node_type != expected[0]:
+                rec = {"subject": '"process_overview"', "file": '"file_lineage"', "netflow": '"flow_peers"'}.get(node_type, '"timeline"')
+                raise ContractError(
+                    f'INVALID_ARGUMENT: {operation} requires a {expected[1]}, but "{a["node_uuid"]}" has node_type="{node_type}"; '
+                    f'Use {rec} (or "timeline") for this node instead.'
+                )
 
         return PreparedToolCall(call, call.model_dump() if requested_action is None else requested_action)
 

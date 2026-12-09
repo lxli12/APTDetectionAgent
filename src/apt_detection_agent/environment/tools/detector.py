@@ -33,8 +33,10 @@ def query_detector(env, call, call_id):
     if "scores" in saved:
         rows = saved["scores"]
         selected_scores = rows[offset : offset + a["anomaly_cards_per_page"]]
+        score_nodes = sorted({n for row in selected_scores for n in row.get("node_uuids", ())})
+        entities = [env.adapter.node(n, visible).model_dump() for n in score_nodes]
         return (
-            {"scores": selected_scores, "score_status": "available" if rows else "no_score_in_published_range"},
+            {"scores": selected_scores, "entities": entities, "score_status": "available" if rows else "no_score_in_published_range"},
             result_page(env, a, len(rows), offset, len(selected_scores), "scores"),
             [],
             [],

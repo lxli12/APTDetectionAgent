@@ -36,7 +36,7 @@
 
 依据：[vLLM 固定 Torch 依赖](https://github.com/vllm-project/vllm/blob/v0.19.1/requirements/cuda.txt)、[vLLM 0.19.1 发布文件](https://github.com/vllm-project/vllm/releases/expanded_assets/v0.19.1)、[PyTorch 安装版本](https://pytorch.org/get-started/previous-versions/)、[CUDA 小版本兼容边界](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。
 
-thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
+thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。Qwen3.8-27B 的 `reasoning_effort` 和 `preserve_thinking` 只在 `configs/models.yaml` 的模型 `context.tokenizer.chat_template_kwargs` 维护，`policy.reasoning_effort_levels` 声明可选档位，不改变统一的思考开关默认值。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 
 模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、mini-agent 128K 默认预算仍由 Agent 配置维护。`models/` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
 

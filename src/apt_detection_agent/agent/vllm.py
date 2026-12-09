@@ -41,6 +41,8 @@ class VLLMSettings(BaseModel):
     gpu_memory_utilization: float = Field(gt=0, lt=1)
     max_num_seqs: int = Field(gt=0)
     max_num_batched_tokens: int = Field(gt=0)
+    # 官方speculative config原样传给vLLM；null表示不使用投机解码。
+    speculative_config: Optional[dict] = None
     enable_prefix_caching: bool
     mamba_cache_mode: str = Field(pattern="^(align|all|none)$")
     enable_chunked_prefill: bool
@@ -188,6 +190,8 @@ class VLLMPolicy(APIClient):
             "--enable-prefix-caching" if settings.enable_prefix_caching else "--no-enable-prefix-caching",
             "--enable-chunked-prefill" if settings.enable_chunked_prefill else "--no-enable-chunked-prefill",
         ]
+        if settings.speculative_config:
+            command.extend(["--speculative-config", json.dumps(settings.speculative_config, separators=(",", ":"))])
         if settings.tool_call_parser == QWEN_TOOL_PARSER or settings.reasoning_parser == QWEN_REASONING_PARSER:
             plugin = str(resource_root() / "apt_detection_agent/models/vllm_plugin.py")
             command.extend(["--tool-parser-plugin", plugin, "--reasoning-parser-plugin", plugin])
