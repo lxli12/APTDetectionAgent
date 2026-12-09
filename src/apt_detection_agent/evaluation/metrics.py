@@ -256,7 +256,7 @@ def _evidence_size(alert):
     return nodes, edges
 
 
-def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None, *, effectiveness_only=False, agent_windows=None):
+def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, usage=None, campaign_ends=None, *, effectiveness_only=False, agent_windows=None, positives=None):
     """在固定节点总体上计算节点、攻击、告警图及检测延迟，标签不进入 Agent。"""
     attacks = {key: set(nodes) for key, nodes in attacks.items()}
     if any(not nodes for nodes in attacks.values()):
@@ -314,6 +314,14 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
         "diagnostics": diagnostics,
     }
 
+    if positives is not None:
+        if agent_windows is None or campaign_ends is None:
+            raise ValueError("online node metrics require replayed windows and campaign ends")
+        online_attacks = {key: nodes & universe for key, nodes in attacks.items() if nodes & universe}
+        result["online_node"] = online_node_metrics(
+            online_attacks, attack_starts, campaign_ends, alert_history, agent_windows, positives, node["fp"]
+        )
+
     if agent_windows is not None:
         result["node_comparison"] = build_node_comparison(universe, truth, history, prediction, node, agent_windows)
 
@@ -331,6 +339,101 @@ def evaluate_run(universe, attacks, final_alerts, alert_history, attack_starts, 
         "edge_attack_classification": "not_scored_without_edge_labels",
     }
     return result
+
+
+def online_node_metrics(attacks, starts, ends, history, windows, positives, entity_fp):
+    """按node_tw窗口归属计算在线节点指标；FP沿用实体级判定，不可检出正样本单列诊断。"""
+    rows = sorted((int(value["window_start_ns"]), int(value["window_end_ns"])) for value in windows.values())
+    if not rows:
+        raise ValueError("online metrics require replayed windows")
+    grouped = defaultdict(list)
+    for value in history:
+        record = _record(value)
+        grouped[record["alert_id"]].append(record)
+    for versions in grouped.values():
+        versions.sort(key=lambda alert: alert["version"])
+    pointers = dict.fromkeys(grouped, 0)
+    claims = []
+    # 逐窗口推进各告警的最新可见版本，得到窗口结束时的提交状态。
+    for _, window_end in rows:
+        state = set()
+        for alert_id, versions in grouped.items():
+            index = pointers[alert_id]
+            while index + 1 < len(versions) and versions[index + 1]["updated_at"] <= window_end:
+                index += 1
+            pointers[alert_id] = index
+            version = versions[index]
+            if version["status"] == "active" and version["updated_at"] <= window_end:
+                state.update(version["predicted_malicious_nodes"])
+        claims.append(state)
+
+    tp_nodes, fn_nodes, late, undetectable, ttd, per_campaign = [], [], [], [], [], []
+    non_positive_claims = {}
+    for campaign, nodes in sorted(attacks.items()):
+        entry = positives["campaigns"].get(campaign)
+        if entry is None:
+            raise ValueError("online metrics require positive windows for every campaign")
+        hits, campaign_fn, campaign_undetectable, persistent = {}, [], 0, 0
+        for node in sorted(nodes):
+            positive = set(entry["positive"].get(node, ()))
+            if not positive:
+                campaign_undetectable += 1
+                undetectable.append(
+                    {
+                        "campaign_id": campaign,
+                        "node_uuid": node,
+                        "reason": "outside_replay" if node in entry["outside_replay"] else "no_visible_event",
+                    }
+                )
+                continue
+            hit = next(
+                (window_end for (window_start, window_end), state in zip(rows, claims) if window_start in positive and node in state),
+                None,
+            )
+            if hit is None:
+                campaign_fn.append(node)
+                fn_nodes.append(node)
+                if any(node in state for state in claims):
+                    late.append(node)
+            else:
+                hits[node] = hit
+                tp_nodes.append(node)
+                ttd.append((hit - starts[campaign]) / 1e9)
+            persistent += sum(
+                node in state for (window_start, _), state in zip(rows, claims) if window_start not in positive
+            )
+        per_campaign.append(
+            {
+                "campaign_id": campaign,
+                "detected": bool(hits),
+                "tp_nodes": len(hits),
+                "fn_nodes": len(campaign_fn),
+                "undetectable_nodes": campaign_undetectable,
+                "first_positive_hit_window_end_ns": min(hits.values()) if hits else None,
+                "online_ttd_seconds": (min(hits.values()) - starts[campaign]) / 1e9 if hits else None,
+            }
+        )
+        non_positive_claims[campaign] = persistent
+
+    tp, fn = len(tp_nodes), len(fn_nodes)
+    return {
+        "policy": "node_tw_window_attribution_with_entity_level_fp",
+        "positive_definition": (
+            "GT node with a visible event inside the official attack interval, attributed to its containing replayed 900s window"
+        ),
+        "tp": tp,
+        "fn": fn,
+        "fp": entity_fp,
+        "undetectable": len(undetectable),
+        "precision": ratio(tp, tp + entity_fp),
+        "recall": ratio(tp, tp + fn),
+        "f1": ratio(2 * tp, 2 * tp + entity_fp + fn),
+        "node_ttd_seconds": distribution(ttd),
+        "late_correct_claims": sorted(late),
+        "undetectable_nodes": undetectable,
+        "non_positive_claim_windows": dict(sorted(non_positive_claims.items())),
+        "per_campaign": per_campaign,
+    }
 
 
 def build_node_comparison(universe, truth, history, final_prediction, final_metrics, windows):

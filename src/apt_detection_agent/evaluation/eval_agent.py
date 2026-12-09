@@ -10,7 +10,7 @@ from statistics import mean, pstdev
 
 
 from apt_detection_agent.agent.trace import read_investigation, investigation_completed, read_trace_document, run_metadata_path, trace_path
-from apt_detection_agent.evaluation.labels import load_ground_truth, load_label_manifest, load_evaluation_universe
+from apt_detection_agent.evaluation.labels import build_positive_windows, load_ground_truth, load_label_manifest, load_evaluation_universe
 from apt_detection_agent.evaluation.metrics import confusion_metrics, evaluate_run, ratio
 from apt_detection_agent.utils.storage import atomic_json, digest, file_hash
 from apt_detection_agent.utils.configuration import MethodPaths
@@ -174,6 +174,17 @@ def aggregate_partitions(results):
             "recall": ratio(tp, tp + fn),
             "f1": ratio(2 * tp, 2 * tp + fp + fn),
         }
+    if all("online_node" in result and "tp" in result["online_node"] for result in results):
+        tp, fp, fn = [sum(result["online_node"][key] for result in results) for key in ("tp", "fp", "fn")]
+        output["online_node_micro"] = {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "undetectable": sum(result["online_node"]["undetectable"] for result in results),
+            "precision": ratio(tp, tp + fp),
+            "recall": ratio(tp, tp + fn),
+            "f1": ratio(2 * tp, 2 * tp + fp + fn),
+        }
     return output
 
 
@@ -190,6 +201,22 @@ def evaluate_agent_output(settings, output):
     )
     investigation = read_investigation(output)
     results = MethodPaths(Path(output), "agent").results
+    windows = json.loads((results / "window_timings.json").read_text())
+    campaign_ends = {c["campaign_id"]: c["attack_end_ns"] for c in campaigns}
+    source = settings.get("dataset")
+    scope = set(universe)
+    positives = (
+        build_positive_windows(
+            settings["task"]["partition"],
+            {key: nodes & scope for key, nodes in attacks.items()},
+            starts,
+            campaign_ends,
+            windows,
+            source,
+        )
+        if source
+        else None
+    )
     result = evaluate_run(
         universe,
         attacks,
@@ -197,9 +224,12 @@ def evaluate_agent_output(settings, output):
         investigation["alert_history"],
         starts,
         effectiveness_only=True,
-        agent_windows=json.loads((results / "window_timings.json").read_text()),
-        campaign_ends={c["campaign_id"]: c["attack_end_ns"] for c in campaigns},
+        agent_windows=windows,
+        campaign_ends=campaign_ends,
+        positives=positives,
     )
+    if positives is None:
+        result["online_node"] = {"status": "unavailable_missing_dataset_identity"}
     manifest = json.loads(run_metadata_path(output).read_text())
     result["metadata"] = {
         "partition": settings["task"]["partition"],

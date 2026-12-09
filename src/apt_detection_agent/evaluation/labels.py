@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import csv
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import time
 
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, dataset_schema_text, date_bounds, public_dataset
 from apt_detection_agent.preprocessing.events import source_relations
-from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, evaluation_universe_path
+from apt_detection_agent.utils.configuration import TEST_PARTITIONS, TRAIN_PARTITIONS, WINDOW_NS, evaluation_universe_path
 from apt_detection_agent.utils.storage import atomic_json, file_hash, require_test_inputs
 
 
@@ -61,6 +62,52 @@ def load_ground_truth(implementation_root, partition, expected_manifest=None):
         attacks[identifier] = nodes
         starts[identifier] = campaign["attack_start_ns"]
     return attacks, starts
+
+
+def build_positive_windows(partition, attacks, starts, ends, windows, source):
+    """查询GT节点在官方攻击区间内的可见事件，并归属到实际回放的900秒窗口。"""
+    grid = {int(row["window_start_ns"]) for row in windows.values()}
+    if not grid:
+        raise ValueError("online attribution requires replayed windows")
+    adapter = DatasetAdapter(partition, source["date_intervals_ns"], source["relations"], source["snapshot_id"])
+    sql = f"""WITH gt(node_uuid) AS (SELECT unnest(?))
+        SELECT DISTINCT s.node_uuid, e.timestamp_rec
+        FROM event_table e JOIN nodes s ON s.index_id::text = e.src_index_id JOIN gt ON gt.node_uuid = s.node_uuid
+        WHERE e.timestamp_rec > ? AND e.timestamp_rec < ? AND list_contains(?, e.operation)
+        UNION
+        SELECT DISTINCT d.node_uuid, e.timestamp_rec
+        FROM event_table e JOIN nodes d ON d.index_id::text = e.dst_index_id JOIN gt ON gt.node_uuid = d.node_uuid
+        WHERE e.timestamp_rec > ? AND e.timestamp_rec < ? AND list_contains(?, e.operation)"""
+    campaigns = {}
+    try:
+        connection = adapter.connection
+        # 每个campaign只查其官方攻击区间内接触GT节点的可见事件。
+        for campaign, nodes in sorted(attacks.items()):
+            if campaign not in ends:
+                raise ValueError("online attribution requires every campaign end")
+            raw = sorted(node.removeprefix("node:") for node in nodes)
+            relations = list(source["relations"])
+            rows = connection.execute(
+                sql, [raw, starts[campaign], ends[campaign], relations, raw, starts[campaign], ends[campaign], relations]
+            ).fetchall()
+            positive, outside = defaultdict(set), set()
+            for uuid, timestamp in rows:
+                window = (timestamp // WINDOW_NS) * WINDOW_NS
+                if window in grid:
+                    positive["node:" + uuid].add(window)
+                else:
+                    outside.add("node:" + uuid)
+            campaigns[campaign] = {
+                "positive": {node: sorted(values) for node, values in positive.items()},
+                "outside_replay": sorted(outside - positive.keys()),
+                "no_visible_event": sorted(node for node in nodes if node not in positive and node not in outside),
+            }
+    finally:
+        adapter.close()
+    return {
+        "policy": "visible_events_relation_whitelist_replayed_windows",
+        "campaigns": campaigns,
+    }
 
 
 def preflight_main(argv=None):

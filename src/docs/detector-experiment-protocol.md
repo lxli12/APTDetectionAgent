@@ -110,3 +110,17 @@ Word2Vec 和分词复用 ORTHRUS 的同源实现，只用 benign train 拟合：
 ## 共享测试评价总体
 
 所有 detector 的独立评价和系统／Agent 评价统一读取共享准备目录的 `artifacts/shared/universe.json`，由完整测试范围有效事件的两端原始 UUID 去重得到。独立 detector 不再用本次回放的内存节点集合选择评价总体。该文件只服务独立评价，不进入特征拟合、训练、阈值选择或模型上下文。`data_process.sh --universe-only` 可为已有实验只补此文件，`eval_det_base.sh --evaluate-only` 可用现有评分重算评价，不需要重新训练、校准或测试推理。共享路径缺失时明确报错，不回退到方法专属文件。对齐记录见 [comparisons.md](comparisons.md)。
+
+## 离线与在线节点评价
+
+同一份最终产出支持两个评价实验，分别回答“结论对不对”和“来得及不及”。两者使用同一套 orthrus 标签文件与同一组官方攻击区间（`labels-manifest.json` 的 `attack_start_ns` / `attack_end_ns`），不引入新标签、新阈值或新超参数。
+
+- **离线节点评价（已有）**：全测试期每节点一个样本，标签为 GT 成员；预测取最终活动告警的 `predicted_malicious_nodes` 并集；TP/FP/FN 与 Precision/Recall/F1 由 `node_metrics` 计算，FP 覆盖全测试期。无 TTD。
+- **在线节点评价（本次新增）**：样本为（节点，900 秒回放窗口）对，主张是“在攻击仍在进行的窗口结束前认出该节点”。
+  - 正样本窗口：GT ∩ universe 的节点在官方攻击区间内有**可见事件**（事件关系落在数据集白名单内），事件时间戳满足 `attack_start < t < attack_end`，且其所属 900 秒窗口在本段回放中实际存在；由 `build_positive_windows` 一次离线查询 Parquet 快照得到。
+  - 认定状态：每个回放窗口结束时，取各告警谱系中 `updated_at` 不晚于窗口末端的最新版本；该版本 `status="active"` 时其 `predicted_malicious_nodes` 记为当时认定。窗口内新增、修订或撤回均按此规则生效。
+  - TP：节点在至少一个自身正样本窗口结束时已被认定；FN：存在正样本窗口但全部未在窗口内认定；FP 沿用离线口径（最终活动告警并集中的非 GT 实体），因此 `precision = TP / (TP + FP)`，`recall = TP / (TP + FN)`，迟到只降低 precision/recall，不产生额外 FP。
+  - 节点级 TTD：首次在正样本窗口内认定的窗口末端减该 campaign 官方开始时间，报分布与逐攻击首命中。
+  - 诊断量（不进入主指标）：无正样本窗口的 GT 节点及原因（区间内无可见事件 / 事件窗口不在回放范围）、窗口外仍被持续认定的窗口数、迟到但最终正确的节点清单。
+
+与 PIDSMaker `node_tw_evaluation` 的对齐与差异：窗口归属规则同源（官方攻击区间内事件、`start < t < end`、900 秒窗口、长寿命节点在非攻击窗口视为良性样本）；差异在于正样本限定为**可见关系与已回放窗口**，避免把系统不可见的事件计为漏检；FP 侧按上文保留实体级口径。本协议只实现 Agent 侧与 system 评价；detector 独立评价当前把逐窗口节点集累积为最终集（`summarize_ranked_scores`），其在线口径需要额外保留逐窗口阳性集合，单列后续工作。REAPr 版标签的敏感性分析不属于本节，另行冻结后实施。结果写入 `metrics.json` 的 `online_node`；缺少运行配置中的数据集身份时明确标记 `unavailable_missing_dataset_identity`，不回退、不推断。
