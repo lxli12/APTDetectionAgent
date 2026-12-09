@@ -12,7 +12,7 @@ scope.query_coverage and scope.detector_discovery separately record delivered qu
 
 Copy needed IDs and complete tool_name/arguments continuation objects exactly. Source continuation reads new members; raw_read and selected groups reopen produced members. Do not combine group refs with source cursors or treat initial-query repetition as coverage progress. Preserve the last verified boundary, unread pages and interrupted selection.
 
-Carry unresolved questions, original evidence IDs, obtainable next observations, ready/waiting status and specific wake conditions across windows. A later quiet interval, allowed proposal or wording correction does not complete an evidence gap. Retain material review issues, follow-ups and disposition obligations until feedback confirms execution, explicit release, completion or cancellation. Distinguish release from execution, case closure from alert retraction, and saved alerts from ongoing observed activity.
+Carry unresolved questions, original evidence IDs, obtainable next observations, ready/waiting status and specific wake conditions across windows. A later quiet interval, allowed proposal or wording correction does not complete an evidence gap. Retain material review issues, follow-ups and disposition obligations until feedback confirms execution, explicit release, completion or cancellation. Distinguish release from execution and saved alerts from ongoing observed activity.
 
 For previous_summary, shorten that handoff within its original scope; remove repetition first. Never invent evidence, counts or completed work.
 

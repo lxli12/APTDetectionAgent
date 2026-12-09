@@ -611,9 +611,20 @@ class APTDetectionAgent:
                 for row in published_versions.values()
             )
             for row in alert_versions:
-                operation = "撤回" if row["status"] == "retracted" else "发布" if row["version"] == 1 else "修订"
-                logger.info("⚠️ %s告警｜窗口%s｜告警=%s｜案件=%s｜版本=%s｜状态=%s｜恶意节点=%s",
-                            operation, env.replay.sequence, row["alert_id"], row["case_id"], row["version"], row["status"], len(row["nodes"]))
+                if row["version"] == 1:
+                    operation, change = "发布", f"节点={len(row['nodes'])}"
+                else:
+                    prior = next(
+                        (x for x in memory.alert_history if x["alert_id"] == row["alert_id"] and x["version"] == row["version"] - 1),
+                        None,
+                    )
+                    before = {n["node_uuid"] for n in (prior or {}).get("nodes", [])}
+                    after = {n["node_uuid"] for n in row["nodes"]}
+                    added, removed = len(after - before), len(before - after)
+                    operation = "修订"
+                    change = "｜".join(filter(None, [f"+{added}" if added else "", f"-{removed}" if removed else "", f"节点={len(after)}"]))
+                logger.info("⚠️ %s告警｜窗口%s｜告警=%s｜案件=%s｜版本=%s｜%s",
+                            operation, env.replay.sequence, row["alert_id"], row["case_id"], row["version"], change)
         else:
             self._update_window_timing(run)
         if result and result.tool_name == "advance_time" and result.status == "ok":

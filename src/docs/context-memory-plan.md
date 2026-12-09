@@ -26,7 +26,7 @@
 ## 2. 告警和笔记的增量输出
 
 - `manage_alert.publish`：summary、初始 nodes；每个新节点仍需 reason 与 sources。
-- `manage_alert.update`：alert_id，及 summary/upsert_nodes/remove_nodes 中至少一项。upsert 已有节点只提交变化字段；新节点必须有理由和来源。sources 提供时替换该节点来源列表；未提及的字段和节点保留。remove_nodes 中每项需 node_uuid 与明确理由；增补/移除不交叉，移除全部成员使用 retract。
+- `manage_alert.update`：alert_id，及 summary/upsert_nodes/remove_nodes 中至少一项。upsert 已有节点只提交变化字段；新节点必须有理由和来源。sources 提供时替换该节点来源列表；未提及的字段和节点保留。remove_nodes 中每项需 node_uuid 与明确理由；增补/移除不交叉，移除全部成员后告警保留但不再贡献预测节点。
 - `update_investigation.revise_note`：note_id 加至少一个变化字段，不再要求每次重写 text。原领域合并保留未提及的正文与来源。
 - 后台继续发布完整 IncidentAlert 版本、节点集合、证据边及来源，历史版本不被改写。节点移除理由进入该次完整版本。案件节点并集、订阅、最终评价、TTD 和奖励继续消费完整状态；模型训练目标保留原始增量调用。
 
@@ -43,7 +43,7 @@
 | related_cases | case_id | 仅交付变化的案件目录记录 |
 | open_questions | task_id | 仅交付变化的未决任务记录 |
 
-已有记录缺省字段不变，记录字段 null 表示移除该字段。其他直接字段、材料和分页对象仍整体替换；完整数组也表示集合整体替换。集合按身份解释，只有顺序变化不产生重复内容。observation 永远是当前独立结果；工作视图 remove 不删除持久记忆或撤回告警。
+已有记录缺省字段不变，记录字段 null 表示移除该字段。其他直接字段、材料和分页对象仍整体替换；完整数组也表示集合整体替换。集合按身份解释，只有顺序变化不产生重复内容。observation 永远是当前独立结果；工作视图 remove 不删除持久记忆或改变告警。
 
 `record_delta` 生成变化，`apply_record_delta` 和 `apply_public_state` 从实际交付包复原缓存；分页预估、最终编码和真实缓存使用同一投影。分片定位符不等于未交付正文。现有同包去重在增量投影后执行，不能引用已被省略的状态。实际历史消息不被事后修改。
 
@@ -120,7 +120,7 @@
 1. 打开一个已完成准备的 15 分钟实际回放窗口，发布当前可见边界和 detector 目录；预取不等于模型提前看见未来数据。当前窗口的 detector 入口约束沿用原流程。
 2. 进入窗口时发送完整公开状态。首窗是 system + user；后续窗包含新窗入口、累计 handoff，以及上一窗 advance_time 调用与实际反馈这一对过渡消息。
 3. 窗内每步生成一个原生工具调用。适用查询仍走既有 mini-agent、冻结来源、公开分页或片段交付；没有把后台候选当作主模型已读。摘要动作元数据的 card_refs 也仅来自实际展示回执，不把后台生成但未交付的卡片 ID 当作已观察来源。
-4. 工具反馈始终保留本次 observation。environment、scope、investigation 采用字段块增量：遗漏组内直接字段表示不变，发送的直接字段整体替换旧值（包括嵌套对象/数组，不递归补旧子字段）；显式 null/空数组表示清除当前工作视图字段，不代表执行了记忆删除或撤回告警。按消息顺序应用增量；不改写已经发送的消息。
+4. 工具反馈始终保留本次 observation。environment、scope、investigation 采用字段块增量：遗漏组内直接字段表示不变，发送的直接字段整体替换旧值（包括嵌套对象/数组，不递归补旧子字段）；显式 null/空数组表示清除当前工作视图字段，不代表执行了记忆删除或改变告警。按消息顺序应用增量；不改写已经发送的消息。
 5. 已交付正文在当前窗口继续保留。达到既有容量阈值时仍允许窗内压缩，沿用 80% 触发、50% 单批目标、软压缩最多三轮及原纠错设置。
 6. 主模型提交 advance_time 后，先完成原有合同校验和事务预演；如包含首次告警或新增节点，则先完成同一批量复核，再提交整组更新并执行推进。
 7. 跨窗前，对所有已完成交互形成已验收的累计 handoff，仅保留最新推进调用等待反馈。交接成功后清空模型工作区和状态投影缓存，再开放新窗、接收新状态并唤醒任务。交接失败保留原文和最近已接受摘要，以 window_handoff_error 停止，不静默丢历史或开放下一窗。
@@ -133,7 +133,7 @@
 
 ## 告警复核闭环
 
-`ActionValidator.validate` 完成参数、引用与事务预演后，`APTDetectionAgent._review_alerts` 检查已解析 memory_ops 中的 publish/update，而非仅看外层 tool_name，因此直接 manage_alert 与 advance_time.updates 统一处理。先前已在同一告警中的节点不因重复更新再次复核；撤回、普通读取和无新增节点更新不产生复核请求。
+`ActionValidator.validate` 完成参数、引用与事务预演后，`APTDetectionAgent._review_alerts` 检查已解析 memory_ops 中的 publish/update，而非仅看外层 tool_name，因此直接 manage_alert 与 advance_time.updates 统一处理。先前已在同一告警中的节点不因重复更新再次复核；普通读取和无新增节点更新不产生复核请求。
 
 每次触发仅使用同一个主模型服务发出一份整批复核请求，不加载新的模型或赋予查询工具。输入包含本批新节点提案、被引用的实际已交付证据页及已交付片段和覆盖信息；不从 backend evidence 表补写未展示正文，不传入 ground truth。proposed summary/reason 明确属于未验证判断。
 
@@ -349,7 +349,7 @@ Memory 快照能够恢复本次消息状态，调用轨迹能够读回完整请�
 | no_memory_retrieval | 主动read_memory入口 | 自动有界回忆、read_detail与原始事件查询 |
 | no_event_wakeup | 事件／事件时间条件自动复查与订阅同步 | 手动读取、更新待办；不自动完成等待任务 |
 | no_case_context | 案件与相关案件自动context视图 | 身份、输出归属；主动检索仍独立控制 |
-| no_alert_context | 历史告警自动context视图 | 正式预测发布、更新、撤回和账本 |
+| no_alert_context | 历史告警自动context视图 | 正式预测发布、更新和账本 |
 | no_context_deduplication | 正文去重与重复记忆命中复用 | 协议字段转换和容量校验，超限不自动换组 |
 | no_action_history | 原始操作历史及其派生摘要进入输入；不调用服务于该视图的摘要 | 最新观察、正式memory各组件独立保留 |
 | no_history_compaction | LLM历史摘要调用与新增提交 | 原始操作历史；硬超限stop |

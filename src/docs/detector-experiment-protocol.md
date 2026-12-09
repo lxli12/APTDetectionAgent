@@ -118,7 +118,7 @@ Word2Vec 和分词复用 ORTHRUS 的同源实现，只用 benign train 拟合：
 - **离线节点评价（已有）**：全测试期每节点一个样本，标签为 GT 成员；预测取最终活动告警的 `predicted_malicious_nodes` 并集；TP/FP/FN 与 Precision/Recall/F1 由 `node_metrics` 计算，FP 覆盖全测试期。无 TTD。
 - **在线节点评价（本次新增）**：样本为（节点，900 秒回放窗口）对，主张是“在攻击仍在进行的窗口结束前认出该节点”。
   - 正样本窗口：GT ∩ universe 的节点在官方攻击区间内有**可见事件**（事件关系落在数据集白名单内），事件时间戳满足 `attack_start < t < attack_end`，且其所属 900 秒窗口在本段回放中实际存在；由 `build_positive_windows` 一次离线查询 Parquet 快照得到。
-  - 认定状态：每个回放窗口结束时，取各告警谱系中 `updated_at` 不晚于窗口末端的最新版本；该版本 `status="active"` 时其 `predicted_malicious_nodes` 记为当时认定。窗口内新增、修订或撤回均按此规则生效。
+  - 认定状态：每个回放窗口结束时，取各告警谱系中 `updated_at` 不晚于窗口末端的最新版本；该版本 `status="active"` 时其 `predicted_malicious_nodes` 记为当时认定。窗口内新增或修订均按此规则生效。
   - TP：节点在至少一个自身正样本窗口结束时已被认定；FN：存在正样本窗口但全部未在窗口内认定；FP 沿用离线口径（最终活动告警并集中的非 GT 实体），因此 `precision = TP / (TP + FP)`，`recall = TP / (TP + FN)`，迟到只降低 precision/recall，不产生额外 FP。
   - 节点级 TTD：首次在正样本窗口内认定的窗口末端减该 campaign 官方开始时间，报分布与逐攻击首命中。
   - 诊断量（不进入主指标）：无正样本窗口的 GT 节点及原因（区间内无可见事件 / 事件窗口不在回放范围）、窗口外仍被持续认定的窗口数、迟到但最终正确的节点清单。

@@ -20,7 +20,6 @@ _REASONS = {
     'case_requires_source': ('INVALID_ARGUMENT', 'opening a case requires "sources"; Cite observed evidence or anomaly records.'),
     'empty_event_bounds_must_both_be_null': ('INVALID_ARGUMENT', 'empty event bounds must both be "null"; Omit both event timestamps when there are no events.'),
     'episode_bounds_must_align_to_utc_quarter_hour_windows': ('INVALID_ARGUMENT', 'episode bounds are not aligned; Use UTC quarter-hour boundaries.'),
-    'invalid_alert_transition': ('STATE_CONFLICT', 'alert cannot enter the requested state; Modify or retract an active alert belonging to this case.'),
     'invalid_card_page': ('INVALID_ARGUMENT', 'record page is invalid; Continue with the original tool using only "page_token" set to its returned "next_page_token".'),
     'invalid_case_seeds': ('INVALID_REFERENCE', 'case seeds are invalid; Use observed nodes supported by the supplied sources.'),
     'invalid_episode_bounds': ('INVALID_ARGUMENT', 'episode bounds are invalid; Use a nonempty aligned interval within the dataset episode.'),

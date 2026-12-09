@@ -146,7 +146,7 @@ def assess(records):
         primary = "multi_case_scheduling"
     elif recovered:
         primary = "error_recovery"
-    elif names & {"manage_alert:publish", "manage_alert:update", "manage_alert:retract"}:
+    elif names & {"manage_alert:publish", "manage_alert:update"}:
         primary = "alert_lifecycle"
     elif hypothesis_judgments == {"benign", "malicious"}:
         primary = "competing_hypotheses"

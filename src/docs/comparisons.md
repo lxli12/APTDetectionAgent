@@ -25,7 +25,7 @@
 | 全程找到了哪些实体 | 系统取最终活动告警提交的 UUID 并集，detector 取全部过阈值评分行的 UUID 并集。与测试图内所有攻击真值节点的并集比较，交集为 TP，仅预测为 FP，仅真值为 FN，其余测试节点为 TN。跨窗同一 UUID 只计一次。告警提前命中同一 UUID 也可贡献静态 TP。 | Agent 的 `metrics.json` 与 `node_comparison.json`；后者分别列首次发布并集与最终有效并集。detector 和系统 baseline 的 `metrics.json` 及 `true-positive-nodes.csv`、`false-positive-nodes.csv`、`false-negative-nodes.csv`。 |
 | 覆盖了哪些攻击 | 对每起攻击，预测集合与其真值节点有交集即记覆盖；交集大小除以该攻击真值节点数为节点覆盖率。攻击召回是已覆盖攻击数除以总数。这是 ORTHRUS、PIDSMaker 式节点覆盖，不能据此推断命中时刻。 | Agent 的 `per_attack.json` 中 `detected` 和 `node_coverage`；其他方法的 `metrics.json` 中 `per_attack`。 |
 | 最终告警如何对应攻击 | 在最终活动告警与攻击之间做一对一匹配，优先最大化有节点交集的匹配个数，再按重合节点数打破平局。报告匹配数、剩余告警及未匹配攻击；共享一个节点不能证明还原了攻击步骤。 | 系统的 `metrics.json → alert_graph`；Agent 的 `per_attack.json → <campaign> → final_matched_alert_id`。独立 detector 不构造告警图。 |
-| 调查系统在回放到哪一窗时首次给出有效证据 | 对每起攻击，遍历正式保存的告警历史版本：版本当时 active、更新窗末端不早于攻击起点，并且该版本所引用的一条证据边在攻击区间 `[start,end)` 内，其端点是该版本提交的真值节点。取最早合格版本的**更新窗末端**减官方攻击起点，单位秒。后来撤回仍保留首次检出；攻击结束后回溯出攻击期证据也可合格。同窗并列用告警 ID、版本号选择展示样本，同窗延迟相同。无命中时为 null。 | Agent 的 `per_attack.json → <campaign> → event_time_detection`；流式调查 baseline 的 `metrics.json → per_attack_ttd[] → event_time_detection`。两者均在 `metrics.json → streaming → event_time_detection` 报告命中数、总攻击数和已命中样本的时延分布。 |
+| 调查系统在回放到哪一窗时首次给出有效证据 | 对每起攻击，遍历正式保存的告警历史版本：版本当时 active、更新窗末端不早于攻击起点，并且该版本所引用的一条证据边在攻击区间 `[start,end)` 内，其端点是该版本提交的真值节点。取最早合格版本的**更新窗末端**减官方攻击起点，单位秒。后来移除节点仍保留首次检出；攻击结束后回溯出攻击期证据也可合格。同窗并列用告警 ID、版本号选择展示样本，同窗延迟相同。无命中时为 null。 | Agent 的 `per_attack.json → <campaign> → event_time_detection`；流式调查 baseline 的 `metrics.json → per_attack_ttd[] → event_time_detection`。两者均在 `metrics.json → streaming → event_time_detection` 报告命中数、总攻击数和已命中样本的时延分布。 |
 | Agent 实际调查了多久才正确报告 | 准入仍需该版本自己的攻击期证据。时钟从攻击起始窗开放时的累计调查秒数开始，到合格告警版本实际发布时的累计调查秒数截止。缺起始窗或发布时间记录时无法据此计算秒数。此指标用于相同运行条件的 Agent 版本对照。 | `per_attack.json → <campaign> → first_detection.agent_investigation_ttd_seconds`，结合 `window_timings.json` 的窗口及版本发布记录。 |
 | 独立 detector 何时首次提供相关线索 | 首个过阈值评分行包含该攻击的真值节点，且评分发布窗末端 ≥ 攻击起点；用窗末端减起点。该口径不验证调查证据边，Agent 又以 detector 作为输入，因此只解释线索何时可用。 | detector 的 `metrics.json → first_hit`、`detection_delay_seconds`、`campaign_hits`。 |
 | 实际运行成本 | 分别报告调查、工具、模型调用及资源耗用；预取与调查可以重叠。离线重构能读取整个输入，没有逐窗在线 TTD。 | 对应方法的 `resources.json`；Agent 另有 `tool_use.json`、`window_timings.json`。 |
@@ -87,7 +87,7 @@
 
 ## 协议、模型和指标
 
-`--protocol streaming`：复用现有完整十五分钟日历和 TimeGatedReplayEngine；方法只访问已发布事件。最终有效告警 UUID 并集调用原有 `evaluate_run`，保留告警版本、撤回、时间证据要求以及原有节点/攻击/告警图/TTD 口径。
+`--protocol streaming`：复用现有完整十五分钟日历和 TimeGatedReplayEngine；方法只访问已发布事件。最终有效告警 UUID 并集调用原有 `evaluate_run`，保留告警版本、时间证据要求以及原有节点/攻击/告警图/TTD 口径。
 
 `--protocol offline`：仍沿用相同共享预处理和 train/validation/test，整个测试段发布后才开始 LLM 取证；ProvAgent 内部保留日级边界。节点和攻击指标调用现有 `evaluate_node_submission`；告警图与流式/项目 Agent 复用同一个 `alert_graph_metrics` 和 `graph_matching`。没有在线告警发布时间，因此 TTD、在线窗口延迟、实时系数为 null，不填0、不用报告时间反推。两组不能混排为同一可见性下的主表。
 

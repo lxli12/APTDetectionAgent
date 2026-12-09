@@ -82,6 +82,7 @@ class IncidentAlert(Contract):
 
     alert_id: str
     case_id: str
+    # retracted 仅用于读取历史运行与 baseline 产物；当前 Agent 不产生撤回操作。
     status: Literal["active", "retracted"] = "active"
     dataset: str
     emitted_at: int
@@ -89,7 +90,7 @@ class IncidentAlert(Contract):
     predicted_malicious_nodes: list[str]
     evidence_edges: list[Edge]
     anchor_nodes: list[str]
-    evidence_refs: list[str] = Field(min_length=1)
+    evidence_refs: list[str] = Field(default_factory=list)
     affected_host: str
     summary: str
     techniques: list[str] = Field(default_factory=list)

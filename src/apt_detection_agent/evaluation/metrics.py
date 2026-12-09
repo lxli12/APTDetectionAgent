@@ -54,12 +54,14 @@ def _record(value):
 
 
 def _alerts(values):
-    """检查最终告警编号唯一性并提取活动告警。"""
+    """检查最终告警编号唯一性并提取有预测节点的活动告警。"""
     alerts = [_record(value) for value in values]
     ids = [a["alert_id"] for a in alerts]
     if len(ids) != len(set(ids)):
         raise ValueError("final alert IDs must be unique")
-    return sorted((a for a in alerts if a["status"] == "active"), key=lambda a: a["alert_id"])
+    return sorted(
+        (a for a in alerts if a["status"] == "active" and a["predicted_malicious_nodes"]), key=lambda a: a["alert_id"]
+    )
 
 
 def _history_by_lineage(history):
@@ -99,7 +101,9 @@ def time_to_detection(attacks, active_alerts, history, attack_starts, campaign_e
     grouped = _history_by_lineage(history)
     rows = []
     active_ids = {a["alert_id"] for a in active_alerts}
-    expected_active = {key for key, values in grouped.items() if values[-1]["status"] == "active"}
+    expected_active = {
+        key for key, values in grouped.items() if values[-1]["status"] == "active" and values[-1]["predicted_malicious_nodes"]
+    }
     if active_ids != expected_active:
         raise ValueError("final active alerts differ from the complete alert history")
     for alert in active_alerts:

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, IncidentAlert, material_member
+from apt_detection_agent.agent.memory.records import IncidentAlert, material_member
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
 from apt_detection_agent.utils.storage import digest
 
@@ -60,10 +60,6 @@ def update_case(memory, case, operation, a, env):
         if a["outcome"] == "malicious" and not active_alerts:
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
-            )
-        if a["outcome"] in {"benign", "inconclusive"} and active_alerts:
-            raise PublicValidationError(
-                f'STATE_CONFLICT: case "{cid}" still has active alert(s) {", ".join(active_alerts)}; Retract active alerts with "manage_alert" ("operation":"retract") before closing this case as {a["outcome"]}.'
             )
         case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
     memory.ledger.transition(cid, operation, a.get("outcome"), a.get("conclusion"))
@@ -170,7 +166,7 @@ def update_investigation(memory, case, operation, a, env):
 
 
 def update_alert(memory, case, operation, a, env):
-    """核对逐节点原始依据，发布、修改或撤回告警并更新案件判断。"""
+    """核对逐节点原始依据，发布或修改告警并更新案件判断。"""
     cid, now = case["case_id"], env.visible_until
     aid = a.get("alert_id") or f"ALERT-{env.decisions:06}-{len(memory.alerts):06}"
     prior = memory.alerts.get(aid)
@@ -180,64 +176,55 @@ def update_alert(memory, case, operation, a, env):
         if prior["case_id"] != cid:
             raise PublicValidationError(f'STATE_CONFLICT: alert "{aid}" belongs to case "{prior["case_id"]}", not "{cid}"; Supply "case_id":"{prior["case_id"]}" or target an active alert in "{cid}".')
         if prior["status"] != "active":
-            raise PublicValidationError(f'STATE_CONFLICT: alert "{aid}" is already "{prior["status"]}" and cannot be modified or retracted; Inspect active alerts via "read_memory" or publish a new alert if needed.')
-    if operation == "retract":
-        alert = {**prior, "status": "retracted", "updated_at": now, "version": prior["version"] + 1, "retraction_reason": a["reason"]}
-    else:
-        changed = a["nodes"] if operation == "publish" else a.get("upsert_nodes", [])
-        nodes = [n["node_uuid"] for n in changed]
-        removed = [n["node_uuid"] for n in a.get("remove_nodes", [])]
-        current = {node["node_uuid"]: deepcopy(node) for node in (prior or {}).get("nodes", [])}
-        if len(nodes) != len(set(nodes)) or not set(nodes) <= env.observed_nodes:
-            raise PublicValidationError("invalid_alert_nodes")
-        if operation == "publish":
-            for existing_id, existing_alert in memory.alerts.items():
-                if existing_alert["case_id"] == cid and existing_alert["status"] == "active" and set(nodes) <= set(existing_alert["predicted_malicious_nodes"]):
-                    raise PublicValidationError(f'STATE_CONFLICT: active alert "{existing_id}" in this case already covers all proposed nodes; Use manage_alert with "operation":"update" and "alert_id":"{existing_id}" instead of publishing a duplicate alert.')
-        if len(removed) != len(set(removed)) or set(removed) & set(nodes) or not set(removed) <= current.keys():
-            raise PublicValidationError("INVALID_ARGUMENT: invalid alert removals; Supply distinct current nodes in \"remove_nodes\" and remove any overlap with \"upsert_nodes\".")
-        for key in removed:
-            del current[key]
-        for patch in changed:
-            node = {**current.get(patch["node_uuid"], {}), **patch}
-            if not node.get("reason") or not node.get("sources"):
-                raise PublicValidationError("INVALID_ARGUMENT: a new alert node lacks supporting fields; Supply \"reason\" and \"sources\" for each new alert node.")
-            if node.get("attack_stage") is None:
-                node.pop("attack_stage", None)
-            nr = source_refs(memory, node["sources"], evidence=True)
-            if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
-                raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_memory\" with \"operation\":\"evidence\" and \"node_uuid\" to find its saved evidence, or save a hypothesis if it remains unverified.")
-            current[node["node_uuid"]] = node
-        if not current:
-            raise PublicValidationError("STATE_CONFLICT: an active alert requires supported nodes; use retract with a reason to remove the entire alert.")
-        refs = {source["record_id"] for node in current.values() for source in node["sources"]} & memory.evidence.keys()
-        edges = sorted({e for k in refs for e in memory.presented_members[k]["edge_ids"]})
-        alert = IncidentAlert(
-            alert_id=aid,
-            case_id=cid,
-            dataset=memory.partition,
-            emitted_at=prior["emitted_at"] if prior else now,
-            updated_at=now,
-            predicted_malicious_nodes=list(current),
-            evidence_edges=[env.edge(e) for e in edges],
-            anchor_nodes=[],
-            evidence_refs=sorted(refs),
-            affected_host=env.task.host,
-            summary=a.get("summary", (prior or {}).get("summary")),
-            version=prior["version"] + 1 if prior else 1,
-        ).model_dump()
-        alert["nodes"] = list(current.values())
-        if removed:
-            alert["node_removals"] = deepcopy(a["remove_nodes"])
+            raise PublicValidationError(f'STATE_CONFLICT: alert "{aid}" is already "{prior["status"]}" and cannot be modified; Inspect active alerts via "read_memory" or publish a new alert if needed.')
+    changed = a["nodes"] if operation == "publish" else a.get("upsert_nodes", [])
+    nodes = [n["node_uuid"] for n in changed]
+    removed = [n["node_uuid"] for n in a.get("remove_nodes", [])]
+    current = {node["node_uuid"]: deepcopy(node) for node in (prior or {}).get("nodes", [])}
+    if len(nodes) != len(set(nodes)) or not set(nodes) <= env.observed_nodes:
+        raise PublicValidationError("invalid_alert_nodes")
+    if operation == "publish":
+        for existing_id, existing_alert in memory.alerts.items():
+            if existing_alert["case_id"] == cid and existing_alert["status"] == "active" and set(nodes) <= set(existing_alert["predicted_malicious_nodes"]):
+                raise PublicValidationError(f'STATE_CONFLICT: active alert "{existing_id}" in this case already covers all proposed nodes; Use manage_alert with "operation":"update" and "alert_id":"{existing_id}" instead of publishing a duplicate alert.')
+    if len(removed) != len(set(removed)) or set(removed) & set(nodes) or not set(removed) <= current.keys():
+        raise PublicValidationError("INVALID_ARGUMENT: invalid alert removals; Supply distinct current nodes in \"remove_nodes\" and remove any overlap with \"upsert_nodes\".")
+    for key in removed:
+        del current[key]
+    for patch in changed:
+        node = {**current.get(patch["node_uuid"], {}), **patch}
+        if not node.get("reason") or not node.get("sources"):
+            raise PublicValidationError("INVALID_ARGUMENT: a new alert node lacks supporting fields; Supply \"reason\" and \"sources\" for each new alert node.")
+        if node.get("attack_stage") is None:
+            node.pop("attack_stage", None)
+        nr = source_refs(memory, node["sources"], evidence=True)
+        if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
+            raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_memory\" with \"operation\":\"evidence\" and \"node_uuid\" to find its saved evidence, or save a hypothesis if it remains unverified.")
+        current[node["node_uuid"]] = node
+    refs = {source["record_id"] for node in current.values() for source in node["sources"]} & memory.evidence.keys()
+    edges = sorted({e for k in refs for e in memory.presented_members[k]["edge_ids"]})
+    alert = IncidentAlert(
+        alert_id=aid,
+        case_id=cid,
+        dataset=memory.partition,
+        emitted_at=prior["emitted_at"] if prior else now,
+        updated_at=now,
+        predicted_malicious_nodes=list(current),
+        evidence_edges=[env.edge(e) for e in edges],
+        anchor_nodes=[],
+        evidence_refs=sorted(refs),
+        affected_host=env.task.host,
+        summary=a.get("summary", (prior or {}).get("summary")),
+        version=prior["version"] + 1 if prior else 1,
+    ).model_dump()
+    alert["nodes"] = list(current.values())
+    if removed:
+        alert["node_removals"] = deepcopy(a["remove_nodes"])
     if operation == "publish" and "report_number" not in case:
         case["report_number"] = 1 + max((c.get("report_number", 0) for c in memory.cases.values()), default=0)
     memory.alerts[aid] = alert
     memory.alert_history.append(deepcopy(alert))
-    has_active = any(x["case_id"] == cid and x["status"] == "active" for x in memory.alerts.values())
-    if operation != "retract":
-        case["status"] = "alerted"
-    elif case["status"] not in CLOSED_CASE_STATUSES:
-        case["status"] = "alerted" if has_active else "investigating"
+    case["status"] = "alerted"
     case["provisional_malicious_nodes"] = sorted(
         {n for x in memory.alerts.values() if x["case_id"] == cid and x["status"] == "active" for n in x["predicted_malicious_nodes"]}
     )
