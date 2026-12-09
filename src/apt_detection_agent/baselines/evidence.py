@@ -49,13 +49,22 @@ class Evidence:
         rows = self.db.execute("SELECT edge_id,src,dst,ns,relation FROM events WHERE edge_id IN (SELECT value FROM json_each(?))", (json.dumps(edge_ids),))
         return {edge_id: {"edge_id": edge_id, "src_uuid": src, "dst_uuid": dst, "event_ns": ns, "relation": relation} for edge_id, src, dst, ns, relation in rows}
 
-    def context_uuid(self, uuid, start=None, end=None):
-        """一次查询指定已发布实体的完整一跳事件，供按身份验证的流程复用。"""
+    def context_uuid(self, uuid, start=None, end=None, limit=None):
+        """查询已发布实体的一跳事件；limit 只保留最近若干条并按时间正序返回。"""
         bounds = " AND e.ns>=? AND e.ns<?" if start is not None else ""
-        parameters = (uuid, uuid, start, end) if start is not None else (uuid, uuid)
-        rows = self.db.execute("""SELECT e.edge_id,e.src,e.dst,e.ns,e.relation,s.label,d.label
+        parameters = [uuid, uuid, *((start, end) if start is not None else ())]
+        if limit is not None:
+            parameters.append(limit)
+        rows = self.db.execute(
+            """SELECT e.edge_id,e.src,e.dst,e.ns,e.relation,s.label,d.label
             FROM events e JOIN nodes s ON s.uuid=e.src JOIN nodes d ON d.uuid=e.dst
-            WHERE (e.src=? OR e.dst=?)""" + bounds + " ORDER BY e.ns,e.edge_id", parameters)
+            WHERE (e.src=? OR e.dst=?)"""
+            + bounds
+            + (" ORDER BY e.ns DESC,e.edge_id DESC LIMIT ?" if limit is not None else " ORDER BY e.ns,e.edge_id"),
+            parameters,
+        ).fetchall()
+        if limit is not None:
+            rows.reverse()
         return [{"edge_id": edge, "src_uuid": src, "dst_uuid": dst, "event_ns": ns, "relation": relation,
                  "source_label": source, "dest_label": target} for edge, src, dst, ns, relation, source, target in rows]
 

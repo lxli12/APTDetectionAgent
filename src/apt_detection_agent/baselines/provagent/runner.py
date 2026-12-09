@@ -112,8 +112,8 @@ class Pipeline:
         return {"report": "\n\n".join(reports), "alerts": alerts}
 
     def context_uuid(self, uuid):
-        """流式只读已发布范围，原生日级离线调查额外限定当日。"""
-        return self.evidence.context_uuid(uuid, *self.scope)
+        """流式只读已发布范围，原生日级离线调查额外限定当日；只保留最近若干条事件。"""
+        return self.evidence.context_uuid(uuid, *self.scope, limit=self.options["investigation"]["clue_event_limit"])
 
     def peer_context(self, uuid, clue):
         """同时获取最近正常行为实例与同身份正常同伴，数量取自冻结的调查配置。"""
@@ -130,7 +130,8 @@ class Pipeline:
             record = self.records[position]
             rows = self.normal.execute("""SELECT e.id,e.src,e.dst,e.ns,e.relation,s.attrs,d.attrs FROM edges e
                 JOIN nodes s ON s.uuid=e.src JOIN nodes d ON d.uuid=e.dst
-                WHERE e.window_id=? AND (e.src=? OR e.dst=?) ORDER BY e.ns,e.source_order""", (record["window_id"], record["uuid"], record["uuid"]))
+                WHERE e.window_id=? AND (e.src=? OR e.dst=?) ORDER BY e.ns,e.source_order LIMIT ?""",
+                (record["window_id"], record["uuid"], record["uuid"], options["reference_event_limit"]))
             result.append({"identity": record["identity"], "uuid": record["uuid"],
                            "events": [{"edge_id": edge, "src_uuid": src, "dst_uuid": dst, "event_ns": ns, "relation": relation,
                                        "source_attributes": json.loads(source), "dest_attributes": json.loads(target)}

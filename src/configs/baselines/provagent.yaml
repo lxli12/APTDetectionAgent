@@ -26,3 +26,7 @@ investigation:
   nearest_count: 1
   # 同标签良性同伴参照数；论文未给数字，这里是工程默认值。
   peer_count: 10
+  # 每条线索最多携带的最近事件数；论文未给数字，按项目分页口径取值。
+  clue_event_limit: 100
+  # 每个正常参照最多携带的事件数；取该参照窗口内最早的事件，论文未给数字。
+  reference_event_limit: 100
