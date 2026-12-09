@@ -1,5 +1,18 @@
 """统一模型思考开关及恢复配置的边界，不维护Agent预算。"""
 
+# 各模型家族对历史 assistant 思考字段的回传要求：required 缺失即被服务端拒绝，
+# optional 可回传且缺失不报错，未登记家族按 ignore 处理（服务端忽略或本地模板自行处理）。
+HISTORY_REASONING_POLICIES = {"deepseek": "required", "glm": "required", "qwen": "optional"}
+
+
+def history_reasoning_policy(model):
+    """按模型家族返回历史思考回传策略，只决定请求字段的保留，不改变生成开关。"""
+    name = str(model or "").lower()
+    for family, policy in HISTORY_REASONING_POLICIES.items():
+        if name.startswith(family):
+            return policy
+    return "ignore"
+
 
 def configure_thinking(settings, thinking=None, effort=None):
     """首次运行前绑定真实模型支持的思考选项，不为本地模型伪造强度。"""

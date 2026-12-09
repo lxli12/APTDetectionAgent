@@ -61,6 +61,13 @@ def tool_argument_messages(messages, *, serialized=False):
     return result
 
 
+def history_reasoning_messages(messages, policy):
+    """按供应商要求保留或剔除历史思考字段，不改变其余消息内容。"""
+    if policy != "ignore":
+        return messages
+    return [{key: value for key, value in message.items() if key != "reasoning_content"} for message in messages]
+
+
 def template_messages(messages, *, training=False, serialized_arguments=False):
     """按Qwen用户轮次转换思考，HTTP使用字符串参数，模板使用对象参数。"""
     result = tool_argument_messages(messages, serialized=serialized_arguments)

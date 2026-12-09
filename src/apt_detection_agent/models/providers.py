@@ -4,8 +4,9 @@ import json
 import sys
 import time
 
+from apt_detection_agent.models.configuration import history_reasoning_policy
 from apt_detection_agent.models.messages import STRUCTURED_PURPOSES, grammar_schema, tools_for_context
-from apt_detection_agent.models.templates import template_messages, template_options, tool_argument_messages
+from apt_detection_agent.models.templates import history_reasoning_messages, template_messages, template_options, tool_argument_messages
 
 
 def provider_generation_usage(usage):
@@ -167,7 +168,7 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
     thinking = generation.get("thinking", {}).get("type") == "enabled" if "thinking" in generation else generation.get("enable_thinking", generation.get("chat_template_kwargs", {}).get("enable_thinking", True))
     payload = {
         "model": model,
-        "messages": tool_argument_messages(context["messages"], serialized=True),
+        "messages": history_reasoning_messages(tool_argument_messages(context["messages"], serialized=True), history_reasoning_policy(model)),
         **sampling_options(temperature, generation, non_thinking_generation, thinking),
         "max_tokens": context.get("max_output_tokens", max_tokens),
     }

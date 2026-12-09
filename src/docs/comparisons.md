@@ -182,3 +182,7 @@ DUPIN 和 ProvX 仍未接入：原方法包含攻击标注训练，与当前 ben
 本次验证范围单独记录于开发流程；服务器完整训练、GPU 推理、真实外部模型生成、CTI API 和嵌入服务未因代码合入而重新验证，不把已有报告或历史验证当作本次实验结果。
 
 本次保留本目录 `configs/agent.yaml` 的默认 detector 选择：VELOX、ORTHRUS、OCR-APT、NODLINK；合入 ProvFusion 注册不会自动替换 Agent 的选择、提示词、消息协议、采样或恢复机制。仅补齐 baseline 模型适配函数和可选日志位置。实际本地验证及所用依赖差异见 [开发流程](development.md#2026-12-07-本地验证范围)。
+
+## 历史思考回传适配（2026-12-09）
+
+供应商对多轮历史中 assistant 思考字段的要求不一致，统一在 `models/configuration.py` 的 `HISTORY_REASONING_POLICIES` 登记：DeepSeek 与 GLM 为 required，Qwen 为 optional，未登记家族按 ignore 处理。`providers.py::chat_payload` 按该策略保留或剔除请求消息的 `reasoning_content`，本地 vLLM 继续由 Qwen 模板单独处理；`baselines/model.py` 的 smolagents 桥接以轮次标识旁路保存本模型产生的思考并在后续请求补回，因为 smolagents 1.6.0 的 `ChatMessage` 只有 role/content/tool_calls，无法承载该字段。该适配只改变传输字段，不改变各 baseline 的提示词、角色循环、数据划分、训练校准、CTI 权限与评价口径。Gemini 的 thought signature 与 OpenAI Responses 的 reasoning items 需要各自的字段映射，尚未接入。验证范围限于代码路径与请求构造，未包含真实 API 整轮实验。
