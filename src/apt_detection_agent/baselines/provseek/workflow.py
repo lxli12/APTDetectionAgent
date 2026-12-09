@@ -19,6 +19,11 @@ Only explicit malicious judgments are predictions; queried nodes and contextual 
 Use only IDs observed in tool evidence or prior active alerts. Do not invent IDs or use campaign labels.
 Use [] when no attack is supported. Keep inconclusive hypotheses in report, not alerts.
 """
+# smolagents 1.6.0 代码沙箱的 final_answer 形参名为 value，与工具 schema 的 answer 不一致。
+CODE_AGENT_CONVENTION = (
+    "When the final result is ready, call final_answer(value) with one positional argument; "
+    "the sandbox parameter is named value, so do not use keyword arguments such as answer=."
+)
 PATH_PATTERN = re.compile(r"(?P<path>(?:/|[A-Za-z]:\\\\)[^\s,'\"]+)")
 IP_PATTERN = re.compile(r"\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})(?::(?P<port>\d{1,5}))?\b")
 PROCESS_PATTERN = re.compile(r"\bProcesses?\s*:\s*\[(?P<plist>[^\]]+)\]", re.IGNORECASE)
@@ -82,11 +87,20 @@ class ProvSeek:
             return result
         text = str(result)
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-        return json.loads(text)
+        try:
+            value = json.loads(text, strict=False)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"ProvSeek final answer is not valid JSON: line {exc.lineno} column {exc.colno} ({exc.msg})"
+            ) from exc
+        if not isinstance(value, dict):
+            raise ValueError("ProvSeek final answer must be a JSON object")
+        return value
 
     def _agent(self, kind, tools, steps):
         """为作者原生循环注册实际执行回调，计入内置 final_answer 和代码动作。"""
-        return kind(tools=tools, model=self.model, add_base_tools=False, max_steps=steps, step_callbacks=[self.step_record])
+        options = {"additional_authorized_imports": ["json"]} if kind is CodeAgent else {}
+        return kind(tools=tools, model=self.model, add_base_tools=False, max_steps=steps, step_callbacks=[self.step_record], **options)
 
     def _tools(self, followup):
         """保留作者检索、证据关联、总结和安全职责，避免跟进 Agent 递归调用自身。"""
@@ -116,13 +130,14 @@ class ProvSeek:
 
     def _summary(self, context):
         """用作者 Investigation 角色整理证据，只改变最终机器可读格式。"""
-        prompt = "You are a cyber security and system security expert with experience in data forensic. Include exact node/event IDs as evidence. " + REPORT_CONTRACT + "\nContext:\n" + context
+        prompt = "You are a cyber security and system security expert with experience in data forensic. Include exact node/event IDs as evidence. " + REPORT_CONTRACT + "\n" + CODE_AGENT_CONVENTION + "\nContext:\n" + context
         return response_text(self.investigator.run(prompt, reset=False))
 
     def _safety(self, context):
         """保留作者安全复核角色；它是 LLM 证据复核，不新增逐记录程序检查。"""
         return response_text(self.safety.run(
-            'You are a safety auditor for incident-response reports. Flag unsupported conclusions, speculative attributions, missing caveats and absent event IDs. Return JSON: {"status":"safe|flagged","concerns":[],"suggested_rewrite":""}.\nText:\n' + context,
+            'You are a safety auditor for incident-response reports. Flag unsupported conclusions, speculative attributions, missing caveats and absent event IDs. Return JSON: {"status":"safe|flagged","concerns":[],"suggested_rewrite":""}.\n'
+            + CODE_AGENT_CONVENTION + "\nText:\n" + context,
             reset=False,
         ))
 
@@ -133,6 +148,7 @@ class ProvSeek:
         return response_text(self.reasoner.run(
             "You are a cyber security and system security expert. Extract precise artifacts from the supplied reports. "
             "Return Summary, OS, Processes, Files, IP Address. If insufficient, suggest a better query.\n"
+            + CODE_AGENT_CONVENTION + "\n"
             + json.dumps({"question": query, "context": retrieved["documents"]}, ensure_ascii=False), reset=False,
         ))
 
