@@ -3,11 +3,12 @@ detector:
 investigation:
   context_attempts: 3
 retrieval:
-  # 默认保留作者向量检索；full_context 可使用现有 LLM 而无需嵌入 API。
+  # 保留作者的分块与 top-1 检索；嵌入端点换成国内供应商，避免依赖境外 OpenAI 接口。
   mode: vector
   chunk_tokens: 1024
   top_k: 1
   embedding:
-    model: text-embedding-3-large
-    base_url: https://api.openai.com/v1
-    api_key_env: OPENAI_API_KEY
+    # 智谱 embedding-3：OpenAI 风格 /embeddings，默认 2048 维，单批最多 64 条输入。
+    model: embedding-3
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key_env: ZHIPU_API_KEY

@@ -88,13 +88,19 @@ def baseline_generate(policy, builder, system, prompt, record, history=None):
     return response.raw_response["choices"][0]["message"].get("content") or ""
 
 
-def baseline_embeddings(texts, options, timeout):
-    """使用指定嵌入端点批量编码检索材料，不改变生成模型配置。"""
-    request = urllib.request.Request(
-        options["base_url"].rstrip("/") + "/embeddings",
-        data=json.dumps({"model": options["model"], "input": texts}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ[options["api_key_env"]]},
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = json.load(response)
-    return [row["embedding"] for row in sorted(body["data"], key=lambda row: row["index"])], body.get("usage", {})
+def baseline_embeddings(texts, options, timeout, batch_size=64):
+    """使用指定嵌入端点分批编码检索材料，保持输入顺序并累计真实用量。"""
+    embeddings, usage = [], {}
+    for start in range(0, len(texts), batch_size):
+        request = urllib.request.Request(
+            options["base_url"].rstrip("/") + "/embeddings",
+            data=json.dumps({"model": options["model"], "input": texts[start:start + batch_size]}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ[options["api_key_env"]]},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.load(response)
+        embeddings.extend(row["embedding"] for row in sorted(body["data"], key=lambda row: row["index"]))
+        for key, value in (body.get("usage") or {}).items():
+            if isinstance(value, (int, float)):
+                usage[key] = usage.get(key, 0) + value
+    return embeddings, usage

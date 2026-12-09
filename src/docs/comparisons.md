@@ -55,7 +55,7 @@
 | 方法 | 保留机制 | 统一协议调整 | 实现与环境边界 |
 | --- | --- | --- | --- |
 | ProvSeek | 作者 smolagents 1.6.0 ToolCallingAgent / CodeAgent；调查、草稿正则提取后的定向跟进、安全复核；查询内低频桶和事件 AE。 | 正常 train 重训 AE，validation 最大误差阈值；原整库统计改为证据所在十五分钟窗口统计；类型查询改为原始 UUID 工具；最终明确恶意判断转统一告警；禁止从查询命中集合直接产生阳性。 | `workflow.py` 保留作者角色循环，不套项目 Agent；仅此方法需要 smolagents。没有使用作者附带 AE 权重或标签 CSV。 |
-| OCR-APT | 已冻结的分类型 detector、异常子图；作者 IoC 提取→分报告→按八阶段汇总 IoC→综合报告→关键 IP/进程/文件补查一跳上下文→报告增强。原始提示词保留在方法目录。 | 共享三类实体、原始事件、UTC 分钟聚合、十五分钟可见边界；正常训练与阈值不变；新增独立的明确恶意 UUID 输出投影，叙事提及和全部子图成员不自动算阳性。 | 复用现有 detector；`cached` 读取已有完整项目评分，`native` 调用原常驻推理后端。向量模式复用服务器已有 LlamaIndex Core 分块器与作者 text-embedding-3-large、top-k=1；精确余弦检索和项目生成客户端替代第三方索引/供应商适配。`full_context` 使用完整相关文档，单列为不使用向量检索的适配，避免额外嵌入 API。 |
+| OCR-APT | 已冻结的分类型 detector、异常子图；作者 IoC 提取→分报告→按八阶段汇总 IoC→综合报告→关键 IP/进程/文件补查一跳上下文→报告增强。原始提示词保留在方法目录。 | 共享三类实体、原始事件、UTC 分钟聚合、十五分钟可见边界；正常训练与阈值不变；新增独立的明确恶意 UUID 输出投影，叙事提及和全部子图成员不自动算阳性。 | 复用现有 detector；`cached` 读取已有完整项目评分，`native` 调用原常驻推理后端。向量模式复用服务器已有 LlamaIndex Core 分块器，保留作者的 1024 分块与 top-k=1；嵌入端点改用智谱 `embedding-3`（OpenAI 风格 `/embeddings`，2048 维，按 64 条分批），精确余弦检索和项目生成客户端替代第三方索引/供应商适配。`full_context` 使用完整相关文档，单列为不使用向量检索的适配，不作为默认路径。 |
 | ProvAgent | 论文 §4 的身份/行为 InfoNCE、正常身份原型和半径、最近身份一致性；§5 的 Analyst→Investigator→Leader 假设验证→Reporter；正常参照按属性与行为两路查找。 | Word2Vec、GNN、原型和正常行为库仅用 train；身份半径优先用正常 validation，某身份没有验证实例时保留 train 半径。共享十五分钟图，原型和最近正常实例均冻结。流式保留跨窗有效报告；离线按原论文独立日级范围调查。 | **根据论文重实现，非作者源码复现**。官方仓库返回404，用户已明确授权自行重实现。只用已有 Torch、NumPy、Gensim 和项目模型接口；不引入 DGL、Faiss 或新 Agent 框架。不得把论文效果当作本实现结果。 |
 
 ### ProvSeek 具体调整
@@ -186,3 +186,7 @@ DUPIN 和 ProvX 仍未接入：原方法包含攻击标注训练，与当前 ben
 ## 历史思考回传适配（2026-12-09）
 
 供应商对多轮历史中 assistant 思考字段的要求不一致，统一在 `models/configuration.py` 的 `HISTORY_REASONING_POLICIES` 登记：DeepSeek 与 GLM 为 required，Qwen 为 optional，未登记家族按 ignore 处理。`providers.py::chat_payload` 按该策略保留或剔除请求消息的 `reasoning_content`，本地 vLLM 继续由 Qwen 模板单独处理；`baselines/model.py` 的 smolagents 桥接以轮次标识旁路保存本模型产生的思考并在后续请求补回，因为 smolagents 1.6.0 的 `ChatMessage` 只有 role/content/tool_calls，无法承载该字段。该适配只改变传输字段，不改变各 baseline 的提示词、角色循环、数据划分、训练校准、CTI 权限与评价口径。Gemini 的 thought signature 与 OpenAI Responses 的 reasoning items 需要各自的字段映射，尚未接入。验证范围限于代码路径与请求构造，未包含真实 API 整轮实验。
+
+## OCR-APT 嵌入供应商替换（2026-12-09）
+
+作者原始实现使用 OpenAI `text-embedding-3-large`（`SIM_TOP_K=1`、`chunk_size=1024`、`ChatMemoryBuffer token_limit=50000`）。学校服务器不能依赖境外端点，本次仅替换嵌入供应商为智谱 `embedding-3`（`https://open.bigmodel.cn/api/paas/v4/embeddings`，默认 2048 维，密钥变量 `ZHIPU_API_KEY`），并按供应商单批 64 条限制分批请求；分块大小、top-1 检索、提示词、报告流程与评价口径均保持作者设置。`full_context` 仍作为不使用嵌入 API 的备选模式，不再作为默认。该替换改变了向量空间，因此与使用 OpenAI 嵌入的历史结果不可直接比较。验证范围限于端点连通与请求构造，未包含真实调查整轮运行。
