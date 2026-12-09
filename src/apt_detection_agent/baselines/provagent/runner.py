@@ -116,11 +116,15 @@ class Pipeline:
         return self.evidence.context_uuid(uuid, *self.scope)
 
     def peer_context(self, uuid, clue):
-        """同时获取最近正常行为实例与同身份正常同伴，均不使用 validation/test 参照。"""
+        """同时获取最近正常行为实例与同身份正常同伴，数量取自冻结的调查配置。"""
+        options = self.options["investigation"]
         value = torch.from_numpy(self.values[uuid])[None]
         with torch.no_grad():
             _, index = nearest(value, self.references, self.options["inference"])
-        candidates = [int(index[0]), *self.reference_positions.get(self.identities[uuid], [])[:self.options["investigation"]["peer_count"]]]
+        candidates = [
+            *index[: options["nearest_count"]].tolist(),
+            *self.reference_positions.get(self.identities[uuid], [])[: options["peer_count"]],
+        ]
         result = []
         for position in dict.fromkeys(candidates):
             record = self.records[position]

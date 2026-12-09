@@ -22,4 +22,7 @@ inference:
 investigation:
   # 原论文以线索和假设耗尽结束；额外上限只标记未完成，不能当作阴性完成。
   max_rounds: 50
-  peer_count: 3
+  # 最近正常行为参照数；论文只写 "FAISS most-similar node"（单数），默认 1。
+  nearest_count: 1
+  # 同标签良性同伴参照数；论文未给数字，这里是工程默认值。
+  peer_count: 10
