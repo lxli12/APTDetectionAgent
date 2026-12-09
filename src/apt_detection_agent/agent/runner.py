@@ -43,6 +43,7 @@ class LoopControl:
     last_rejection_signature: str | None = None
     last_rejected_tool: str | None = None
     identical_rejection_count: int = 0
+    same_tool_rejection_count: int = 0
 
     def route(self, window_end_ns):
         """进入新窗口时重置失败与复读计数，不自动提交或推进窗口。"""
@@ -52,10 +53,17 @@ class LoopControl:
             self.last_rejection_signature = None
             self.last_rejected_tool = None
             self.identical_rejection_count = 0
+            self.same_tool_rejection_count = 0
 
     def record_rejection(self, tool_name=None, signature=None):
-        """登记一次需要模型修正的失败，并区分完全相同失败动作的连续复读。"""
+        """登记一次需要模型修正的失败，并区分完全相同失败动作的连续复读与同工具连续失败。"""
         self.consecutive_rejection_count += 1
+        if tool_name is not None and tool_name == self.last_rejected_tool:
+            self.same_tool_rejection_count += 1
+        elif tool_name is not None:
+            self.same_tool_rejection_count = 1
+        else:
+            self.same_tool_rejection_count = 0
         if signature is not None and signature == self.last_rejection_signature:
             self.identical_rejection_count += 1
         elif signature is not None:
@@ -64,7 +72,7 @@ class LoopControl:
             self.identical_rejection_count = 1
         else:
             self.last_rejection_signature = None
-            self.last_rejected_tool = None
+            self.last_rejected_tool = tool_name
             self.identical_rejection_count = 0
 
     def record_success(self):
@@ -73,10 +81,12 @@ class LoopControl:
         self.last_rejection_signature = None
         self.last_rejected_tool = None
         self.identical_rejection_count = 0
+        self.same_tool_rejection_count = 0
 
     def identical_loop_triggered(self, budgets):
-        """判断完全相同的失败动作是否已达到连续复读破环阈值。"""
-        return self.identical_rejection_count >= budgets.consecutive_rejection_reminder_interval
+        """判断完全相同的失败动作或同一工具连续失败是否已达到破环阈值。"""
+        threshold = budgets.consecutive_rejection_reminder_interval
+        return self.identical_rejection_count >= threshold or self.same_tool_rejection_count >= threshold
 
     def blocked_tool(self, budgets):
         """达到复读阈值时返回需临时暂停一步的工具名，从不屏蔽 advance_time 或 query_detector。"""
@@ -93,6 +103,8 @@ class LoopControl:
         result = {"consecutive_rejections": self.consecutive_rejection_count}
         if self.identical_rejection_count > 1:
             result["identical_rejections"] = self.identical_rejection_count
+        if self.same_tool_rejection_count > 1:
+            result["same_tool_rejections"] = self.same_tool_rejection_count
         paused = self.blocked_tool(budgets)
         if paused:
             result["temporarily_paused_tool"] = paused
@@ -104,6 +116,6 @@ class LoopControl:
                 "This reminder does not require calling 'advance_time' or abandoning the investigation."
             )
             if paused:
-                reminder += f' Tool "{paused}" is temporarily paused for one step due to repeated identical failures; inspect state with another tool (such as "read_memory") or choose a different action.'
+                reminder += f' Tool "{paused}" is temporarily paused for one step due to repeated failures; inspect state with another tool (such as "read_memory") or choose a different action.'
             result["correction_reminder"] = reminder
         return result

@@ -61,9 +61,9 @@ def update_case(memory, case, operation, a, env):
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
             )
-        if a["outcome"] == "benign" and active_alerts:
+        if a["outcome"] in {"benign", "inconclusive"} and active_alerts:
             raise PublicValidationError(
-                f'STATE_CONFLICT: case "{cid}" still has active alert(s) {", ".join(active_alerts)}; Retract active alerts with "manage_alert" ("operation":"retract") before closing this case as benign.'
+                f'STATE_CONFLICT: case "{cid}" still has active alert(s) {", ".join(active_alerts)}; Retract active alerts with "manage_alert" ("operation":"retract") before closing this case as {a["outcome"]}.'
             )
         case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
     memory.ledger.transition(cid, operation, a.get("outcome"), a.get("conclusion"))

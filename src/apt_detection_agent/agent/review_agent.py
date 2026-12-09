@@ -380,12 +380,56 @@ class ReviewAgent:
         followup = schema["properties"]["investigation_followups"]["items"]
         followup["properties"]["next_action"] = {"$ref": "#/$defs/investigation_action"}
         followup["required"].append("next_action")
-        messages = chat_messages(load_prompt("alert_review").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema), body)
+        system = load_prompt("alert_review").partition("--- RETRY ---")[0] + "\nResponse schema: " + canonical(schema)
+        messages = chat_messages(system, body)
+        count = self._count_messages(messages)
+        if count > self.builder.token_budget and deliveries:
+            body, messages, count = self._pack_alert_deliveries(system, body, memory, wanted, prior_sources)
         return {
             "purpose": "alert_review", "messages": messages, "body": body, "decision_schema": schema,
-            "serialized_token_count": self._count_messages(messages), "token_budget": self.builder.token_budget,
+            "serialized_token_count": count, "token_budget": self.builder.token_budget,
             "max_output_tokens": self._max_output_tokens(),
         }
+
+    def _pack_alert_deliveries(self, system, body, memory, wanted, prior_sources):
+        """告警复核证据超共享输入预算时，优先保留本轮提案引用证据，历史旧证据按需降级为定位符。"""
+        wanted_deliveries = memory.evidence_deliveries(wanted)
+        prior_only_deliveries = memory.evidence_deliveries(prior_sources - wanted)
+        ordered = [*reversed(wanted_deliveries), *reversed(prior_only_deliveries)]
+        kept, omitted = [], []
+        base = {**body, "evidence_deliveries": []}
+        existing_locators = list(base.get("historical_record_locators", []))
+
+        def build_candidate(kept_items, omitted_ids):
+            cand = {**base, "evidence_deliveries": list(kept_items)}
+            if omitted_ids:
+                locators = list(existing_locators)
+                seen = {row["record_id"] for row in locators}
+                for rid in dict.fromkeys(omitted_ids):
+                    if rid not in seen:
+                        locators.append({"record_id": rid, "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": rid}}}})
+                        seen.add(rid)
+                cand["historical_record_locators"] = locators
+            msgs = chat_messages(system, cand)
+            return cand, msgs, self._count_messages(msgs)
+
+        def record_ids(item):
+            return [rec["record_id"] for rec in item.get("records", []) if isinstance(rec, dict) and rec.get("record_id")]
+
+        # 先按优先级尝试装入，装不下则记入 omitted
+        for item in ordered:
+            _, _, cand_count = build_candidate([*kept, item], omitted)
+            if cand_count <= self.builder.token_budget:
+                kept.append(item)
+            else:
+                omitted.extend(record_ids(item))
+        # 若追加 omitted 定位符后仍略超预算，按低优先级（kept 末尾）继续降级直至落入预算
+        final_body, messages, count = build_candidate(kept, omitted)
+        while kept and count > self.builder.token_budget:
+            dropped = kept.pop()
+            omitted.extend(record_ids(dropped))
+            final_body, messages, count = build_candidate(kept, omitted)
+        return final_body, messages, count
 
     def _alert_review_retry(self, context, feedback):
         """将已有输出校验错误反馈给复核模型，不改动原提案和证据包。"""
