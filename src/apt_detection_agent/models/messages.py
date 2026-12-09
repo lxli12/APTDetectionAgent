@@ -210,6 +210,15 @@ def parse_json_object(text):
     try:
         value = json.loads(text)
     except json.JSONDecodeError as exc:
+        if isinstance(text, str) and exc.msg == "Extra data":
+            stripped = text.lstrip()
+            try:
+                decoded, end = json.JSONDecoder().raw_decode(stripped)
+                tail = stripped[end:].strip()
+                if isinstance(decoded, dict) and tail in {"}", "}}", "```", "}```"}:
+                    return decoded
+            except json.JSONDecodeError:
+                pass
         return {
             "invalid_raw_response": original,
             "parse_error": f"invalid JSON at line {exc.lineno} column {exc.colno} ({exc.msg})",

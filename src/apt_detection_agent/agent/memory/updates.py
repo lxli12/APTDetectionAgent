@@ -56,11 +56,22 @@ def update_case(memory, case, operation, a, env):
         if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
             raise PublicValidationError("STATE_CONFLICT: the case has unresolved tasks; Finish or explicitly cancel its unresolved tasks before closing it.")
         source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
-        active_alerts = sorted(aid for aid, x in memory.alerts.items() if x["case_id"] == cid and x["status"] == "active")
+        active_alerts = sorted(
+            aid for aid, x in memory.alerts.items()
+            if x["case_id"] == cid and x["status"] == "active" and x.get("predicted_malicious_nodes")
+        )
         if a["outcome"] == "malicious" and not active_alerts:
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
             )
+        if a["outcome"] in {"malicious", "benign"}:
+            blockers = memory.ledger.blockers(env.visible_until, {cid})
+            if blockers:
+                public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
+                raise PublicValidationError(
+                    f'STATE_CONFLICT: case "{cid}" has open action obligations {public}; '
+                    f'Execute the listed bounded actions before closing as "{a["outcome"]}", or close as "inconclusive" to defer them.'
+                )
         case.update(status="closed_" + a["outcome"], conclusion=a["conclusion"], conclusion_sources=a["sources"])
     memory.ledger.transition(cid, operation, a.get("outcome"), a.get("conclusion"))
 

@@ -36,7 +36,20 @@ class InvestigationLedger(dict):
             return
         query = memory.queries[-1]
         call_id = query.get("call_id")
-        if query.get("status") != "ok" or not call_id or query.get("tool") not in {
+        if query.get("status") != "ok" or not call_id:
+            return
+        if query.get("tool") == "read_memory":
+            action = query.get("resolved_action") or {"tool_name": query["tool"], "arguments": query.get("arguments", {})}
+            for obligation in self["obligations"].values():
+                if obligation["status"] != "open" or obligation["completion_kind"] != "action":
+                    continue
+                if action_key(obligation["expected_action"]) == action_key(action):
+                    qref = action.get("arguments", {}).get("query_ref")
+                    sources = [{"query_ref": qref}] if qref else [{"record_id": key} for key in sorted(receipt.get("records", ()))]
+                    obligation.update(status="resolved", resolution_sources=sources, resolution_call_id=call_id, resolved_at=query["visible_until_exclusive"])
+                    self.touch([obligation["case_id"]])
+            return
+        if query.get("tool") not in {
             "query_entity_events", "read_audit_events", "query_detector", "search_observed_entities", "read_detail",
         }:
             return
@@ -95,7 +108,8 @@ class InvestigationLedger(dict):
                 if selection.get("delivery_complete") is False:
                     obligation["pending_selected_delivery"] = True
                     continue
-                if obligation.get("pending_selected_delivery") or obligation.get("requires_raw_delivery") or selection.get("feedback", {}).get("code") == "RESULT_REUSED":
+                reused = selection.get("feedback", {}).get("code") == "RESULT_REUSED"
+                if obligation.get("pending_selected_delivery") or obligation.get("requires_raw_delivery") or (reused and not matches):
                     continue
                 target = {key: raw_page[key] for key in ("query_id", "start", "end") if key in raw_page}
             else:

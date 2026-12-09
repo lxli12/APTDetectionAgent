@@ -81,7 +81,8 @@ class ReviewAgent:
                 if alert["status"] == "active" and approved and approved["version"] == alert["version"] - 1:
                     decision._prepared_memory.ledger.confirm_alerts([alert], approved["review_key"])
             return None
-        context = self._build_alert_review(run.memory, proposals, run.observation["schema"], self._query_contracts())
+        query_contracts = self._query_contracts()
+        context = self._build_alert_review(run.memory, proposals, run.observation["schema"], query_contracts)
 
         def proposal_key(items):
             """忽略本次自动生成的告警版本标识，严格比较提交内容和依据。"""
@@ -117,6 +118,11 @@ class ReviewAgent:
                         feedback = " ".join(dict.fromkeys(str(public_validation_error(exc, prefix=("review",))) for exc in errors))
                         error = "EVIDENCE_REVIEW_UNAVAILABLE: invalid reviewer result; " + feedback + " Retry the same proposal."
                         context = self._alert_review_retry(context, feedback)
+                        continue
+                    action_err = self._validate_alert_review_actions(output.decision, proposals, query_contracts, run.observation, run.memory)
+                    if action_err:
+                        error = "EVIDENCE_REVIEW_UNAVAILABLE: invalid reviewer result; " + action_err + " Retry the same proposal."
+                        context = self._alert_review_retry(context, action_err)
                         continue
                     review = output.decision
                     error = None
@@ -437,6 +443,28 @@ class ReviewAgent:
         messages = [*context["messages"], {"role": "user", "content": retry}]
         return {**context, "messages": messages, "serialized_token_count": self._count_messages(messages)}
 
+    def _validate_alert_review_actions(self, review, proposals, contracts, observation, memory):
+        """对告警复核产出的 next_action 做环境级预检（含实体类型校验），避免下发必然报错的动作。"""
+        schema = model_schema([{"name": name, "parameters": copy.deepcopy(contract["parameters"])} for name, contract in contracts.items()])
+        default_case = proposals[0]["case_id"] if proposals else None
+        checks = [
+            *((default_case, item.get("next_action")) for item in review.get("issues", [])),
+            *((item.get("case_id", default_case), item.get("next_action")) for item in review.get("investigation_followups", [])),
+        ]
+        for case_id, action in checks:
+            if action is None:
+                continue
+            try:
+                resolved = self.validator.resolve(
+                    {"action": action},
+                    {"decision_schema": schema, "available_tool_names": list(contracts), "focus_case_id": case_id, "window": observation["window"]},
+                    self.env, memory,
+                )
+                self.env.validate(resolved.action, action)
+            except Exception as exc:
+                return str(public_validation_error(exc)) if is_contract_error(exc) else f"{type(exc).__name__}: {exc}"
+        return None
+
     def _build_case_disposition(self, memory, case_ids, data_scope, query_contracts):
         """为结案及切窗构造增量证据视图，旧证据以定位符引用，超出预算时按最新优先装入。"""
         proposals, coverage, incremental_refs, cited_refs, source_queries = [], {}, set(), set(), set()
@@ -526,28 +554,39 @@ class ReviewAgent:
         }
 
     def _pack_disposition_deliveries(self, system, body, deliveries):
-        """增量交付仍超共享输入预算时，按最新优先装入正文，其余降级为定位符。"""
+        """增量交付仍超共享输入预算时，按最新优先装入正文，其余降级为定位符并确保追加定位符后不超预算。"""
         kept, omitted = [], []
         base = {**body, "evidence_deliveries": []}
+        existing_locators = list(base.get("historical_record_locators", []))
+
+        def build_candidate(kept_items, omitted_ids):
+            cand = {**base, "evidence_deliveries": list(kept_items)}
+            if omitted_ids:
+                locators = list(existing_locators)
+                seen = {row["record_id"] for row in locators}
+                for rid in dict.fromkeys(omitted_ids):
+                    if rid not in seen:
+                        locators.append({"record_id": rid, "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": rid}}}})
+                        seen.add(rid)
+                cand["historical_record_locators"] = locators
+            msgs = chat_messages(system, cand)
+            return cand, msgs, self._count_messages(msgs)
+
+        def record_ids(item):
+            return [rec["record_id"] for rec in item.get("records", []) if isinstance(rec, dict) and rec.get("record_id")]
+
         for item in reversed(deliveries):
-            candidate = {**base, "evidence_deliveries": [item, *kept]}
-            messages = chat_messages(system, candidate)
-            if self._count_messages(messages) <= self.builder.token_budget:
+            _, _, cand_count = build_candidate([item, *kept], omitted)
+            if cand_count <= self.builder.token_budget:
                 kept.insert(0, item)
             else:
-                for rec in item.get("records", []):
-                    if isinstance(rec, dict) and rec.get("record_id"):
-                        omitted.append(rec["record_id"])
-        final_body = {**base, "evidence_deliveries": kept}
-        if omitted:
-            locators = list(final_body.get("historical_record_locators", []))
-            existing = {row["record_id"] for row in locators}
-            for rid in dict.fromkeys(omitted):
-                if rid not in existing:
-                    locators.append({"record_id": rid, "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": rid}}}})
-            final_body["historical_record_locators"] = locators
-        messages = chat_messages(system, final_body)
-        return final_body, messages, self._count_messages(messages)
+                omitted.extend(record_ids(item))
+        final_body, messages, count = build_candidate(kept, omitted)
+        while kept and count > self.builder.token_budget:
+            dropped = kept.pop(0)
+            omitted.extend(record_ids(dropped))
+            final_body, messages, count = build_candidate(kept, omitted)
+        return final_body, messages, count
 
     def _case_disposition_retry(self, context, feedback):
         """只修正独立处置响应合同，不把失败生成当作证据裁决。"""
