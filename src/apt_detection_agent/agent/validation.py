@@ -16,6 +16,20 @@ from apt_detection_agent.environment.tools.interface import resolve_detail
 class ActionValidator:
     """校验模型动作并解析当前窗口、案件及证据引用。"""
 
+    def normalize_continuation(self, action, env, memory):
+        """仅为属于该工具的已知分页令牌移除冗余查询参数。"""
+        args = action.get("arguments")
+        name = action.get("tool_name")
+        if (
+            name in ("query_detector", "query_entity_events", "read_audit_events", "search_observed_entities")
+            and isinstance(args, dict) and len(args) > 1 and isinstance(args.get("page_token"), str)
+        ):
+            pages = ChainMap(env.page_queries, getattr(memory, "query_pages", {}))
+            descriptor = pages.get(args["page_token"].rsplit(":", 1)[0])
+            if descriptor and descriptor.get("tool_name") == name:
+                return {**action, "arguments": {"page_token": args["page_token"]}}
+        return action
+
     def resolve(self, response, context, env, memory=None):
         """保留原始提议，在内部副本上补齐机械参数。"""
         failure = generation_error(response)
@@ -37,19 +51,9 @@ class ActionValidator:
         # 公共提议保持原样用于审计，下面只在副本上做机械归一与内部字段补全。
         proposed = deepcopy(response) if isinstance(response, dict) else response
         if isinstance(proposed, dict) and isinstance(proposed.get("action"), dict):
-            raw_action = proposed["action"]
+            raw_action = self.normalize_continuation(proposed["action"], env, memory)
+            proposed["action"] = raw_action
             raw_args = raw_action.get("arguments")
-            if (
-                raw_action.get("tool_name") in {"query_detector", "query_entity_events", "read_audit_events", "search_observed_entities"}
-                and isinstance(raw_args, dict)
-                and isinstance(raw_args.get("page_token"), str)
-                and len(raw_args) > 1
-            ):
-                pages = ChainMap(env.page_queries, getattr(memory, "query_pages", {}))
-                identity = raw_args["page_token"].rsplit(":", 1)[0]
-                descriptor = pages.get(identity)
-                if descriptor and descriptor.get("tool_name") == raw_action["tool_name"]:
-                    raw_action["arguments"] = {"page_token": raw_args["page_token"]}
         try:
             jsonschema.validate(proposed, context["decision_schema"])
         except jsonschema.ValidationError as exc:

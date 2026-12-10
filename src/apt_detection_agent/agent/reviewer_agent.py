@@ -92,9 +92,10 @@ class ReviewerAgent:
                     failure = generation_error(output.decision)
                     if failure:
                         raise PublicValidationError(str(failure))
-                    jsonschema.Draft202012Validator(context["decision_schema"]).validate(output.decision)
-                    expected = self._disposition_actions(output.decision, case_ids, memory, contracts, run.observation)
-                    review = output.decision
+                    normalized = self._normalize_continuations(output.decision, memory)
+                    jsonschema.Draft202012Validator(context["decision_schema"]).validate(normalized)
+                    expected = self._disposition_actions(normalized, case_ids, memory, contracts, run.observation)
+                    review = normalized
                     error = None
                     break
                 except Exception as exc:
@@ -314,3 +315,16 @@ class ReviewerAgent:
                 actions.append(prepared.action.model_dump())
             expected[row["case_id"]] = actions
         return expected
+
+    def _normalize_continuations(self, review, memory):
+        """在复核结构校验前沿用主调查的已知游标归一规则，原始响应留在轨迹。"""
+        if not isinstance(review, dict) or not isinstance(review.get("cases"), list):
+            return review
+        normalized = copy.deepcopy(review)
+        for row in normalized["cases"]:
+            if not isinstance(row, dict) or not isinstance(row.get("obligations"), list):
+                continue
+            for item in row["obligations"]:
+                if isinstance(item, dict) and isinstance(item.get("next_action"), dict):
+                    item["next_action"] = self.validator.normalize_continuation(item["next_action"], self.env, memory)
+        return normalized

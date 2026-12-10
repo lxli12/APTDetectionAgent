@@ -22,7 +22,7 @@ from transformers import AutoConfig, AutoTokenizer
 
 from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL, parse_model_message
 from apt_detection_agent.models.providers import receive_vllm_stream, vllm_payload
-from apt_detection_agent.models.templates import HARMONY_MODEL_TYPE, generation_metrics, generation_stops, normalize_harmony_tool_calls, recover_harmony_tool_call
+from apt_detection_agent.models.templates import GEMMA_MODEL_TYPES, GEMMA_TOOL_END, GEMMA_TOOL_START, HARMONY_MODEL_TYPE, generation_metrics, generation_stops, normalize_harmony_tool_calls, recover_harmony_tool_call
 from apt_detection_agent.models.qwen import QWEN_REASONING_PARSER, QWEN_TOOL_PARSER, native_tool_parser, native_tool_message
 from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices, resource_root
@@ -106,6 +106,10 @@ class VLLMPolicy(APIClient):
         self.model_config = model_config
         self.backend_version = version("vllm")
         self.tool_parser = native_tool_parser(self.settings.tool_call_parser, tokenizer) if self.settings.tool_call_parser in {"qwen3_coder", QWEN_TOOL_PARSER} else None
+        self.gemma_tool_tokens = (
+            (tokenizer.convert_tokens_to_ids(GEMMA_TOOL_START), tokenizer.convert_tokens_to_ids(GEMMA_TOOL_END))
+            if getattr(model_config, "model_type", None) in GEMMA_MODEL_TYPES else None
+        )
         reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
         if options.get("policy_ref") and options["policy_ref"] != reference:
             raise ValueError("INVALID_ARGUMENT: inference model paths differ from the frozen policy.")
@@ -273,7 +277,8 @@ class VLLMPolicy(APIClient):
             request_started_at = time.perf_counter()
             try:
                 with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
-                    body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else None)
+                    tool_start_id = self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else (self.gemma_tool_tokens or (None,))[0]
+                    body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=tool_start_id)
             except HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
                 failure = {"http_status": exc.code, "body_text": detail, "attempt": attempt + 1, "retry_after": exc.headers.get("retry-after")}
@@ -312,13 +317,29 @@ class VLLMPolicy(APIClient):
                     result = replace(result, decision=parse_model_message(message, choice.get("finish_reason")), native_message=message)
             ids = body["choices"][0]["token_ids"]
             usage = dict(result.usage)
+            thinking = payload["chat_template_kwargs"].get("enable_thinking", True)
+            if self.gemma_tool_tokens is not None and payload.get("tools") is not None and "invalid_provider_model" not in result.decision:
+                failure = self._gemma_tool_failure(body["choices"][0], ids, usage.get("output_tokens"), payload["max_tokens"], result.decision)
+                if failure is not None:
+                    result = replace(result, decision={"invalid_generation_response": failure, "retry_without_thinking": True})
             if ids:
-                metrics = generation_metrics(self.tokenizer, self.model_config, payload["chat_template_kwargs"].get("enable_thinking", True))
+                metrics = generation_metrics(self.tokenizer, self.model_config, thinking)
                 metrics.observe(ids)
                 counts = metrics.usage()
                 usage.update(thinking_tokens=counts["thinking_tokens"], final_tokens=counts["final_tokens"])
             return replace(result, usage={**usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
         raise AssertionError("vLLM generation loop exited without a response")
+
+    def _gemma_tool_failure(self, choice, ids, output_tokens, limit, decision):
+        """区分完整工具调用和在输出上限被服务提前解析的工具前缀。"""
+        start, end = self.gemma_tool_tokens
+        if choice.get("finish_reason") == "tool_calls" and max(len(ids), output_tokens or 0) >= limit:
+            if start in ids and end not in ids and choice.get("stop_reason") not in (end, GEMMA_TOOL_END):
+                return "tool_call_limit"
+        failure = decision.get("invalid_generation_response")
+        if failure in {"tool_call_limit", "thinking_limit", "output_limit"}:
+            return failure
+        return None
 
     def _log_generation_retry(self, attempt, failure):
         """按统一网络退避等待下一次生成，并输出可观察的失败原因。"""

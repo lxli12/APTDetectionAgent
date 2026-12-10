@@ -523,6 +523,7 @@ class ContextBuilder:
         current = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
         previous = _prepared["history"]
         declared_tools = _prepared["declared_tools"]
+        generation_options = {"thinking": False} if ((latest_query or {}).get("requested_decision") or {}).get("retry_without_thinking") else {}
 
         def render(content, history):
             """复用当前状态、原生调用配对和完整输入计数。"""
@@ -534,7 +535,7 @@ class ContextBuilder:
                 None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
                 content, history.get("history_summary", []),
             )
-            tokens = self.message_counter(formatted, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": formatted, "tools": declared_tools}))
+            tokens = self.message_counter(formatted, tools=declared_tools, **generation_options) if self.message_counter else self.count(canonical({"messages": formatted, "tools": declared_tools}))
             return formatted, delivered, tokens
 
         messages, delivery, actual = render(current, previous)
@@ -694,6 +695,7 @@ class ContextBuilder:
                 entry[field].extend(card.get(field, []))
                 included.update(card.get(field, []))
         context = {
+            **generation_options,
             "available_tool_names": sorted(t["name"] for t in tools),
             "current_detector_query_required": needs_detector,
             "decision_schema": model_schema(tools),

@@ -140,6 +140,7 @@ class InvestigationLedger(dict):
             rows.append({
                 "query_ref": row["call_id"], "action": copy.deepcopy(row["action"]),
                 "page": copy.deepcopy(row["page"]),
+                "displayed_record_count": len(row["record_ids"]),
                 "selection": {key: copy.deepcopy(selection[key]) for key in (
                     "source_page", "reading_progress", "selected_count", "source_complete", "selection_complete",
                     "delivery_complete", "resume_selection", "source_continuation", "raw_read",

@@ -362,7 +362,7 @@ class APTDetectionAgent:
             requested=response,
             result_ref=recorder.result_reference(result.status == "invalid" and not result.feedback["tool_executed"]) if result else None,
             memory_changes=memory_changes,
-            model_message=history_assistant(output.raw_response, output.native_message) if output is not None else None,
+            model_message=history_assistant(output.raw_response, output.native_message) if output is not None and isinstance(response, dict) and response.get("action") else None,
         )
         self._complete_step(
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,

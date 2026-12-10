@@ -10,6 +10,9 @@ from apt_detection_agent.models.messages import response_message
 
 # harmony通道格式模型的官方标识；生成以<|channel|>标头开始，分析通道以<|end|>结束。
 HARMONY_MODEL_TYPE = "gpt_oss"
+GEMMA_MODEL_TYPES = ("gemma4", "gemma4_unified")
+GEMMA_TOOL_START = "<|tool_call>"
+GEMMA_TOOL_END = "<tool_call|>"
 
 
 class GenerationMetrics:
@@ -100,6 +103,8 @@ def generation_metrics(tokenizer, model_config, thinking):
     if getattr(model_config, "model_type", None) == HARMONY_MODEL_TYPE:
         names = ("analysis", "<|end|>", "<|message|>")
         return HarmonyGenerationMetrics(*(tokenizer.convert_tokens_to_ids(name) for name in names))
+    if getattr(model_config, "model_type", None) in GEMMA_MODEL_TYPES:
+        return GenerationMetrics(thinking, (tokenizer.convert_tokens_to_ids("<channel|>"),), (tokenizer.convert_tokens_to_ids(GEMMA_TOOL_START),))
     return GenerationMetrics(thinking, tokenizer.encode("</think>", add_special_tokens=False), tokenizer.encode("<tool_call>", add_special_tokens=False))
 
 def tool_argument_messages(messages, *, serialized=False):
