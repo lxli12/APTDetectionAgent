@@ -53,20 +53,25 @@ class ActionValidator:
         try:
             jsonschema.validate(proposed, context["decision_schema"])
         except jsonschema.ValidationError as exc:
-            if name == "advance_time" and isinstance(raw_args, dict) and isinstance(updates := raw_args.get("updates"), str):
-                try:
-                    json.loads(updates)
-                except json.JSONDecodeError as syntax:
-                    field = "action.arguments.updates"
-                    detail = (
-                        f'"{field}" could not be decoded as a JSON array ({syntax.msg} at character {syntax.pos + 1}). '
-                        'The batch was not executed. Submit each still-needed update as its own top-level tool call, '
-                        'using "update_investigation", "manage_alert", or "manage_case" as appropriate. Submit one call at a time '
-                        'and check its result. When investigation is complete and all required updates have succeeded, '
-                        'call "advance_time" with exactly {}. Omit the "updates" field entirely on that final call.'
-                    )
-                    raise PublicValidationError(FeedbackText("INVALID_ARGUMENT", detail, field)) from exc
-            raise PublicValidationError(public_validation_error(exc, prefix=())) from exc
+            feedback = public_validation_error(exc, prefix=())
+            field = feedback.field or ""
+            if name == "advance_time" and isinstance(raw_args, dict) and "updates" in raw_args and (
+                field == "action.arguments.updates" or field.startswith(("action.arguments.updates.", "action.arguments.updates["))
+            ):
+                problem = feedback.partition(": ")[2].partition("; ")[0].rstrip(".")
+                if isinstance(updates := raw_args["updates"], str):
+                    try:
+                        json.loads(updates)
+                    except json.JSONDecodeError as syntax:
+                        problem = f'"{field}" could not be decoded as a JSON array ({syntax.msg} at character {syntax.pos + 1})'
+                detail = (
+                    f"{problem}. The batch was not executed. Submit each still-needed update as its own top-level tool call, "
+                    'using "update_investigation", "manage_alert", or "manage_case" as appropriate. Submit one call at a time '
+                    'and check its result. When investigation is complete and all required updates have succeeded, '
+                    'call "advance_time" with exactly {}. Omit the "updates" field entirely on that final call.'
+                )
+                feedback = FeedbackText(feedback.code, detail, field)
+            raise PublicValidationError(feedback) from exc
         action = proposed["action"]
         name, args = action["tool_name"], action["arguments"]
         if name == "read_detail":

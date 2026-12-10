@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import logging
 
 from apt_detection_agent.agent.interface import Agent
+from apt_detection_agent.utils.storage import canonical, digest
 
 
 class AgentRunner:
@@ -36,7 +37,7 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    """保存当前窗口的连续失败与同动作复读计数，用于纠错提醒和历史压缩。"""
+    """保存当前窗口的连续失败或无进展复读计数，用于纠错提醒和历史压缩。"""
 
     window_end_ns: int | None = None
     consecutive_rejection_count: int = 0
@@ -83,6 +84,19 @@ class LoopControl:
         self.identical_rejection_count = 0
         self.same_tool_rejection_count = 0
 
+    def record_result(self, action, result):
+        """按实际工具反馈区分正常进展、复用旧结果和执行失败。"""
+        code = (result.feedback or {}).get("code")
+        if result.status in {"invalid", "not_ready"} or code == "RESULT_REUSED":
+            signature = digest([action.tool_name, canonical(action.arguments), code])
+            self.record_rejection(action.tool_name, signature)
+        elif result.status == "ok":
+            selection = result.payload.get("selection", {})
+            if selection.get("selection_complete") is False and selection.get("feedback"):
+                self.record_rejection()
+            else:
+                self.record_success()
+
     def should_compact_after_rejection(self, budgets):
         """同动作或同工具连续失败首次达到提醒阈值时触发纠错压缩。"""
         return max(self.identical_rejection_count, self.same_tool_rejection_count) == budgets.consecutive_rejection_reminder_interval
@@ -100,7 +114,7 @@ class LoopControl:
             result["same_tool_rejections"] = self.same_tool_rejection_count
         if self.consecutive_rejection_count >= budgets.consecutive_rejection_reminder_interval:
             result["correction_reminder"] = (
-                "Repeated actions have failed. Before retrying, read the complete description and JSON parameter schema "
+                "Repeated actions failed or returned no new results. Before retrying, read the complete description and JSON parameter schema "
                 "of the intended tool in the supplied tools, including operation-specific requirements, and compare them "
                 "with the latest feedback. Correct the request or choose another available tool/action. "
                 "This reminder does not require calling 'advance_time' or abandoning the investigation."

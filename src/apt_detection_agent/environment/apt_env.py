@@ -647,6 +647,7 @@ class APTStreamEnv:
         self.categories = {k: 0 for k in ["detector", "provenance", "memory_read", "control"]}
         self.page_keys = {}
         self.page_queries = {}
+        self.presented_pages = {}
         self.overview_groups = {}
         self.version = 0
         self.done = False
@@ -769,7 +770,7 @@ class APTStreamEnv:
             self.successful += 1
             self.invalid_streak = 0
             self.version += 1
-            if category in ("provenance", "detector"):
+            if category in ("provenance", "detector") and not page.get("reused"):
                 self.successful_queries += 1
                 if not nodes and not edges and not payload.get("distribution") and not payload.get("overview"):
                     self.empty_queries += 1
@@ -803,6 +804,14 @@ class APTStreamEnv:
             self.invalid_streak += 1
         selection_feedback = (result.payload.get("selection") or {}).get("feedback") or {}
         success_feedback = FeedbackText("RESULT_REUSED", selection_feedback["message"]) if selection_feedback.get("code") == "RESULT_REUSED" else "OK: tool execution completed."
+        if result.page.get("reused"):
+            next_read = result.page.get("next_read")
+            message = "This frozen timeline page was already displayed. No new events were read. "
+            message += (
+                "To continue, submit exactly " + canonical(next_read) + ". Replace the whole arguments object with the page_token-only arguments."
+                if next_read else "There is no next page. Use an exact read of the original evidence or change the query scope to investigate another question."
+            )
+            success_feedback = FeedbackText("RESULT_REUSED", message)
         result.feedback = action_feedback(
             error if result.status != "ok" else success_feedback,
             raw,
@@ -1070,9 +1079,10 @@ class APTStreamEnv:
         return result
 
     def record_display(self, receipt):
-        """实际交付后提交候选结果页的续读位置。"""
+        """提交续读位置并读取调查记忆的已交付覆盖。"""
         self.page_queries.update(receipt.get("query_pages", {}))
         self.page_keys.update(receipt.get("page_keys", {}))
+        self.presented_pages = receipt.get("presented_pages", {})
 
     def _advance_window(self):
         """接收完整检测窗口并更新当前调查视图及计时。"""

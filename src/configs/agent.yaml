@@ -67,7 +67,7 @@ defaults:
       keep_recent_decisions: 5
       # 窗内生成摘要时保护的近期交互；跨窗交接仍保留推进回执。
       keep_recent_decisions_after_compact: 1
-      trigger_ratio: 0.60
+      trigger_ratio: 0.70
       # 相对于本批最初的旧摘要正文与新动作，成功摘要达到此比例即结束。
       batch_target_ratio: 0.5
       # 每次软阈值触发后的压缩轮数，包含首轮；同轮校验重试另计。

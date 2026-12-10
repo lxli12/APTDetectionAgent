@@ -73,6 +73,7 @@ class Memory(Protocol):
     tasks: dict
     presented_records: set
     presented_members: dict
+    presented_pages: dict
     summaries: dict
     alerts: dict
     evidence: dict
@@ -82,6 +83,7 @@ class Memory(Protocol):
     public_state: dict
     window_start_index: int
     alert_history: list
+    investigation_records: list
     provisional_snapshots: list
     ledger: Any
 

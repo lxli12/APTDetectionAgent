@@ -36,7 +36,7 @@ class InvestigationLedger(dict):
             return
         query = memory.queries[-1]
         call_id = query.get("call_id")
-        if query.get("status") != "ok" or not call_id:
+        if query.get("status") != "ok" or not call_id or (query.get("page") or {}).get("reused"):
             return
         if query.get("tool") == "read_memory":
             action = query.get("resolved_action") or {"tool_name": query["tool"], "arguments": query.get("arguments", {})}

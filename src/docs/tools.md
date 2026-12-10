@@ -38,13 +38,17 @@ fragment.path 使用对象键或零基数组索引；offset 为序列化 JSON �
 
 窗口打开时已在 `detector_discovery` 展示的跨检测器重合节点与各检测器首条节点自动进入可见观察集合，首步即可直接调用 `query_detector`（含定向 `node_uuids`）。精确回读、实体组合目录与 timeline 均绕过 filter agent。使用 `read_detail` 展开含原始事件或实体的 `ANOM` 记录时，同步生成可引用的 `EV` 证据卡。成员实际展示后才进入可引用集合，后台保存与目录计数不构成已展示证据。续页冻结原查询范围、可见边界和顺序。发现、狩猎、属性搜索和记忆列表仍使用各自 page_token-only 续页；read_detail 的 page 引用用于其自身回读分页。
 
+`detector_discovery.first_candidate` 是候选预览，提供分数、节点和当前窗的 `inspect` 调用。启用 Filter Agent 时，此调用包含发现查询所需的 `information_need`。使用实际交付的 `ANOM` 记录 ID 回读或引用证据。交接摘要保留该窗候选范围和查询进度。
+
+`query_entity_events(operation="timeline")` 重查已真实完整交付的同一冻结查询页时，返回 `RESULT_REUSED` 回执，不重新读取事件或增加证据覆盖。若有下一页，复制回执中 `page.next_read` 的工具名及完整参数对象，只传 `page_token`。未完整交付的页仍可读取，变更查询范围或筛选条件会建立新的查询。复用回执不会清零循环计数。
+
 ## 调查记忆
 
 `read_memory(operation="evidence")` 按 `node_uuid` 搜索已保存的 EV 成员。`time` 和 `relation_types` 可选。省略这两个条件时，结果可包含已存实体属性、邻居摘要和事件。默认精确分页。Filter Agent 启用时，可显式传入 `information_need`，在同一冻结匹配集合内筛选相关成员。筛选结果保留原始 EV 引用及可用的原文回读入口和来源续页。空筛选结果只表示本批未选出匹配需求的成员。
 
 `observation.payload.citable_evidence` 只列当前请求节点在本次实际交付的成员。每条 `read_detail` 动作的 `ref.id` 是可用于告警 `sources.record_id` 的原始 EV ID，`ref.member` 精确定位该成员。判断节点角色仍须查看证据内容。告警引用被拒绝时，反馈提供出错节点和来源，并优先给出提交来源或案件材料中已经展示的可引用 EV。缺少适用引用时，反馈给出按节点回读入口。
 
-如果 `advance_time.updates` 携带无法解析的 JSON 文本，反馈会标明语法错误和字符位置。待执行的更新可以逐条提交并核对回执，调查完成后用空参数调用 `advance_time`。
+如果 `advance_time.updates` 携带无法解析的 JSON 文本，反馈会标明语法错误和字符位置。数组内项目不符合工具合同也会指出失败字段。两种情况均可逐条提交待执行的更新并核对回执，调查完成后用空参数调用 `advance_time`。
 
 案件、任务、材料、查询回执和全文检索继续由 read_memory 提供。检索命中是定位，需读取原始材料才能引用未展示内容。来源仍使用 record_id/query_ref；结构化 ref 仅表达读取动作。
 

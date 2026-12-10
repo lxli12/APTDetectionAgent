@@ -47,6 +47,7 @@ class RunState:
     compaction_seconds: float = 0.0
     case_disposition_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
+    soft_compaction_stall: tuple | None = None
 
 
 class APTDetectionAgent:
@@ -243,10 +244,12 @@ class APTDetectionAgent:
                 self._update_window_timing(run)
                 env.stop("context_budget", "token")
                 return
+        soft_limit = self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+        progress = (env.visible_until, len(memory.presented_records), len(memory.investigation_records))
         if (
             not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and (
-                context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
+                (context["serialized_token_count"] >= soft_limit and run.soft_compaction_stall != progress)
                 or run.loop_control.should_compact_after_rejection(task.budgets)
             )
         ):
@@ -262,6 +265,7 @@ class APTDetectionAgent:
                     env.stop("context_budget", "token")
                     return
                 self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
+                run.soft_compaction_stall = progress if context["serialized_token_count"] >= soft_limit else None
         if env.done:
             return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
@@ -287,7 +291,7 @@ class APTDetectionAgent:
                 recorder.append("decision_interrupted", {"stage": "policy", "partial_response": getattr(exc, "partial_response", None)}, parent)
                 raise
             memory.record_display({**context["display_receipt"], "context_path": str(recorder.active_path.resolve())})
-            env.record_display(context["display_receipt"]["environment"])
+            env.record_display({**context["display_receipt"]["environment"], "presented_pages": memory.presented_pages})
             policy_seconds = time.perf_counter() - policy_started
             response = output.decision
             policy_meta = output.usage
@@ -303,15 +307,7 @@ class APTDetectionAgent:
             stage = "tool"
             observation = env.step(decision._prepared_action, memory_committed=bool(decision.memory_ops))
             result = env.last_result
-            if result.status == "ok":
-                selection = result.payload.get("selection", {})
-                if selection.get("selection_complete") is False and selection.get("feedback"):
-                    run.loop_control.record_rejection()
-                else:
-                    run.loop_control.record_success()
-            elif result.status in {"invalid", "not_ready"}:
-                sig = digest([decision.action.tool_name, canonical(decision.action.arguments), result.feedback.get("code")])
-                run.loop_control.record_rejection(decision.action.tool_name, sig)
+            run.loop_control.record_result(decision.action, result)
             if result.status == "tool_error":
                 env.stop("tool_error")
             if decision.focus_case_id and result.status == "ok":
@@ -524,9 +520,11 @@ class APTDetectionAgent:
                 return length
             if attempt < self.builder.compaction["retry_limit"]:
                 context = self.builder.compaction_retry(context, error, response, target=retry_target)
-                if context["serialized_token_count"] > context["token_budget"] and context["body"].get("actions"):
+                shrink_output = not valid_format and error.startswith("LENGTH_LIMIT:")
+                if context["body"].get("actions") and (shrink_output or context["serialized_token_count"] > context["token_budget"]):
                     prepared = self.builder.build_compaction(
                         run.observation, memory, self.env.registry, retry_context=context, target=retry_target,
+                        shrink_output_retry=shrink_output,
                     )
                     if prepared is None:
                         return None

@@ -332,8 +332,8 @@ class FrozenDetectorRegistry:
             self._query_candidates[key, start, end, end, ()] = ranked
             entry = {"anomaly_count": len(ranked)}
             if ranked:
-                _, record_id, row = ranked[0]
-                entry["first_candidate"] = {"record_id": record_id, "score": row["score"], "first_node_uuid": next(iter(row["node_uuids"]), None)}
+                _, _, row = ranked[0]
+                entry["first_candidate"] = {"score": row["score"], "first_node_uuid": next(iter(row["node_uuids"]), None)}
                 for _, _, item in ranked:
                     for node in item["node_uuids"]:
                         node_hits.setdefault(node, set()).add(key)

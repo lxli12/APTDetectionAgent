@@ -212,7 +212,11 @@ class MemoryController:
             raise ValueError("memory projection differs from investigation records")
         self.__dict__.update(copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"}))
         self.ledger = InvestigationLedger(self.ledger)
-        self._query_receipts = {q["call_id"]: i for i, q in enumerate(self.queries) if q.get("public_messages") and q.get("status") == "ok" and q.get("tool") in QUERY_TOOLS}
+        self._query_receipts = {
+            q["call_id"]: i for i, q in enumerate(self.queries)
+            if q.get("public_messages") and q.get("status") == "ok" and q.get("tool") in QUERY_TOOLS
+            and not (q.get("page") or {}).get("reused")
+        }
         self._record_heads = record_heads(self.investigation_records)
         self.presented_records = set(data["presented_records"])
         self._trigger_index = TriggerIndex(data["trigger_records"])
@@ -361,7 +365,7 @@ class MemoryController:
             delivered = delivered[1:]
         if self.queries and delivered:
             query = self.queries[-1]
-            if query["status"] == "ok" and query["tool"] in QUERY_TOOLS:
+            if query["status"] == "ok" and query["tool"] in QUERY_TOOLS and not (query.get("page") or {}).get("reused"):
                 self._query_receipts[query["call_id"]] = len(self.queries) - 1
             self.queries[-1]["public_messages"] = copy.deepcopy(delivered)
             self.queries[-1]["displayed_record_ids"] = list(receipt["records"])

@@ -174,7 +174,19 @@ def query_event_page(env, call, call_id):
     for field in ("dst_addr", "exclude_dst_ports", "peer_node_uuids"):
         if field in a:
             filters[field] = a[field]
-    saved = query_state(env, a)
+    identity = parse_page_token(env._page_token(a, 0))[0]
+    saved = env.page_queries[identity]
+    if name == "query_entity_events" and "total" in saved:
+        end = min(offset + limit, saved["total"])
+        displayed = env.presented_pages.get(identity)
+        # 只复用覆盖完整的页；预算裁剪后的部分交付仍可按原查询读取。
+        if displayed is not None and (saved["total"] == 0 or any(first <= offset + 1 and last >= end for first, last in displayed)):
+            page = {"reused": True, "query_id": identity, "truncated": end < saved["total"]}
+            if page["truncated"]:
+                token = env._page_token(a, end)
+                page["next_page_token"] = token
+                page["next_read"] = {"tool_name": name, "arguments": {"page_token": token}}
+            return {"records": []}, page, [], []
     if "total" not in saved:
         saved["total"] = env.adapter.count_events(visible, tr["start"], tr["end"], **filters)
     after = None
