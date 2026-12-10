@@ -1,5 +1,7 @@
 # 轨迹、SFT 与 RL
 
+2026-12-10 更新：当前源码已删除告警级模型复核及对应的义务豁免。下文早期实施记录中的告警复核与配置对应历史版本。新实验和训练通过 `disposition_review` 配置良性结案及切窗交接复核。
+
 更新日期：2026-12-02。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
 
 ## 2026-12-06：窗口工作区与告警复核
@@ -248,4 +250,4 @@ RL 轨迹派生 SFT 时，response_prefix_ids 与原始 sampled token 一起组�
 
 ### 调查义务状态
 
-`obligations` 沿用 window_tool_history_v2，按 obligation_id 使用 snapshot/upsert/remove；训练消息与在线调用共享格式化和重建逻辑，无新增模型厂商模板。case_disposition 是独立结构化复核，不带主调查工具调用，不作为主调查 llm/decision_end 监督目标；其后续拒绝反馈和义务状态仍进入真实调查输入。SFT/RL 继续通过同一个 APTDetectionAgent 循环执行处置门控；no_alert_review 同时关闭独立处置审查，其他消融组件保持独立。
+`obligations` 沿用 window_tool_history_v2，按 obligation_id 使用 snapshot/upsert/remove；训练消息与在线调用共享格式化和重建逻辑，无新增模型厂商模板。case_disposition 是独立结构化复核，不带主调查工具调用，不作为主调查 llm/decision_end 监督目标；其后续拒绝反馈和义务状态仍进入真实调查输入。SFT/RL 继续通过同一个 APTDetectionAgent 循环执行处置门控；no_disposition_review 关闭独立处置审查，其他消融组件保持独立。

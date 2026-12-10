@@ -54,7 +54,7 @@ def plan_batch(registry, episodes, output, models, models_config=None):
                 task_family = str(Path(source_cache).resolve()) if source_cache else str(target)
             config = {
                 **deepcopy(episode),
-                **{key: settings[key] for key in ("policy", "context", "memory", "ablations", "data_root", "alert_review")},
+                **{key: settings[key] for key in ("policy", "context", "memory", "ablations", "data_root", "disposition_review")},
                 "model_name": name,
                 "exp_name": run_id,
                 "task_family_id": task_family,
@@ -121,7 +121,7 @@ def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, mini_agent_g
             "ablations",
             "task_family_id",
             "mini_agent",
-            "alert_review",
+            "disposition_review",
         )
         if key in config
     }

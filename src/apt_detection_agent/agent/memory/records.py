@@ -1,6 +1,7 @@
 """版本化调查记录及其可重建读视图；原始观察由不可变卡片仓库保存。"""
 
 import copy
+from collections.abc import MutableMapping
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -12,6 +13,60 @@ from apt_detection_agent.utils.storage import digest, utc_time
 
 CLOSED_CASE_STATUSES = frozenset({"closed_benign", "closed_inconclusive", "closed_malicious"})
 RECORD_COLLECTIONS = ("cases", "alerts", "notes", "tasks")
+
+
+class RecordChanges(MutableMapping):
+    """叠加本次新增、替换和删除的记录，读取其余记录时沿用原对象。"""
+
+    def __init__(self, base):
+        """绑定底层字典，暂存区初始为空。"""
+        self.base = base
+        self.writes = {}
+        self.removed = set()
+
+    def __getitem__(self, key):
+        """优先返回本次写入，隐藏已删除的键。"""
+        if key in self.removed:
+            raise KeyError(key)
+        if key in self.writes:
+            return self.writes[key]
+        if key not in self.base:
+            raise KeyError(key)
+        return self.base[key]
+
+    def __setitem__(self, key, value):
+        """暂存整条记录。"""
+        self.removed.discard(key)
+        self.writes[key] = value
+
+    def __delitem__(self, key):
+        """撤销暂存记录或标记底层记录待删除。"""
+        if key not in self:
+            raise KeyError(key)
+        self.writes.pop(key, None)
+        if key in self.base:
+            self.removed.add(key)
+
+    def __iter__(self):
+        """沿用原字典顺序，再列出本次新增的键。"""
+        yield from (key for key in self.base if key not in self.removed)
+        yield from (key for key in self.writes if key not in self.base)
+
+    def __len__(self):
+        """按本批新增和删除的键计算长度。"""
+        return len(self.base) - len(self.removed) + sum(key not in self.base for key in self.writes)
+
+    def publish(self, undo):
+        """合并变更，并为提交中途失败保留被替换记录的原引用。"""
+        for key in self.removed:
+            undo.callback(self.base.__setitem__, key, self.base[key])
+            del self.base[key]
+        for key, value in self.writes.items():
+            if key in self.base:
+                undo.callback(self.base.__setitem__, key, self.base[key])
+            else:
+                undo.callback(self.base.pop, key, None)
+            self.base[key] = value
 
 
 class EvidenceCard(Contract):
@@ -122,7 +177,7 @@ class MemoryOp(Contract):
     anomaly_refs: list[str] = Field(default_factory=list)
 
 
-def append_versions(records, state, *, source, event_time, case_ids):
+def append_versions(records, state, *, source, event_time, case_ids, offset=0):
     """只检查被写入案件的记录；缓存内容摘要，不重复扫描历史或维护哈希链。"""
     for collection in RECORD_COLLECTIONS:
         current = getattr(state, collection)
@@ -137,7 +192,7 @@ def append_versions(records, state, *, source, event_time, case_ids):
             version = previous["version"] + 1 if previous else 1
             records.append(
                 {
-                    "sequence": len(records) + 1,
+                    "sequence": offset + len(records) + 1,
                     "collection": collection,
                     "record_id": key,
                     "version": version,

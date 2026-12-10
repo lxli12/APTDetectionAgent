@@ -68,7 +68,7 @@ class ActionValidator:
                         {
                             **context,
                             "decision_schema": context["memory_decision_schema"],
-                            "available_tool_names": ["update_investigation", "manage_alert"],
+                            "available_tool_names": MEMORY_TOOLS,
                         },
                         env,
                         memory,

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from apt_detection_agent.agent.memory.records import IncidentAlert, material_member
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, IncidentAlert, RecordChanges, material_member
 from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
 from apt_detection_agent.utils.storage import digest
 
@@ -30,7 +30,7 @@ def apply_public(memory, op, env):
         )
         memory.cases[cid]["links"] = []
         return {cid}
-    case = memory.case_record(cid)
+    case = editable_case(memory, cid)
     handlers = {"manage_case": update_case, "update_investigation": update_investigation, "manage_alert": update_alert}
     handlers[op.op](memory, case, operation, a, env)
     case["version"] += 1
@@ -41,10 +41,20 @@ def apply_public(memory, op, env):
     return affected
 
 
+def editable_case(memory, cid):
+    """首次写入时只复制当前案件，后续操作复用同一暂存记录。"""
+    case = memory.case_record(cid)
+    if isinstance(memory.cases, RecordChanges) and cid not in memory.cases.writes:
+        case = memory.cases[cid] = deepcopy(case)
+    return case
+
+
 def update_case(memory, case, operation, a, env):
     """修改案件问题，或在任务和结论满足条件后结案。"""
     cid = case["case_id"]
     if operation == "reopen":
+        if case["status"] not in CLOSED_CASE_STATUSES:
+            raise PublicValidationError(f'STATE_CONFLICT: case "{cid}" is already "{case["status"]}"; Continue investigating the current case.')
         case["status"] = "investigating"
         memory.focus = cid
     elif operation == "update":
@@ -53,6 +63,8 @@ def update_case(memory, case, operation, a, env):
             raise PublicValidationError("empty_case_update: supply the changed question; do not rewrite unchanged state")
         case.update(changes)
     else:
+        if case["status"] in CLOSED_CASE_STATUSES:
+            raise PublicValidationError(f'STATE_CONFLICT: case "{cid}" is already "{case["status"]}"; Inspect remaining open cases or call "advance_time" if the investigation is complete.')
         if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
             raise PublicValidationError("STATE_CONFLICT: the case has unresolved tasks; Finish or explicitly cancel its unresolved tasks before closing it.")
         source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
@@ -64,7 +76,7 @@ def update_case(memory, case, operation, a, env):
             raise PublicValidationError(
                 "malicious_close_requires_alert: publish an evidence-supported alert before closing this case as malicious"
             )
-        if a["outcome"] in {"malicious", "benign"}:
+        if a["outcome"] == "malicious":
             blockers = memory.ledger.blockers(env.visible_until, {cid})
             if blockers:
                 public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
@@ -164,7 +176,7 @@ def update_investigation(memory, case, operation, a, env):
         memory.tasks[tid] = task
         case["current_task_id"] = tid
     else:
-        other = memory.case_record(a["related_case_id"])
+        other = editable_case(memory, a["related_case_id"])
         if other["case_id"] == cid:
             raise PublicValidationError("self_link")
         source_refs(memory, a["sources"])

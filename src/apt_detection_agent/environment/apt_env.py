@@ -169,7 +169,7 @@ def prepare_agent_environment(
         "environment": env,
         **{
             k: settings[k]
-            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations", "mini_agent", "alert_review")
+            for k in ("data_root", "exp_name", "prepare_path", "evaluation", "policy", "context", "memory", "ablations", "mini_agent", "disposition_review")
             if k in settings
         },
     }
@@ -213,7 +213,7 @@ def prepare_cached_investigation(settings, source_run, window_count, start_windo
         "environment": environment,
         "task_family_id": previous.get("task_family_id") or str(source_run.resolve()),
         "evaluation": previous["evaluation"],
-        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent", "alert_review")},
+        **{name: settings[name] for name in ("data_root", "exp_name", "prepare_path", "policy", "context", "memory", "ablations", "mini_agent", "disposition_review")},
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False))

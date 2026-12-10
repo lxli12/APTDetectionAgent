@@ -13,7 +13,7 @@ from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_s
 from apt_detection_agent.utils.storage import atomic_json
 from apt_detection_agent.agent.experiments import model_settings, configure_mini_context, apply_setting_overrides
 from apt_detection_agent.agent.factory import get_model
-from apt_detection_agent.agent.review_agent import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import DispositionReviewConfig
 from apt_detection_agent.agent.vllm import local_execution_policy
 
 TRAINING_SCHEMA_VERSION = "2.0"
@@ -37,7 +37,7 @@ def run_training_cli(train, method):
     args = parser.parse_args()
     config = load_yaml(args.config)
     config.update(datasets_name=args.datasets_name, exp_name=args.exp_name, method=method, mode=args.mode)
-    config["alert_review"] = AlertReviewConfig.model_validate(config.get("alert_review") or {}).model_dump()
+    config["disposition_review"] = DispositionReviewConfig.model_validate(config.get("disposition_review") or {}).model_dump()
     config["mini_agent"] = None
     config["mini_agent_gpu"] = args.mini_agent_gpu
     if args.mini_agent_model:

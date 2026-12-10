@@ -89,7 +89,7 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini
             validator=ActionValidator(),
             ablations=config.get("ablations"),
             memory_config=options,
-            alert_review=config.get("alert_review"),
+            disposition_review=config.get("disposition_review"),
             model_name=config.get("model_name"),
         )
         cleanup.pop_all()

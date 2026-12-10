@@ -216,3 +216,42 @@ models:
     policy:
       <<: *qwen35_policy
       base_model_path: '@models.qwen35_4b'
+  # OpenAI开源MoE模型；对话格式由vLLM内置harmony编码，不经本地jinja模板。
+  gpt-oss-20b:
+    <<: *local_model
+    policy:
+      <<: *local_policy
+      base_model_path: '@models.gpt_oss_20b'
+      # 官方README未规定采样参数，沿用本地模型默认temperature=0.6，不继承Qwen的top_k等采样。
+      generation_options:
+        # vLLM在聊天接口按该字段写harmony系统消息；官方档位low/medium/high。
+        reasoning_effort: medium
+      # YAML合并为浅合并，这里整块覆盖以去掉Qwen的MTP与混合状态缓存参数。
+      vllm:
+        # 张量并行分片数；本次命令行选卡数量必须一致。
+        tensor_parallel_size: 1
+        # 非空时连接独立常驻服务，调查进程不启动或关闭该服务。
+        service_url: null
+        served_model_name: gpt-oss-20b
+        # 与共享4B服务及detector同卡；3条128K并发约9.4 GiB KV缓存，其余留给检测器。
+        gpu_memory_utilization: 0.35
+        # 并发上限取3，给同卡检测器留出显存余量。
+        max_num_seqs: 3
+        # 分块预填充每步调度token额度，不是总context容量。
+        max_num_batched_tokens: 8192
+        # gpt-oss没有MTP draft层，不使用投机解码。
+        speculative_config: null
+        enable_prefix_caching: true
+        # 模型没有Mamba层，显式none避免继承Qwen的混合状态缓存模式。
+        mamba_cache_mode: none
+        enable_chunked_prefill: true
+        # 默认允许官方CUDA Graph优化；设true可诊断图捕获问题。
+        enforce_eager: false
+        # vLLM内置harmony解析：分析通道写入reasoning_content，工具调用使用openai格式。
+        reasoning_parser: openai_gptoss
+        tool_call_parser: openai
+        startup_timeout_seconds: 1800
+        progress_interval_seconds: 15
+        # 流式请求的socket无数据等待上限，不是完整生成总耗时上限。
+        request_timeout_seconds: 1800
+        shutdown_timeout_seconds: 15

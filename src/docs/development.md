@@ -989,9 +989,9 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 \
 
 ### 独立组件消融
 
-prepare 和 run 支持重复传入 `--ablation`。关闭 mini 筛选使用 `--ablation no_mini_agent`，关闭历史压缩及跨窗摘要使用 `--ablation no_history_compaction`，关闭模型告警复核使用 `--ablation no_alert_review`。新实验应在 prepare 阶段选择并冻结开关。
+prepare 和 run 支持重复传入 `--ablation`。关闭 mini 筛选使用 `--ablation no_mini_agent`，关闭历史压缩及跨窗摘要使用 `--ablation no_history_compaction`，关闭案件处置复核使用 `--ablation no_disposition_review`。新实验应在 prepare 阶段选择并冻结开关。
 
-mini 消融保留原始查询和分页，直接返回工具结果，不初始化筛选模型。压缩消融保留追加消息历史直到容量上限，正式笔记、任务和告警复核继续工作。复核消融跳过模型复核，严格参数、来源与原子事务继续执行。可组合三个开关；修改消融配置须建立新实验。关闭 mini 时省略 `--mini-agent-gpu`。
+mini 消融保留原始查询和分页，直接返回工具结果，不初始化筛选模型。压缩消融保留追加消息历史直到容量上限，正式笔记、任务和案件处置复核继续工作。复核消融跳过模型复核，严格参数、来源与原子事务继续执行。可组合三个开关；修改消融配置须建立新实验。关闭 mini 时省略 `--mini-agent-gpu`。
 
 ## 2026-12-07 本地验证范围
 
@@ -1056,7 +1056,7 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 实现基础继续沿用[OpenAI Agents SDK 965a50b0工具执行链](https://github.com/openai/openai-agents-python/blob/965a50b0a0889c6e8907001a5dff6b0bb68aa167/src/agents/run_internal/tool_execution.py)的执行前拦截、拒绝反馈与后续执行顺序；对照[LangGraph 0.6.7 chat_agent_executor.py](https://github.com/langchain-ai/langgraph/blob/0.6.7/libs/prebuilt/langgraph/prebuilt/chat_agent_executor.py)的should_continue/post_model_hook_router结束路由，以及[Anthropic 2025-09-29上下文工程报告](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)的Compaction/Structured note-taking章节。APT覆盖账本与有界义务是本项目领域适配；本轮未迁移框架、改变调查工具协议或采样预算，SFT/RL继续消费实际模型请求及既有独立处置span，不新增主调查监督目标。
 
-处置复核复用主模型输入/输出预算、alert_review.enabled/retry_limit，不新增阻断次数、阈值或比例。no_alert_review 关闭该审查；mini、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
+处置复核复用主模型输入/输出预算、disposition_review.enabled/retry_limit，不新增阻断次数、阈值或比例。no_disposition_review 关闭该审查；mini、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
 
 回归覆盖空切窗、嵌套更新后的审查、拒绝回滚、无task义务、重复裁决缓存、指定页/mini完成、未决延期/重开、JSON快照、增量remove、结构化模型适配及真实历史trace的路由/交付重放。离线回归不证明在线模型会改善检测率，必须另做新实验评估；本轮没有操作服务器。
 

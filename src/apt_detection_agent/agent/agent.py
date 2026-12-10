@@ -45,7 +45,6 @@ class RunState:
     window_segment_started: float | None = None
     agent_elapsed_seconds: float = 0.0
     compaction_seconds: float = 0.0
-    alert_review_seconds: float = 0.0
     case_disposition_seconds: float = 0.0
     loop_control: LoopControl = field(default_factory=LoopControl)
 
@@ -64,7 +63,7 @@ class APTDetectionAgent:
         ablations=None,
         memory_config=None,
         model_name=None,
-        alert_review=None,
+        disposition_review=None,
     ):
         """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
         self.env, self.policy, self.output = env, policy, Path(output)
@@ -81,9 +80,8 @@ class APTDetectionAgent:
         self._logged_queries = set()
         self._logged_window = None
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
-        self.reviewer = ReviewAgent(policy, context_builder, validator, env, config=alert_review, ablations=self.ablations)
-        self.alert_review = {**self.reviewer.config, "enabled": self.reviewer.alert_review_enabled, "disposition_enabled": self.reviewer.disposition_review_enabled}
-        self.builder.alert_review_enabled = self.reviewer.alert_review_enabled
+        self.reviewer = ReviewAgent(policy, context_builder, validator, env, config=disposition_review, ablations=self.ablations)
+        self.disposition_review = {**self.reviewer.config, "enabled": self.reviewer.disposition_review_enabled}
         self.builder.disposition_review_enabled = self.reviewer.disposition_review_enabled
         self.builder.ablations = self.ablations
 
@@ -146,7 +144,7 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_protocol": CONTEXT_PROTOCOL,
-            "alert_review": self.alert_review,
+            "disposition_review": self.disposition_review,
             "context_budget": self.builder.token_budget,
             "compaction": self.builder.compaction_identity,
             "model_context": self.builder.model_context,
@@ -216,16 +214,9 @@ class APTDetectionAgent:
         env, memory, recorder = self.env, run.memory, run.recorder
         observation = run.observation
         run.loop_control.route(env.visible_until)
-        paused_tool = run.loop_control.blocked_tool(task.budgets)
-        available_tools = observation.get("available_tools")
-        if paused_tool and isinstance(available_tools, list):
-            filtered = [name for name in available_tools if name != paused_tool]
-            if filtered:
-                observation = {**observation, "available_tools": filtered}
         observation = {**observation, "loop_control": run.loop_control.observation(task.budgets)}
         started = time.perf_counter()
         compaction_before = run.compaction_seconds
-        review_before = run.alert_review_seconds
         disposition_before = run.case_disposition_seconds
         compacted = False
         try:
@@ -256,7 +247,7 @@ class APTDetectionAgent:
             not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and (
                 context["serialized_token_count"] >= self.builder.token_budget * self.builder.compaction["trigger_ratio"]
-                or run.loop_control.identical_loop_triggered(task.budgets)
+                or run.loop_control.should_compact_after_rejection(task.budgets)
             )
         ):
             if self._summarize_context(run, soft=True):
@@ -305,17 +296,13 @@ class APTDetectionAgent:
             env.record_input_tokens(context["serialized_token_count"] if charged_input is None else charged_input)
             stage = "validation"
             decision = self.validator.validate(response, context, memory, env)
-            review = self.reviewer.review_alerts(run, decision, parent)
             self.reviewer.review_disposition(run, decision, parent)
-            # 合同、事务预演和必要的告警复核通过后才允许真实记忆提交。
+            # 合同、事务预演和必要的案件处置复核通过后才允许真实记忆提交。
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
             stage = "tool"
             observation = env.step(decision._prepared_action, memory_committed=bool(decision.memory_ops))
             result = env.last_result
-            if review:
-                result.payload["alert_review"] = review
-                observation = env.observe()
             if result.status == "ok":
                 selection = result.payload.get("selection", {})
                 if selection.get("selection_complete") is False and selection.get("feedback"):
@@ -366,7 +353,6 @@ class APTDetectionAgent:
                 observation = self._error_observation("policy_error" if stage == "policy" else "runtime_error", exc)
         finally:
             if decision is not None and decision._prepared_memory is not None:
-                decision._prepared_memory.close()
                 decision._prepared_memory = None
         if policy_seconds is None:
             policy_seconds = time.perf_counter() - policy_started
@@ -384,7 +370,7 @@ class APTDetectionAgent:
         )
         self._complete_step(
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
-            run.compaction_seconds - compaction_before, alert_versions, run.alert_review_seconds - review_before, run.case_disposition_seconds - disposition_before,
+            run.compaction_seconds - compaction_before, alert_versions, run.case_disposition_seconds - disposition_before,
         )
 
     def _record_compaction_effect(self, run, before_tokens, after_tokens):
@@ -440,7 +426,9 @@ class APTDetectionAgent:
             logger.info("软阈值摘要第%d/%d轮通过｜初始材料=%d｜本轮正文=%d｜停止目标≤%d token", number, rounds, source_tokens, length, target)
             if length <= target:
                 break
-            body = {"scope": scope, "previous_summary": state["segments"][0]["text"]}
+            saved = state["segments"][0]
+            end = state["count"]
+            body = {"scope": saved["scope"], "previous_summary": saved["text"]}
         return True
 
     def _summary_round(self, run, context, end, first_index, limit, *, target=None):
@@ -536,6 +524,14 @@ class APTDetectionAgent:
                 return length
             if attempt < self.builder.compaction["retry_limit"]:
                 context = self.builder.compaction_retry(context, error, response, target=retry_target)
+                if context["serialized_token_count"] > context["token_budget"] and context["body"].get("actions"):
+                    prepared = self.builder.build_compaction(
+                        run.observation, memory, self.env.registry, retry_context=context, target=retry_target,
+                    )
+                    if prepared is None:
+                        return None
+                    context, end, first_index = prepared
+                    provenance["last_decision_id"] = context["body"]["scope"]["last_decision_id"]
         logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史，由实际输入容量决定能否继续", self.builder.compaction["retry_limit"] + 1)
         return None
 
@@ -549,7 +545,7 @@ class APTDetectionAgent:
             logger.exception("Episode error cleanup failed")
             raise original from cleanup
 
-    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=(), alert_review_seconds=0.0, case_disposition_seconds=0.0):
+    def _complete_step(self, run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds, compaction_seconds, alert_versions=(), case_disposition_seconds=0.0):
         """保存决策轨迹并更新内存中的窗口耗时。"""
         env, memory, recorder, meter = self.env, run.memory, run.recorder, run.meter
         record = {
@@ -563,7 +559,6 @@ class APTDetectionAgent:
             "context_seconds": context_seconds,
             "policy_seconds": policy_seconds,
             "compaction_seconds": compaction_seconds,
-            "alert_review_seconds": alert_review_seconds,
             "case_disposition_seconds": case_disposition_seconds,
         }
         meter.decision(record["elapsed_seconds"], policy_meta)
@@ -636,7 +631,7 @@ class APTDetectionAgent:
             return []
         memory, recorder, env = run.memory, run.recorder, self.env
         prior = memory.version
-        changes = decision._prepared_memory.investigation_records[len(memory.investigation_records):]
+        changes = decision._prepared_memory.investigation_records
         memory.commit_preview(decision._prepared_memory)
         decision._prepared_memory = None
         recorder.append(
@@ -811,7 +806,6 @@ class APTDetectionAgent:
         for role, usage in totals["models"].items():
             models[role] = {k: v for k, v in usage.items() if v is not None} if usage["calls"] else {"calls": 0}
         models["summary"]["failures"] = totals["summary_failures"]
-        models["alert_review"]["rejections"] = totals["alert_review_rejections"]
         models["case_disposition"]["rejections"] = totals["case_disposition_rejections"]
         effects = totals["compaction_effects"]
         models["summary"]["context_increases"] = sum(e["released_tokens"] < 0 for e in effects)
@@ -873,9 +867,9 @@ class APTDetectionAgent:
     def _event_totals(events):
         """从事件序列累计调查与摘要生成用量及工具耗时。"""
         fields = ("input_tokens", "output_tokens", "cached_input_tokens", "thinking_tokens", "final_tokens", "thinking_seconds", "final_seconds")
-        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary", "alert_review", "case_disposition")}
+        models = {role: dict.fromkeys((*fields, "calls", "policy_seconds"), 0) for role in ("decision", "summary", "case_disposition")}
         totals = {"models": models, "summary_failures": 0, "compaction_effects": [],
-                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": [], "alert_review_rejections": 0, "case_disposition_rejections": 0}
+                  "memory_write_operations": 0, "decision_seconds": [], "context_seconds": [], "case_disposition_rejections": 0}
         for event in events:
             payload, kind = event["payload"], event["kind"]
             if kind == "case_disposition":
@@ -890,13 +884,9 @@ class APTDetectionAgent:
                         value = attempt["usage"].get(key)
                         model[key] = model[key] + value if model[key] is not None and value is not None else None
                 model["policy_seconds"] += payload.get("policy_seconds", 0)
-            elif kind in {"llm", "context_compaction", "alert_review"}:
-                role = {"llm": "decision", "context_compaction": "summary", "alert_review": "alert_review"}[kind]
+            elif kind in {"llm", "context_compaction"}:
+                role = {"llm": "decision", "context_compaction": "summary"}[kind]
                 model = models[role]
-                if role == "alert_review":
-                    totals["alert_review_rejections"] += not payload["accepted"]
-                    if not payload["model_requested"]:
-                        continue
                 model["calls"] += 1
                 for key in fields:
                     value = payload.get("usage", {}).get(key)

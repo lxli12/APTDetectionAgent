@@ -166,7 +166,7 @@ def concise_feedback(message):
     if isinstance(message, FeedbackText):
         return message
     head, separator, detail = str(message).partition(":")
-    categories = {"OK", "FORMAT_ERROR", "LENGTH_LIMIT", "INVALID_ARGUMENT", "INVALID_REFERENCE", "UNAVAILABLE", "STATE_CONFLICT", "RUNTIME_ERROR", "EVIDENCE_REVIEW", "EVIDENCE_REVIEW_UNAVAILABLE", "DISPOSITION_REVIEW", "DISPOSITION_REVIEW_UNAVAILABLE"}
+    categories = {"OK", "FORMAT_ERROR", "LENGTH_LIMIT", "INVALID_ARGUMENT", "INVALID_REFERENCE", "UNAVAILABLE", "STATE_CONFLICT", "RUNTIME_ERROR", "DISPOSITION_REVIEW", "DISPOSITION_REVIEW_UNAVAILABLE"}
     if head in categories and separator:
         if head in {"FORMAT_ERROR", "INVALID_ARGUMENT", "INVALID_REFERENCE", "STATE_CONFLICT", "UNAVAILABLE"} and ";" not in detail:
             return rejection(head, detail.strip().rstrip("."), "Retry with the indicated correction using the supplied tool schema.")

@@ -162,7 +162,7 @@ class APIClient(StatelessPolicy):
             raise ValueError("enable_thinking must be boolean")
         if "thinking" in self.generation_options and self.generation_options["thinking"] not in ({"type": "enabled"}, {"type": "disabled"}):
             raise ValueError("thinking must declare enabled or disabled")
-        if "reasoning_effort" in self.generation_options and self.generation_options["reasoning_effort"] not in {"low", "high", "max"}:
+        if "reasoning_effort" in self.generation_options and self.generation_options["reasoning_effort"] not in {"low", "medium", "high", "max"}:
             raise ValueError("unsupported reasoning effort")
         if "top_p" in self.generation_options and not 0 < self.generation_options["top_p"] <= 1:
             raise ValueError("top_p must be in (0, 1]")
@@ -244,14 +244,19 @@ class APIClient(StatelessPolicy):
                     raise
             if failure is None:
                 return self._parse_response(body, payload, request_started_at_utc)
-            delay = min(self.retry_initial_delay_seconds * self.retry_backoff_factor**attempt, self.retry_max_delay_seconds)
-            if failure.get("retry_after"):
-                try:
-                    delay = min(max(delay, float(failure["retry_after"])), self.retry_max_delay_seconds)
-                except ValueError:
-                    pass
+            delay = self._retry_delay_seconds(attempt, failure)
             logger.warning("网络重试 %s/%s：%.1f 秒后再次请求 %s", attempt + 1, self.retry_limit, delay, self.wire_model)
             time.sleep(delay)
+
+    def _retry_delay_seconds(self, attempt, failure=None):
+        """按统一退避配置计算下一次重试等待时间，并尊重供应商的Retry-After。"""
+        delay = min(self.retry_initial_delay_seconds * self.retry_backoff_factor**attempt, self.retry_max_delay_seconds)
+        if failure and failure.get("retry_after"):
+            try:
+                delay = min(max(delay, float(failure["retry_after"])), self.retry_max_delay_seconds)
+            except ValueError:
+                pass
+        return delay
 
     def _request_failure(self, failure, attempt, started, retryable):
         """仅在请求失败时记录尝试证据，并输出供应商实际错误。"""

@@ -22,13 +22,24 @@ from transformers import AutoConfig, AutoTokenizer
 
 from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL, parse_model_message
 from apt_detection_agent.models.providers import receive_vllm_stream, vllm_payload
-from apt_detection_agent.models.templates import GenerationMetrics, generation_stops
+from apt_detection_agent.models.templates import HARMONY_MODEL_TYPE, generation_metrics, generation_stops, normalize_harmony_tool_calls, recover_harmony_tool_call
 from apt_detection_agent.models.qwen import QWEN_REASONING_PARSER, QWEN_TOOL_PARSER, native_tool_parser, native_tool_message
 from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices, resource_root
 from apt_detection_agent.utils.storage import local_policy_reference
 
 logger = logging.getLogger("apt_detection_agent.agent")
+
+
+def _retryable_generation_error(detail):
+    """只把vLLM 500与Harmony消息头解析失败视为可重采样错误。"""
+    text = str(detail)
+    return (
+        "unexpected tokens remaining in message header" in text
+        or "HarmonyError" in text
+        or '"code": 500' in text
+        or '"code":500' in text
+    )
 
 
 class VLLMSettings(BaseModel):
@@ -91,8 +102,8 @@ class VLLMPolicy(APIClient):
         self.template_kwargs = builder.model_context["chat_template_kwargs"]
         self.capacity = builder.model_context["context_window"]
         self.stop_token_ids, _ = generation_stops(tokenizer, model_config)
-        self.thinking_end_ids = tokenizer.encode("</think>", add_special_tokens=False)
-        self.tool_start_ids = tokenizer.encode("<tool_call>", add_special_tokens=False)
+        self.tokenizer = tokenizer
+        self.model_config = model_config
         self.backend_version = version("vllm")
         self.tool_parser = native_tool_parser(self.settings.tool_call_parser, tokenizer) if self.settings.tool_call_parser in {"qwen3_coder", QWEN_TOOL_PARSER} else None
         reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
@@ -118,7 +129,6 @@ class VLLMPolicy(APIClient):
             non_thinking_generation_options=options.get("non_thinking_generation_options"),
             request_timeout_seconds=self.settings.request_timeout_seconds,
             request_timeout_limit_seconds=self.settings.request_timeout_seconds,
-            retry_limit=0,
         )
         self.policy_ref = {
             "investigation_protocol": INVESTIGATION_PROTOCOL,
@@ -247,39 +257,80 @@ class VLLMPolicy(APIClient):
         self.request_index = state["request_index"]
 
     def act(self, context):
-        """流式接收一次完整调用，断流直接报告失败而不静默重采样。"""
+        """流式接收一次完整调用，仅对vLLM 500与Harmony解析失败做有界重采样。"""
         self.last_raw_response = None
-        payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
-        self.request_index += 1
-        request = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(),
-            headers={"Content-Type": "application/json"},
+        self.request_attempts = []
+        for attempt in range(self.retry_limit + 1):
+            # 重试用确定性的递增种子；首次仍是实验种子，避免同一请求复现坏消息头。
+            payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + attempt, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
+            self.request_index += 1
+            request = urllib.request.Request(
+                self.base_url + "/chat/completions",
+                data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            started = datetime.now(timezone.utc).isoformat()
+            request_started_at = time.perf_counter()
+            try:
+                with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
+                    body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else None)
+            except HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                failure = {"http_status": exc.code, "body_text": detail, "attempt": attempt + 1, "retry_after": exc.headers.get("retry-after")}
+                self.request_attempts.append(failure)
+                self.last_raw_response = failure
+                exc.close()
+                if exc.code != 500 or attempt == self.retry_limit:
+                    raise RuntimeError(f"GENERATION_ERROR: vLLM HTTP {exc.code}: {detail}") from exc
+                self._log_generation_retry(attempt, failure)
+                continue
+            except RuntimeError as exc:
+                detail = str(exc)
+                failure = {"error": detail, "attempt": attempt + 1}
+                self.request_attempts.append(failure)
+                self.last_raw_response = failure
+                if not _retryable_generation_error(detail) or attempt == self.retry_limit:
+                    raise
+                self._log_generation_retry(attempt, failure)
+                continue
+            self.last_raw_response = body
+            if getattr(self.model_config, "model_type", None) == HARMONY_MODEL_TYPE:
+                body["choices"][0]["message"] = normalize_harmony_tool_calls(body["choices"][0]["message"], payload.get("tools"))
+            result = self._parse_response(body, payload, started)
+            if self.tool_parser is not None and result.decision.get("invalid_generation_response") == "no_tool_call" and payload.get("tools") is not None:
+                choice = body["choices"][0]
+                message = native_tool_message(self.tool_parser, choice["message"], payload["tools"], finish_reason=choice.get("finish_reason"))
+                result = replace(result, decision=parse_model_message(message, choice.get("finish_reason")), native_message=message)
+            if (
+                getattr(self.model_config, "model_type", None) == HARMONY_MODEL_TYPE
+                and result.decision.get("invalid_generation_response") == "no_tool_call"
+                and payload.get("tools") is not None
+            ):
+                choice = body["choices"][0]
+                message = recover_harmony_tool_call(choice["message"], payload["tools"], choice.get("finish_reason"))
+                if message is not None:
+                    result = replace(result, decision=parse_model_message(message, choice.get("finish_reason")), native_message=message)
+            ids = body["choices"][0]["token_ids"]
+            usage = dict(result.usage)
+            if ids:
+                metrics = generation_metrics(self.tokenizer, self.model_config, payload["chat_template_kwargs"].get("enable_thinking", True))
+                metrics.observe(ids)
+                counts = metrics.usage()
+                usage.update(thinking_tokens=counts["thinking_tokens"], final_tokens=counts["final_tokens"])
+            return replace(result, usage={**usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
+        raise AssertionError("vLLM generation loop exited without a response")
+
+    def _log_generation_retry(self, attempt, failure):
+        """按统一网络退避等待下一次生成，并输出可观察的失败原因。"""
+        delay = self._retry_delay_seconds(attempt, failure)
+        logger.warning(
+            "本地生成重试 %s/%s：%.1f 秒后再次请求；原因=%s",
+            attempt + 1,
+            self.retry_limit,
+            delay,
+            failure.get("body_text") or failure.get("error"),
         )
-        started = datetime.now(timezone.utc).isoformat()
-        request_started_at = time.perf_counter()
-        try:
-            with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
-                body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else None)
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            self.last_raw_response = {"http_status": exc.code, "body_text": detail}
-            exc.close()
-            raise RuntimeError(f"GENERATION_ERROR: vLLM HTTP {exc.code}: {detail}") from exc
-        self.last_raw_response = body
-        result = self._parse_response(body, payload, started)
-        if self.tool_parser is not None and result.decision.get("invalid_generation_response") == "no_tool_call" and payload.get("tools") is not None:
-            choice = body["choices"][0]
-            message = native_tool_message(self.tool_parser, choice["message"], payload["tools"], finish_reason=choice.get("finish_reason"))
-            result = replace(result, decision=parse_model_message(message, choice.get("finish_reason")), native_message=message)
-        ids = body["choices"][0]["token_ids"]
-        usage = dict(result.usage)
-        if ids:
-            metrics = GenerationMetrics(payload["chat_template_kwargs"].get("enable_thinking", True), self.thinking_end_ids, self.tool_start_ids)
-            metrics.observe(ids)
-            counts = metrics.usage()
-            usage.update(thinking_tokens=counts["thinking_tokens"], final_tokens=counts["final_tokens"])
-        return replace(result, usage={**usage, **timing}, provider_metadata={**result.provider_metadata, "backend": "vllm", "backend_version": self.backend_version, "request_index": self.request_index - 1})
+        time.sleep(delay)
 
     def close(self):
         """终止本次服务的独立进程组并关闭日志，重复清理不影响其他实验。"""

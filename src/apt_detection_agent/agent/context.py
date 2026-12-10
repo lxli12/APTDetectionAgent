@@ -11,9 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from apt_detection_agent.agent.interface import Formatter
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
-from apt_detection_agent.agent.review_agent import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import DispositionReviewConfig
 from apt_detection_agent.environment.tools.interface import detail_arguments, model_schema
-from apt_detection_agent.environment.tools.registry import model_tools
+from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, model_tools
 from apt_detection_agent.models.messages import chat_messages, conversation_messages, load_prompt, tool_definitions
 from apt_detection_agent.utils.configuration import ablation_settings, agent_defaults, context_budgets, context_settings, summary_target_tokens
 from apt_detection_agent.utils.storage import canonical, digest
@@ -78,7 +78,7 @@ class JSONFormatter:
             state = body["investigation"]
             body["investigation"] = {
                 k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations", "detector_queries")
+                for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "obligations", "detector_queries")
             }
             if "pages" in state:
                 body["investigation"]["pages"] = state["pages"]
@@ -115,7 +115,7 @@ def decision_view(body):
         result["payload"]["detector_meta"] = detector_meta
     investigation = {
         k: state.get(k, None if k in {"focus_case", "current_task"} else [])
-        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "pending_alert_reviews", "obligations", "detector_queries")
+        for k in ("focus_case", "current_task", "notes", "alerts", "related_cases", "open_questions", "materials", "obligations", "detector_queries")
     }
     page = result.get("page") or {}
     if page.get("newly_displayed_members") == 0 and page.get("start"):
@@ -269,8 +269,7 @@ class ContextBuilder:
             raise ValueError("estimate_bytes_per_token must be finite and positive")
         self._history_cache = {}
         self._tool_cache = None
-        self.alert_review_enabled = AlertReviewConfig().enabled
-        self.disposition_review_enabled = self.alert_review_enabled
+        self.disposition_review_enabled = DispositionReviewConfig().enabled and not self.ablations["no_disposition_review"]
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
@@ -363,11 +362,6 @@ class ContextBuilder:
             },
             "investigation": {
                 "observation": observation_view,
-                "pending_alert_reviews": [
-                    {"review_id": key, "status": value["status"],
-                     "read": value["read"], "case_ids": list(dict.fromkeys(p["case_id"] for p in value["proposals"]))}
-                    for key, value in memory.pending_alert_reviews.items()
-                ],
                 "focus_case": (
                     {
                         k: copy.deepcopy(case[k])
@@ -658,7 +652,7 @@ class ContextBuilder:
             "available_tool_names": sorted(t["name"] for t in tools),
             "current_detector_query_required": needs_detector,
             "decision_schema": model_schema(tools),
-            "memory_decision_schema": model_schema([t for t in all_tools if t["name"] in {"update_investigation", "manage_alert"}]),
+            "memory_decision_schema": model_schema([t for t in all_tools if t["name"] in MEMORY_TOOLS]),
             "memory_version": memory.version,
             "visible_until_exclusive": now,
             "window": copy.deepcopy(window),
@@ -772,17 +766,31 @@ class ContextBuilder:
             rules = load_prompt("history_uncompacted")
         else:
             rules = load_prompt("history_handoff")
-        rules += load_prompt("review_enabled") if (self.alert_review_enabled or self.disposition_review_enabled) else load_prompt("review_disabled")
+        rules += "\n" + load_prompt("review_enabled" if self.disposition_review_enabled else "review_disabled").strip()
         collections = ", ".join(f"{field} by {key}" for field, key in STATE_RECORD_KEYS.items() if field != "nodes")
         protocol = load_prompt("state_protocol").replace("{{collections}}", collections)
         return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
 
-    def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False, allow_summary_only=False):
+    def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False, allow_summary_only=False, retry_context=None, target=None):
         """合并累计摘要、已交付的完整消息批次和本批涉及的调查状态。"""
         original_covered = memory.summaries.get("history", {}).get("count", 0)
         covered = original_covered
         summaries = memory.summaries.get("history", {}).get("segments", [])
         end = len(memory.queries) - (1 if window_boundary else max(1, self.compaction["keep_recent_decisions_after_compact"]))
+        feedback = None
+        if retry_context is not None:
+            actions = retry_context["body"]["actions"]
+            end = covered + len(actions)
+            feedback = retry_context["messages"][-1]["content"]
+            if len(actions) == 1 and "action_json_text" in actions[0]:
+                fragment = actions[0]
+                fitted = self._fit_action_fragment(
+                    retry_context["body"], fragment["decision_id"], fragment["action_json_text"],
+                    fragment["start"], fragment["total"], feedback, target,
+                )
+                if fitted is None:
+                    return None
+                return fitted, covered if fitted["body"]["scope"]["next_action_offset"] else end, covered
         if end <= covered and (not allow_summary_only or not any(row["text"] for row in summaries)):
             return None
         end = max(covered, end)
@@ -840,7 +848,7 @@ class ContextBuilder:
                     "retained_memory": retained,
                     "relevant_summaries": [{"scope": row["scope"], "summary": row["text"]} for row in summaries],
                     "actions": batch,
-                }
+                }, feedback, target=target,
             )
             body = context["body"]
             start = summaries[-1]["scope"].get("next_action_offset", 0) if summaries else 0
@@ -849,20 +857,9 @@ class ContextBuilder:
                 continue
             if count == 1 and (start or context["serialized_token_count"] > self.compaction_input_limit):
                 text = canonical(model_view(batch[0]))
-                low, high, fitting = start + 1, len(text), None
-                while low <= high:
-                    stop = (low + high) // 2
-                    body["actions"] = [{"decision_id": batch[0]["decision_id"], "start": start, "end_exclusive": stop,
-                                        "total": len(text), "action_json_text": text[start:stop]}]
-                    body["scope"]["next_action_offset"] = stop if stop < len(text) else 0
-                    candidate = self.compaction_input(copy.deepcopy(body))
-                    if candidate["serialized_token_count"] <= self.compaction_input_limit:
-                        fitting, low = candidate, stop + 1
-                    else:
-                        high = stop - 1
-                if fitting is None:
+                context = self._fit_action_fragment(body, batch[0]["decision_id"], text[start:], start, len(text), feedback, target)
+                if context is None:
                     return None
-                context = fitting
                 if context["body"]["scope"]["next_action_offset"]:
                     return context, covered, covered
             if context["serialized_token_count"] <= self.compaction_input_limit:
@@ -870,7 +867,7 @@ class ContextBuilder:
                 for key, name, row in sorted(referenced):
                     enriched = copy.deepcopy(context["body"])
                     enriched["retained_memory"].setdefault(name, []).append(row)
-                    candidate = self.compaction_input(enriched)
+                    candidate = self.compaction_input(enriched, feedback, target=target)
                     if candidate["serialized_token_count"] <= self.compaction_input_limit:
                         context = candidate
                 return context, covered + count, covered
@@ -878,6 +875,22 @@ class ContextBuilder:
                 return None
             count //= self.compaction["batch_shrink_factor"]
         return None
+
+    def _fit_action_fragment(self, body, decision_id, text, start, total, feedback, target):
+        """按完整请求预算截取动作前缀，并记录相对原动作的续接位置。"""
+        low, high, fitting = 1, len(text), None
+        while low <= high:
+            length = (low + high) // 2
+            stop = start + length
+            fragment = {"decision_id": decision_id, "start": start, "end_exclusive": stop,
+                        "total": total, "action_json_text": text[:length]}
+            scope = {**body["scope"], "next_action_offset": stop if stop < total else 0}
+            candidate = self.compaction_input({**body, "actions": [fragment], "scope": scope}, feedback, target=target)
+            if candidate["serialized_token_count"] <= self.compaction_input_limit:
+                fitting, low = candidate, length + 1
+            else:
+                high = length - 1
+        return fitting
 
     @property
     def compaction_input_limit(self):

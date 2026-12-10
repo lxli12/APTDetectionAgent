@@ -46,7 +46,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 ## 上下文与语义摘要
 
-正常决策消息为首次 system + user，随后按窗内追加 assistant 原生调用与 tool 反馈，tools 独立声明；状态正文固定顺序为 state_mode → environment → scope → investigation → observation（无独立 history 字段，压缩交接通过 historical_handoff 传递）。investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions → materials → pending_alert_reviews → obligations → detector_queries（分页时附 pages）；具体格式与按需读取位置唯一规定在 memory.md。
+正常决策消息为首次 system + user，随后按窗内追加 assistant 原生调用与 tool 反馈，tools 独立声明；状态正文固定顺序为 state_mode → environment → scope → investigation → observation（无独立 history 字段，压缩交接通过 historical_handoff 传递）。investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions → materials → obligations → detector_queries（分页时附 pages）；具体格式与按需读取位置唯一规定在 memory.md。
 
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 
@@ -107,16 +107,10 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 模型适配集中在models/，普通API、vLLM、模板计数、SFT导出与RL复用；上下文模块负责领域状态，模型模块负责传输，环境负责校验和执行。工具调用格式失败继续作为决策拒绝反馈，不执行半成品或默取多个调用中的第一个。
 
-告警复核同时输出提交裁决与未完成调查建议。裁决维持原事务门控；建议通过同一结果消息进入主模型、历史和交接，由主模型使用既有任务机制处理。同案件跨窗已展示记录目录在复核请求构建时从查询回执取得，不遍历节点或事件，也不把目录定位当作证据正文。依据恶意执行链评估共享角色时同时考虑可解释的正常行为，避免把缺少独立外联误作无参与依据。
-
-复核预算直接复用主 Agent 的 max_input_tokens 与 max_output_tokens（含思考和最终输出），配置中不再维护独立 output_ratio。生成失败先于业务 schema 判断，同一提案和证据最多两次尝试，保持模型原思考设置。pending_alert_reviews 保存完整未提交提案和处理状态，并进入上下文、历史及恢复快照。跨窗目录复用案件历史查询回执，既有告警来源提供原始交付正文。verdict 为 allow 时非阻断放行，corrections 作为非阻断措辞建议随结果反馈返回主模型；缺少参与证据时返回 needs_evidence 阻断提交，不得仅因不可获取的遥测（文件内容、网络载荷、IP 信誉）孤立拆解并阻断具备联合行为链的提案。
-
-复核输入使用注册工具的原描述和参数合同，并明确数据源不提供的观察类别。issues.next_action 为可执行的现有查询动作或 null；investigation_followups.next_action 必须符合现有查询合同，仍由主模型决定何时调用。原有响应 schema 校验同时检查这些动作，不逐节点增加检查。校验失败的具体反馈进入同一复核的下一次已批准尝试。missing operation 可确定且其他必需字段齐全时，误用反馈给出保留原参数的完整修正 JSON，由模型显式重提。
-
 模型适配在 `models/` 按消息合同、模板、供应商传输及 Qwen 解析职责组织。ContextBuilder 与本地 HTTP 请求使用相同消息转换和工具投影；Qwen 主调查保留 thinking，使用官方 XML 模板及 auto 工具路径，单调用和业务参数继续由原 Validator 拒绝并反馈。`vllm_plugin.py` 通过官方插件入口注入共享解析器，回移 v0.20.1 隐式工具边界并收窄 v0.19.1 参数转换；mini/reviewer 的独立结构化 JSON 路径不变。外部常驻服务需在其启动进程装载插件，客户端配置本身不会改写已运行的服务；本轮未修改服务器代码、环境或服务。SFT/RL 暂缓验证，仅维护迁移必需的导入。
 
 ### 调查处置阶段
 
-`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/review_agent.py` 统一承接告警批量复核与案件处置复核，按 `no_alert_review` 与 `no_disposition_review` 两个独立消融开关分别控制；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警发布/更新由告警复核负责，不标记处置变更）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
+`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/review_agent.py` 执行案件处置复核，可通过 `no_disposition_review` 消融；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警变更沿用工具合同）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
 
-先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 alert_review 与主模型配置，不引入独立比例或阻断次数阈值。
+先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 disposition_review 与主模型配置，不引入独立比例或阻断次数阈值。

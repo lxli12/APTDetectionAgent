@@ -2,7 +2,7 @@
 
 import copy
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, RecordChanges
 from apt_detection_agent.utils.storage import digest
 
 
@@ -13,7 +13,7 @@ class InvestigationLedger(dict):
         """初始化账本或从快照重建，不持有环境及记忆的共享引用。"""
         super().__init__(copy.deepcopy(state) if state is not None else {
             "coverage": {}, "case_calls": {}, "record_calls": {}, "reviewed_delivery_counts": {},
-            "dirty_cases": {}, "obligations": {}, "reviews": {}, "approved_alerts": {}, "obligation_alert_reviews": {},
+            "dirty_cases": {}, "obligations": {}, "reviews": {},
         })
 
     def touch(self, case_ids):
@@ -23,7 +23,7 @@ class InvestigationLedger(dict):
 
     def attach(self, case_id, record_ids):
         """开案时通过来源倒排索引关联先前已交付查询。"""
-        calls = self["case_calls"].setdefault(case_id, [])
+        calls = self["case_calls"][case_id] = list(self["case_calls"].get(case_id, ()))
         for record_id in record_ids:
             for call_id in self["record_calls"].get(record_id, []):
                 if call_id not in calls:
@@ -184,43 +184,20 @@ class InvestigationLedger(dict):
 
     def transition(self, case_id, operation, outcome=None, reason=None):
         """显式未决结案延期义务，重开案件恢复义务但不产生新判断。"""
-        for row in self["obligations"].values():
+        for oid, row in self["obligations"].items():
             if row["case_id"] != case_id:
                 continue
             if outcome == "inconclusive" and row["status"] == "open":
+                row = self._editable_obligation(oid)
                 row.update(status="deferred", defer_reason=reason)
             elif operation == "reopen" and row["status"] == "deferred":
+                row = self._editable_obligation(oid)
                 row["status"] = "open"
                 row.pop("defer_reason", None)
         self.touch([case_id])
 
-    def confirm_alerts(self, alerts, review_key):
-        """只保存通过告警复核的具体版本，普通活动告警不自动取得解除权限。"""
-        for alert in alerts:
-            self["approved_alerts"][alert["alert_id"]] = {"case_id": alert["case_id"], "version": alert["version"], "review_key": review_key}
-
-    def approved_alerts(self, memory, case_id):
-        """按版本关联已提交或本次已复核的告警，不逐节点重复校验。"""
-        return [copy.deepcopy(alert) for aid, alert in memory.alerts.items()
-                if alert["case_id"] == case_id and alert["status"] == "active"
-                and self["approved_alerts"].get(aid, {}).get("version") == alert["version"]]
-
-    def alert_profile(self, memory, case_id):
-        """以具体复核裁决身份判断变化，纯摘要修改不反复触发豁免审查。"""
-        return {aid: marker["review_key"] for aid, marker in self["approved_alerts"].items()
-                if marker["case_id"] == case_id and (alert := memory.alerts.get(aid))
-                and alert["status"] == "active" and marker["version"] == alert["version"]}
-
-    def reconsider_cases(self, memory):
-        """新通过复核的有效告警允许重审旧义务，不自动消除任何义务。"""
-        owners = {row["case_id"] for row in self["obligations"].values() if row["status"] == "open"}
-        return {cid for cid in owners if (profile := self.alert_profile(memory, cid))
-                and profile != self["obligation_alert_reviews"].get(cid, {})}
-
-    def candidates(self, memory, advancing, operations):
+    def candidates(self, memory, advancing, closing):
         """基于预演后的状态选择处置对象，空切窗同样检查本轮变化案件。"""
-        closing = {op.arguments.case_id for op in operations
-                   if op.op == "manage_case" and op.arguments.operation == "close" and op.arguments.data.get("outcome") == "benign"}
         if not advancing:
             return sorted(closing)
         return sorted(closing | {cid for cid in self["dirty_cases"]
@@ -242,15 +219,21 @@ class InvestigationLedger(dict):
                     "expected_action": expected, "required_until": (expected or {}).get("arguments", {}).get("time_range", {}).get("end", now),
                     "status": "open", "created_at": old.get("created_at", now),
                 }
-            for release in result["release_obligations"]:
-                row = self["obligations"][release["obligation_id"]]
-                row.update(status="waived", waiver_reason=release["reason"], resolution_sources=copy.deepcopy(release["basis_sources"]), resolution_review=key, resolved_at=now)
             if result["verdict"] == "allow":
-                for row in self["obligations"].values():
+                for oid, row in self["obligations"].items():
                     if row["case_id"] == cid and row["status"] == "open" and row["completion_kind"] == "judgment":
+                        row = self._editable_obligation(oid)
                         row.update(status="resolved", resolved_at=now, resolution_review=key)
                 self["dirty_cases"].pop(cid, None)
                 self["reviewed_delivery_counts"][cid] = len(self["case_calls"].get(cid, []))
+
+
+    def _editable_obligation(self, oid):
+        """在预演首次原地修改义务时隔离该条记录。"""
+        rows = self["obligations"]
+        if isinstance(rows, RecordChanges) and oid not in rows.writes:
+            rows[oid] = copy.deepcopy(rows[oid])
+        return rows[oid]
 
 
 def action_key(action):

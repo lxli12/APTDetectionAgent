@@ -7,11 +7,12 @@ from apt_detection_agent.environment.tools.interface import detail_arguments
 import copy
 import json
 from collections import ChainMap
+from contextlib import ExitStack
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, append_versions, rebuild_views, record_heads
-from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory, freeze_fragment
+from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, RECORD_COLLECTIONS, RecordChanges, append_versions, rebuild_views, record_heads
+from apt_detection_agent.agent.memory.retrieval import MemoryIndex, memory_page, read_memory
 from apt_detection_agent.agent.memory.triggers import TriggerIndex, TriggerLimits, subscriptions, wake_view
 from apt_detection_agent.agent.memory.updates import apply_public
 from apt_detection_agent.agent.memory.ledger import InvestigationLedger
@@ -44,7 +45,6 @@ class MemoryController:
         self.version = 0
         self.focus = None
         self.review_matches = {}
-        self.pending_alert_reviews = {}
         self.ledger = InvestigationLedger()
         self.cases = {}
         self.summaries = {}
@@ -89,6 +89,29 @@ class MemoryController:
 
     def transaction(self, operations, env, context_ids, decision_id, step_index=None):
         """幂等提交整组记忆更新并发布所有受影响案件；失败时恢复原状态。"""
+        projected = self.preview(operations, env, context_ids, decision_id, step_index)
+        self.commit_preview(projected)
+
+    def preview(self, operations, env, context_ids, decision_id, step_index=None):
+        """为本次写入建立增量视图；原证据、历史和检索索引均无需复制。"""
+        projected = copy.copy(self)
+        projected._base_version = self.version
+        projected._search = None
+        projected._affected_cases = set()
+        projected._trigger_changes = None
+        projected._prediction_header = None
+        for name in (*RECORD_COLLECTIONS, "_record_heads", "committed_decisions"):
+            setattr(projected, name, RecordChanges(getattr(self, name)))
+        for name in ("history", "investigation_records", "alert_history", "provisional_snapshots"):
+            setattr(projected, name, [])
+        projected.ledger = copy.copy(self.ledger)
+        for name in ("case_calls", "dirty_cases", "obligations", "reviewed_delivery_counts", "reviews"):
+            projected.ledger[name] = RecordChanges(self.ledger[name])
+        projected._stage_operations(operations, env, context_ids, decision_id, step_index, len(self.investigation_records))
+        return projected
+
+    def _stage_operations(self, operations, env, context_ids, decision_id, step_index, record_offset):
+        """在同一增量视图中依次应用整批操作并生成新增版本。"""
         if not operations:
             return
         operation_hash = digest([op.model_dump() for op in operations])
@@ -96,60 +119,54 @@ class MemoryController:
             if self.committed_decisions[decision_id] != operation_hash:
                 raise ContractError("decision_id_reused_with_different_memory_operations")
             return
-        before = self.snapshot()
         affected_cases, disposition_cases = set(), set()
-        try:
-            for index, op in enumerate(operations):
-                try:
-                    self._refs(op, context_ids)
-                    touched = apply_public(self, op, env)
-                    affected_cases.update(touched)
-                    if op.op != "manage_alert":
-                        disposition_cases.update(touched)
-                except (ContractError, PublicValidationError) as exc:
-                    raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]" if len(operations) > 1 else None) from exc
-                self.version += 1
-                self.history.append({"version": self.version, "decision_id": decision_id, "operation": op.model_dump()})
-            if not getattr(env, "ablations", {}).get("no_event_wakeup"):
-                self._trigger_index.synchronize(
-                    list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
-                )
-            self._publish_views(decision_id, env.visible_until, affected_cases)
-            self.ledger.touch(disposition_cases)
-            self.committed_decisions[decision_id] = operation_hash
-            if operations:
-                self.provisional_snapshots.append(
-                    {
-                        "run_id": self.run_id,
-                        "step_index": (env.decisions if step_index is None else step_index),
-                        "decision_id": decision_id,
-                        "call_id": f"CALL-{env.calls + 1:06}",
-                        "event_time": env.visible_until,
-                        "predicted_incidents": [
-                            sorted(c["provisional_malicious_nodes"])
-                            for c in self.cases.values()
-                            if c["status"] not in CLOSED_CASE_STATUSES and c["provisional_malicious_nodes"]
-                        ],
-                        "evidence_refs_by_case": {
-                            k: sorted(
-                                {
-                                    source["record_id"]
-                                    for n in self.notes.values()
-                                    if n["case_id"] == k
-                                    for source in n["sources"]
-                                    if source.get("record_id") in self.evidence
-                                }
-                            )
-                            for k in self.cases
-                        },
-                        "anomaly_refs_by_case": {
-                            k: [ref for ref in c["source_refs"] if ref in self.anomalies] for k, c in self.cases.items()
-                        },
-                    }
-                )
-        except Exception:
-            self.restore(before)
-            raise
+        for index, op in enumerate(operations):
+            try:
+                self._refs(op, context_ids)
+                touched = apply_public(self, op, env)
+                affected_cases.update(touched)
+                if op.op != "manage_alert":
+                    disposition_cases.update(touched)
+            except (ContractError, PublicValidationError) as exc:
+                raise PublicValidationError(exc, field=f"action.arguments.updates[{index}]" if len(operations) > 1 else None) from exc
+            self.version += 1
+            self.history.append({"version": self.version, "decision_id": decision_id, "operation": op.model_dump()})
+        if not getattr(env, "ablations", {}).get("no_event_wakeup"):
+            self._trigger_changes = self._trigger_index.prepare_sync(
+                list(subscriptions(self.alerts, self.tasks)), env.visible_until, self.trigger_limits, env.observed_nodes
+            )
+        self._affected_cases = affected_cases
+        append_versions(self.investigation_records, self, source=decision_id, event_time=env.visible_until, case_ids=affected_cases, offset=record_offset)
+        self.ledger.touch(disposition_cases)
+        self.committed_decisions[decision_id] = operation_hash
+        self._prediction_header = {
+            "run_id": self.run_id,
+            "step_index": env.decisions if step_index is None else step_index,
+            "decision_id": decision_id,
+            "call_id": f"CALL-{env.calls + 1:06}",
+            "event_time": env.visible_until,
+        }
+
+    def _prediction_snapshot(self, header):
+        """仅在提交时生成现有评估报告需要的全案预测。"""
+        return {
+            **header,
+            "predicted_incidents": [
+                sorted(case["provisional_malicious_nodes"]) for case in self.cases.values()
+                if case["status"] not in CLOSED_CASE_STATUSES and case["provisional_malicious_nodes"]
+            ],
+            "evidence_refs_by_case": {
+                cid: sorted({
+                    source["record_id"] for note in self.notes.values() if note["case_id"] == cid
+                    for source in note["sources"] if source.get("record_id") in self.evidence
+                })
+                for cid in self.cases
+            },
+            "anomaly_refs_by_case": {
+                cid: [ref for ref in case["source_refs"] if ref in self.anomalies]
+                for cid, case in self.cases.items()
+            },
+        }
 
     def wake(self, env):
         """仅匹配新释放窗口；命中为复查线索，不生成恶意判断。"""
@@ -188,7 +205,6 @@ class MemoryController:
         """校验运行身份与当前合同，恢复状态并重建版本和触发索引。"""
         if data["run_id"] != self.run_id or data["partition"] != self.partition:
             raise ValueError("cross-run memory restore")
-        data = {**data, "pending_alert_reviews": data.get("pending_alert_reviews", {})}
         if set(data) != (set(vars(self)) - {"_trigger_index", "_record_heads", "_search", "_query_receipts"}) | {"trigger_records"}:
             raise ValueError("memory snapshot fields differ from the current contract")
         views = rebuild_views(data["investigation_records"])
@@ -196,9 +212,6 @@ class MemoryController:
             raise ValueError("memory projection differs from investigation records")
         self.__dict__.update(copy.deepcopy({k: v for k, v in data.items() if k != "trigger_records"}))
         self.ledger = InvestigationLedger(self.ledger)
-        for pending in self.pending_alert_reviews.values():
-            if "read" not in pending:
-                pending["read"] = freeze_fragment(self, pending)["read"]
         self._query_receipts = {q["call_id"]: i for i, q in enumerate(self.queries) if q.get("public_messages") and q.get("status") == "ok" and q.get("tool") in QUERY_TOOLS}
         self._record_heads = record_heads(self.investigation_records)
         self.presented_records = set(data["presented_records"])
@@ -471,28 +484,47 @@ class MemoryController:
         return [copy.deepcopy(a) for a in self.alerts.values() if a["status"] == "active"]
 
     def close(self):
-        """释放本调查或事务预演拥有的全文检索连接。"""
-        self._search.db.close()
+        """释放当前调查拥有的全文检索连接，增量视图不占用连接。"""
+        if self._search is not None:
+            self._search.db.close()
 
     def capabilities(self):
         """给出当前记忆事务支持的操作名。"""
         return {"trigger_limits": {name: self.trigger_limits[name] for name in ("per_case", "per_run")}}
 
-    def preview(self, operations, env, context_ids, decision_id):
-        """构造隔离的事务后视图；其他存储实现可使用数据库事务/版本视图。"""
-        projected = type(self)(self.run_id, self.partition, trigger_limits=self.trigger_limits, retrieval=self.retrieval)
-        try:
-            projected.restore(self.snapshot())
-            projected.transaction(operations, env, context_ids, decision_id)
-        except BaseException:
-            projected.close()
-            raise
-        return projected
-
     def commit_preview(self, projected):
-        """接管已预演的当前决策状态与索引，原记忆对象身份保持不变。"""
-        self._search.db.close()
-        self.__dict__.update(vars(projected))
+        """在同一提交边界内增量写入索引、领域记录和本批历史。"""
+        if projected._base_version != self.version:
+            raise PublicValidationError("stale_context")
+        prediction = projected._prediction_snapshot(projected._prediction_header) if projected._prediction_header else None
+        db = self._search.db
+        db.execute("SAVEPOINT memory_commit")
+        try:
+            with ExitStack() as undo:
+                for cid in projected._affected_cases:
+                    self._search.update_case(projected, cid, projected.investigation_records)
+                for name in (*RECORD_COLLECTIONS, "_record_heads", "committed_decisions"):
+                    getattr(projected, name).publish(undo)
+                for table in projected.ledger.values():
+                    if isinstance(table, RecordChanges):
+                        table.publish(undo)
+                for name in ("history", "investigation_records", "alert_history", "provisional_snapshots"):
+                    target = getattr(self, name)
+                    undo.callback(target.__delitem__, slice(len(target), None))
+                    target.extend(getattr(projected, name))
+                if prediction is not None:
+                    self.provisional_snapshots.append(prediction)
+                if projected._trigger_changes is not None:
+                    self._trigger_index.publish_sync(projected._trigger_changes, undo)
+                undo.callback(setattr, self, "focus", self.focus)
+                undo.callback(setattr, self, "version", self.version)
+                self.focus, self.version = projected.focus, projected.version
+                db.execute("RELEASE memory_commit")
+                undo.pop_all()
+        except BaseException:
+            db.execute("ROLLBACK TO memory_commit")
+            db.execute("RELEASE memory_commit")
+            raise
 
     def _refs(self, op, context_ids):
         """检查事务证据存在且已实际展示给策略。"""

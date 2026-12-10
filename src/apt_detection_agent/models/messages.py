@@ -9,7 +9,7 @@ from apt_detection_agent.utils.configuration import resource_root
 
 INVESTIGATION_PROTOCOL = "native_tool_call_v1"
 CONTEXT_PROTOCOL = "window_tool_history_v2"
-STRUCTURED_PURPOSES = frozenset({"history_compaction", "material_selection", "alert_review", "case_disposition"})
+STRUCTURED_PURPOSES = frozenset({"history_compaction", "material_selection", "case_disposition"})
 
 
 @cache

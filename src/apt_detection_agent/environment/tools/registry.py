@@ -151,6 +151,19 @@ def memory_schemas():
 MEMORY_TOOLS = frozenset(memory_schemas())
 
 
+def window_update_schema(schemas):
+    """从当前记忆工具派生切窗更新，仅开放已有案件的结案分支。"""
+    branches = []
+    for name in ("update_investigation", "manage_alert", "manage_case"):
+        if name not in schemas:
+            continue
+        arguments = schemas[name]
+        if name == "manage_case":
+            arguments = next(branch for branch in arguments["oneOf"] if branch["properties"]["operation"]["const"] == "close")
+        branches.append(object_schema({"tool_name": {"const": name}, "arguments": arguments}, ("tool_name", "arguments")))
+    return {"oneOf": branches}
+
+
 class ToolRegistry:
     """统一持有公开工具合同、复用校验器及执行器。"""
 
@@ -228,10 +241,7 @@ class ToolRegistry:
         schemas = {spec.name: spec.input_schema for spec in specs}
         for spec in specs:
             if spec.name == "advance_time":
-                spec.input_schema["properties"]["updates"]["items"]["oneOf"] = [
-                    object_schema({"tool_name": {"const": name}, "arguments": schemas[name]}, ("tool_name", "arguments"))
-                    for name in ("update_investigation", "manage_alert") if name in schemas
-                ]
+                spec.input_schema["properties"]["updates"]["items"] = window_update_schema(schemas)
         return ToolRegistry(specs, {name: executor for name, executor in self.executors.items() if name in schemas})
 
 
@@ -331,18 +341,11 @@ def default_registry(limits=None, partition=None):
                 {
                     "updates": {
                         "type": "array",
-                        "items": {
-                            "oneOf": [
-                                object_schema(
-                                    {"tool_name": {"const": name}, "arguments": memory_schemas()[name]}, ("tool_name", "arguments")
-                                )
-                                for name in ("update_investigation", "manage_alert")
-                            ]
-                        },
+                        "items": window_update_schema(memory_schemas()),
                     }
                 }
             ),
-            "Purpose: when investigation of the current window is complete, commit it and request release of the next one. Input: optional updates containing ordinary update_investigation or manage_alert arguments; call with {} when no open case needs updates (nested updates require an explicit case_id when no focus case is open). Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime saves window statistics before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
+            "Purpose: when investigation of the current window is complete, commit it and request release of the next one. Input: optional updates containing ordered update_investigation, manage_alert or manage_case(close) calls on existing cases; call with {} when no open case needs updates (nested updates require an explicit case_id when no focus case is open). Nested updates may reference only pre-existing case/note/task/alert IDs, not IDs another nested update would create; no retrieval occurs inside submission. Result: advance_pending and current window information. The runtime saves window statistics before opening future data. Preserve unresolved work and incomplete coverage; never interpret submission as proof that all activity was benign.",
         ),
     }
     for name, schema in memory_schemas().items():
@@ -352,7 +355,7 @@ def default_registry(limits=None, partition=None):
             {
                 "manage_case": "Manage a scoped evidence-backed question. Open with question and sources; omit case_id because it is generated. Specify entities, interval, unresolved interpretation and discriminating evidence. Other operations use an existing case or current focus. Update changes the question; reopen reactivates a case. Close requires outcome, supported conclusion and read sources after finishing or cancelling tasks; malicious closure also needs an active alert. Inconclusive is legitimate. Closure does not change alerts or advance time. Follow returned review obligations; prior labels are not evidence.",
                 "update_investigation": "Commit changed investigation state using a direct operation and its schema fields. Notes state observations, interval, interpretation, uncertainty and sources; revise_note updates an existing note_id as evidence changes. Avoid duplicate or stale conclusions. Tasks specify entities, scope, competing interpretation and the obtainable next observation; revise_task defaults to the current task. Ready means evidence is obtainable now; waiting needs reason and wake (future after time strictly beyond visible_until_exclusive, or an observed node_uuid). Done requires conclusion and sources; cancelled requires reason. hypothesis_ids belongs only to task operations and selects existing notes. Creation returns generated IDs; use them in later calls. link relates existing cases without merging. retain_material/release_material use members containing record_id and exactly one event_id, node_uuid or neighbor_uuid; retain requires a reason and displayed member, release applies to the current task. Return values confirm committed changes; unchanged findings need no rewrite.",
-                "manage_alert": "Submit or revise evidence-supported attack participants. Publish requires summary and nodes with observed node_uuid, specific role/reason and sources; at least one cited EV must contain each node among displayed members. Use original behavioral and causal evidence, not scores, adjacency, ordinary names or a prior alert label alone. Submit every entity the observed attack used, including its execution ancestry and ordinary shared resources the records connect to that use; group nodes by evidenced attack role so one supported role may cover many nodes with a shared justification, and include repeated instances. Omit only entities the records do not connect to the attack's use. attack_stage is optional. Update requires alert_id and changed summary, upsert_nodes or remove_nodes; new nodes need reason and sources, existing nodes accept changed fields, and supplied sources replace that node source list. Omitted nodes and fields remain unchanged. Removal needs node_uuid and reason; removing every node leaves an active alert without predictions. Case defaults to current focus. First publication and changed participant reasons/sources receive batch support review before commit. A rejection saves no related changes; resolve its gap, including through nested advance_time submissions. Review follow-ups preserve unfinished questions, not extra malicious predictions.",
+                "manage_alert": "Submit or revise evidence-supported attack participants. Publish requires summary and nodes with observed node_uuid, specific role/reason and sources; at least one cited EV must contain each node among displayed members. Use original behavioral and causal evidence, not scores, adjacency, ordinary names or a prior alert label alone. Submit every entity the observed attack used, including its execution ancestry and ordinary shared resources the records connect to that use; group nodes by evidenced attack role so one supported role may cover many nodes with a shared justification, and include repeated instances. Omit only entities the records do not connect to the attack's use. attack_stage is optional. Update requires alert_id and changed summary, upsert_nodes or remove_nodes; new nodes need reason and sources, existing nodes accept changed fields, and supplied sources replace that node source list. Omitted nodes and fields remain unchanged. Removal needs node_uuid and reason; removing every node leaves an active alert without predictions. Case defaults to current focus.",
             }[name],
         )
     outputs = {

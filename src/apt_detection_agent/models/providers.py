@@ -37,11 +37,8 @@ def sampling_options(temperature, generation, non_thinking_generation, thinking)
 def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_token_ids, generation=None, non_thinking_generation=None):
     """把状态视图与实际工具交给vLLM，摘要沿用独立生成额度。"""
     response_format = {}
-    if context.get("purpose") in {"material_selection", "alert_review", "case_disposition"}:
+    if context.get("purpose") in STRUCTURED_PURPOSES:
         schema = grammar_schema(context["decision_schema"])
-        if context["purpose"] == "alert_review":
-            # 交叉字段语义由既有接收校验保留，语法后端约束完整对象及字段合同。
-            schema.pop("oneOf", None)
         response_format = {"response_format": {"type": "json_schema", "json_schema": {"name": context["purpose"], "schema": schema}}}
     return {
         "model": model,

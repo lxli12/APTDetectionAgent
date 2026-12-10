@@ -36,7 +36,7 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    """保存当前窗口的连续失败与同动作复读计数，提供纠错提醒与单步破环控制。"""
+    """保存当前窗口的连续失败与同动作复读计数，用于纠错提醒和历史压缩。"""
 
     window_end_ns: int | None = None
     consecutive_rejection_count: int = 0
@@ -83,16 +83,9 @@ class LoopControl:
         self.identical_rejection_count = 0
         self.same_tool_rejection_count = 0
 
-    def identical_loop_triggered(self, budgets):
-        """判断完全相同的失败动作或同一工具连续失败是否已达到破环阈值。"""
-        threshold = budgets.consecutive_rejection_reminder_interval
-        return self.identical_rejection_count >= threshold or self.same_tool_rejection_count >= threshold
-
-    def blocked_tool(self, budgets):
-        """达到复读阈值时返回需临时暂停一步的工具名，从不屏蔽 advance_time 或 query_detector。"""
-        if self.identical_loop_triggered(budgets) and self.last_rejected_tool and self.last_rejected_tool not in {"advance_time", "query_detector"}:
-            return self.last_rejected_tool
-        return None
+    def should_compact_after_rejection(self, budgets):
+        """同动作或同工具连续失败首次达到提醒阈值时触发纠错压缩。"""
+        return max(self.identical_rejection_count, self.same_tool_rejection_count) == budgets.consecutive_rejection_reminder_interval
 
     def snapshot(self):
         """导出运行报告使用的当前窗口和连续失败计数。"""
@@ -105,17 +98,11 @@ class LoopControl:
             result["identical_rejections"] = self.identical_rejection_count
         if self.same_tool_rejection_count > 1:
             result["same_tool_rejections"] = self.same_tool_rejection_count
-        paused = self.blocked_tool(budgets)
-        if paused:
-            result["temporarily_paused_tool"] = paused
         if self.consecutive_rejection_count >= budgets.consecutive_rejection_reminder_interval:
-            reminder = (
+            result["correction_reminder"] = (
                 "Repeated actions have failed. Before retrying, read the complete description and JSON parameter schema "
                 "of the intended tool in the supplied tools, including operation-specific requirements, and compare them "
                 "with the latest feedback. Correct the request or choose another available tool/action. "
                 "This reminder does not require calling 'advance_time' or abandoning the investigation."
             )
-            if paused:
-                reminder += f' Tool "{paused}" is temporarily paused for one step due to repeated failures; inspect state with another tool (such as "read_memory") or choose a different action.'
-            result["correction_reminder"] = reminder
         return result

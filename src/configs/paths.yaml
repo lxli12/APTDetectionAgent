@@ -10,6 +10,8 @@ models:
   qwen35_27b: llm-models/Qwen3.5-27B
   qwen38_27b: llm-models/Qwen3.8-27B
   qwen35_4b: llm-models/Qwen3.5-4B
+  # OpenAI开源gpt-oss-20b的MXFP4权重目录，与Qwen模型并列由模型配置引用。
+  gpt_oss_20b: llm-models/gpt-oss-20b
 data:
   datasets: data/datasets
   metadata: data/metadata

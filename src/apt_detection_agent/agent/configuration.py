@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 import yaml
 
 from apt_detection_agent.agent.factory import MemorySettings
-from apt_detection_agent.agent.review_agent import AlertReviewConfig
+from apt_detection_agent.agent.review_agent import DispositionReviewConfig
 from apt_detection_agent.environment.windows import EpisodeTask
 from apt_detection_agent.utils.configuration import agent_defaults, context_settings, MethodPaths, load_configuration
 
@@ -44,7 +44,7 @@ class RuntimeConfig(BaseModel):
     policy: dict
     context: dict = Field(default_factory=dict)
     mini_agent: MiniAgentConfig | None = None
-    alert_review: AlertReviewConfig = Field(default_factory=AlertReviewConfig)
+    disposition_review: DispositionReviewConfig = Field(default_factory=DispositionReviewConfig)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     ablations: dict[str, bool] = Field(default_factory=dict)
     task_family_id: str | None = None

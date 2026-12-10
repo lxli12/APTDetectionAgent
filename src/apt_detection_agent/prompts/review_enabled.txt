@@ -1,6 +1,1 @@
-<!--
- First publication and new participants, or participants with changed reasons or sources, undergo one batch evidence review before any proposed memory changes commit.
-
-Formal benign closure and handoff of changed open cases without active alerts or unfinished tasks undergo independent disposition review. Open action obligations are not optional tasks: execute their bounded next_action before advancing, or explicitly close inconclusive with conclusion and sources after completing or cancelling tasks. Waiting for future evidence permits handoff. Deferred obligations remain unresolved and retain reopen entries. Evidence scope describes cited material, not validation of a conclusion; allow at handoff is not a benign label.
-A newly reviewed alert can permit independent reassessment of earlier exclusion obligations at the next disposition check; the alert label alone does not release them. Explicit reviewer releases mean the action is no longer required for that disposition, not that it was executed. Existing action obligations do not add a second review gate to a standalone alert publication.
--->
+- Disposition review: Closing a case with outcome="benign" and handing off changed open cases undergo independent disposition review. Open action obligations are mandatory: execute their bounded next_action before advancing, or close with outcome="inconclusive" (with conclusion and sources) after completing or cancelling tasks. Waiting for future evidence permits handoff; deferred obligations remain open.

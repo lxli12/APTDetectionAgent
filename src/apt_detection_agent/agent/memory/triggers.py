@@ -1,13 +1,14 @@
 """前瞻记忆投影：稳定订阅、反向索引与新窗口单次扫描。"""
 
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import copy
 import heapq
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from apt_detection_agent.agent.memory.records import Trigger
+from apt_detection_agent.agent.memory.records import RecordChanges, Trigger
 from apt_detection_agent.environment.tools.feedback import ContractError, utc_ns
 from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import digest
@@ -40,6 +41,13 @@ class TriggerIndex:
                 self._index(key, row)
 
     def synchronize(self, desired, now, limits, observed_nodes):
+        """独立使用索引时一次提交已验证的订阅变更。"""
+        changes = self.prepare_sync(desired, now, limits, observed_nodes)
+        with ExitStack() as undo:
+            self.publish_sync(changes, undo)
+            undo.pop_all()
+
+    def prepare_sync(self, desired, now, limits, observed_nodes):
         """先验证来源、期限和配额，再应用订阅新增、取消及重新激活。"""
         limits = TriggerLimits.model_validate(limits)
         validated = {}
@@ -58,27 +66,62 @@ class TriggerIndex:
                 limits.per_case is not None and any(n > limits.per_case for n in counts.values())
             ):
                 raise ContractError("trigger_quota_exceeded_existing_subscriptions_are_retained")
-        for key, row in self.records.items():
-            if row["status"] == "active" and key not in validated:
+        records = RecordChanges(self.records)
+        entities = RecordChanges(self.entities)
+        additions = []
+        for key, old in self.records.items():
+            if old["status"] == "active" and key not in validated:
+                row = records[key] = copy.deepcopy(old)
                 self._transition(row, "cancelled", now)
-                p = row["predicate"]
-                if p["type"] == "entity_activity":
-                    self.entities[p["node_uuid"]].discard(key)
-        for key, row in validated.items():
-            if key not in self.records:
-                self.records[key] = {**row, "status": "active", "activated_at": now, "version": 1}
-                self._index(key, self.records[key])
-            elif self.records[key]["status"] == "cancelled":
-                self._transition(self.records[key], "active", now)
-                self.records[key]["activated_at"] = now
-                self._index(key, self.records[key])
-        if len(self.deadlines) > limits.deadline_heap_rebuild_factor * len(validated) + limits.deadline_heap_rebuild_slack:
-            self.deadlines = [
-                (r["predicate"]["review_at"], k)
-                for k, r in self.records.items()
+                predicate = row["predicate"]
+                if predicate["type"] == "entity_activity":
+                    node = predicate["node_uuid"]
+                    entities[node] = entities[node] - {key}
+        for key, value in validated.items():
+            old = self.records.get(key)
+            if old is None:
+                records[key] = {**value, "status": "active", "activated_at": now, "version": 1}
+            elif old["status"] == "cancelled":
+                row = records[key] = copy.deepcopy(old)
+                self._transition(row, "active", now)
+                row["activated_at"] = now
+            else:
+                continue
+            predicate = value["predicate"]
+            if predicate["type"] == "entity_activity":
+                node = predicate["node_uuid"]
+                entities[node] = entities.get(node, set()) | {key}
+            else:
+                additions.append((predicate["review_at"], key))
+        replacement = None
+        if len(self.deadlines) + len(additions) > limits.deadline_heap_rebuild_factor * len(validated) + limits.deadline_heap_rebuild_slack:
+            replacement = [
+                (r["predicate"]["review_at"], k) for k, r in records.items()
                 if r["status"] == "active" and r["predicate"]["type"] == "time_deadline"
             ]
-            heapq.heapify(self.deadlines)
+            heapq.heapify(replacement)
+        return records, entities, additions, replacement
+
+    def publish_sync(self, changes, undo):
+        """发布已验证的触发变更，并使其随记忆事务一起回滚。"""
+        records, entities, additions, replacement = changes
+        records.publish(undo)
+        entities.publish(undo)
+        if replacement is not None:
+            undo.callback(setattr, self, "deadlines", self.deadlines)
+            self.deadlines = replacement
+        elif additions:
+            inserted = []
+            undo.callback(self._undo_deadlines, inserted)
+            for entry in additions:
+                heapq.heappush(self.deadlines, entry)
+                inserted.append(entry)
+
+    def _undo_deadlines(self, additions):
+        """撤回本批追加的期限，恢复原有堆的排序约束。"""
+        for entry in additions:
+            self.deadlines.remove(entry)
+        heapq.heapify(self.deadlines)
 
     def match(self, edges, now):
         """匹配到期时间或激活后的实体事件，每个订阅只触发一次。"""
