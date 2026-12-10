@@ -307,7 +307,13 @@ def public_validation_error(exc, prefix=("action", "arguments")):
             errors = [e for e in exc.context if e.schema_path and e.schema_path[0] == matches[0]]
             direct = [e for e in errors if not e.path and e.validator in {"required", "additionalProperties"}]
             if direct:
-                schema = direct[0].schema
+                schema = branches[matches[0]]
+                if schema.get("properties"):
+                    # 条件子句只补充必填项，合法字段仍以整个操作分支为准。
+                    conditional = [key for error in direct if error.validator == "required" for key in error.validator_value]
+                    schema = {**schema, "required": list(dict.fromkeys([*schema.get("required", ()), *conditional]))}
+                else:
+                    schema = direct[0].schema
                 return argument_edits(path, exc.instance, schema, schema.get("properties", {}).get("operation", {}).get("const"))
             error = next(iter(errors), None)
             if error is None:

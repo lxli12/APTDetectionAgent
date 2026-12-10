@@ -66,8 +66,12 @@ def update_case(memory, case, operation, a, env):
     else:
         if case["status"] in CLOSED_CASE_STATUSES:
             raise PublicValidationError(f'STATE_CONFLICT: case "{cid}" is already "{case["status"]}"; Inspect remaining open cases or call "advance_time" if the investigation is complete.')
-        if any(t["case_id"] == cid and t["state"] in {"ready", "waiting"} for t in memory.tasks.values()):
-            raise PublicValidationError("STATE_CONFLICT: the case has unresolved tasks; Finish or explicitly cancel its unresolved tasks before closing it.")
+        pending = next((task for task in memory.tasks.values() if task["case_id"] == cid and task["state"] in {"ready", "waiting"}), None)
+        if pending is not None:
+            raise PublicValidationError(
+                f'STATE_CONFLICT: the case has unresolved tasks, including "{pending["task_id"]}"; '
+                f'{task_revision_instruction(pending)} Finish or explicitly cancel all unresolved tasks before closing this case.'
+            )
         source_refs(memory, a["sources"], evidence=a["outcome"] == "malicious")
         active_alerts = sorted(
             aid for aid, x in memory.alerts.items()
@@ -146,6 +150,14 @@ def update_investigation(memory, case, operation, a, env):
         }
         if not task.get("question"):
             raise PublicValidationError("task_requires_question")
+        if operation == "task":
+            existing = next((item for item in memory.tasks.values()
+                             if item["case_id"] == cid and item["state"] in {"ready", "waiting"} and item["question"] == task["question"]), None)
+            if existing is not None:
+                raise PublicValidationError(
+                    f'STATE_CONFLICT: this case already has unresolved task "{existing["task_id"]}" for the same question; '
+                    f'{task_revision_instruction(existing)}'
+                )
         if any(
             h not in memory.notes or memory.notes[h]["case_id"] != cid or memory.notes[h]["kind"] != "hypothesis"
             for h in task.get("hypothesis_ids", [])
@@ -187,6 +199,16 @@ def update_investigation(memory, case, operation, a, env):
             links = left.setdefault("links", [])
             links[:] = [x for x in links if x["related_case_id"] != right["case_id"]]
             links.append({"related_case_id": right["case_id"], "reason": a["reason"], "sources": a["sources"]})
+
+
+def task_revision_instruction(task):
+    """提供现有任务的精确修改入口和完成或取消所需字段。"""
+    arguments = canonical({"operation": "revise_task", "case_id": task["case_id"], "task_id": task["task_id"]})
+    return (
+        f'Use "update_investigation" with {arguments} to update the existing task. '
+        'To finish it, add "state":"done", "conclusion" and "sources". '
+        'To cancel it, add "state":"cancelled" and "reason".'
+    )
 
 
 def update_alert(memory, case, operation, a, env):
