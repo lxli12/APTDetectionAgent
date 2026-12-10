@@ -474,14 +474,15 @@ class MemoryController:
         )
 
     def save_summary(self, row, end):
-        """替换活动累计摘要及覆盖位置，历史版本仍留在调用产物中。"""
+        """替换或清除活动累计摘要及覆盖位置，保留原始调用产物。"""
         state = self.summaries["history"]
         for previous in state["segments"]:
             self._search.remove(previous["summary_id"])
-        state["segments"] = [row]
+        state["segments"] = [row] if row is not None else []
         state["count"] = end
         self.public_state = {}
-        self._search.put(row["summary_id"], "summaries", {"record_id": row["summary_id"], **row})
+        if row is not None:
+            self._search.put(row["summary_id"], "summaries", {"record_id": row["summary_id"], **row})
 
     def active_alerts(self):
         """返回独立的有效告警视图。"""

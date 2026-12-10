@@ -48,7 +48,7 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 正常决策消息为首次 system + user，随后按窗内追加 assistant 原生调用与 tool 反馈，tools 独立声明；状态正文固定顺序为 state_mode → environment → scope → investigation → observation（无独立 history 字段，压缩交接通过 historical_handoff 传递）。investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions → materials → obligations → detector_queries（分页时附 pages）；具体格式与按需读取位置唯一规定在 memory.md。
 
-交接的范围与翻页动作由实际交付账本生成，新窗工作状态由已提交记忆生成，摘要正文用于携带判断依据和待查线索。摘要读取有界动作、回执和近期已交付证据，旧证据按原引用回查。连续失败反馈独立于容量压缩。输入压力下先释放旧工具正文，再用同一预算和分页继续组装。
+交接的范围与翻页动作由实际交付账本生成，新窗工作状态由已提交记忆生成，摘要正文携带判断依据和待查线索。摘要未完成时，下一窗保留未覆盖交互及实际游标。输入压力下先释放旧工具正文，再用分页和实际剩余输出额度组装。容量终止依据单次输入与输出的总空间。
 
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 

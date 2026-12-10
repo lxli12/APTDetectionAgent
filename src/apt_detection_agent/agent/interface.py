@@ -172,7 +172,7 @@ class Memory(Protocol):
         """按新窗口证据唤醒已登记的调查条件。"""
         ...
 
-    def save_summary(self, row: dict, end: int) -> None:
+    def save_summary(self, row: dict | None, end: int) -> None:
         """提交已接受的历史摘要及其覆盖范围。"""
         ...
 

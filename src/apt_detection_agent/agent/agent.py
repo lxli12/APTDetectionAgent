@@ -250,19 +250,22 @@ class APTDetectionAgent:
             not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
             and context["serialized_token_count"] >= soft_limit and run.soft_compaction_stall != progress
         ):
+            run.soft_compaction_stall = progress
+            history = memory.summaries.get("history", {})
+            segments, covered = history.get("segments", ()), history.get("count", 0)
+            public_state = memory.public_state
             if self._summarize_context(run, soft=True):
                 before_tokens = context["serialized_token_count"]
                 try:
                     context = self.builder.build(observation, memory, env.registry, result_presenter=env.present_result, allow_paging=True)
                 except ContextBudgetExceeded as exceeded:
-                    self._record_compaction_effect(run, before_tokens, exceeded.serialized_token_count)
-                    logger.error("%s", exceeded)
-                    recorder.append("context_budget_exceeded", {"detail": str(exceeded)})
-                    self._update_window_timing(run)
-                    env.stop("context_budget", "token")
-                    return
-                self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
-                run.soft_compaction_stall = progress if context["serialized_token_count"] >= soft_limit else None
+                    memory.save_summary(segments[0] if segments else None, covered)
+                    memory.public_state = public_state
+                    logger.warning("软预算摘要未能构建可用上下文，继续使用原请求：%s", exceeded)
+                else:
+                    self._record_compaction_effect(run, before_tokens, context["serialized_token_count"])
+                    if context["serialized_token_count"] < soft_limit:
+                        run.soft_compaction_stall = None
         if env.done:
             return
         context_seconds = time.perf_counter() - started - (run.compaction_seconds - compaction_before)
@@ -398,10 +401,11 @@ class APTDetectionAgent:
         scope = context["body"]["scope"]
         limit = self.builder.compaction["max_summary_tokens"]
         if not soft:
-            if end == first_index and not scope.get("next_action_offset"):
+            require_shrink = end == first_index and not scope.get("next_action_offset")
+            if require_shrink:
                 # 硬超限时只重压旧摘要必须取得进展，避免无法恢复调查。
-                limit = min(limit, sum(self.builder.count(row["text"]) for row in state["segments"]) - 1)
-            return limit >= 0 and self._summary_round(run, context, end, first_index, limit) is not None
+                limit = sum(self.builder.count(row["text"]) for row in state["segments"]) - 1
+            return limit >= 0 and self._summary_round(run, context, end, first_index, limit, require_shrink=require_shrink) is not None
 
         # 仅统计本批实际发给模型的动作和旧摘要正文，分母在三轮内保持不变。
         visible = json.loads(context["messages"][-1]["content"])
@@ -413,7 +417,7 @@ class APTDetectionAgent:
         body = context["body"]
         for number in range(1, rounds + 1):
             context = self.builder.compaction_input(body, target=target)
-            length = self._summary_round(run, context, end, first_index, limit, target=target)
+            length = self._summary_round(run, context, end, first_index, limit, target=target, require_shrink=number > 1)
             if length is None:
                 return number > 1
             logger.info("软阈值摘要第%d/%d轮通过｜初始材料=%d｜本轮正文=%d｜停止目标≤%d token", number, rounds, source_tokens, length, target)
@@ -422,9 +426,10 @@ class APTDetectionAgent:
             saved = state["segments"][0]
             end = state["count"]
             body = {"scope": saved["scope"], "previous_summary": saved["text"]}
+            limit = length - 1
         return True
 
-    def _summary_round(self, run, context, end, first_index, limit, *, target=None):
+    def _summary_round(self, run, context, end, first_index, limit, *, target=None, require_shrink=False):
         """生成一轮摘要并在本轮内纠错，返回已保存的正文长度或失败标记。"""
         memory = run.memory
         state = memory.summaries["history"]
@@ -473,10 +478,12 @@ class APTDetectionAgent:
                 and isinstance(response["summary"], str)
             )
             length = self.builder.count(response["summary"]) if valid_format else None
-            accepted = valid_format and length <= limit
+            accepted = valid_format and (not require_shrink or length <= limit)
             retry_target = target
             if accepted:
                 error = None
+                if length > limit:
+                    logger.info("摘要正文超过软目标 %d token；保留完整摘要 %d token", limit, length)
             elif valid_format:
                 retry_target = min(limit, length // 2)
                 error = (
@@ -518,18 +525,25 @@ class APTDetectionAgent:
             if attempt < self.builder.compaction["retry_limit"]:
                 shrink_output = error.startswith("LENGTH_LIMIT:") and bool(context["body"].get("actions"))
                 retry = self.builder.compaction_retry(context, error, None if shrink_output else response, target=retry_target)
-                if error.startswith("LENGTH_LIMIT:") and retry["messages"] == context["messages"]:
-                    break
-                context = retry
-                if context["body"].get("actions") and (shrink_output or context["serialized_token_count"] > context["token_budget"]):
+                if retry["body"].get("actions") and (shrink_output or retry["serialized_token_count"] > retry["token_budget"]):
                     prepared = self.builder.build_compaction(
-                        run.observation, memory, self.env.registry, retry_context=context, target=retry_target,
+                        run.observation, memory, self.env.registry, retry_context=retry, target=retry_target,
                         shrink_output_retry=shrink_output,
                     )
                     if prepared is None:
                         return None
-                    context, end, first_index = prepared
-                    provenance["last_decision_id"] = context["body"]["scope"]["last_decision_id"]
+                    retry, end, first_index = prepared
+                if error.startswith("LENGTH_LIMIT:") and not valid_format:
+                    available = self.builder.context_capacity - retry["serialized_token_count"]
+                    preferred = self.builder.model_context.get("max_output_tokens", retry["max_output_tokens"])
+                    retry["max_output_tokens"] = min(available, max(preferred, retry["max_output_tokens"]))
+                if (
+                    error.startswith("LENGTH_LIMIT:") and retry["messages"] == context["messages"]
+                    and retry["max_output_tokens"] == context["max_output_tokens"]
+                ):
+                    break
+                context = retry
+                provenance["last_decision_id"] = context["body"]["scope"]["last_decision_id"]
         logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史和已接受的摘要", attempt + 1)
         return None
 
@@ -720,12 +734,10 @@ class APTDetectionAgent:
             target = max(0, len(memory.queries) - 1)
             while memory.summaries.get("history", {}).get("count", 0) < target:
                 if not self._summarize_context(run, window_boundary=True):
-                    self._update_window_timing(run)
-                    self._save_window_timings(run)
-                    env.stop("window_handoff_error")
-                    run.observation = env.observe()
-                    logger.error("跨窗交接失败；原始消息和已有摘要已保留，未开放下一窗")
-                    return
+                    covered = memory.summaries.get("history", {}).get("count", 0)
+                    run.recorder.append("window_handoff_deferred", {"covered": covered, "pending": target - covered})
+                    logger.warning("跨窗摘要未完成；保留 %d 条未摘要历史及已有摘要，继续开放下一窗", target - covered)
+                    break
             memory.begin_window()
         elif self.ablations["no_action_history"]:
             memory.begin_window()

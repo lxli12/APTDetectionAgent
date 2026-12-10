@@ -78,8 +78,8 @@ defaults:
       max_summary_tokens: null
       summary_target_ratio: 0.8
       summary_limit_ratio: 0.9
-      # 每轮最多4次调用：首次1次，加长度或格式纠正重试最多3次。
-      retry_limit: 3
+      # 每轮最多5次调用：首次1次，加长度或格式纠正重试最多4次。
+      retry_limit: 4
       batch_shrink_factor: 2
     tokenizer:
       chat_template_kwargs:

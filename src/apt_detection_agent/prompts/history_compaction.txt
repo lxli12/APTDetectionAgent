@@ -38,7 +38,7 @@ Open questions, Continuation.
 
 Return exactly `{"summary":"<handoff text>"}` with escaped newlines.
 Aim for {{summary_target_tokens}} tokens and under {{summary_target_words}}
-English words. Stay within {{summary_limit_tokens}} tokens. Use an empty
+English words. Treat {{summary_limit_tokens}} tokens as the preferred maximum. Use an empty
 summary only if formal memory preserves everything needed to continue.
 
 --- RETRY ---

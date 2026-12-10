@@ -1,2 +1,3 @@
 Reuse recent evidence and exact read references within each window. Save material findings, counterevidence and unfinished work before advancing.
 After a window change, use the latest investigation snapshot for current cases, tasks, alerts and obligations. Use the historical summary for previous reasoning and leads. The handoff's scope.query_coverage records query delivery for its named window. Keep its original page and time boundaries when resuming. Distinguish candidates returned or selected, members delivered, and entities investigated.
+If earlier turns remain after a window change, treat them as prior observations. Use the latest snapshot's window for new queries.

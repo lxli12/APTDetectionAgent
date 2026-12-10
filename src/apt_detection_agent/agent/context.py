@@ -283,6 +283,7 @@ class ContextBuilder:
             raise ValueError("context token budget must be a positive integer")
         self.token_budget = token_budget
         self.model_context = model_context or {"count_method": "utf8_bytes_fixture_only"}
+        self.context_capacity = self.model_context.get("context_window", token_budget + 1) - self.model_context.get("safety_margin_tokens", 0)
         self.input_fill_ratio = self.model_context.get("input_fill_ratio", limits["input_fill_ratio"])
         if not 0 < self.input_fill_ratio <= 1:
             raise ValueError("context.input_fill_ratio must be in (0, 1]")
@@ -294,6 +295,11 @@ class ContextBuilder:
         self.reviewer_agent_enabled = ReviewerAgentConfig().enabled and not self.ablations["no_reviewer_agent"]
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
+
+    @property
+    def hard_input_limit(self):
+        """计算仍能为模型输出保留至少一个 token 的输入上限。"""
+        return self.context_capacity - 1
 
     def build(self, observation, memory, registry, *, result_presenter=None, allow_paging=False, page_limit=None, _prepared=None, _estimate=False):
         # 先选择消融视图与实际工具集合；不能只在提示词中隐藏工具。
@@ -635,8 +641,8 @@ class ContextBuilder:
 
             if reading:
                 actual = show(start + 1)
-            if reading and actual <= self.token_budget:
-                limit = target if actual < target else self.token_budget
+            if reading and actual <= self.hard_input_limit:
+                limit = target if actual < target else max(actual, self.token_budget)
                 low, high, best = start + 1, len(text), start + 1
                 while low <= high:
                     end = (low + high) // 2
@@ -663,11 +669,11 @@ class ContextBuilder:
                 if complete_records and merged == [[0, len(text)]]:
                     record_rows = complete_records
                     cards = {c["record_id"]: c for c in record_rows if "record_id" in c}
-        if actual > self.token_budget:
+        if actual > self.hard_input_limit:
             sections = json.loads(messages[-1]["content"])
             counts = {k: self.count(canonical(v)) for k, v in sections.items()}
             counts.update(system=self.count(system), tools=self.count(canonical(declared_tools)), retained_prefix=self.count(canonical(messages[1:-1])))
-            raise ContextBudgetExceeded(f"Required input {actual} exceeds {self.token_budget}; section token counts excluding template overhead: {counts}", actual)
+            raise ContextBudgetExceeded(f"Required input {actual} leaves no room for output within {self.context_capacity} tokens; section token counts excluding template overhead: {counts}", actual)
         included = set(cards)
         for card in cards.values():
             if card:
@@ -701,9 +707,12 @@ class ContextBuilder:
             "messages": messages,
             "tools": declared_tools,
             "serialized_token_count": actual,
-            "token_budget": self.token_budget,
+            "token_budget": self.hard_input_limit,
             "before_fragment_tokens": before_fragment_tokens,
         }
+        preferred_output = self.model_context.get("max_output_tokens")
+        if preferred_output is not None and actual + preferred_output > self.context_capacity:
+            context["max_output_tokens"] = self.context_capacity - actual
         delivered = json.loads(messages[-1]["content"])
         public_state = apply_public_state(memory.public_state, delivered)
         context["display_receipt"] = {
@@ -968,7 +977,7 @@ class ContextBuilder:
     @property
     def compaction_input_limit(self):
         """返回包含提示词与消息包装的摘要输入上限。"""
-        return self.compaction["max_input_tokens"]
+        return min(self.compaction["max_input_tokens"], self.hard_input_limit)
 
     def compaction_retry(self, context, error, response=None, *, target=None):
         """长度错误重压上次摘要，格式错误保留原批次并附上纠正提示。"""
@@ -1020,7 +1029,7 @@ class ContextBuilder:
             "messages": messages,
             "serialized_token_count": actual,
             "token_budget": self.compaction_input_limit,
-            "max_output_tokens": self.compaction["max_output_tokens"],
+            "max_output_tokens": min(self.compaction["max_output_tokens"], max(1, self.context_capacity - actual)),
         }
         return context
 
@@ -1150,7 +1159,7 @@ def history_view(memory, last, disabled, cache=None, *, keep_recent=None):
     if disabled:
         return {"history": [], "messages": [], "bytes": 0}
     summary = memory.summaries.get("history")
-    covered = max(memory.window_start_index, summary["count"] if summary else 0)
+    covered = summary["count"] if summary else 0
     queries = memory.queries
     cache = {} if cache is None else cache
     # 原子预演会复制容器，但已交付前缀不变；运行、摘要边界或回退才使缓存失效。
