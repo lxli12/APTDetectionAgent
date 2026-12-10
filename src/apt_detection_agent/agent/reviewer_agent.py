@@ -21,12 +21,12 @@ logger = logging.getLogger("apt_detection_agent.review")
 REVIEW_TOOLS = frozenset({"query_detector", "query_entity_events", "read_detail", "read_memory", "search_observed_entities", "read_audit_events"})
 
 
-class DispositionReviewConfig(BaseModel):
+class ReviewerAgentConfig(BaseModel):
     """冻结复核开关与生成重试次数，输入与输出预算复用主调查配置。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    enabled: bool = Field(default_factory=lambda: agent_defaults()["disposition_review"]["enabled"])
-    retry_limit: int = Field(default_factory=lambda: agent_defaults()["disposition_review"]["retry_limit"], ge=0)
+    enabled: bool = Field(default_factory=lambda: agent_defaults()["reviewer_agent"]["enabled"])
+    retry_limit: int = Field(default_factory=lambda: agent_defaults()["reviewer_agent"]["retry_limit"], ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -37,7 +37,7 @@ class DispositionReviewConfig(BaseModel):
         return value
 
 
-class ReviewAgent:
+class ReviewerAgent:
     """在良性结案与切窗交接前复核案件处置。"""
 
     def __init__(self, policy, builder, validator, env, config=None, ablations=None):
@@ -46,13 +46,13 @@ class ReviewAgent:
         self.builder = builder
         self.validator = validator
         self.env = env
-        self.config = DispositionReviewConfig.model_validate(config or {}).model_dump()
+        self.config = ReviewerAgentConfig.model_validate(config or {}).model_dump()
         flags = ablation_settings(ablations)
-        self.disposition_review_enabled = self.config["enabled"] and not flags["no_disposition_review"]
+        self.reviewer_agent_enabled = self.config["enabled"] and not flags["no_reviewer_agent"]
 
     def review_disposition(self, run, decision, parent):
         """在真实提交前统一检查正式良性结案与本轮有非告警变化的未关闭案件交接。"""
-        if not self.disposition_review_enabled:
+        if not self.reviewer_agent_enabled:
             return
         memory = decision._prepared_memory or run.memory
         advancing = decision.action.tool_name == "advance_time"

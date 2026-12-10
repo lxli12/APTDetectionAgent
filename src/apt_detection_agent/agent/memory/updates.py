@@ -1,10 +1,11 @@
 """公开记忆动作的原子领域处理；字段必须被上下文或调度实际消费。"""
 
 from copy import deepcopy
+from itertools import chain
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, IncidentAlert, RecordChanges, material_member
-from apt_detection_agent.environment.tools.feedback import ContractError, PublicValidationError, utc_ns
-from apt_detection_agent.utils.storage import digest
+from apt_detection_agent.environment.tools.feedback import ContractError, FeedbackText, PublicValidationError, utc_ns
+from apt_detection_agent.utils.storage import canonical, digest
 
 
 def apply_public(memory, op, env):
@@ -214,15 +215,21 @@ def update_alert(memory, case, operation, a, env):
         raise PublicValidationError("INVALID_ARGUMENT: invalid alert removals; Supply distinct current nodes in \"remove_nodes\" and remove any overlap with \"upsert_nodes\".")
     for key in removed:
         del current[key]
-    for patch in changed:
+    input_nodes = "nodes" if operation == "publish" else "upsert_nodes"
+    for index, patch in enumerate(changed):
         node = {**current.get(patch["node_uuid"], {}), **patch}
         if not node.get("reason") or not node.get("sources"):
             raise PublicValidationError("INVALID_ARGUMENT: a new alert node lacks supporting fields; Supply \"reason\" and \"sources\" for each new alert node.")
         if node.get("attack_stage") is None:
             node.pop("attack_stage", None)
-        nr = source_refs(memory, node["sources"], evidence=True)
+        try:
+            nr = source_refs(memory, node["sources"], evidence=True)
+        except PublicValidationError as exc:
+            field = f"action.arguments.{input_nodes}[{index}].sources"
+            raise alert_source_error(memory, case, env, node, current.get(node["node_uuid"]), field, exc) from exc
         if not any(node["node_uuid"] in memory.presented_members[k]["node_uuids"] for k in nr if k in memory.evidence):
-            raise PublicValidationError(f"INVALID_REFERENCE: node {node['node_uuid']} is absent from displayed members of {nr}; Use \"read_memory\" with \"operation\":\"evidence\" and \"node_uuid\" to find its saved evidence, or save a hypothesis if it remains unverified.")
+            field = f"action.arguments.{input_nodes}[{index}].sources"
+            raise alert_source_error(memory, case, env, node, current.get(node["node_uuid"]), field)
         current[node["node_uuid"]] = node
     refs = {source["record_id"] for node in current.values() for source in node["sources"]} & memory.evidence.keys()
     edges = sorted({e for k in refs for e in memory.presented_members[k]["edge_ids"]})
@@ -251,6 +258,29 @@ def update_alert(memory, case, operation, a, env):
     case["provisional_malicious_nodes"] = sorted(
         {n for x in memory.alerts.values() if x["case_id"] == cid and x["status"] == "active" for n in x["predicted_malicious_nodes"]}
     )
+
+
+def alert_source_error(memory, case, env, node, prior, field, error=None):
+    """仅在拒绝时为当前节点查找可直接引用的已有案件证据。"""
+    node_uuid = node["node_uuid"]
+    attempted = [source["record_id"] for source in node["sources"] if "record_id" in source]
+    previous = (source["record_id"] for source in (prior or {}).get("sources", ()) if "record_id" in source)
+    case_calls = memory.ledger["case_calls"].get(case["case_id"], ())
+    deliveries = (ref for call_id in reversed(case_calls) for ref in memory.ledger["coverage"].get(call_id, {}).get("record_ids", ()))
+    available = next((
+        ref for ref in chain(attempted, previous, case.get("source_refs", ()), case.get("retained_materials", {}), deliveries)
+        if ref in memory.evidence and node_uuid in memory.presented_members.get(ref, {}).get("node_uuids", ())
+    ), None)
+    reason = str(error.feedback).partition(": ")[2] if error is not None else "No submitted EV contains the node among its displayed members."
+    detail = f'Alert node "{node_uuid}" has invalid sources {canonical(attempted)}. {reason}'
+    if available:
+        detail += f' A displayed EV containing this node is {canonical({"record_id": available})}. Cite it only if its content supports the stated role.'
+    elif not getattr(env, "ablations", {}).get("no_memory_retrieval"):
+        read = {"tool_name": "read_memory", "arguments": {"operation": "evidence", "node_uuid": node_uuid}}
+        detail += f' Read saved members and their citable EVs with {canonical(read)} before retrying.'
+    else:
+        detail += " Read the node's evidence using an available provenance tool before retrying."
+    return PublicValidationError(FeedbackText(error.feedback.code if error is not None else "INVALID_REFERENCE", detail, field))
 
 
 def create_case(memory, env, a, now, evidence, anomalies, cid):

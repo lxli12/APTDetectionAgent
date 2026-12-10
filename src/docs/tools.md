@@ -17,7 +17,7 @@ query_entity_events 提供四种操作。
 | process_overview | 进程 node_uuid、可选 time | 完整子进程、文件、通信分布；首屏附带 `files/EVENT_EXECUTE`、`writers` 与 `children` 的有界预览，执行文件写入者另查已释放历史并返回 writer_lookup_range。 |
 | file_lineage | 文件 node_uuid、可选 time | 写入者与执行者分别聚合；从每个执行者首次匹配执行起统计双向通信，不展开事件组合。 |
 | flow_peers | flow node_uuid，或 dst_addr 与整数 dst_port；可选 time | 完整参与进程目录、方向、计数、首末时间和原始流定位。 |
-| timeline | node_uuid，可选 time、peer_node_uuids、direction、relation_types | 硬过滤后的原始时序事件，按配置页大小（默认 100）直接分页，绕过 mini。 |
+| timeline | node_uuid，可选 time、peer_node_uuids、direction、relation_types | 硬过滤后的原始时序事件，按配置页大小（默认 100）直接分页，绕过 filter agent。 |
 
 time 默认当前窗口，显式范围遵守左闭右开、源日期和冻结可见边界。写入者目录保留真实时间，不把执行后写入自动解释为执行来源。通信分布按 src_addr、dst_addr、dst_port 分组，保留原始进程、流 UUID、源端口和操作。目录统计及代表事件不是完整时间线，不推断内外网或恶意性。
 
@@ -28,28 +28,33 @@ read_detail 只接受单个 ref，复制返回的 read、member_read 或 next_re
 | ref.kind | ref.id 的来源 | 附加字段 |
 | --- | --- | --- |
 | record | 已返回 EV/ANOM ID | 无 |
+| member | 节点证据结果 `citable_evidence` 返回的原始 EV ID | `member` 对象含且仅含 `event_id`、`node_uuid`、`neighbor_uuid` 之一 |
 | event | 已观察事件 ID | 无 |
-| group | 冻结成员组或 mini 原始结果定位 | 无 |
+| group | 冻结成员组或 filter agent 原始结果定位 | 无 |
 | page | read_detail 返回的分页游标 | 无 |
 | fragment | 已返回 JSON 分片定位 | 可选 path 和 offset |
 
 fragment.path 使用对象键或零基数组索引；offset 为序列化 JSON 的零基 Unicode 字符位置。跟随 next_read 直到完成。读取元数据和事件，不提供文件字节、网络正文或信誉。
 
-窗口打开时已在 `detector_discovery` 展示的跨检测器重合节点与各检测器首条节点自动进入可见观察集合，首步即可直接调用 `query_detector`（含定向 `node_uuids`）。精确回读、实体组合目录与 timeline 均绕过 mini。使用 `read_detail` 展开含原始事件或实体的 `ANOM` 记录时，同步生成可引用的 `EV` 证据卡。成员实际展示后才进入可引用集合，后台保存与目录计数不构成已展示证据。续页冻结原查询范围、可见边界和顺序。发现、狩猎、属性搜索和记忆列表仍使用各自 page_token-only 续页；read_detail 的 page 引用用于其自身回读分页。
+窗口打开时已在 `detector_discovery` 展示的跨检测器重合节点与各检测器首条节点自动进入可见观察集合，首步即可直接调用 `query_detector`（含定向 `node_uuids`）。精确回读、实体组合目录与 timeline 均绕过 filter agent。使用 `read_detail` 展开含原始事件或实体的 `ANOM` 记录时，同步生成可引用的 `EV` 证据卡。成员实际展示后才进入可引用集合，后台保存与目录计数不构成已展示证据。续页冻结原查询范围、可见边界和顺序。发现、狩猎、属性搜索和记忆列表仍使用各自 page_token-only 续页；read_detail 的 page 引用用于其自身回读分页。
 
 ## 调查记忆
 
-read_memory operation=evidence 按 node_uuid 搜索已保存 EV 成员。可选 time 和 relation_types 只约束事件匹配；省略筛选时包括已存实体属性、邻居摘要和事件。匹配集合冻结后分页，不新查数据源，不调用 mini。
+`read_memory(operation="evidence")` 按 `node_uuid` 搜索已保存的 EV 成员。`time` 和 `relation_types` 可选。省略这两个条件时，结果可包含已存实体属性、邻居摘要和事件。默认精确分页。Filter Agent 启用时，可显式传入 `information_need`，在同一冻结匹配集合内筛选相关成员。筛选结果保留原始 EV 引用及可用的原文回读入口和来源续页。空筛选结果只表示本批未选出匹配需求的成员。
+
+`observation.payload.citable_evidence` 只列当前请求节点在本次实际交付的成员。每条 `read_detail` 动作的 `ref.id` 是可用于告警 `sources.record_id` 的原始 EV ID，`ref.member` 精确定位该成员。判断节点角色仍须查看证据内容。告警引用被拒绝时，反馈提供出错节点和来源，并优先给出提交来源或案件材料中已经展示的可引用 EV。缺少适用引用时，反馈给出按节点回读入口。
+
+如果 `advance_time.updates` 携带无法解析的 JSON 文本，反馈会标明语法错误和字符位置。待执行的更新可以逐条提交并核对回执，调查完成后用空参数调用 `advance_time`。
 
 案件、任务、材料、查询回执和全文检索继续由 read_memory 提供。检索命中是定位，需读取原始材料才能引用未展示内容。来源仍使用 record_id/query_ref；结构化 ref 仅表达读取动作。
 
-## mini 与原文
+## filter agent 与原文
 
-启用 mini 时，检测器发现、属性搜索和事件狩猎要求完整 information_need；定向分数、实体组合查询、timeline 与精确回读直接执行。mini 批次对重复实体去重为 `entity_catalog`，单批最多选出 `record_members_per_page` 条最相关候选，保留原始入口、候选范围、阅读进度和遗漏信息。筛选未返回不证明源数据不存在。
+启用 filter agent 时，检测器发现、属性搜索和事件狩猎要求完整 information_need；定向分数、实体组合查询、timeline 与精确回读直接执行。filter agent 批次对重复实体去重为 `entity_catalog`，单批最多选出 `record_members_per_page` 条最相关候选，保留原始入口、候选范围、阅读进度和遗漏信息。筛选未返回不证明源数据不存在。
 
-源分页、mini 处理与主模型展示分别记账。合页沿用现有 token 容量规则，未新增筛选阈值、扫描上限或模型预算。
+源分页、filter agent 处理与主模型展示分别记账。合页沿用现有 token 容量规则，未新增筛选阈值、扫描上限或模型预算。
 
-同一需求、硬范围、来源页和冻结可见边界的筛选已完成时，再次调用返回 `RESULT_REUSED` 回执，保留原结果定位、来源覆盖、处理进度和完整 `source_continuation`，不重复交付正文、不重新调用 mini、不自动推进来源游标。顶层动作反馈同步使用该原因码。空选择同样可复用；未完成的筛选仍走既有继续处理路径。原始成员继续通过 `raw_read` 回读。来源续页必须复制返回工具名及完整参数对象，不能混入初始查询字段，也不能用回读已产出的成员代替来源翻页。
+同一需求、硬范围、来源页和冻结可见边界的筛选已完成时，再次调用返回 `RESULT_REUSED` 回执，保留原结果定位、来源覆盖、处理进度和完整 `source_continuation`，不重复交付正文、不重新调用 filter agent、不自动推进来源游标。顶层动作反馈同步使用该原因码。空选择同样可复用；未完成的筛选仍走既有继续处理路径。原始成员继续通过 `raw_read` 回读。来源续页必须复制返回工具名及完整参数对象，不能混入初始查询字段，也不能用回读已产出的成员代替来源翻页。
 
 重复通信数量沿用 `process_overview` 的既有按对端、方向和关系聚合，以及通信分布的成员下钻。统计计数表示实际发生的事件次数，不把不同事件 ID 合并成同一事件；需要时间顺序时使用硬过滤的 timeline。
 
@@ -59,11 +64,11 @@ read_memory operation=evidence 按 node_uuid 搜索已保存 EV 成员。可选 
 
 环境保存 overview_groups、page_queries、page_keys；记忆保存分片及展示回执。恢复延续冻结状态，不以新窗口重新解释旧查询。超限上下文提供 fragment 引用。reviewer 的 query_contracts、目录读取动作及建议动作 schema 来自当前注册表。
 
-SFT/RL 共用工具合同、模型适配及状态消息。旧 trace 不作为新合同可直接执行的动作。注册、返回入口、校验、执行、mini、复核和训练同步迁移。
+SFT/RL 共用工具合同、模型适配及状态消息。旧 trace 不作为新合同可直接执行的动作。注册、返回入口、校验、执行、filter agent、复核和训练同步迁移。
 
 ## 验证范围
 
-回归覆盖公开 schema、旧参数拒绝、mini 开关、四种操作、五类引用、已存证据搜索、分页与跨窗冻结。原始统计和代表事件以冻结 Parquet 与真实 trace 对照。语法、工具运行、完整模型实验分别报告；离线通过不代表检测效果提升。独立回归脚本和结果保存在开发目录，不进入发布源码。
+回归覆盖公开 schema、旧参数拒绝、filter agent 开关、四种操作、五类引用、已存证据搜索、分页与跨窗冻结。原始统计和代表事件以冻结 Parquet 与真实 trace 对照。语法、工具运行、完整模型实验分别报告；离线通过不代表检测效果提升。独立回归脚本和结果保存在开发目录，不进入发布源码。
 
 ### 切窗与未决处置
 

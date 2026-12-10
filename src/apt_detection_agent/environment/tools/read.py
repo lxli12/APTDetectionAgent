@@ -18,6 +18,12 @@ def read_detail(env, call, call_id):
     if "fragment_ref" in a:
         payload = env.memory_reader(a)
         return payload, {"next_page_token": None, "truncated": False}, [], []
+    if "member" in a:
+        card = env.evidence.get(a["record_ids"][0])
+        view = material_member(card.model_dump(), a["member"]) if card and card.visible_until_exclusive <= env.query_visible.event_ns else None
+        if view is None:
+            raise PublicValidationError('INVALID_REFERENCE: the member is unavailable in that EV record; Copy the exact "read_detail" action from the evidence result.')
+        return {"records": [view]}, {}, [], []
     offset = env._page_token(a)
     limit = env.task.tool_limits["read_detail"]["record_members_per_page"]
     cards, evidence = [], []

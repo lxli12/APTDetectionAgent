@@ -2,9 +2,9 @@
 
 更新日期：2026-12-02。本文与 [Memory 与 Context](memory.md)、[工具设计](tools.md) 构成统一设计，对应本地实现。命令与产物操作另见 development.md 和 repository-layout.md。
 
-## tool_route与mini-agent实施边界
+## tool_route与filter-agent实施边界
 
-本次增加的需求驱动筛选设计见[tool_route方案](tool-route-plan.md)，实施状态以该方案及实际代码为准。原工具负责硬查询，tool_route根据操作规则开放information_need并调度mini-agent，程序投影原始内容，主Agent判断并提交memory。路由位于工具执行与模型可见结果之间，schema与执行许可共用规则；不新增独立select_material工具或第二套调查循环。
+本次增加的需求驱动筛选设计见[tool_route方案](tool-route-plan.md)，实施状态以该方案及实际代码为准。原工具负责硬查询，tool_route根据操作规则开放information_need并调度filter-agent，程序投影原始内容，主Agent判断并提交memory。路由位于工具执行与模型可见结果之间，schema与执行许可共用规则；不新增独立select_material工具或第二套调查循环。
 
 ## 阶段与职责
 
@@ -18,7 +18,7 @@
 
 `models/` 是模型和训练框架的统一格式适配边界。Context 生成固定的 system/user 消息；API 请求转换、供应商思考参数映射、官方 tokenizer 模板调用、回答解析和训练 assistant 消息转换由该模块维护。策略客户端负责传输或生成，学习模块负责样本与 rollout，不各自复制模板转换逻辑。
 
-普通本地Agent统一使用vLLM服务。`agent/vllm.py`只负责自管/独立共享服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`models/`维护，工具执行与调查流程不进入服务进程。模型用`policy.vllm.tensor_parallel_size`指定分片数，`--llm-gpu 5 6`指定有序物理卡；检测器另选卡。配置`service_url`时客户端不加载权重，独立`serve-model`进程持有服务，两个实验各自保留历史、请求序号与轨迹。协调进程不暴露GPU。后端、服务设置和生成预算首次运行冻结，KV缓存不属于调查检查点。完整三卡命令见[开发说明](development.md#三卡双实验与共享mini-agent)。
+普通本地Agent统一使用vLLM服务。`agent/vllm.py`只负责自管/独立共享服务生命周期、流式传输及请求序号恢复；消息和thinking转换仍由`models/`维护，工具执行与调查流程不进入服务进程。模型用`policy.vllm.tensor_parallel_size`指定分片数，`--llm-gpu 5 6`指定有序物理卡；检测器另选卡。配置`service_url`时客户端不加载权重，独立`serve-model`进程持有服务，两个实验各自保留历史、请求序号与轨迹。协调进程不暴露GPU。后端、服务设置和生成预算首次运行冻结，KV缓存不属于调查检查点。完整三卡命令见[开发说明](development.md#三卡双实验与共享filter-agent)。
 
 ## Agent 核心与执行顺序
 
@@ -107,10 +107,10 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 模型适配集中在models/，普通API、vLLM、模板计数、SFT导出与RL复用；上下文模块负责领域状态，模型模块负责传输，环境负责校验和执行。工具调用格式失败继续作为决策拒绝反馈，不执行半成品或默取多个调用中的第一个。
 
-模型适配在 `models/` 按消息合同、模板、供应商传输及 Qwen 解析职责组织。ContextBuilder 与本地 HTTP 请求使用相同消息转换和工具投影；Qwen 主调查保留 thinking，使用官方 XML 模板及 auto 工具路径，单调用和业务参数继续由原 Validator 拒绝并反馈。`vllm_plugin.py` 通过官方插件入口注入共享解析器，回移 v0.20.1 隐式工具边界并收窄 v0.19.1 参数转换；mini/reviewer 的独立结构化 JSON 路径不变。外部常驻服务需在其启动进程装载插件，客户端配置本身不会改写已运行的服务；本轮未修改服务器代码、环境或服务。SFT/RL 暂缓验证，仅维护迁移必需的导入。
+模型适配在 `models/` 按消息合同、模板、供应商传输及 Qwen 解析职责组织。ContextBuilder 与本地 HTTP 请求使用相同消息转换和工具投影；Qwen 主调查保留 thinking，使用官方 XML 模板及 auto 工具路径，单调用和业务参数继续由原 Validator 拒绝并反馈。`vllm_plugin.py` 通过官方插件入口注入共享解析器，回移 v0.20.1 隐式工具边界并收窄 v0.19.1 参数转换；filter agent/reviewer 的独立结构化 JSON 路径不变。外部常驻服务需在其启动进程装载插件，客户端配置本身不会改写已运行的服务；本轮未修改服务器代码、环境或服务。SFT/RL 暂缓验证，仅维护迁移必需的导入。
 
 ### 调查处置阶段
 
-`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/review_agent.py` 执行案件处置复核，可通过 `no_disposition_review` 消融；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警变更沿用工具合同）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
+`agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/reviewer_agent.py` 执行案件处置复核，可通过 `no_reviewer_agent` 消融；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewerAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警变更沿用工具合同）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
 
-先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 disposition_review 与主模型配置，不引入独立比例或阻断次数阈值。
+先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 reviewer_agent 与主模型配置，不引入独立比例或阻断次数阈值。

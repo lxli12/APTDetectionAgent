@@ -151,7 +151,7 @@ def chat_payload(context, model, temperature, max_tokens, summary_response_mode,
         generation["chat_template_kwargs"] = template_options(generation["chat_template_kwargs"], context.get("thinking"))
     if context.get("purpose") in {"history_compaction", "material_selection"}:
         if model.lower().startswith("glm-5.3") and context.get("purpose") == "material_selection":
-            raise ValueError("Mini-agent selection requires a model that supports disabling thinking.")
+            raise ValueError("Filter agent selection requires a model that supports disabling thinking.")
         if model.lower().startswith("glm-5.3"):
             generation["thinking"] = {"type": "enabled"}
             if context.get("purpose") == "history_compaction":

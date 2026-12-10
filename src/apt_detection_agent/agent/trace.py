@@ -46,8 +46,8 @@ def reset_agent_output(config, output):
     """覆盖本次调查产物，保留配置和作为输入的外部检测器缓存。"""
     paths = MethodPaths(Path(output), "agent")
     directories = [paths.runtime, paths.traces, paths.predictions, paths.logs]
-    mini = MethodPaths(Path(output), "mini-agent")
-    directories.extend((mini.runtime, mini.traces, mini.predictions, mini.logs))
+    filter_paths = MethodPaths(Path(output), "filter-agent")
+    directories.extend((filter_paths.runtime, filter_paths.traces, filter_paths.predictions, filter_paths.logs))
     if not config["environment"]["execution"].get("cache_root"):
         directories.append(Path(output) / "runtime/environment/windows")
     for directory in directories:
@@ -61,8 +61,8 @@ def reset_agent_output(config, output):
                 shutil.rmtree(path)
             else:
                 path.unlink()
-    if mini.results.is_dir():
-        shutil.rmtree(mini.results)
+    if filter_paths.results.is_dir():
+        shutil.rmtree(filter_paths.results)
 
 
 def completed_agent_output(paths, execution_devices):

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from apt_detection_agent.agent.interface import Formatter
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
-from apt_detection_agent.agent.review_agent import DispositionReviewConfig
+from apt_detection_agent.agent.reviewer_agent import ReviewerAgentConfig
 from apt_detection_agent.environment.tools.interface import detail_arguments, model_schema
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, model_tools
 from apt_detection_agent.models.messages import chat_messages, conversation_messages, load_prompt, tool_definitions
@@ -230,6 +230,28 @@ def evidence_source_locators(delivered, pages):
     return result
 
 
+def citable_evidence_view(node_uuid, records):
+    """从本次交付的证据成员生成指定节点的引用与精确回读入口。"""
+    members = {}
+    for record in records:
+        if record.get("kind") != "evidence" or node_uuid not in record.get("node_uuids", ()):
+            continue
+        body = record["observation"]
+        neighbor = next((row for row in body.get("neighbors", ()) if row["entity"]["node_uuid"] == node_uuid), None)
+        if neighbor:
+            selectors = [{"neighbor_uuid": node_uuid}]
+        else:
+            selectors = [{"event_id": row["event_id"]} for row in body.get("events", ()) if node_uuid in (row["src_uuid"], row["dst_uuid"])]
+            if not selectors and any(row["node_uuid"] == node_uuid for row in body.get("entities", ())):
+                selectors = [{"node_uuid": node_uuid}]
+        record_id = record["record_id"]
+        for selector in selectors:
+            members[(record_id, *selector.items())] = {
+                "tool_name": "read_detail", "arguments": {"ref": {"kind": "member", "id": record_id, "member": selector}},
+            }
+    return {"node_uuid": node_uuid, "members": list(members.values())}
+
+
 class ContextBuilder:
     """选择调查工作集、组装上下文并控制实际序列化输入预算。"""
 
@@ -269,7 +291,7 @@ class ContextBuilder:
             raise ValueError("estimate_bytes_per_token must be finite and positive")
         self._history_cache = {}
         self._tool_cache = None
-        self.disposition_review_enabled = DispositionReviewConfig().enabled and not self.ablations["no_disposition_review"]
+        self.reviewer_agent_enabled = ReviewerAgentConfig().enabled and not self.ablations["no_reviewer_agent"]
         self.message_counter = message_counter
         self.count = token_counter or (lambda text: len(text.encode("utf-8")))
 
@@ -347,6 +369,10 @@ class ContextBuilder:
                 last.pop(key, None)
             if record_rows:
                 last["payload"] = {k: v for k, v in last.get("payload", {}).items() if k != "records"}
+            action = (latest_query or {}).get("resolved_action") or {}
+            arguments = action.get("arguments", {})
+            if action.get("tool_name") == "read_memory" and arguments.get("operation") == "evidence" and last["status"] == "ok":
+                last["payload"]["citable_evidence"] = citable_evidence_view(arguments["node_uuid"], record_rows)
         if needs_detector:
             observation_view["loop_control"]["current_detector_query_required"] = True
         # 公开环境与本轮调查内容分开；执行校验不依赖展示路径。
@@ -551,7 +577,7 @@ class ContextBuilder:
                     slots.append((len(canonical(value)), parent, key))
             for group in (public["environment"], public["scope"], public["investigation"], observed, payload):
                 for key, value in group.items():
-                    if key in {"payload", "fragment"}:
+                    if key in {"payload", "fragment", "citable_evidence"}:
                         continue
                     if key in {"current_task", "focus_case", "action"} and isinstance(value, dict):
                         for field in value:
@@ -572,6 +598,7 @@ class ContextBuilder:
                 if key == "recent_decisions" and value:
                     parent[key]["latest"] = {k: value[-1][k] for k in ("decision_id", "tool", "status") if k in value[-1]}
                 if evidence:
+                    payload.pop("citable_evidence", None)
                     original_page = (last or {}).get("page", {})
                     if original_page.get("query_id") and isinstance(observed.get("page"), dict):
                         page = observed["page"]
@@ -766,7 +793,7 @@ class ContextBuilder:
             rules = load_prompt("history_uncompacted")
         else:
             rules = load_prompt("history_handoff")
-        rules += "\n" + load_prompt("review_enabled" if self.disposition_review_enabled else "review_disabled").strip()
+        rules += "\n" + load_prompt("review_enabled" if self.reviewer_agent_enabled else "review_disabled").strip()
         collections = ", ".join(f"{field} by {key}" for field, key in STATE_RECORD_KEYS.items() if field != "nodes")
         protocol = load_prompt("state_protocol").replace("{{collections}}", collections)
         return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
@@ -911,7 +938,24 @@ class ContextBuilder:
         default_target = summary_target_tokens(self.compaction)
         target = default_target if target is None else min(target, default_target)
         system = system.replace("{{summary_target_words}}", str(int(target * 0.6))).replace("{{summary_target_tokens}}", str(target)).replace("{{summary_limit_tokens}}", str(self.compaction["max_summary_tokens"]))
-        messages = self.formatter.format(body, system.strip())
+        visible = body
+        if body.get("relevant_summaries"):
+            scope = body["scope"]
+            seen = {canonical(row) for row in scope.get("query_coverage", [])}
+            summaries = []
+            for summary in body["relevant_summaries"]:
+                prior = summary["scope"]
+                if prior.get("coverage_window") == scope.get("coverage_window") and prior.get("query_coverage"):
+                    coverage = []
+                    for row in prior["query_coverage"]:
+                        key = canonical(row)
+                        if key not in seen:
+                            coverage.append(row)
+                            seen.add(key)
+                    summary = {**summary, "scope": {**prior, "query_coverage": coverage}}
+                summaries.append(summary)
+            visible = {**body, "relevant_summaries": summaries}
+        messages = self.formatter.format(visible, system.strip())
         if feedback:
             messages.append({"role": "user", "content": feedback})
         actual = self.message_counter(messages, thinking=False) if self.message_counter else self.count(canonical(messages))
@@ -1051,7 +1095,7 @@ def clear_history_result(query):
                              "shown_nodes": len(record.get("node_uuids", [])), "shown_events": len(record.get("edge_ids", [])),
                              "page": record.get("page", {}),
                              "read": {"tool_name": "read_detail", "arguments": {"ref": {"kind": "record", "id": key}}}})
-        cleared_fields = {"records", "events", "entities", "neighbors", "scores", "node_uuids", "edge_ids", "overview", "lineage", "peers", "distribution", "detector_queries", "detector_meta"}
+        cleared_fields = {"records", "events", "entities", "neighbors", "scores", "node_uuids", "edge_ids", "overview", "lineage", "peers", "distribution", "detector_queries", "detector_meta", "citable_evidence"}
         projected = {key: value for key, value in payload.items() if key not in cleared_fields}
         projected.update(records=locators, history_body="cleared_after_delivery")
         fragment = projected.get("fragment")

@@ -135,6 +135,8 @@ def detail_arguments(arguments):
     if "event_ids" in arguments:
         return {"ref": {"kind": "event", "id": arguments["event_ids"][0]}}
     if "record_ids" in arguments and len(arguments["record_ids"]) == 1:
+        if "member" in arguments:
+            return {"ref": {"kind": "member", "id": arguments["record_ids"][0], "member": arguments["member"]}}
         return {"ref": {"kind": "record", "id": arguments["record_ids"][0]}}
     return arguments
 
@@ -142,6 +144,8 @@ def detail_arguments(arguments):
 def resolve_detail(arguments):
     """将已校验的公开引用解析成现有冻结读取参数。"""
     ref = arguments["ref"]
+    if ref["kind"] == "member":
+        return {"record_ids": [ref["id"]], "member": ref["member"]}
     field = {"record": "record_ids", "event": "event_ids", "group": "result_ref",
              "page": "page_token", "fragment": "fragment_ref"}[ref["kind"]]
     return {field: [ref["id"]] if field in {"record_ids", "event_ids"} else ref["id"],

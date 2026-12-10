@@ -1,6 +1,5 @@
-"""按工具操作调度临时mini-agent，投影原文并维护可恢复材料定位。"""
+"""按工具操作调度临时filter-agent，投影原文并维护可恢复材料定位。"""
 
-from apt_detection_agent.environment.tools.interface import detail_arguments
 from collections import Counter
 from copy import deepcopy
 import json
@@ -14,6 +13,7 @@ from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.environment.event_store import EventRecorder
 from apt_detection_agent.environment.windows import Visibility
 from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, action_feedback
+from apt_detection_agent.environment.tools.interface import detail_arguments
 from apt_detection_agent.utils.configuration import MethodPaths
 from apt_detection_agent.utils.storage import atomic_json, canonical, digest
 
@@ -48,7 +48,7 @@ def valid_issue(issue, need):
     return bool(separator and obstacle_separator and quote.strip() and quote.strip() in need and material.strip() and obstacle.strip())
 
 
-logger = logging.getLogger("apt_detection_agent.mini-agent")
+logger = logging.getLogger("apt_detection_agent.filter-agent")
 
 
 def uses_selection(name, arguments):
@@ -57,6 +57,7 @@ def uses_selection(name, arguments):
         name == "query_detector" and not arguments.get("node_uuids")
         or name == "read_audit_events"
         or name == "search_observed_entities"
+        or name == "read_memory" and arguments.get("operation") == "evidence" and "information_need" in arguments
     )
 
 
@@ -79,15 +80,24 @@ def route_specs(specs):
             else:
                 direct = None
             schema["oneOf"] = [routed, *([direct] if direct else []), *branches[1:]]
+        if spec.name == "read_memory":
+            for branch in branches[0]["oneOf"]:
+                fields = branch.get("properties", {})
+                if fields.get("operation", {}).get("const") == "evidence":
+                    fields["information_need"] = {**INFORMATION_NEED, "description": "Optional evidence question. Omit for exact retrieval; supply it to select relevant saved members within the same node, time and relation scope."}
         output = deepcopy(spec.output_schema)
+        if spec.name == "read_memory":
+            output["properties"]["selection"] = {"type": "object"}
         if spec.name in {"query_detector", "read_audit_events", "search_observed_entities", "read_detail"}:
             for branch in output.get("oneOf", [output]):
                 branch.setdefault("properties", {})["selection"] = {"type": "object"}
                 if spec.name == "read_detail":
                     branch["properties"]["processing"] = {"type": "object"}
         description = spec.description
+        if spec.name == "read_memory":
+            description += ' For operation="evidence", supply information_need to filter saved members. Omit it for exact retrieval. Filtered results preserve original EV IDs. Copy resume_selection to finish screening this page, source_continuation to read the next source page, or raw_read to inspect the unfiltered page. Use only the arguments in the returned action.'
         if spec.name in {"query_detector", "read_audit_events", "search_observed_entities"}:
-            description += " Semantic-selection source pages are filled against the mini-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
+            description += " Semantic-selection source pages are filled against the filter-agent input token budget. Configured counts are backend read chunks, not a cap on the semantic candidate page; exact-ID reads retain their configured page sizes. "
             description += " Semantic-selection branches require information_need; information_need states the complete evidence question, including relevant context and counterevidence, without presuming the answer or replacing it with an abbreviation. Returned records preserve source facts; selection does not prove maliciousness or complete investigation. A partial selection preserves accepted earlier batches. Use source_page, selected_count and reading_progress to decide what remains unresolved. For resume_selection (this page), source_continuation (next source page) or raw_read (unfiltered page), call the indicated tool with only the fields inside its arguments. These are distinct actions; do not treat partial or empty delivery as complete coverage."
             description += " Repeating a completed selection returns a reuse receipt without repeating original members or advancing its cursor. Copy selection.source_continuation exactly to read new source members; raw_read only reopens the already produced page. excluded_event_counts counts omitted candidates by relation on a fully processed page, not absent source events."
         if spec.name == "query_entity_events":
@@ -152,21 +162,21 @@ def project(payload, items, *, selection_view=True):
     return result
 
 
-class ToolRoute:
+class FilterAgent:
     """复用现有模型客户端处理候选页，并保存稳定原文和子调用产物。"""
 
     def __init__(self, policy, builder, output, config, *, shared=False):
         """绑定独立容量计数器和模型，材料位置只从实验根派生。"""
         self.policy, self.builder, self.config = policy, builder, config
         self.shared = shared
-        self.paths = MethodPaths(Path(output), "mini-agent")
+        self.paths = MethodPaths(Path(output), "filter-agent")
         self.sources = {}
         self.selection_progress = {}
         self.sequence = 0
         self.recorder = None
         self.handler = None
         self.resources = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "unknown_output_requests": 0, "policy_seconds": 0.0}
-        self.system = load_prompt("mini_agent").strip()
+        self.system = load_prompt("filter_agent").strip()
 
     def collect_candidate_page(self, env, call, call_id, executor, raw):
         """按完整请求token容量合并底层读取块，超出容量的下一块留给查询续页。"""
@@ -193,7 +203,7 @@ class ToolRoute:
         self.sources = {}
         self.selection_progress = {}
         self.sequence = 0
-        self.handler = attach_file_handler(self.paths.logs / "debug.log", logger_name="apt_detection_agent.mini-agent")
+        self.handler = attach_file_handler(self.paths.logs / "debug.log", logger_name="apt_detection_agent.filter-agent")
         self.recorder = EventRecorder(self.paths.traces, task.run_id, {}, model_name=self.config["model_name"], model_context=self.builder.model_context)
         if not self.shared:
             self.policy.reset(task)
@@ -309,12 +319,12 @@ class ToolRoute:
                 if end == start:
                     empty = self.request(call.arguments["information_need"], [], scope={"source_page": page, "query": call.arguments, "visible_until_exclusive": boundary, "candidate_start": start}, max_selected=cap)
                     if empty["serialized_token_count"] > self.builder.token_budget:
-                        raise PublicValidationError("LENGTH_LIMIT: requirement and query scope alone exceed mini-agent input capacity. Shorten information_need or narrow the query; raw_read remains available.")
-                    raise PublicValidationError(f"LENGTH_LIMIT: the complete source candidate at zero-based offset {start} exceeds mini-agent input capacity. Use raw_read to inspect it, following fragment next_read when present.")
+                        raise PublicValidationError("LENGTH_LIMIT: requirement and query scope alone exceed filter-agent input capacity. Shorten information_need or narrow the query; raw_read remains available.")
+                    raise PublicValidationError(f"LENGTH_LIMIT: the complete source candidate at zero-based offset {start} exceeds filter-agent input capacity. Use raw_read to inspect it, following fragment next_read when present.")
                 decision = self.select(env, context, call_id, start)
                 if decision["status"] == "needs_clarification":
                     feedback = decision
-                    self.recorder.append("selection_interrupted", {"origin": "mini_agent", "feedback": feedback, "processed": start, "candidate_count": len(items), "parent_call_id": call_id})
+                    self.recorder.append("selection_interrupted", {"origin": "filter_agent", "feedback": feedback, "processed": start, "candidate_count": len(items), "parent_call_id": call_id})
                     break
                 indices = decision["selected_indices"]
             except PublicValidationError as exc:
@@ -326,7 +336,7 @@ class ToolRoute:
         return start, feedback
 
     def request(self, need, items, feedback=None, scope=None, *, max_selected=None):
-        """用mini-agent自己的模板计完整输入，去重批次实体并约束单批最大选出数。"""
+        """用filter-agent自己的模板计完整输入，去重批次实体并约束单批最大选出数。"""
         entity_catalog = {}
         compact_candidates = []
         for index, item in enumerate(items):
@@ -366,7 +376,7 @@ class ToolRoute:
         self.recorder.set_window(env.replay.sequence, env.manifest)
         for attempt in range(self.config["format_retry_limit"] + 1):
             if context["serialized_token_count"] > self.builder.token_budget:
-                raise PublicValidationError("LENGTH_LIMIT: mini-agent correction exceeds input capacity; Narrow the source page.")
+                raise PublicValidationError("LENGTH_LIMIT: filter-agent correction exceeds input capacity; Narrow the source page.")
             ref = self.recorder.append("decision_start", {"context": context, "parent_call_id": parent, "candidate_start": start, "step_index": self.sequence})
             self.sequence += 1
             self.resources["requests"] += 1
@@ -377,7 +387,7 @@ class ToolRoute:
                 self.resources["policy_seconds"] += time.perf_counter() - started
                 self.recorder.append("execution_error", {"error": str(exc), "raw_response": getattr(self.policy, "last_raw_response", None), "policy_seconds": time.perf_counter() - started}, ref)
                 self.recorder.append("decision_end", {"selection_accepted": False, "parent_call_id": parent}, ref)
-                raise PublicValidationError("RUNTIME_ERROR: mini-agent model request failed: " + str(exc) + ". Review the service error before retrying this selection or use the supplied raw_read entry.") from exc
+                raise PublicValidationError("RUNTIME_ERROR: filter-agent model request failed: " + str(exc) + ". Review the service error before retrying this selection or use the supplied raw_read entry.") from exc
             charged = output.usage.get("input_tokens")
             self.resources["input_tokens"] += context["serialized_token_count"] if charged is None else charged
             self.resources["output_tokens"] += output.usage.get("output_tokens") or 0
@@ -393,7 +403,7 @@ class ToolRoute:
             valid = (valid or clarification) and reason != "length"
             self.recorder.append("llm", {"decision": value, "raw_response": output.raw_response, "usage": output.usage, "provider_metadata": output.provider_metadata, "accepted": valid, "policy_seconds": time.perf_counter() - started}, ref)
             self.recorder.append("decision_end", {"selection_accepted": valid, "parent_call_id": parent}, ref)
-            logger.info("窗口%s｜mini-agent筛选｜父调用=%s｜输入/输出token=%s/%s｜通过=%s", env.replay.sequence, parent, charged, output.usage.get("output_tokens"), valid)
+            logger.info("窗口%s｜filter-agent筛选｜父调用=%s｜输入/输出token=%s/%s｜通过=%s", env.replay.sequence, parent, charged, output.usage.get("output_tokens"), valid)
             if valid:
                 return value if clarification else {"status": "completed", "selected_indices": sorted(indices)}
             feedback = generation_error(value) or load_prompt("selection_retry").replace("{{maximum_index}}", str(context["candidate_count"] - 1))
@@ -407,7 +417,7 @@ class ToolRoute:
                 # 额外反馈装不下时保留完整原批次，格式合同仍在系统消息中。
                 context["messages"] = context["messages"][:2]
                 context["serialized_token_count"] = self.builder.message_counter(context["messages"], thinking=False) if self.builder.message_counter else self.builder.count(canonical(context["messages"]))
-        raise PublicValidationError(feedback + " Allowed mini-agent attempts are exhausted; retry with a narrower source page.")
+        raise PublicValidationError(feedback + " Allowed filter-agent attempts are exhausted; retry with a narrower source page.")
 
     def source(self, ref):
         """只读取本运行已登记的来源文件，不接受任意路径。"""
@@ -418,7 +428,7 @@ class ToolRoute:
         return json.loads(Path(self.sources[ref]).read_text())
 
     def read(self, env, arguments):
-        """按原记录分页回读候选页，始终绕过mini-agent。"""
+        """按原记录分页回读候选页，始终绕过filter-agent。"""
         source = self.source(arguments["result_ref"])
         items = candidates(source["payload"])
         offset = env._page_token(arguments)
@@ -438,7 +448,7 @@ class ToolRoute:
         return self.read(env, call.arguments)
 
     def present(self, env, result, limit, action=None):
-        """只缩小已选原文的交付页，不重新调用mini-agent或丢失续读入口。"""
+        """只缩小已选原文的交付页，不重新调用filter-agent或丢失续读入口。"""
         shown = deepcopy(result)
         payload = shown["payload"]
         items = candidates(payload)

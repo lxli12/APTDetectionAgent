@@ -11,9 +11,9 @@ import yaml
 
 from apt_detection_agent.utils.configuration import SEED, MethodPaths, context_settings, experiment_root, load_yaml, resource_root, CUDA_ALLOWED_ENV, cuda_process_environment, learning_cuda_roles, context_budgets, resolve_root_paths
 from apt_detection_agent.utils.storage import atomic_json
-from apt_detection_agent.agent.experiments import model_settings, configure_mini_context, apply_setting_overrides
+from apt_detection_agent.agent.experiments import model_settings, configure_filter_context, apply_setting_overrides
 from apt_detection_agent.agent.factory import get_model
-from apt_detection_agent.agent.review_agent import DispositionReviewConfig
+from apt_detection_agent.agent.reviewer_agent import ReviewerAgentConfig
 from apt_detection_agent.agent.vllm import local_execution_policy
 
 TRAINING_SCHEMA_VERSION = "2.0"
@@ -30,34 +30,34 @@ def run_training_cli(train, method):
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--train-gpus", nargs="+", type=int, help="SFT/RL 训练必填的物理 GPU 列表")
     parser.add_argument("--rollout-gpus", nargs="+", type=int, help="RL rollout 服务必填的物理 GPU 列表")
-    parser.add_argument("--mini-agent-model", help="RL筛选模型；省略则不启用mini-agent")
-    parser.add_argument("--mini-agent-context-window-tokens", type=int)
-    parser.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int, help="RL mini-agent服务专用物理卡列表，不与训练/rollout卡重叠")
-    parser.add_argument("--set", dest="overrides", action="append", default=[], help="覆盖已声明配置，例如mini_agent.policy.base_model_path")
+    parser.add_argument("--filter-agent-model", help="RL筛选模型；省略则不启用filter-agent")
+    parser.add_argument("--filter-agent-context-window-tokens", type=int)
+    parser.add_argument("--filter-agent-gpu", nargs="+", action="extend", type=int, help="RL filter-agent服务专用物理卡列表，不与训练/rollout卡重叠")
+    parser.add_argument("--set", dest="overrides", action="append", default=[], help="覆盖已声明配置，例如filter_agent.policy.base_model_path")
     args = parser.parse_args()
     config = load_yaml(args.config)
     config.update(datasets_name=args.datasets_name, exp_name=args.exp_name, method=method, mode=args.mode)
-    config["disposition_review"] = DispositionReviewConfig.model_validate(config.get("disposition_review") or {}).model_dump()
-    config["mini_agent"] = None
-    config["mini_agent_gpu"] = args.mini_agent_gpu
-    if args.mini_agent_model:
+    config["reviewer_agent"] = ReviewerAgentConfig.model_validate(config.get("reviewer_agent") or {}).model_dump()
+    config["filter_agent"] = None
+    config["filter_agent_gpu"] = args.filter_agent_gpu
+    if args.filter_agent_model:
         if method != "rl":
-            raise ValueError("UNAVAILABLE: mini-agent is a rollout reader, not an SFT training model.")
-        mini = model_settings({}, args.mini_agent_model)
-        config["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
-        configure_mini_context(config["mini_agent"], args.mini_agent_context_window_tokens)
-    elif args.mini_agent_gpu is not None or args.mini_agent_context_window_tokens is not None:
-        raise ValueError("INVALID_ARGUMENT: mini-agent options require '--mini-agent-model'.")
+            raise ValueError("UNAVAILABLE: filter-agent is a rollout reader, not an SFT training model.")
+        filter_config = model_settings({}, args.filter_agent_model)
+        config["filter_agent"] = {key: filter_config[key] for key in ("model_name", "policy", "context")}
+        configure_filter_context(config["filter_agent"], args.filter_agent_context_window_tokens)
+    elif args.filter_agent_gpu is not None or args.filter_agent_context_window_tokens is not None:
+        raise ValueError("INVALID_ARGUMENT: filter-agent options require '--filter-agent-model'.")
     apply_setting_overrides(config, args.overrides)
-    if config["mini_agent"]:
-        config["mini_agent"]["policy"]["max_tokens"] = context_budgets(config["mini_agent"]["context"])["max_output_tokens"]
-        local = config["mini_agent"]["policy"]["kind"] == "local"
-        if not local and args.mini_agent_gpu is not None:
-            raise ValueError("INVALID_ARGUMENT: API mini-agent does not use '--mini-agent-gpu'.")
-        if local and args.mode == "rollout" and args.mini_agent_gpu is None and not config["mini_agent"]["policy"]["vllm"]["service_url"]:
-            raise ValueError("INVALID_ARGUMENT: local RL mini-agent requires '--mini-agent-gpu'.")
-        if set(args.mini_agent_gpu or []) & set((args.train_gpus or []) + (args.rollout_gpus or [])):
-            raise ValueError("INVALID_ARGUMENT: RL mini-agent requires a dedicated GPU outside train/rollout devices.")
+    if config["filter_agent"]:
+        config["filter_agent"]["policy"]["max_tokens"] = context_budgets(config["filter_agent"]["context"])["max_output_tokens"]
+        local = config["filter_agent"]["policy"]["kind"] == "local"
+        if not local and args.filter_agent_gpu is not None:
+            raise ValueError("INVALID_ARGUMENT: API filter-agent does not use '--filter-agent-gpu'.")
+        if local and args.mode == "rollout" and args.filter_agent_gpu is None and not config["filter_agent"]["policy"]["vllm"]["service_url"]:
+            raise ValueError("INVALID_ARGUMENT: local RL filter-agent requires '--filter-agent-gpu'.")
+        if set(args.filter_agent_gpu or []) & set((args.train_gpus or []) + (args.rollout_gpus or [])):
+            raise ValueError("INVALID_ARGUMENT: RL filter-agent requires a dedicated GPU outside train/rollout devices.")
     config = resolve_root_paths(config)
     scope = cuda_process_environment(learning_cuda_roles(method, args.mode, args.train_gpus, args.rollout_gpus))
     if args.mode == "rollout":
@@ -150,16 +150,16 @@ def launch_swift(config, native_config, command):
         CUDA_ALLOWED_ENV: scope["CUDA_VISIBLE_DEVICES"],
         "APT_SWIFT_CONFIG": str((training_paths(config).results / "config.yaml").resolve()),
     }
-    mini_policy = None
+    filter_policy = None
     try:
-        mini = config.get("mini_agent")
-        if mini and mini["policy"]["kind"] == "local" and command == "rollout":
-            mini_paths = MethodPaths(training_paths(config).root, "mini-agent")
-            options = local_execution_policy(mini["policy"], config["mini_agent_gpu"])
-            mini_policy, builder = get_model({**mini, "policy": options}, output=mini_paths.runtime)
-            env["APT_MINI_AGENT_SERVICE"] = json.dumps({"base_url": mini_policy.base_url, "served_model": mini_policy.reported_model, "model_name": mini["model_name"], "policy": mini["policy"], "context_window": builder.model_context["context_window"], "stop_token_ids": mini_policy.stop_token_ids})
-            atomic_json(mini_paths.runtime / "execution.json", {"llm": config["mini_agent_gpu"], "role": "rollout-mini-agent-service"})
+        filter_config = config.get("filter_agent")
+        if filter_config and filter_config["policy"]["kind"] == "local" and command == "rollout":
+            filter_paths = MethodPaths(training_paths(config).root, "filter-agent")
+            options = local_execution_policy(filter_config["policy"], config["filter_agent_gpu"])
+            filter_policy, builder = get_model({**filter_config, "policy": options}, output=filter_paths.runtime)
+            env["APT_FILTER_AGENT_SERVICE"] = json.dumps({"base_url": filter_policy.base_url, "served_model": filter_policy.reported_model, "model_name": filter_config["model_name"], "policy": filter_config["policy"], "context_window": builder.model_context["context_window"], "stop_token_ids": filter_policy.stop_token_ids})
+            atomic_json(filter_paths.runtime / "execution.json", {"llm": config["filter_agent_gpu"], "role": "rollout-filter-agent-service"})
         subprocess.run([sys.executable, "-m", "swift.cli.main", command, str(native_config)], env=env, check=True)
     finally:
-        if mini_policy:
-            mini_policy.close()
+        if filter_policy:
+            filter_policy.close()

@@ -152,7 +152,7 @@ models:
         served_model_name: apt-local
         # 本次LLM卡的显存比例；检测器同卡时需给其留出实际余量。
         gpu_memory_utilization: 0.8
-        # 单实验默认串行；共享mini-agent可显式增加并发容量。
+        # 单实验默认串行；共享filter-agent可显式增加并发容量。
         max_num_seqs: 1
         # 分块预填充每步调度token额度，不是总context容量。
         max_num_batched_tokens: 8192

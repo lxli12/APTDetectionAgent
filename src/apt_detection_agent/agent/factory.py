@@ -22,7 +22,7 @@ from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.models.providers import provider_generation
 from apt_detection_agent.models.templates import render_chat, template_options
 from apt_detection_agent.agent.validation import ActionValidator
-from apt_detection_agent.agent.tool_route import ToolRoute
+from apt_detection_agent.agent.tool_route import FilterAgent
 from apt_detection_agent.agent.vllm import VLLMPolicy, load_vllm_resources, local_execution_policy
 from apt_detection_agent.environment.apt_env import build_environment
 from apt_detection_agent.utils.configuration import MethodPaths, agent_defaults, context_settings, context_budgets, ablation_settings
@@ -63,13 +63,13 @@ def get_context_builder(config, tokenizer, model_config):
     return builder
 
 
-def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini_agent_gpu=None):
+def get_agent(config, *, env, policy, output, builder, memory_factory=None, filter_agent_gpu=None):
     """保留 MemoryFactory 接口便于消融替换，不暴露没有备选实现的 kind。"""
     builder.ablations = ablation_settings(config.get("ablations"))
     with ExitStack() as cleanup:
         cleanup.callback(env.close)
         cleanup.callback(policy.close)
-        route = get_tool_route(config, policy, builder, output, mini_agent_gpu=mini_agent_gpu)
+        route = get_tool_route(config, policy, builder, output, filter_agent_gpu=filter_agent_gpu)
         if route:
             cleanup.callback(route.close)
         env.tool_route = route
@@ -89,32 +89,32 @@ def get_agent(config, *, env, policy, output, builder, memory_factory=None, mini
             validator=ActionValidator(),
             ablations=config.get("ablations"),
             memory_config=options,
-            disposition_review=config.get("disposition_review"),
+            reviewer_agent=config.get("reviewer_agent"),
             model_name=config.get("model_name"),
         )
         cleanup.pop_all()
         return agent
 
 
-def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
-    """装配明确启用的mini-agent，兼容服务复用且独立派生请求预算。"""
-    mini = config.get("mini_agent")
-    if not mini or ablation_settings(config.get("ablations"))["no_mini_agent"]:
+def get_tool_route(config, policy, builder, output, *, filter_agent_gpu=None):
+    """装配明确启用的filter-agent，兼容服务复用且独立派生请求预算。"""
+    filter_config = config.get("filter_agent")
+    if not filter_config or ablation_settings(config.get("ablations"))["no_filter_agent"]:
         return None
-    if mini["policy"].get("wire_model", "").lower().startswith("glm-5.3"):
-        raise ValueError("Mini-agent selection requires a model that supports disabling thinking.")
-    local = mini["policy"]["kind"] == "local"
-    options = local_execution_policy(mini["policy"], mini_agent_gpu) if local else mini["policy"]
+    if filter_config["policy"].get("wire_model", "").lower().startswith("glm-5.3"):
+        raise ValueError("Filter agent selection requires a model that supports disabling thinking.")
+    local = filter_config["policy"]["kind"] == "local"
+    options = local_execution_policy(filter_config["policy"], filter_agent_gpu) if local else filter_config["policy"]
     base = {k: v for k, v in getattr(policy, "options", config["policy"]).items() if k != "max_tokens"}
     target = {k: v for k, v in options.items() if k != "max_tokens"}
-    shared = target == base and mini["context"]["context_window_tokens"] <= builder.model_context["context_window"]
-    paths = MethodPaths(Path(output), "mini-agent")
-    service = json.loads(os.environ["APT_MINI_AGENT_SERVICE"]) if local and os.environ.get("APT_MINI_AGENT_SERVICE") else None
+    shared = target == base and filter_config["context"]["context_window_tokens"] <= builder.model_context["context_window"]
+    paths = MethodPaths(Path(output), "filter-agent")
+    service = json.loads(os.environ["APT_FILTER_AGENT_SERVICE"]) if local and os.environ.get("APT_FILTER_AGENT_SERVICE") else None
     if service:
         tokenizer, model_config = load_vllm_resources(options)
-        child_builder = get_context_builder(mini, tokenizer, model_config)
-        if service["model_name"] != mini["model_name"] or service["policy"] != mini["policy"] or service["context_window"] < child_builder.model_context["context_window"]:
-            raise ValueError("STATE_CONFLICT: mini-agent service differs from the frozen rollout configuration.")
+        child_builder = get_context_builder(filter_config, tokenizer, model_config)
+        if service["model_name"] != filter_config["model_name"] or service["policy"] != filter_config["policy"] or service["context_window"] < child_builder.model_context["context_window"]:
+            raise ValueError("STATE_CONFLICT: filter-agent service differs from the frozen rollout configuration.")
         child = APIClient(
             base_url=service["base_url"],
             model=service["served_model"],
@@ -133,17 +133,17 @@ def get_tool_route(config, policy, builder, output, *, mini_agent_gpu=None):
     elif shared:
         if local:
             tokenizer, model_config = load_vllm_resources(options)
-            child_builder = get_context_builder(mini, tokenizer, model_config)
+            child_builder = get_context_builder(filter_config, tokenizer, model_config)
         else:
-            child_builder, _ = resolve_context(mini, options, **_context_components(mini))
+            child_builder, _ = resolve_context(filter_config, options, **_context_components(filter_config))
         child = policy
     else:
-        child, child_builder = get_model({**mini, "policy": options}, output=paths.runtime)
+        child, child_builder = get_model({**filter_config, "policy": options}, output=paths.runtime)
     try:
         paths.results.mkdir(parents=True, exist_ok=True)
-        (paths.results / "config.yaml").write_text(yaml.safe_dump(mini, allow_unicode=True, sort_keys=False))
-        atomic_json(paths.runtime / "execution.json", {"llm": mini_agent_gpu if local else None, "service_shared": shared, "external_service": bool(service) or bool(options.get("vllm", {}).get("service_url"))})
-        return ToolRoute(child, child_builder, output, mini, shared=shared)
+        (paths.results / "config.yaml").write_text(yaml.safe_dump(filter_config, allow_unicode=True, sort_keys=False))
+        atomic_json(paths.runtime / "execution.json", {"llm": filter_agent_gpu if local else None, "service_shared": shared, "external_service": bool(service) or bool(options.get("vllm", {}).get("service_url"))})
+        return FilterAgent(child, child_builder, output, filter_config, shared=shared)
     except Exception:
         if not shared:
             child.close()

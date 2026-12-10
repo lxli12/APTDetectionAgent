@@ -6,9 +6,9 @@
 
 历史更新日期：2026-12-02。当前 GPU 入口必须分别指定本地模型 `--llm-gpu`、检测器 `--detector-gpu`、训练 `--train-gpus` 或 rollout `--rollout-gpus`；独立检测器仍使用 `--gpu`。本页较早的模型预检和命令记录保留当时写法，当前启动与续跑以 README 和 docs/sft-rl.md 的角色参数为准；无设备声明的库导入默认隐藏全部 GPU。历史日志保留在本地 `archive/`，不作为当前实验结论。
 
-## mini-agent新增配置与验证
+## filter-agent新增配置与验证
 
-参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--mini-agent-model、--mini-agent-context-window-tokens，check-model/run支持--mini-agent-gpu；未指定mini-agent模型则关闭新路由。mini-agent模型、GPU与context须独立可控，输出比例独立配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
+参数、GPU约束及实际消费要求见[tool_route方案](tool-route-plan.md#121-名称模型与命令行入口)。prepare支持--filter-agent-model、--filter-agent-context-window-tokens，check-model/run支持--filter-agent-gpu；未指定filter-agent模型则关闭新路由。filter-agent模型、GPU与context须独立可控，输出比例独立配置，绝对额度按各自模型派生。模型检查必须覆盖两者；启动器只允许明确指定的设备，不自动扩展CUDA白名单。本地回归已覆盖API/本地装配、真实环境工具入口、原文分页与恢复、服务复用、RL独立服务的进程参数和设备范围，以及原生训练模板与loss mask；模型输出使用模拟响应，不代表服务器真实GPU、完整RL训练或筛选质量验证。不能用导入或schema存在替代实际调用验证。
 
 ## 准备输入与共享产物
 
@@ -94,7 +94,7 @@ bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 --ex
 
 在 prepare 时指定 `--start-window N --window-count K`。N 从 1 开始，调查范围为原编号 N 至 N+K−1。省略 N 从第 1 窗开始，省略 K 调查到数据末窗。新实验使用独立实验名，后续 run 读取已冻结的范围。
 
-例如 `--start-window 8 --window-count 4` 从空案件、空历史开始，依次调查第 8、9、10、11 窗。第一步可查询第 8 窗已经释放的数据，后续窗口可回查到第 8 窗起点。`--reuse-detectors-from` 只复用检测器结果，源缓存需覆盖请求范围。主调查及 mini-agent 均从头开始；本页历史实验记录里的检查点恢复命令仅适用于相应的归档版本。
+例如 `--start-window 8 --window-count 4` 从空案件、空历史开始，依次调查第 8、9、10、11 窗。第一步可查询第 8 窗已经释放的数据，后续窗口可回查到第 8 窗起点。`--reuse-detectors-from` 只复用检测器结果，源缓存需覆盖请求范围。主调查及 filter-agent 均从头开始；本页历史实验记录里的检查点恢复命令仅适用于相应的归档版本。
 
 ## 产物与发布
 
@@ -820,32 +820,32 @@ GLM-5.3 本轮单次逻辑请求最多尝试 30 次，models.yaml 的 retry_limi
 
 此次离线检查从现有实验的 147 条工具调用提取 18 种成功返回／分页变体，并执行工具分支回归，覆盖正常画像有／无参考、空结果、定向 detector 分数、实体搜索、成员分页、案件结案／重开和记忆续页。修复仅补齐 read_memory 已实际返回的 conclusion 与 conclusion_sources，不放宽其他字段，也不向运行热路径新增校验。该检查不等于真实全天调查效果验证。
 
-## 2026-12-02主/mini-agent默认容量与恢复边界
+## 2026-12-02主/filter-agent默认容量与恢复边界
 
-新实验主Agent默认256K、mini-agent独立默认128K；统一比例仍在configs/agent.yaml维护，容量可独立覆盖。历史命令中显式指定的128K属于对应实验冻结值，不随默认值变化。
+新实验主Agent默认256K、filter-agent独立默认64K；统一比例仍在configs/agent.yaml维护，容量可独立覆盖。历史命令中显式指定的128K属于对应实验冻结值，不随默认值变化。
 
-检查点合同6.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存mini-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
+检查点合同6.0使用完整主调用边界：实际工具结果、记忆事务、查询历史和decision_end全部完成后写入主检查点，同时保存filter-agent同次状态。advance_time先提交pending_advance，再开放新窗并另存win检查点；恢复不重做已提交的同窗工具或筛选。显式resume可继续已保存的policy_error/tool_error，保留原调用次数和成本；其他终止原因不被自动抹掉。旧检查点使用对应历史源码，不能混入新合同。
 
 本地实际调用及中断恢复回归已通过；模型响应和外部检测器数据源为本地替身，未修改服务器或运行真实GPU/完整RL实验。
 
-## 三卡调查与共享mini-agent
+## 三卡调查与共享filter-agent
 
 2026-12-02。以下为新实验操作说明；保留26112802的冻结检测器，不重跑数据准备或训练。模型分片数、显存比例、并发容量及共享端点在prepare时冻结；物理GPU由check-model/run/serve-model的命令行明确指定。这里只接入现有vLLM，不新增Agent循环或训练框架。
 
 | 设备 | 模型与职责 | 服务设置 |
 |---|---|---|
 | GPU 4 | 27B主Agent，256K | TP=1，显存比例0.95，最多1条序列 |
-| GPU 5 | 共享4B mini-agent，128K | TP=1，显存比例0.30，最多2条序列 |
+| GPU 5 | 共享4B filter-agent，64K | TP=1，显存比例0.30，最多2条序列 |
 | GPU 6 | 本次实验的四路detector | 复用26112802的权重，维护运行状态 |
 
 ### 配置合同与边界
 
-- `policy.vllm.tensor_parallel_size`通过现有`--set`配置，真正传给vLLM；`--llm-gpu 5 6`指定有序物理卡。自管mini-agent同理使用`--mini-agent-gpu`。卡数必须等于TP，且不能超出外层白名单。
+- `policy.vllm.tensor_parallel_size`通过现有`--set`配置，真正传给vLLM；`--llm-gpu 5 6`指定有序物理卡。自管filter-agent同理使用`--filter-agent-gpu`。卡数必须等于TP，且不能超出外层白名单。
 - 模型名为`qwen3.5-27b`、`qwen3.8-27b`、`qwen3.5-9b`和`qwen3.5-4b`，复用`local`公共默认值。路径只在`configs/paths.yaml`维护。
 - `qwen3.8-27b`在`policy.reasoning_effort_levels`声明原生档位`low`、`medium`、`xhigh`，默认`chat_template_kwargs.reasoning_effort=medium`，并设`preserve_thinking=false`只保留当前user轮次思考；采样温度、top_p、top_k等与其他本地Qwen一致，不使用`high`。
 - 本地Qwen统一在`policy.vllm.speculative_config`启用模型自带MTP：`method: mtp`、`num_speculative_tokens: 1`。2026-12-10在Qwen3.5-27B前7个决策实测，decode约28.0→37.5 tok/s（+34%），draft接受率约91%；首token延迟可能略升，端到端取决于输出长度。旧实验配置没有该字段，不会自动启用，新prepare才冻结。
-- `mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1`表示连接独立服务；客户端不传`--mini-agent-gpu`，不加载第二份4B权重，也不关闭服务。各调查客户端独立计数、恢复和保存轨迹。
-- `serve-model`读取某个已prepare实验的冻结角色配置，独立持有服务。其日志位于`runtime/services/mini-agent/logs/vllm.log`，不在普通run重置的`runtime/mini-agent`内。
+- `filter_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1`表示连接独立服务；客户端不传`--filter-agent-gpu`，不加载第二份4B权重，也不关闭服务。各调查客户端独立计数、恢复和保存轨迹。
+- `serve-model`读取某个已prepare实验的冻结角色配置，独立持有服务。其日志位于`runtime/services/filter-agent/logs/vllm.log`，不在普通run重置的`runtime/filter-agent`内。
 - 端点当前限定本机HTTP服务；启动连接时一次核对服务模型名与容量，不增加逐事件或逐窗口检查。模型权重与服务运行配置由服务启动命令保证，`/models`不是权重内容证明。
 - 共享服务允许多个调查并发，不保证每时每刻都有多条请求；每个主Agent仍顺序执行自己的工具链。共享调度和TP可能改变浮点计算与采样结果，不承诺跨并发顺序逐token复现。
 - 本地验证不加载Torch/vLLM内核。先前手工服务的显存截图和并发指标只证明那个阶段；没有把它当作修改后完整THEIA调查或detector峰值已通过。
@@ -888,24 +888,24 @@ mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" \
 
 ### 3. 准备两个全新实验
 
-以下块在Bash中整体执行。两个模型的主预算均为256K，mini-agent均为128K。只引用26112802的detector产物，从第1窗重新调查全部THEIA公开回放窗口，不恢复旧Agent历史。
+以下块在Bash中整体执行。两个模型的主预算均为256K，filter-agent均为64K。只引用26112802的detector产物，从第1窗重新调查全部THEIA公开回放窗口，不恢复旧Agent历史。
 
 ```bash
 (
 set -e
 COMMON=(
   --datasets_name theia_e3 --prepare_path 26112802
-  --mini-agent-model qwen3.5-4b
-  --mini-agent-context-window-tokens 131072
+  --filter-agent-model qwen3.5-4b
+  --filter-agent-context-window-tokens 65536
   --set context.context_window_tokens=262144
-  --set mini_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1
-  --set mini_agent.policy.vllm.served_model_name=mini4
-  --set mini_agent.policy.vllm.tensor_parallel_size=1
-  --set mini_agent.policy.vllm.max_num_seqs=2
-  --set mini_agent.policy.vllm.gpu_memory_utilization=0.30
+  --set filter_agent.policy.vllm.service_url=http://127.0.0.1:8043/v1
+  --set filter_agent.policy.vllm.served_model_name=filter4
+  --set filter_agent.policy.vllm.tensor_parallel_size=1
+  --set filter_agent.policy.vllm.max_num_seqs=2
+  --set filter_agent.policy.vllm.gpu_memory_utilization=0.30
 )
 bash scripts/run_agent.sh prepare "${COMMON[@]}" \
-  --exp_name qwen35_27b_mini4_256k_26120203 --model qwen3.5-27b \
+  --exp_name qwen35_27b_filter4_256k_26120203 --model qwen3.5-27b \
   --set policy.vllm.tensor_parallel_size=1 \
   --set policy.vllm.gpu_memory_utilization=0.95
 )
@@ -918,7 +918,7 @@ bash scripts/run_agent.sh prepare "${COMMON[@]}" \
 先新建服务会话：
 
 ```bash
-tmux new -s mini4_shared
+tmux new -s filter4_shared
 ```
 
 在该会话执行：
@@ -927,8 +927,8 @@ tmux new -s mini4_shared
 cd /workspace/APTDetectionAgent/src
 bash scripts/run_agent.sh serve-model \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_mini4_256k_26120203 \
-  --role mini-agent --mini-agent-gpu 5
+  --exp_name qwen35_27b_filter4_256k_26120203 \
+  --role filter-agent --filter-agent-gpu 5
 ```
 
 `serve-model`、`check-model` 和 `run` 启动的 vLLM 子进程会把标准输出与错误实时打印到启动它的终端，同时追加到对应的 `logs/vllm.log`。共享 4B 的引擎输出显示在其服务会话。
@@ -936,7 +936,7 @@ bash scripts/run_agent.sh serve-model \
 等到`service_ready`后，按Ctrl+b再按d脱离，保持该会话运行。独立日志可在另一个容器终端查看：
 
 ```bash
-tail -f ../outputs/theia_e3/agent/qwen35_27b_mini4_256k_26120203/runtime/services/mini-agent/logs/vllm.log
+tail -f ../outputs/theia_e3/agent/qwen35_27b_filter4_256k_26120203/runtime/services/filter-agent/logs/vllm.log
 ```
 
 Ctrl+C只退出tail。共享服务的各调查客户端都连接8043端口。
@@ -944,7 +944,7 @@ Ctrl+C只退出tail。共享服务的各调查客户端都连接8043端口。
 ### 5. 启动27B实验
 
 ```bash
-tmux new -s theia27_mini4
+tmux new -s theia27_filter4
 ```
 
 会话中执行：
@@ -955,10 +955,10 @@ set -e
 cd /workspace/APTDetectionAgent/src
 bash scripts/run_agent.sh check-model \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_mini4_256k_26120203 --llm-gpu 4
+  --exp_name qwen35_27b_filter4_256k_26120203 --llm-gpu 4
 bash scripts/run_agent.sh run \
   --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_mini4_256k_26120203 \
+  --exp_name qwen35_27b_filter4_256k_26120203 \
   --llm-gpu 4 --detector-gpu 6
 )
 ```
@@ -973,7 +973,7 @@ curl -fsS http://127.0.0.1:8043/metrics \
   | grep -E '^vllm:(num_requests_running|num_requests_waiting|kv_cache_usage_perc|num_preemptions_total)'
 ```
 
-detector的运行显存仍需通过这次真实数据实验观察，不能只凭启动预分配确认无OOM。两个Agent的筛选请求可能错峰，mini-agent不一直运行两条请求是正常的。
+detector的运行显存仍需通过这次真实数据实验观察，不能只凭启动预分配确认无OOM。两个Agent的筛选请求可能错峰，filter-agent不一直运行两条请求是正常的。
 
 中断恢复先确保共享服务在线；若服务已停止，重新执行第4步。仅在本次新实验的run命令末尾添加`--resume`，不要重新prepare或修改冻结模型、TP、服务设置和预算。选卡可显式重新指定，但卡数仍须匹配已冻结TP。
 
@@ -981,17 +981,17 @@ detector的运行显存仍需通过这次真实数据实验观察，不能只凭
 
 ```bash
 bash scripts/eval_agent.sh --datasets_name theia_e3 --prepare_path 26112802 \
-  --exp_name qwen35_27b_mini4_256k_26120203
+  --exp_name qwen35_27b_filter4_256k_26120203
 ```
 
-仅在该实验不再使用4B时，进入`mini4_shared`会话按Ctrl+C关闭共享服务。
+仅在该实验不再使用4B时，进入`filter4_shared`会话按Ctrl+C关闭共享服务。
 
 
 ### 独立组件消融
 
-prepare 和 run 支持重复传入 `--ablation`。关闭 mini 筛选使用 `--ablation no_mini_agent`，关闭历史压缩及跨窗摘要使用 `--ablation no_history_compaction`，关闭案件处置复核使用 `--ablation no_disposition_review`。新实验应在 prepare 阶段选择并冻结开关。
+prepare 和 run 支持重复传入 `--ablation`。关闭 filter agent 筛选使用 `--ablation no_filter_agent`，关闭历史压缩及跨窗摘要使用 `--ablation no_history_compaction`，关闭案件处置复核使用 `--ablation no_reviewer_agent`。新实验应在 prepare 阶段选择并冻结开关。
 
-mini 消融保留原始查询和分页，直接返回工具结果，不初始化筛选模型。压缩消融保留追加消息历史直到容量上限，正式笔记、任务和案件处置复核继续工作。复核消融跳过模型复核，严格参数、来源与原子事务继续执行。可组合三个开关；修改消融配置须建立新实验。关闭 mini 时省略 `--mini-agent-gpu`。
+filter agent 消融保留原始查询和分页，直接返回工具结果，不初始化筛选模型。压缩消融保留追加消息历史直到容量上限，正式笔记、任务和案件处置复核继续工作。复核消融跳过模型复核，严格参数、来源与原子事务继续执行。可组合三个开关；修改消融配置须建立新实验。关闭 filter agent 时省略 `--filter-agent-gpu`。
 
 ## 2026-12-07 本地验证范围
 
@@ -1006,7 +1006,7 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 本轮调查回归同时覆盖重复消息交付、原始生成参数与解析后参数、复核建议的工具合同、当前线索与历史假设的延续。官方依据采用 vLLM v0.19.1 的 qwen3xml_tool_parser.extract_tool_calls_streaming 与 ChatCompletionRequest.return_token_ids；返回的生成 token 保存到轨迹供回放，完整调用恢复的后续变更见下文“保留 thinking 的完整调用恢复”。Qwen-Agent FnCallAgent._run 沿用原生工具循环、完整工具声明与结果追加。Anthropic Writing effective tools for agents 强调职责说明、有效返回和可执行错误；本项目复用已有注册表描述与 schema 约束复核 next_action，保留原调查循环。
 官方来源 https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/tool_parsers/qwen3xml_tool_parser.py 、https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/entrypoints/openai/chat_completion/protocol.py 、https://github.com/QwenLM/Qwen-Agent/blob/main/qwen_agent/agents/fncall_agent.py 、https://www.anthropic.com/research/writing-tools-for-agents 。
 
-此前本地 vLLM 调查使用 v0.19.1 required 路径。该路径在 XML 模板之外添加 JSON 工具语法约束，新实现统一为原生 XML + auto，详见下文；mini/reviewer 继续使用独立 JSON schema 响应路径。历史产物的 required 行为保留在冻结源码，不以当前适配重写历史实验。
+此前本地 vLLM 调查使用 v0.19.1 required 路径。该路径在 XML 模板之外添加 JSON 工具语法约束，新实现统一为原生 XML + auto，详见下文；filter agent/reviewer 继续使用独立 JSON schema 响应路径。历史产物的 required 行为保留在冻结源码，不以当前适配重写历史实验。
 
 复核交付目录按原查询共享范围和回读参数，保留全部记录身份；不为压缩目录删原始证据。复核输出投影在副本上收紧记录身份，原注册表不被修改。独立回放中，required 对已进入最终输出区的参数有效；模型在思考区结束且未提交调用时仍可能返回 no_tool_call，继续作为未执行反馈处理，不能宣称格式错误已经归零。单次正反例放行结果不能替代整轮检测评价。
 
@@ -1038,11 +1038,11 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 2026-12-08。本地生成适配对业务 `pattern=\S` 字符串移除生成端 pattern/minLength；接收端继续使用原合同校验非空白。依据为 [XGrammar v0.2.9 的 GenerateString](https://github.com/mlc-ai/xgrammar/blob/v0.2.9/cpp/json_schema_converter.cc) 与 [vLLM v0.19.1 required 工具 schema 转换](https://github.com/vllm-project/vllm/blob/v0.19.1/vllm/tool_parsers/utils.py)。不改服务版本、采样、预算或业务阈值。长句、中文、引号、反斜杠和换行使用真实 XGrammar v0.2.9 CPU 编译器验证；空白仍由业务合同拒绝。
 
-已完成的同参同页筛选返回 `RESULT_REUSED`，不交付重复正文、不调用 mini、不替 Agent 翻页。顶层反馈、工具说明与系统提示区分来源续页和原文回读；摘要提示要求保留完整工具名及参数对象。重复活动统计复用现有 process_overview、process_activity、flow_distribution 与成员读取，不新增事件聚合、逐记录检查或阈值。响应设计参考 [Anthropic Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 中关于有效返回、token 效率和可执行反馈的说明，保留现有 Agent 循环。
+已完成的同参同页筛选返回 `RESULT_REUSED`，不交付重复正文、不调用 filter agent、不替 Agent 翻页。顶层反馈、工具说明与系统提示区分来源续页和原文回读；摘要提示要求保留完整工具名及参数对象。重复活动统计复用现有 process_overview、process_activity、flow_distribution 与成员读取，不新增事件聚合、逐记录检查或阈值。响应设计参考 [Anthropic Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 中关于有效返回、token 效率和可执行反馈的说明，保留现有 Agent 循环。
 
 本地用 r09 第八窗冻结产物和真实 Theia Parquet 验证动作解析、环境 step、源页游标、原文回读、空选择及中断续处理。已产出第一页 1–340 后，从 Q000083:340 连续取得 341–620、621–900、901–1170、1171–1310；事件 ID 与完整查询逐项一致，整体无重复、无遗漏，末页无续页。同页重复仅返回原定位及原覆盖，不调用筛选模型。已有目录在完整原表上统计 LOCAL 通信为 1124 次。
 
-以上分页用例的 mini 选择和 token 计数使用明确标记的测试替身，因此这些页大小不代表真实 mini 模板容量或筛选质量。夹具先保留原始首次可见性，再批量冻结目标实体该窗全部原始行以加速重复读取；目录历史查询恢复完整原表。验证运行于本机已有临时 Python 3.13／DuckDB 2.0.1 依赖，没有修改项目 .venv。真实 35B 调用与离线执行分开记录：独立游标对照能生成正确 page_token-only 动作；带原完整历史及旧摘要的回放仍未正确续页。使用原第 17 调用的完整压缩输入、冻结生成参数和新增的续页保留规则实际生成新摘要，替换第 18 调用的历史摘要后再回放，仍重发初始 timeline 和单字符 D，没有提交来源续页。不能据离线分页或独立对照宣称第八窗循环已修复，也不能把整个问题归因于摘要丢失。服务器源码、配置和原实验均未变更。
+以上分页用例的 filter agent 选择和 token 计数使用明确标记的测试替身，因此这些页大小不代表真实 filter agent 模板容量或筛选质量。夹具先保留原始首次可见性，再批量冻结目标实体该窗全部原始行以加速重复读取；目录历史查询恢复完整原表。验证运行于本机已有临时 Python 3.13／DuckDB 2.0.1 依赖，没有修改项目 .venv。真实 35B 调用与离线执行分开记录：独立游标对照能生成正确 page_token-only 动作；带原完整历史及旧摘要的回放仍未正确续页。使用原第 17 调用的完整压缩输入、冻结生成参数和新增的续页保留规则实际生成新摘要，替换第 18 调用的历史摘要后再回放，仍重发初始 timeline 和单字符 D，没有提交来源续页。不能据离线分页或独立对照宣称第八窗循环已修复，也不能把整个问题归因于摘要丢失。服务器源码、配置和原实验均未变更。
 
 ### 调查处置回归
 
@@ -1056,9 +1056,9 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 实现基础继续沿用[OpenAI Agents SDK 965a50b0工具执行链](https://github.com/openai/openai-agents-python/blob/965a50b0a0889c6e8907001a5dff6b0bb68aa167/src/agents/run_internal/tool_execution.py)的执行前拦截、拒绝反馈与后续执行顺序；对照[LangGraph 0.6.7 chat_agent_executor.py](https://github.com/langchain-ai/langgraph/blob/0.6.7/libs/prebuilt/langgraph/prebuilt/chat_agent_executor.py)的should_continue/post_model_hook_router结束路由，以及[Anthropic 2025-09-29上下文工程报告](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)的Compaction/Structured note-taking章节。APT覆盖账本与有界义务是本项目领域适配；本轮未迁移框架、改变调查工具协议或采样预算，SFT/RL继续消费实际模型请求及既有独立处置span，不新增主调查监督目标。
 
-处置复核复用主模型输入/输出预算、disposition_review.enabled/retry_limit，不新增阻断次数、阈值或比例。no_disposition_review 关闭该审查；mini、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
+处置复核复用主模型输入/输出预算、reviewer_agent.enabled/retry_limit，不新增阻断次数、阈值或比例。no_reviewer_agent 关闭该审查；filter agent、历史压缩及任务/笔记消融不因该模块被强制打开。独立 case_disposition span保存完整复核输入、输出及全部生成尝试，资源统计单列其请求次数、用量和耗时；decision_end 的 case_disposition_seconds 与 alert_review_seconds 分开。
 
-回归覆盖空切窗、嵌套更新后的审查、拒绝回滚、无task义务、重复裁决缓存、指定页/mini完成、未决延期/重开、JSON快照、增量remove、结构化模型适配及真实历史trace的路由/交付重放。离线回归不证明在线模型会改善检测率，必须另做新实验评估；本轮没有操作服务器。
+回归覆盖空切窗、嵌套更新后的审查、拒绝回滚、无task义务、重复裁决缓存、指定页/筛查完成、未决延期/重开、JSON快照、增量remove、结构化模型适配及真实历史trace的路由/交付重放。离线回归不证明在线模型会改善检测率，必须另做新实验评估；本轮没有操作服务器。
 
 2026-12-08 本地验证记录：57项离线状态/合同/存储/适配检查通过，报告 `/tmp/apt_disposition_regression_report.json`；r08窗口9/10实际动作的路由核对位于 `/tmp/apt_disposition_trace_routing.json`，不代表新模型输出或检测率提升。执行环境为已有 `.venv-core`（Python 3.13）；默认 `.venv`（Python 3.9.6）在原有 `environment/tools/interface.py` 的 TypedDict 联合类型注解处即导入失败，`.venv-dev`（Python 3.12）缺少 duckdb，均未修改。完整源码编译和 git diff --check 通过，未启动服务器或真实模型实验。
 

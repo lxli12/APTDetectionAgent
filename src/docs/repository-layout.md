@@ -2,9 +2,9 @@
 
 更新日期：2026-11-30。执行步骤见 [开发与实验流程](development.md)，算法边界见 [Detector 协议](detector-experiment-protocol.md)。
 
-## mini-agent角色目录
+## filter-agent角色目录
 
-[tool_route方案](tool-route-plan.md)沿用同一实验根outputs/<dataset>/agent/<exp_name>/，只将分类目录下的角色切换为mini-agent，例如traces/mini-agent、runtime/mini-agent、logs/mini-agent和results/mini-agent。共享environment不复制，主Agent正式告警仍在predictions/agent；mini-agent选择结果不是恶意节点预测。配置、检查、清理和恢复须覆盖两种角色，不扩大实验根删除范围。
+[tool_route方案](tool-route-plan.md)沿用同一实验根outputs/<dataset>/agent/<exp_name>/，只将分类目录下的角色切换为filter-agent，例如traces/filter-agent、runtime/filter-agent、logs/filter-agent和results/filter-agent。共享environment不复制，主Agent正式告警仍在predictions/agent；filter-agent选择结果不是恶意节点预测。配置、检查、清理和恢复须覆盖两种角色，不扩大实验根删除范围。
 
 ## 发布目录与运行目录
 
@@ -38,7 +38,7 @@
 | `learning/` | 模型轨迹采样、样本筛选、ms-swift 原生训练入口与 rollout/DEC 扩展。 |
 | `evaluation/` | 独立标签读取、detector 测试与 Agent 评价。 |
 | `utils/` | 配置路径、原子发布、存储、日志和资源统计。 |
-| `apt_detection_agent/prompts/` | `system.txt`、`history_compaction.txt`、`case_disposition.txt` 与 `mini_agent.txt`，分别维护调查、历史压缩、案件处置及 mini 筛选提示词。组件开关文本由 history_disabled、history_uncompacted、history_handoff、review_enabled、review_disabled 模板维护，状态协议、窗口续接、候选索引和连通性测试分别使用 state_protocol、window_resume、selection_index 和 check_model_summary 模板。统一通过 models.messages.load_prompt 缓存加载。 |
+| `apt_detection_agent/prompts/` | `system.txt`、`history_compaction.txt`、`case_disposition.txt` 与 `filter_agent.txt`，分别维护调查、历史压缩、案件处置及 filter agent 筛选提示词。组件开关文本由 history_disabled、history_uncompacted、history_handoff、review_enabled、review_disabled 模板维护，状态协议、窗口续接、候选索引和连通性测试分别使用 state_protocol、window_resume、selection_index 和 check_model_summary 模板。统一通过 models.messages.load_prompt 缓存加载。 |
 
 表内省略了发布目录 `src/`；Python 模块还省略公共前缀 `apt_detection_agent/`。`baseline/` 只保留本地上游参考，正常训练和推理不依赖它；授权与固定来源见 `THIRD_PARTY_NOTICES.md`。
 
@@ -117,6 +117,6 @@ SFT/RL 使用同一实验分类：模型检查点在 `artifacts/{sft,rl}/`，配
 
 ## 取证执行模块
 
-registry.py 只注册合同与执行器；interface.py 定义工具类型、分页与 ref 投影；graph.py 执行组合调查并冻结目录；read.py 分派精确引用读取及已存证据检索；detector.py 查询冻结线索。数据库过滤与批量聚合位于 preprocessing/dataset.py。mini 路由在 agent/tool_route.py，上下文分片与 reviewer 材料在 agent/context.py。已删除 tools/reference.py 及正常画像比较、专用参考生成入口。
+registry.py 只注册合同与执行器；interface.py 定义工具类型、分页与 ref 投影；graph.py 执行组合调查并冻结目录；read.py 分派精确引用读取及已存证据检索；detector.py 查询冻结线索。数据库过滤与批量聚合位于 preprocessing/dataset.py。filter agent 路由在 agent/tool_route.py，上下文分片与 reviewer 材料在 agent/context.py。已删除 tools/reference.py 及正常画像比较、专用参考生成入口。
 
-独立复核与调查处置职责：`apt_detection_agent/agent/review_agent.py` 执行良性结案与切窗交接复核（由 `no_disposition_review` 控制）；`apt_detection_agent/agent/memory/ledger.py` 保存确定性覆盖与义务状态；`apt_detection_agent/prompts/case_disposition.txt` 维护复核提示词。调用顺序为实际交付记账 → 隔离预演 → 处置门控/复核 → 普通记忆提交 → 工具执行/窗口推进。
+独立复核与调查处置职责：`apt_detection_agent/agent/reviewer_agent.py` 执行良性结案与切窗交接复核（由 `no_reviewer_agent` 控制）；`apt_detection_agent/agent/memory/ledger.py` 保存确定性覆盖与义务状态；`apt_detection_agent/prompts/case_disposition.txt` 维护复核提示词。调用顺序为实际交付记账 → 隔离预演 → 处置门控/复核 → 普通记忆提交 → 工具执行/窗口推进。

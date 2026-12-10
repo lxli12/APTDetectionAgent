@@ -1,6 +1,6 @@
 # 轨迹、SFT 与 RL
 
-2026-12-10 更新：当前源码已删除告警级模型复核及对应的义务豁免。下文早期实施记录中的告警复核与配置对应历史版本。新实验和训练通过 `disposition_review` 配置良性结案及切窗交接复核。
+2026-12-10 更新：当前源码已删除告警级模型复核及对应的义务豁免。下文早期实施记录中的告警复核与配置对应历史版本。新实验和训练通过 `reviewer_agent` 配置良性结案及切窗交接复核。
 
 更新日期：2026-12-02。本文件描述当前实现，不宣称已完成真实数据训练或取得实验效果。SFT/RL 使用 ms-swift 4.6.1；项目不再维护独立优化器、训练循环或权重哈希恢复协议。
 
@@ -16,9 +16,9 @@
 
 3.0 轨迹通过共享 message_refs 保存消息，`read_call_document` / `read_events` 在既有数据集构造前恢复完整 messages 与 tools。未执行真实 SFT/RL 训练；适配与 mask 的本地合成检查不能替代实际训练验证。详细来源及变更见[实施记录](context-memory-plan.md)。
 
-## mini-agent接入约束
+## filter-agent接入约束
 
-[tool_route方案](tool-route-plan.md)要求轨迹保留主Agent当时真实工具schema、information_need和已展示原文；不能用最终记忆或事后筛选回填输入。mini-agent独立请求记录在同一实验的traces/mini-agent，不拼成主Agent的assistant生成目标。RL、从中间状态重跑和恢复必须携带同一候选来源、选择进度、交付范围及冻结配置，不能只在普通run入口接入。mini-agent不独立训练，额外模型用量计入实验开销。
+[tool_route方案](tool-route-plan.md)要求轨迹保留主Agent当时真实工具schema、information_need和已展示原文；不能用最终记忆或事后筛选回填输入。filter-agent独立请求记录在同一实验的traces/filter-agent，不拼成主Agent的assistant生成目标。RL、从中间状态重跑和恢复必须携带同一候选来源、选择进度、交付范围及冻结配置，不能只在普通run入口接入。filter-agent不独立训练，额外模型用量计入实验开销。
 
 ## 统一配置与命名
 
@@ -40,7 +40,7 @@
 
 thinking 的唯一默认值在 `configs/agent.yaml` → `defaults.context.tokenizer.chat_template_kwargs.enable_thinking: true`。训练、API/本地推理、轨迹采集和 RL rollout 都从这里派生。供应商选项由适配器映射；输出预算包含思考。Qwen3.8-27B 的 `reasoning_effort` 和 `preserve_thinking` 只在 `configs/models.yaml` 的模型 `context.tokenizer.chat_template_kwargs` 维护，`policy.reasoning_effort_levels` 声明可选档位，不改变统一的思考开关默认值。学生权重路径只在 `configs/paths.yaml` → `models.student` 维护，其他配置使用 `@models.student`。
 
-模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、mini-agent 128K 默认预算仍由 Agent 配置维护。`models/` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
+模型注册表独立位于 `configs/models.yaml`，generate、batch 与 Agent prepare 共用 `--models-config`。模型容量、tokenizer 和接入参数在注册表维护；主Agent 256K、filter-agent 64K 默认预算仍由 Agent 配置维护。`models/` 集中处理固定聊天消息、供应商参数映射、官方模板调用与训练响应转换，SFT 导出和 ms-swift rollout 共用 `training_messages`，不在各自流程拼接第二套思考格式。
 
 | 名称 | 含义与范围 |
 | --- | --- |
@@ -250,4 +250,4 @@ RL 轨迹派生 SFT 时，response_prefix_ids 与原始 sampled token 一起组�
 
 ### 调查义务状态
 
-`obligations` 沿用 window_tool_history_v2，按 obligation_id 使用 snapshot/upsert/remove；训练消息与在线调用共享格式化和重建逻辑，无新增模型厂商模板。case_disposition 是独立结构化复核，不带主调查工具调用，不作为主调查 llm/decision_end 监督目标；其后续拒绝反馈和义务状态仍进入真实调查输入。SFT/RL 继续通过同一个 APTDetectionAgent 循环执行处置门控；no_disposition_review 关闭独立处置审查，其他消融组件保持独立。
+`obligations` 沿用 window_tool_history_v2，按 obligation_id 使用 snapshot/upsert/remove；训练消息与在线调用共享格式化和重建逻辑，无新增模型厂商模板。case_disposition 是独立结构化复核，不带主调查工具调用，不作为主调查 llm/decision_end 监督目标；其后续拒绝反馈和义务状态仍进入真实调查输入。SFT/RL 继续通过同一个 APTDetectionAgent 循环执行处置门控；no_reviewer_agent 关闭独立处置审查，其他消融组件保持独立。

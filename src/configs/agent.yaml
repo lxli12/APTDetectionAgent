@@ -1,8 +1,8 @@
 # 模型无关的 Agent 默认值；--set 覆盖值会写入实验的最终配置。
 defaults:
-  mini_agent_defaults:
+  filter_agent_defaults:
     # 临时筛选模型默认容量独立于主Agent；显式命令行容量覆盖此值。
-    context_window_tokens: 131072
+    context_window_tokens: 65536
     output_ratio: 0.10
     format_retry_limit: 4
   progress:
@@ -26,7 +26,7 @@ defaults:
   generation:
     # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.6
-  # 精确读取与回读使用各自分页大小；mini-agent语义筛选把这些条数用作底层读取块，按token容量合并候选页。
+  # 精确读取与回读使用各自分页大小；filter-agent语义筛选把这些条数用作底层读取块，按token容量合并候选页。
   tool_limits:
     query_detector:
       # 按检测器评分顺序返回的异常卡数上限；不会再按另一套卡片数静默筛选。
@@ -55,7 +55,7 @@ defaults:
     retry_initial_delay_seconds: 5
     retry_max_delay_seconds: 30
     retry_backoff_factor: 2
-  disposition_review:
+  reviewer_agent:
     # 正式良性结案或切窗交接时复核案件。
     enabled: true
     # 用户确认最多两次生成尝试；复核预算直接复用主调查预算。

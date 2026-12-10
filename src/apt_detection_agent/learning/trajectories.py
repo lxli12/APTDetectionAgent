@@ -54,7 +54,7 @@ def plan_batch(registry, episodes, output, models, models_config=None):
                 task_family = str(Path(source_cache).resolve()) if source_cache else str(target)
             config = {
                 **deepcopy(episode),
-                **{key: settings[key] for key in ("policy", "context", "memory", "ablations", "data_root", "disposition_review")},
+                **{key: settings[key] for key in ("policy", "context", "memory", "ablations", "data_root", "reviewer_agent")},
                 "model_name": name,
                 "exp_name": run_id,
                 "task_family_id": task_family,
@@ -69,7 +69,7 @@ def plan_batch(registry, episodes, output, models, models_config=None):
     return {"models": list(models), "jobs": jobs}
 
 
-def execute_batch(plan, output, max_attempts=None, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
+def execute_batch(plan, output, max_attempts=None, *, llm_gpu=None, detector_gpu=None, filter_agent_gpu=None):
     """顺序执行模型任务并记录结果，不复制既有线索或轨迹正文。"""
     paths = MethodPaths(Path(output), "trajectories")
     states, candidates = [], []
@@ -77,7 +77,7 @@ def execute_batch(plan, output, max_attempts=None, *, llm_gpu=None, detector_gpu
         if max_attempts is not None and len(states) >= max_attempts:
             break
         try:
-            result = run_attempt(job["config"], job["root"], llm_gpu=llm_gpu, detector_gpu=detector_gpu, mini_agent_gpu=mini_agent_gpu)
+            result = run_attempt(job["config"], job["root"], llm_gpu=llm_gpu, detector_gpu=detector_gpu, filter_agent_gpu=filter_agent_gpu)
             candidates.append(str(MethodPaths(Path(job["root"]), "agent").results / "candidate.json"))
             states.append({"run_id": job["run_id"], "status": "completed", "candidate": result["run_path"]})
         except Exception as exc:
@@ -89,7 +89,7 @@ def execute_batch(plan, output, max_attempts=None, *, llm_gpu=None, detector_gpu
     return report
 
 
-def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, mini_agent_gpu=None):
+def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, filter_agent_gpu=None):
     """运行指定模型并保存候选索引，完整正文只保留在窗口决策目录。"""
     config = deepcopy(config)
     task = EpisodeTask.model_validate(config["task"])
@@ -120,16 +120,16 @@ def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, mini_agent_g
             "memory",
             "ablations",
             "task_family_id",
-            "mini_agent",
-            "disposition_review",
+            "filter_agent",
+            "reviewer_agent",
         )
         if key in config
     }
     local = runtime["policy"].get("kind", "api") == "local"
     native = runtime["environment"]["execution"]["profile"] == "cold_integrated"
-    devices, _ = agent_cuda_roles(runtime, llm_gpu if local else None, detector_gpu if native else None, mini_agent_gpu=mini_agent_gpu)
+    devices, _ = agent_cuda_roles(runtime, llm_gpu if local else None, detector_gpu if native else None, filter_agent_gpu=filter_agent_gpu)
     ablation_settings(runtime.get("ablations"))
-    execution_devices = {"llm": llm_gpu if local else None, "detector": detector_gpu if native else None, "mini-agent": mini_agent_gpu}
+    execution_devices = {"llm": llm_gpu if local else None, "detector": detector_gpu if native else None, "filter-agent": filter_agent_gpu}
     complete = prepare_agent_run(runtime, root, execution_devices=execution_devices)
     paths.results.mkdir(parents=True, exist_ok=True)
     (paths.results / "config.yaml").write_text(yaml.safe_dump(runtime, allow_unicode=True, sort_keys=False))
@@ -141,7 +141,7 @@ def run_attempt(config, output, *, llm_gpu=None, detector_gpu=None, mini_agent_g
         policy, builder = get_model({**runtime, "policy": policy_options}, output=root)
         try:
             env = get_environment(config["environment"], task, detector_gpu=detector_gpu if native else None)
-            agent = get_agent(runtime, env=env, policy=policy, output=root, builder=builder, mini_agent_gpu=mini_agent_gpu)
+            agent = get_agent(runtime, env=env, policy=policy, output=root, builder=builder, filter_agent_gpu=filter_agent_gpu)
             generate(task, agent)
         finally:
             policy.close()
@@ -184,7 +184,7 @@ def main():
     generate_parser.add_argument("--datasets_name", required=True)
     generate_parser.add_argument("--exp_name", required=True)
     generate_parser.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
-    generate_parser.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int)
+    generate_parser.add_argument("--filter-agent-gpu", nargs="+", action="extend", type=int)
     generate_parser.add_argument("--llm-gpu", nargs="+", action="extend", type=int, help="本地LLM物理卡列表，数量等于TP")
     generate_parser.add_argument("--detector-gpu", type=int, help="原生检测器必填的物理 GPU 编号")
     batch = sub.add_parser("batch")
@@ -197,7 +197,7 @@ def main():
     batch.add_argument("--execute", action="store_true")
     batch.add_argument("--ablation", action="append", default=[], choices=ABLATION_FLAGS)
     batch.add_argument("--max-attempts", type=int)
-    batch.add_argument("--mini-agent-gpu", nargs="+", action="extend", type=int)
+    batch.add_argument("--filter-agent-gpu", nargs="+", action="extend", type=int)
     batch.add_argument("--llm-gpu", nargs="+", action="extend", type=int, help="本批本地LLM物理卡列表，数量等于TP")
     batch.add_argument("--detector-gpu", type=int, help="本批原生检测器使用的物理 GPU 编号")
     select = sub.add_parser("select")
@@ -218,7 +218,7 @@ def main():
             select_ablations(job["config"], args.ablation)
         print(
             json.dumps(
-                (execute_batch(plan, output, args.max_attempts, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu) if args.execute else plan), ensure_ascii=False, indent=2
+                (execute_batch(plan, output, args.max_attempts, llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, filter_agent_gpu=args.filter_agent_gpu) if args.execute else plan), ensure_ascii=False, indent=2
             )
         )
         return
@@ -230,8 +230,8 @@ def main():
         config.update(model_name=args.model, exp_name=args.exp_name)
         config["task"]["run_id"] = f"{args.exp_name}-{args.datasets_name}"
         config["environment"]["task"] = config["task"]
-        agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu)
-        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, mini_agent_gpu=args.mini_agent_gpu), ensure_ascii=False, indent=2))
+        agent_cuda_roles(config, args.llm_gpu, args.detector_gpu, filter_agent_gpu=args.filter_agent_gpu)
+        print(json.dumps(run_attempt(config, agent_root(args.datasets_name, args.exp_name), llm_gpu=args.llm_gpu, detector_gpu=args.detector_gpu, filter_agent_gpu=args.filter_agent_gpu), ensure_ascii=False, indent=2))
         return
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)

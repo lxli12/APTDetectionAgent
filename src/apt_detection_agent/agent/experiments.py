@@ -88,7 +88,7 @@ def model_settings(config, model_name, models_config=None):
         settings["policy"].setdefault(target, settings["generation"][source])
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
     settings.pop("api")
-    settings.pop("mini_agent_defaults")
+    settings.pop("filter_agent_defaults")
     settings["ablations"] = ablation_settings(settings.get("ablations"))
     settings["model_name"] = model_name
     return settings
@@ -97,22 +97,22 @@ def model_settings(config, model_name, models_config=None):
 def resolve_settings(config, args):
     """选择模型和本次实验，数值 context 预算始终由统一配置控制。"""
     settings = model_settings(config, args.model, args.models_config)
-    mini_name = getattr(args, "mini_agent_model", None)
-    settings["mini_agent"] = None
-    if mini_name:
-        mini = model_settings(config, mini_name, args.models_config)
-        settings["mini_agent"] = {key: mini[key] for key in ("model_name", "policy", "context")}
-        configure_mini_context(settings["mini_agent"], getattr(args, "mini_agent_context_window_tokens", None),
-                              defaults=merge(agent_defaults()["mini_agent_defaults"], config.get("defaults", {}).get("mini_agent_defaults", {})))
+    filter_name = getattr(args, "filter_agent_model", None)
+    settings["filter_agent"] = None
+    if filter_name:
+        filter_config = model_settings(config, filter_name, args.models_config)
+        settings["filter_agent"] = {key: filter_config[key] for key in ("model_name", "policy", "context")}
+        configure_filter_context(settings["filter_agent"], getattr(args, "filter_agent_context_window_tokens", None),
+                              defaults=merge(agent_defaults()["filter_agent_defaults"], config.get("defaults", {}).get("filter_agent_defaults", {})))
     apply_setting_overrides(settings, args.overrides)
     settings["context"] = context_settings(settings["context"])
     # 输出额度只有 context 一处配置；生成参数与容量预算使用同一值。
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
-    if settings["mini_agent"]:
-        mini = settings["mini_agent"]
-        mini["policy"]["max_tokens"] = context_budgets(mini["context"])["max_output_tokens"]
-    elif getattr(args, "mini_agent_context_window_tokens", None) is not None:
-        raise ValueError("INVALID_ARGUMENT: '--mini-agent-context-window-tokens' requires '--mini-agent-model'.")
+    if settings["filter_agent"]:
+        filter_config = settings["filter_agent"]
+        filter_config["policy"]["max_tokens"] = context_budgets(filter_config["context"])["max_output_tokens"]
+    elif getattr(args, "filter_agent_context_window_tokens", None) is not None:
+        raise ValueError("INVALID_ARGUMENT: '--filter-agent-context-window-tokens' requires '--filter-agent-model'.")
     settings = resolve_root_paths(settings)
     root = Path(resolve_root_paths(args.data_root or settings["data_root"])).resolve()
     settings.update(
@@ -139,9 +139,9 @@ def apply_setting_overrides(settings, assignments):
         key, separator, value = assignment.partition("=")
         if not separator:
             raise ValueError("--set requires dotted.key=value")
-        if key == "mini_agent_gpu":
-            raise ValueError("INVALID_ARGUMENT: use '--mini-agent-gpu' to select the physical execution device.")
-        if key in {"policy.max_tokens", "mini_agent.policy.max_tokens"}:
+        if key == "filter_agent_gpu":
+            raise ValueError("INVALID_ARGUMENT: use '--filter-agent-gpu' to select the physical execution device.")
+        if key in {"policy.max_tokens", "filter_agent.policy.max_tokens"}:
             raise ValueError("INVALID_ARGUMENT: output limits are derived from 'context', do not override 'policy.max_tokens'.")
         target = settings
         parts = key.split(".")
@@ -158,14 +158,14 @@ def apply_setting_overrides(settings, assignments):
             settings["policy"][generation_fields[parts[1]]] = target[parts[-1]]
 
 
-def configure_mini_context(mini, capacity=None, *, defaults=None):
+def configure_filter_context(filter_config, capacity=None, *, defaults=None):
     """初始化筛选角色的独立额度；命令行覆盖在初始化之后应用。"""
-    defaults = defaults or agent_defaults()["mini_agent_defaults"]
-    mini["context"].update(context_window_tokens=defaults["context_window_tokens"] if capacity is None else capacity,
+    defaults = defaults or agent_defaults()["filter_agent_defaults"]
+    filter_config["context"].update(context_window_tokens=defaults["context_window_tokens"] if capacity is None else capacity,
                            output_ratio=defaults["output_ratio"], max_input_tokens=None, max_output_tokens=None)
-    mini["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = False
-    mini["format_retry_limit"] = defaults["format_retry_limit"]
-    mini["policy"]["max_tokens"] = context_budgets(mini["context"])["max_output_tokens"]
+    filter_config["context"]["tokenizer"]["chat_template_kwargs"]["enable_thinking"] = False
+    filter_config["format_retry_limit"] = defaults["format_retry_limit"]
+    filter_config["policy"]["max_tokens"] = context_budgets(filter_config["context"])["max_output_tokens"]
 
 
 def plan(config, selected=None):

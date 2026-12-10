@@ -81,7 +81,7 @@ bash scripts/run_agent.sh run \
 
 模型默认路径只在路径配置维护。首次prepare／run可用`--thinking on|off`和模型真实支持的`--reasoning-effort`设置模型行为。本地Qwen3.5只有思考开关；Qwen3.8-27B的原生档位为`low`、`medium`、`xhigh`，项目默认中档`medium`，不伪造`high`。本地Qwen默认启用模型自带MTP（`num_speculative_tokens: 1`）；旧实验配置不含该字段，不会自动启用。
 
-本地模型统一使用vLLM，默认由项目自动启动单卡服务；`policy.vllm.tensor_parallel_size`可配置TP，`--llm-gpu 5 6`明确指定分片物理卡。跨实验共享mini-agent时配置`service_url`，使用独立`serve-model`命令启动一次；调查只连接服务。三卡调查完整流程见[开发说明](docs/development.md#三卡调查与共享mini-agent)。默认自管单卡示例：
+本地模型统一使用vLLM，默认由项目自动启动单卡服务；`policy.vllm.tensor_parallel_size`可配置TP，`--llm-gpu 5 6`明确指定分片物理卡。跨实验共享filter-agent时配置`service_url`，使用独立`serve-model`命令启动一次；调查只连接服务。三卡调查完整流程见[开发说明](docs/development.md#三卡调查与共享filter-agent)。默认自管单卡示例：
 
 ```bash
 bash scripts/run_agent.sh prepare \
@@ -97,7 +97,7 @@ bash scripts/run_agent.sh run \
 
 Agent协调进程不暴露GPU，vLLM及工作进程仅可见LLM卡。每个实验管理自己的服务，正常退出、Ctrl-C、SIGTERM及装配失败会清理本次服务进程组；SIGKILL无法执行清理。详细服务输出写入实验目录的`logs/vllm.log`，终端定期显示启动等待进度。服务容量、chunked prefill、混合前缀缓存与显存比例见[部署细节](docs/context-memory-plan.md#14-普通agent的vllm后端)。本地接口验证通过不代表A800上256K或CUDA扩展已经验证。
 
-本副本以 35B 实验 `26120302` 对应的提交 `382748de` 为基础。调查默认从第 1 窗以空记忆开始。在 prepare 时传 `--start-window 8 --window-count 4` 即只跑原编号第 8 至 11 窗。新实验使用独立的 `--exp_name`，可用 `--reuse-detectors-from` 复用已准备的检测器线索。主调查和摘要共用同一 vLLM 请求序号，独立 mini-agent 使用自己的序号。每个实例自 0 起按 `42 + request_index` 发送请求。
+本副本以 35B 实验 `26120302` 对应的提交 `382748de` 为基础。调查默认从第 1 窗以空记忆开始。在 prepare 时传 `--start-window 8 --window-count 4` 即只跑原编号第 8 至 11 窗。新实验使用独立的 `--exp_name`，可用 `--reuse-detectors-from` 复用已准备的检测器线索。主调查和摘要共用同一 vLLM 请求序号，独立 filter-agent 使用自己的序号。每个实例自 0 起按 `42 + request_index` 发送请求。
 
 新结论参数与新消融字段是工具合同变更：旧格式／混合版本实验使用独立归档的精确历史源码读取和恢复，不把新源码直接覆盖旧实验后承诺原地恢复。服务器同步不热改正在运行的任务。
 

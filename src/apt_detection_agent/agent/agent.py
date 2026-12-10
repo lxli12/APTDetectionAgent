@@ -15,7 +15,7 @@ from apt_detection_agent.agent.context import ContextBudgetExceeded
 from apt_detection_agent.agent.interface import Environment, Memory, MemoryFactory, StepResult
 from apt_detection_agent.agent.logging import format_generation_usage, format_tool_name
 from apt_detection_agent.agent.policy import Model
-from apt_detection_agent.agent.review_agent import ReviewAgent
+from apt_detection_agent.agent.reviewer_agent import ReviewerAgent
 from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.agent.trace import detector_resources, durations, preparation_resources, tool_use_report, window_report, write_alert_versions
@@ -63,7 +63,7 @@ class APTDetectionAgent:
         ablations=None,
         memory_config=None,
         model_name=None,
-        disposition_review=None,
+        reviewer_agent=None,
     ):
         """注入环境、策略、上下文、记忆和校验组件，固定运行选项。"""
         self.env, self.policy, self.output = env, policy, Path(output)
@@ -80,9 +80,9 @@ class APTDetectionAgent:
         self._logged_queries = set()
         self._logged_window = None
         self.ablations = ablation_settings(ablations if ablations is not None else self.builder.ablations)
-        self.reviewer = ReviewAgent(policy, context_builder, validator, env, config=disposition_review, ablations=self.ablations)
-        self.disposition_review = {**self.reviewer.config, "enabled": self.reviewer.disposition_review_enabled}
-        self.builder.disposition_review_enabled = self.reviewer.disposition_review_enabled
+        self.reviewer = ReviewerAgent(policy, context_builder, validator, env, config=reviewer_agent, ablations=self.ablations)
+        self.reviewer_agent = {**self.reviewer.config, "enabled": self.reviewer.reviewer_agent_enabled}
+        self.builder.reviewer_agent_enabled = self.reviewer.reviewer_agent_enabled
         self.builder.ablations = self.ablations
 
     def reset(self, task):
@@ -144,14 +144,14 @@ class APTDetectionAgent:
         memory = self.memory_factory(task.run_id, task.partition)
         settings = {
             "context_protocol": CONTEXT_PROTOCOL,
-            "disposition_review": self.disposition_review,
+            "reviewer_agent": self.reviewer_agent,
             "context_budget": self.builder.token_budget,
             "compaction": self.builder.compaction_identity,
             "model_context": self.builder.model_context,
             "memory": self.memory_config,
             "memory_contract": memory.capabilities(),
             "memory_implementation": type(memory).__module__ + "." + type(memory).__qualname__,
-            "mini_agent": self.env.tool_route.config if getattr(self.env, "tool_route", None) else None,
+            "filter_agent": self.env.tool_route.config if getattr(self.env, "tool_route", None) else None,
         }
         meter = ResourceMeter()
         env = self.env
@@ -810,7 +810,7 @@ class APTDetectionAgent:
         effects = totals["compaction_effects"]
         models["summary"]["context_increases"] = sum(e["released_tokens"] < 0 for e in effects)
         if getattr(env, "tool_route", None):
-            models["mini_agent"] = {k: v for k, v in env.tool_route.resources.items() if v is not None}
+            models["filter_agent"] = {k: v for k, v in env.tool_route.resources.items() if v is not None}
         metrics = {"runtime": runtime, "models": models}
         catalog = (item["detector_id"] for item in run.observation.get("catalog", []) if item.get("ready"))
         tool_use = tool_use_report(events, env.registry, catalog)

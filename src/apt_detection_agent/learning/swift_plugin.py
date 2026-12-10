@@ -59,7 +59,7 @@ class SwiftInvestigationScheduler(MultiTurnScheduler):
         runtime["context"]["max_output_tokens"] = builder.model_context["max_output_tokens"]
         policy = SwiftRolloutPolicy(self, infer_request, request_config, asyncio.get_running_loop(), runtime, kwargs)
         env = await asyncio.to_thread(get_environment, runtime["environment"], task)
-        agent = await asyncio.to_thread(get_agent, runtime, env=env, policy=policy, output=output, builder=builder, mini_agent_gpu=self.config.get("mini_agent_gpu"))
+        agent = await asyncio.to_thread(get_agent, runtime, env=env, policy=policy, output=output, builder=builder, filter_agent_gpu=self.config.get("filter_agent_gpu"))
         run = await asyncio.to_thread(AgentRunner(agent).run, task)
         manifest = json.loads(run_metadata_path(output).read_text())
         if investigation_completed(manifest):
