@@ -2,7 +2,13 @@
 
 2026-12-10 更新：当前源码已删除告警级模型复核及对应的义务豁免。下文早期实施记录中的告警复核与配置对应历史版本。新实验和训练通过 `reviewer_agent` 配置良性结案及切窗交接复核。
 
-本文保留早期讨论依据。当前工具合同与执行职责以 tools.md、tool-route-plan.md 和 repository-layout.md 为准；历史阶段的路径、接口与实施范围不作为当前运行合同。
+本文保留早期讨论依据。当前上下文与交接合同见 [调查记忆](memory.md)，工具合同与执行职责见 [工具](tools.md)、[工具路由](tool-route-plan.md) 和 [仓库布局](repository-layout.md)。下文示例使用其当时的源码版本。
+
+## 2026-12-11 上下文与记忆优化
+
+Qwen27B 的第 7 窗首个摘要输入为 119,436 token，历史动作的嵌套消息约占 100,866 token。Gemma 第 1 窗首次摘要也有约 89,503 token 来自嵌套消息。两次回看使用 `2c95f46` 实际交付和模型模板。当前实现由动作参数、实际反馈、正式记忆和交付回执构造摘要，仅带近期已展示证据。正文长度失败缩小原动作批次，连续工具拒绝由运行循环提供局部纠错。主调查超出装入目标时复用已有定位裁剪旧正文，交接保留账本覆盖、续读动作以及独立的当前正式状态。
+
+实现基础参考 Anthropic Context Editing 的旧工具结果清理、Deep Agents `main` 的展示前大结果卸载及 `SummarizationMiddleware.wrap_model_call()`，以及 Codex `main` 的压缩后状态装配。原始证据和回执沿用现有索引。交接失败继续保留原始记录并停止，待真实调查验证正式交接的覆盖后再评估可选摘要失败时跨窗。 [Anthropic](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Deep Agents](https://github.com/langchain-ai/deepagents/blob/main/libs/deepagents/deepagents/middleware/summarization.py#L1551) · [Codex](https://github.com/openai/codex/blob/main/codex-rs/core/src/compact.rs#L452)
 
 # 2026-12-06：1206 增量协议与调查提示统一实施
 

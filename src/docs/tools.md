@@ -46,6 +46,8 @@ fragment.path 使用对象键或零基数组索引；offset 为序列化 JSON �
 
 `read_memory(operation="evidence")` 按 `node_uuid` 搜索已保存的 EV 成员。`time` 和 `relation_types` 可选。省略这两个条件时，结果可包含已存实体属性、邻居摘要和事件。默认精确分页。Filter Agent 启用时，可显式传入 `information_need`，在同一冻结匹配集合内筛选相关成员。筛选结果保留原始 EV 引用及可用的原文回读入口和来源续页。空筛选结果只表示本批未选出匹配需求的成员。
 
+旧工具正文从主调查或摘要输入裁剪后，仍可按 `EV` 原文入口读取。历史动作提供 `query_ref` 时，可以用 `read_memory(operation="query_receipt", query_ref=...)` 恢复当时已交付的结果。筛查续跑、下一来源页和原页回读各使用其返回的参数。覆盖范围以实际交付回执为准。
+
 `observation.payload.citable_evidence` 只列当前请求节点在本次实际交付的成员。每条 `read_detail` 动作的 `ref.id` 是可用于告警 `sources.record_id` 的原始 EV ID，`ref.member` 精确定位该成员。判断节点角色仍须查看证据内容。告警引用被拒绝时，反馈提供出错节点和来源，并优先给出提交来源或案件材料中已经展示的可引用 EV。缺少适用引用时，反馈给出按节点回读入口。
 
 如果 `advance_time.updates` 携带无法解析的 JSON 文本，反馈会标明语法错误和字符位置。数组内项目不符合工具合同也会指出失败字段。两种情况均可逐条提交待执行的更新并核对回执，调查完成后用空参数调用 `advance_time`。

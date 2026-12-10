@@ -37,7 +37,7 @@ class AgentRunner:
 
 @dataclass
 class LoopControl:
-    """保存当前窗口的连续失败或无进展复读计数，用于纠错提醒和历史压缩。"""
+    """保存当前窗口的连续失败或无进展复读计数，用于纠错提醒。"""
 
     window_end_ns: int | None = None
     consecutive_rejection_count: int = 0
@@ -96,10 +96,6 @@ class LoopControl:
                 self.record_rejection()
             else:
                 self.record_success()
-
-    def should_compact_after_rejection(self, budgets):
-        """同动作或同工具连续失败首次达到提醒阈值时触发纠错压缩。"""
-        return max(self.identical_rejection_count, self.same_tool_rejection_count) == budgets.consecutive_rejection_reminder_interval
 
     def snapshot(self):
         """导出运行报告使用的当前窗口和连续失败计数。"""

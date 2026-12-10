@@ -248,10 +248,7 @@ class APTDetectionAgent:
         progress = (env.visible_until, len(memory.presented_records), len(memory.investigation_records))
         if (
             not compacted and not self.ablations["no_history_compaction"] and not self.ablations["no_action_history"]
-            and (
-                (context["serialized_token_count"] >= soft_limit and run.soft_compaction_stall != progress)
-                or run.loop_control.should_compact_after_rejection(task.budgets)
-            )
+            and context["serialized_token_count"] >= soft_limit and run.soft_compaction_stall != progress
         ):
             if self._summarize_context(run, soft=True):
                 before_tokens = context["serialized_token_count"]
@@ -519,8 +516,11 @@ class APTDetectionAgent:
                 memory.save_summary({**provenance, "scope": context["body"]["scope"], "text": response["summary"]}, end)
                 return length
             if attempt < self.builder.compaction["retry_limit"]:
-                context = self.builder.compaction_retry(context, error, response, target=retry_target)
-                shrink_output = not valid_format and error.startswith("LENGTH_LIMIT:")
+                shrink_output = error.startswith("LENGTH_LIMIT:") and bool(context["body"].get("actions"))
+                retry = self.builder.compaction_retry(context, error, None if shrink_output else response, target=retry_target)
+                if error.startswith("LENGTH_LIMIT:") and retry["messages"] == context["messages"]:
+                    break
+                context = retry
                 if context["body"].get("actions") and (shrink_output or context["serialized_token_count"] > context["token_budget"]):
                     prepared = self.builder.build_compaction(
                         run.observation, memory, self.env.registry, retry_context=context, target=retry_target,
@@ -530,7 +530,7 @@ class APTDetectionAgent:
                         return None
                     context, end, first_index = prepared
                     provenance["last_decision_id"] = context["body"]["scope"]["last_decision_id"]
-        logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史，由实际输入容量决定能否继续", self.builder.compaction["retry_limit"] + 1)
+        logger.warning("历史压缩连续%d次未产生可用摘要；保留原始历史和已接受的摘要", attempt + 1)
         return None
 
     def _error_observation(self, reason, original):

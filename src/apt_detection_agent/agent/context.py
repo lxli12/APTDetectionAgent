@@ -516,20 +516,34 @@ class ContextBuilder:
             public["observation"].update(model_view({"status": latest_query["status"], "feedback": latest_query["feedback"], "window_transition": {"status": "opened", "previous": {"visible_until_exclusive": latest_query["visible_until_exclusive"]}, "current": {"visible_until_exclusive": now}}}))
         current = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
         previous = _prepared["history"]
-        history_messages = previous["messages"]
-        if not self.ablations["no_context_deduplication"]:
-            history_messages = deduplicate_history_results(history_messages, public, self._history_cache.setdefault("parsed", {}))
-        messages, delivery = conversation_messages(
-            system,
-            None if self.ablations["no_action_history"] else memory.initial_message,
-            history_messages,
-            None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
-            current,
-            previous.get("history_summary", []),
-        )
         declared_tools = _prepared["declared_tools"]
-        actual = self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
-        target = int(self.token_budget * self.input_fill_ratio)
+
+        def render(content, history):
+            """复用当前状态、原生调用配对和完整输入计数。"""
+            prefix = history["messages"]
+            if not self.ablations["no_context_deduplication"]:
+                prefix = deduplicate_history_results(prefix, public, self._history_cache.setdefault("parsed", {}))
+            formatted, delivered = conversation_messages(
+                system, None if self.ablations["no_action_history"] else memory.initial_message, prefix,
+                None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
+                content, history.get("history_summary", []),
+            )
+            tokens = self.message_counter(formatted, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": formatted, "tools": declared_tools}))
+            return formatted, delivered, tokens
+
+        messages, delivery, actual = render(current, previous)
+        target = int(self.token_budget * min(self.input_fill_ratio, self.compaction["trigger_ratio"]))
+        protected = max(1, self.compaction["keep_recent_decisions_after_compact"])
+        if (
+            actual > target and len(previous.get("history", ())) > protected
+            and protected < self.compaction["keep_recent_decisions"] and not self.ablations["no_history_compaction"]
+        ):
+            lean = history_view(memory, None, False, self._history_cache, keep_recent=protected)
+            if lean["bytes"] < previous["bytes"]:
+                fitted_messages, fitted_delivery, fitted_tokens = render(current, lean)
+                if fitted_tokens < actual:
+                    previous = lean
+                    messages, delivery, actual = fitted_messages, fitted_delivery, fitted_tokens
         before_fragment_tokens = actual
         fragment_args = ((latest_query or {}).get("resolved_action") or {}).get("arguments", (latest_query or {}).get("arguments") or {})
         reading = (latest_query or {}).get("tool") == "read_detail" and "fragment_ref" in fragment_args and (last or {}).get("status") == "ok"
@@ -544,17 +558,10 @@ class ContextBuilder:
 
             def measure():
                 """重新序列化实际消息并计入工具模板。"""
-                content = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
                 nonlocal messages, delivery
-                projected_history = previous["messages"]
-                if not self.ablations["no_context_deduplication"]:
-                    projected_history = deduplicate_history_results(projected_history, public, self._history_cache.setdefault("parsed", {}))
-                messages, delivery = conversation_messages(
-                    system, None if self.ablations["no_action_history"] else memory.initial_message,
-                    projected_history, None if self.ablations["no_action_history"] else (latest_query or {}).get("model_message"),
-                    content, previous.get("history_summary", []),
-                )
-                return self.message_counter(messages, tools=declared_tools) if self.message_counter else self.count(canonical({"messages": messages, "tools": declared_tools}))
+                content = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
+                messages, delivery, tokens = render(content, previous)
+                return tokens
 
             if reading:
                 text, saved = fragment_text(preview, fragment_args)
@@ -807,11 +814,11 @@ class ContextBuilder:
         return load_prompt("system").replace("{{component_rules}}", rules).replace("{{state_protocol}}", protocol)
 
     def build_compaction(self, observation, memory, registry, *, result_presenter=None, window_boundary=False, allow_summary_only=False, retry_context=None, target=None, shrink_output_retry=False):
-        """合并累计摘要、已交付的完整消息批次和本批涉及的调查状态。"""
-        original_covered = memory.summaries.get("history", {}).get("count", 0)
-        covered = original_covered
+        """合并累计摘要、可回读动作和本批涉及的正式调查状态。"""
+        covered = memory.summaries.get("history", {}).get("count", 0)
         summaries = memory.summaries.get("history", {}).get("segments", [])
         end = len(memory.queries) - (1 if window_boundary else max(1, self.compaction["keep_recent_decisions_after_compact"]))
+        recent_start = len(memory.queries) - self.compaction["keep_recent_decisions"]
         feedback = None
         if retry_context is not None:
             actions = retry_context["body"]["actions"]
@@ -843,7 +850,17 @@ class ContextBuilder:
         if end <= covered and (not allow_summary_only or not any(row["text"] for row in summaries)):
             return None
         end = max(covered, end)
-        actions = history_view(memory, None, False, self._history_cache)["history"][covered - original_covered : end - original_covered]
+        previous_scope = summaries[-1]["scope"] if summaries else {}
+        keep_continuation_evidence = previous_scope.get("next_action_keeps_evidence", False)
+        continuing = bool(previous_scope.get("next_action_offset"))
+        actions = [
+            summary_action(
+                history_entry(query, index, len(memory.queries)), query,
+                keep_continuation_evidence if continuing and index == covered else index >= recent_start,
+                not self.ablations["no_memory_retrieval"] and query.get("call_id") in memory._query_receipts,
+            )
+            for index, query in enumerate(memory.queries[covered:end], start=covered)
+        ]
         count = len(actions)
         while count or summaries:
             batch = copy.deepcopy(actions[:count])
@@ -872,6 +889,8 @@ class ContextBuilder:
                     ids.add(row.get("case_id", key))
                     if name == "cases":
                         row = {k: row[k] for k in ("case_id", "question", "status") if k in row}
+                    elif name == "notes":
+                        row = memory.ledger.note_view(row, memory)
                     elif name == "alerts":
                         row = {k: row[k] for k in ("alert_id", "case_id", "status", "summary") if k in row}
                     referenced.append((key, name, row))
@@ -928,12 +947,17 @@ class ContextBuilder:
     def _fit_action_fragment(self, body, decision_id, text, start, total, feedback, target):
         """按完整请求预算截取动作前缀，并记录相对原动作的续接位置。"""
         low, high, fitting = 1, len(text), None
+        keep_evidence = body["scope"].get("next_action_keeps_evidence", False) or "delivered_evidence" in body["actions"][0]
         while low <= high:
             length = (low + high) // 2
             stop = start + length
             fragment = {"decision_id": decision_id, "start": start, "end_exclusive": stop,
                         "total": total, "action_json_text": text[:length]}
             scope = {**body["scope"], "next_action_offset": stop if stop < total else 0}
+            if stop < total and keep_evidence:
+                scope["next_action_keeps_evidence"] = True
+            else:
+                scope.pop("next_action_keeps_evidence", None)
             candidate = self.compaction_input({**body, "actions": [fragment], "scope": scope}, feedback, target=target)
             if candidate["serialized_token_count"] <= self.compaction_input_limit:
                 fitting, low = candidate, length + 1
@@ -1013,6 +1037,25 @@ def compact_query_coverage(rows):
     return list(unique.values())
 
 
+def summary_action(action, query, keep_evidence, has_receipt):
+    """沿用实际交付回执，把摘要动作中的聊天副本换成定位及少量近期证据。"""
+    projected = {key: value for key, value in action.items() if key != "messages"}
+    if has_receipt:
+        projected["query_ref"] = query["call_id"]
+    if not keep_evidence or query.get("status") != "ok":
+        return projected
+    for message in query.get("public_messages", ()):
+        if message.get("role") not in {"tool", "user"}:
+            continue
+        observation = json.loads(message["content"]).get("observation", {})
+        records = observation.get("payload", {}).get("records", [])
+        if isinstance(records, list):
+            evidence = [record for record in records if record.get("kind") == "evidence"]
+            if evidence:
+                projected["delivered_evidence"] = evidence
+    return projected
+
+
 def compact_summary_actions(actions):
     """在摘要视图内折叠连续重复拒绝，以及完全相同的证据正文。"""
     grouped = []
@@ -1028,13 +1071,19 @@ def compact_summary_actions(actions):
         else:
             grouped.append(action)
         previous_failure = failure
-    messages = [message for action in grouped for message in action.get("messages", ())]
-    deduplicated = iter(deduplicate_history_results(messages, {}, {}, body_only=True))
-    return [
-        {**action, "messages": [next(deduplicated) for _ in action["messages"]]}
-        if action.get("messages") else action
-        for action in grouped
-    ]
+    seen_evidence = set()
+    for index, action in enumerate(grouped):
+        if "delivered_evidence" not in action:
+            continue
+        retained = []
+        for card in action["delivered_evidence"]:
+            signature = evidence_body_signature(card, body_only=True)
+            if signature is None or signature not in seen_evidence:
+                retained.append(card)
+            if signature is not None:
+                seen_evidence.add(signature)
+        grouped[index] = {**action, "delivered_evidence": retained}
+    return grouped
 
 
 def detector_discovery(memory, observation, registry=None):

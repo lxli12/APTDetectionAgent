@@ -58,7 +58,10 @@ def conversation_messages(system, initial, history, latest, content, summaries=(
         return [{"role": "system", "content": system}, *delivery], delivery
     messages = [{"role": "system", "content": system}, initial]
     if summaries:
-        messages.append({"role": "user", "content": json.dumps({"historical_handoff": list(summaries), "authority": "Historical observations and model assessments only. A saved or submitted judgment is not independent confirmation; current feedback supplies the latest state."}, ensure_ascii=False, separators=(",", ":"))})
+        messages.append({"role": "user", "content": json.dumps({
+            "historical_handoff": list(summaries),
+            "authority": "Scope is a recorded delivery receipt for its named window. Summary text is prior assessment and context. The latest investigation snapshot supplies current cases, tasks, alerts and obligations.",
+        }, ensure_ascii=False, separators=(",", ":"))})
     messages.extend(history)
     if latest:
         messages.append(latest)

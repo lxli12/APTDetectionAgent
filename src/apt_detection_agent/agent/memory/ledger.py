@@ -141,7 +141,8 @@ class InvestigationLedger(dict):
                 "query_ref": row["call_id"], "action": copy.deepcopy(row["action"]),
                 "page": copy.deepcopy(row["page"]),
                 "selection": {key: copy.deepcopy(selection[key]) for key in (
-                    "source_page", "reading_progress", "selected_count", "source_complete", "selection_complete", "source_continuation",
+                    "source_page", "reading_progress", "selected_count", "source_complete", "selection_complete",
+                    "delivery_complete", "resume_selection", "source_continuation", "raw_read",
                 ) if key in selection},
             })
         return rows

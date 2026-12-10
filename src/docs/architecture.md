@@ -48,6 +48,8 @@ API 网络重试在一次模型调用内部完成，复用相同请求，不提�
 
 正常决策消息为首次 system + user，随后按窗内追加 assistant 原生调用与 tool 反馈，tools 独立声明；状态正文固定顺序为 state_mode → environment → scope → investigation → observation（无独立 history 字段，压缩交接通过 historical_handoff 传递）。investigation 内固定为 focus_case → current_task → notes → alerts → related_cases → open_questions → materials → obligations → detector_queries（分页时附 pages）；具体格式与按需读取位置唯一规定在 memory.md。
 
+交接的范围与翻页动作由实际交付账本生成，新窗工作状态由已提交记忆生成，摘要正文用于携带判断依据和待查线索。摘要读取有界动作、回执和近期已交付证据，旧证据按原引用回查。连续失败反馈独立于容量压缩。输入压力下先释放旧工具正文，再用同一预算和分页继续组装。
+
 摘要是独立的历史整理调用，输入固定顺序为 scope → retained_memory → relevant_summaries → actions，不携带正常调查工具目录。输出只包含 summary；程序添加准确范围元数据后保存。展示摘要时范围在前，正文按调查焦点、关键证据、判断修订、执行与覆盖、已提交决策、未决问题、续接位置的顺序交接；无有用内容的段落省略，具体职责见 memory.md，完整提示词在 history_compaction.txt。重点保留反证、失败与修复结果、真正未决的工作及继续调查的前提，不复述全部动作，不把提议写成执行，也不以历史状态覆盖正式记忆。提示词示例不得取自数据集或实验日志。
 
 普通正文保留由 `defaults.context.compaction.keep_recent_decisions` 配置为最近5次交互；摘要后保留由 `keep_recent_decisions_after_compact` 独立配置为1次，超长字段可分段回读；不删除最新工具反馈或正式记忆，也不强制每轮摘要，恢复实验仍使用原冻结值。触发按输入压力和实际历史贡献判断；若压力来自任务、笔记或工具页，处理相应工作集。具体输入输出限额、触发和失败规则统一见 memory.md，不在本文件维护第二份默认值。
