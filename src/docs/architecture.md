@@ -115,4 +115,4 @@ Memory 的持久状态与 Context 的候选投影分离，交付后才提交展�
 
 `agent/memory/ledger.py` 管实际交付覆盖、案件变更索引、义务生命周期和裁决缓存；不负责判定恶意。`agent/reviewer_agent.py` 执行案件处置复核，可通过 `no_reviewer_agent` 消融；`prompts/case_disposition.txt` 定义通用处置职责和响应要求。`agent/agent.py` 在普通事务提交和工具执行前调用 `ReviewerAgent`，复核正式良性结案及切窗时本轮有非告警变化的未关闭案件（纯告警变更沿用工具合同）；空切窗也经过同一入口。`environment/event_store.py` 保存独立 case_disposition 输入、响应和全部生成尝试，模型用量单列到 case_disposition。
 
-先预演嵌套更新，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 reviewer_agent 与主模型配置，不引入独立比例或阻断次数阈值。
+先按操作顺序暂存本批涉及的记录，再检查动作义务、复核处置，最后提交与推进；拒绝时普通事务不写入，独立义务保留。不会新增逐节点模型调用或自动展开所有目录。复核预算和生成重试复用当前 reviewer_agent 与主模型配置，不引入独立比例或阻断次数阈值。

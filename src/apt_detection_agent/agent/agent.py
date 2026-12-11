@@ -292,6 +292,14 @@ class APTDetectionAgent:
                 raise
             memory.record_display({**context["display_receipt"], "context_path": str(recorder.active_path.resolve())})
             env.record_display({**context["display_receipt"]["environment"], "presented_pages": memory.presented_pages})
+            page = context["display_receipt"]["observation"].get("page") or {}
+            raw_result = observation.get("last_result") or {}
+            raw_page = raw_result.get("page") or {}
+            if {"start", "end", "total"} <= raw_page.keys():
+                projected = context["display_receipt"]["observation"].get("payload", {})
+                deferred = page.get("records_deferred") or any(isinstance(projected.get(key), dict) and "read" in projected[key] for key in ("distribution", "records", "scores"))
+                shown = f"{page['start']}–{page['end']}/{page.get('total', '?')}" if {"start", "end"} <= page.keys() and not deferred else "正文未交付" if deferred else "无成员范围"
+                logger.info("%s｜后台取出 %s–%s/%s (%s)｜实际交付 %s (%s)", raw_result.get("call_id"), raw_page["start"], raw_page["end"], raw_page["total"], raw_page.get("unit", ""), shown, page.get("unit", ""))
             policy_seconds = time.perf_counter() - policy_started
             response = output.decision
             policy_meta = output.usage

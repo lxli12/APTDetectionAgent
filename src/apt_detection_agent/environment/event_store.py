@@ -142,14 +142,12 @@ class EventRecorder:
                 saved = {key: copy.deepcopy(value) for key, value in payload.items() if key != "context"}
                 saved["context"] = {
                     key: copy.deepcopy(source[key])
-                    for key in ("serialized_token_count", "token_budget", "max_output_tokens", "purpose")
+                    for key in ("serialized_token_count", "token_budget", "max_output_tokens", "purpose", "thinking")
                     if key in source
                 }
                 context = saved["context"]
-                if source.get("purpose"):
-                    for key in ("decision_schema", "thinking"):
-                        if key in source:
-                            context[key] = copy.deepcopy(source[key])
+                if source.get("purpose") and "decision_schema" in source:
+                    context["decision_schema"] = copy.deepcopy(source["decision_schema"])
                 context["message_refs"] = [self._share_message(message) for message in source["messages"]]
                 if "tools" in source:
                     context["tools_ref"] = self._share(source["tools"])

@@ -181,22 +181,24 @@ models:
     policy: &qwen35_policy
       <<: *local_policy
       base_model_path: '@models.qwen35_27b'
-      # Qwen 系列统一采样参数；总容量与输出预算由 Agent 派生。
-      temperature: 0.6
-      generation_options:
-        top_p: 0.95
-        top_k: 20
+      # 对比模型的 T、top_p、top_k 从 agent.yaml 装配；此处只保留家族附加参数。
+      generation_options: &qwen35_extra
         min_p: 0.0
         presence_penalty: 1.5
         repetition_penalty: 1.0
-      non_thinking_generation_options:
-        temperature: 0.0
-        top_p: 0.95
   qwen3.8-27b:
     <<: *local_model
     policy:
       <<: *qwen35_policy
       base_model_path: '@models.qwen38_27b'
+      # 非本轮对比模型保留原来的两种模式设置。
+      generation_options: &other_qwen_sampling
+        <<: *qwen35_extra
+        top_p: 0.95
+        top_k: 20
+      non_thinking_generation_options: &other_qwen_direct
+        temperature: 0.0
+        top_p: 0.95
       # 本地模板原生思考档位；项目默认取中档 medium，不伪造 high。
       reasoning_effort_levels: [low, medium, xhigh]
     context:
@@ -216,6 +218,8 @@ models:
     policy:
       <<: *qwen35_policy
       base_model_path: '@models.qwen35_4b'
+      generation_options: *other_qwen_sampling
+      non_thinking_generation_options: *other_qwen_direct
   # OpenAI开源MoE模型；对话格式由vLLM内置harmony编码，不经本地jinja模板。
   gpt-oss-20b:
     <<: *local_model

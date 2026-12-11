@@ -26,6 +26,12 @@ defaults:
   generation:
     # 模型采样温度；本地同时用于采样分布与对数概率计算，支持范围遵循后端。
     temperature: 0.6
+    # 本地 9B、27B 与 Gemma 对比实验的共同截断参数，两种思考模式相同。
+    comparison_sampling: {top_p: 0.95, top_k: 20}
+    # Gemma 主调查遇到已验证的短周期连续重复时终止当前生成。
+    gemma_repeat_count: 8
+    # 工具参数单独配置；未启用时仅接受服务端重复终止与已有输出限额。
+    gemma_argument_repeat_count: null
   # 精确读取与回读使用各自分页大小；filter-agent语义筛选把这些条数用作底层读取块，按token容量合并候选页。
   tool_limits:
     query_detector:

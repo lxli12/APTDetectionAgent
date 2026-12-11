@@ -88,7 +88,7 @@ def build_positive_windows(partition, attacks, starts, ends, windows, source):
             raw = sorted(node.removeprefix("node:") for node in nodes)
             relations = list(source["relations"])
             rows = connection.execute(
-                sql, [raw, starts[campaign], ends[campaign], relations, raw, starts[campaign], ends[campaign], relations]
+                sql, [raw, starts[campaign], ends[campaign], relations, starts[campaign], ends[campaign], relations]
             ).fetchall()
             positive, outside = defaultdict(set), set()
             for uuid, timestamp in rows:

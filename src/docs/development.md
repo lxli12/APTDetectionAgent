@@ -1064,7 +1064,7 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 ### 2026-12-08 上下文压缩回归
 
-本地修正普通正文保留5次、窗内摘要后保护1次（用户确认），旧成功工具正文改为可回读目录，完全一致的EV/ANOM正文只保留一份，不删除原生调用或原始交付。软触发只使用最终实际输入，无新历史不重压旧摘要，同一步硬压缩后不再追加软压缩；首次装页在真实计数后满足既有input_fill_ratio。事务预演复制queries容器不再使不可变历史缓存反复失效。
+本地修正普通正文保留5次、窗内摘要后保护1次（用户确认），旧成功工具正文改为可回读目录，完全一致的EV/ANOM正文只保留一份，不删除原生调用或原始交付。软触发只使用最终实际输入，无新历史不重压旧摘要，同一步硬压缩后不再追加软压缩；首次装页在真实计数后满足既有input_fill_ratio。
 
 验证：32项上下文工程检查、96项现有调查回归通过；使用下载到指定development目录的35B tokenizer与官方模板，对35B 177次、9B 101次冻结请求全部精确复现原始token数。只改变历史投影，最新消息及原生调用配对不变：35B最大单请求减少57,450 token，9B最大减少76,659 token。35B快照共有30次摘要，其中18次跨窗交接、12次窗内压力触发，7组只隔一次决策。真实大页隔离分页回归保留原候选和续页定位。
 
@@ -1072,10 +1072,10 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 ### 2026-12-08 提示词精简与三模型新调查
 
-本轮仅精简提示词、工具及字段说明，不新增执行校验、判断阈值、工具字段或编排机制。沿用当前消息、事务、告警复核和 disposition 合同。system 明确观察、解释、提交状态的区别；检测器原始分数按各自定义和校准解释，不跨量纲排列恶意程度；未知保持未决，良性与恶意解释均需适合已观测序列。问题描述具体到对象、时间、未决区别和可取得的观察，note 随同一发现的证据变化修订。
+本轮仅精简提示词、工具及字段说明，不新增执行校验、判断阈值、工具字段或编排机制。沿用调查消息、记忆事务和案件处置复核合同。system 明确观察、解释、提交状态的区别；检测器原始分数按各自定义和校准解释，不跨量纲排列恶意程度；未知保持未决，良性与恶意解释均需适合已观测序列。问题描述具体到对象、时间、未决区别和可取得的观察，note 随同一发现的证据变化修订。
 
 告警与 disposition reviewer 审查提交理由及覆盖是否充分，不替调查者形成最终节点预测或案件标签；保留原 allow/needs_evidence、assessment、issues、corrections、followups 和 obligations 输出消费语义。摘要保留来源范围、反证、修订原因、真实执行/提交状态、完整续页动作和未决问题；不把候选交付改写为逐实体调查。参考 DeepSeek 历史第9窗记录的通用结构：明确覆盖和时序、区分参与作用、列明未观察环节，并随新证据更新；不复制其实验实体、指标、结论或标签进入提示词。
 
 官方依据：[Anthropic Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) 的 The anatomy of effective context／Compaction，要求简明职责、恰当抽象层次和高信息密度上下文，避免不断堆积特例；[Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 的工具描述与有效返回机制；[OpenAI A practical guide to building agents](https://openai.com/business/guides-and-resources/a-practical-guide-to-building-ai-agents/) 的 Configuring instructions，强调明确动作、依据已有流程及处理缺失信息。本项目复用其指导结构，不引入框架或复制示例业务。
 
-以本轮开始时的工作区为基线，system 英文词数1966→883、alert_review 1526→674、history_compaction 901→543、case_disposition 759→477；词数不是实际模板token。现有工作区包含已进行的覆盖账本与 disposition 改动，全部保留并随本轮提交；本轮不将历史冻结版本的行为直接当作最新源码效果。
+以本轮开始时的工作区为基线，system 英文词数1966→883、history_compaction 901→543、case_disposition 759→477；词数不是实际模板token。现有工作区包含已进行的覆盖账本与 disposition 改动，全部保留并随本轮提交；本轮不将历史冻结版本的行为直接当作最新源码效果。

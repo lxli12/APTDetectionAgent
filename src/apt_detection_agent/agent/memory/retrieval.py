@@ -1,6 +1,6 @@
 """维护显式调查焦点、记忆搜索及可恢复的冻结分页。"""
 
-from apt_detection_agent.environment.tools.interface import detail_arguments
+from apt_detection_agent.environment.tools.interface import detail_arguments, fragment_coverage_key
 import copy
 import json
 import re
@@ -8,7 +8,7 @@ import sqlite3
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, case_view, model_view
 from apt_detection_agent.environment.tools.feedback import PublicValidationError
-from apt_detection_agent.environment.tools.registry import restore_page_arguments
+from apt_detection_agent.environment.tools.registry import invalid_cursor, restore_page_arguments
 from apt_detection_agent.environment.tools.interface import parse_page_token
 from apt_detection_agent.utils.configuration import agent_defaults
 from apt_detection_agent.utils.storage import canonical, digest
@@ -151,11 +151,23 @@ def read_memory(self, arguments, size=None):
     """按操作读取记忆或执行 BM25 搜索，续页复用原冻结结果。"""
     size = agent_defaults()["tool_limits"]["read_memory"]["memory_entries_per_page"] if size is None else size
     if "fragment_ref" in arguments:
-        text, _ = fragment_text(self, arguments)
-        return {"records": [], "fragment": {"total": len(text), **arguments}}
+        text, saved = fragment_text(self, arguments)
+        fragment = {"total": len(text), **arguments}
+        key = fragment_coverage_key(arguments["fragment_ref"], arguments.get("path", []))
+        intervals = self.presented_pages.get(key, ())
+        if any(first <= arguments.get("offset", 0) and end >= len(text) for first, end in intervals):
+            fragment["reused"] = True
+            value = saved["fragment"]
+            if not arguments.get("path") and isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict) and intervals[0] == [0, len(text)]:
+                card = value[0]
+                if card.get("record_id"):
+                    fragment["record_id"] = card["record_id"]
+                    fragment["source_page"] = card.get("page") or {}
+        return {"records": [], "fragment": fragment}
     arguments = restore_page_arguments(arguments, self.query_pages, "read_memory")
     offset = 0
     if arguments.get("page_token"):
+        saved = None
         try:
             identity, position = parse_page_token(arguments["page_token"])
             saved = self.query_pages[identity]
@@ -166,7 +178,7 @@ def read_memory(self, arguments, size=None):
             offset = position
             return memory_page(self, identity, offset, size)
         except (ValueError, KeyError, TypeError, AttributeError):
-            raise PublicValidationError("invalid_memory_page_token: use next_page_token from the previous result") from None
+            raise invalid_cursor(saved) from None
     identity = f"M{len(self.query_pages) + 1:06d}"
     if arguments["operation"] == "cases":
         rows = [case_view(c) for c in self.cases.values() if not c["status"].startswith("closed_")]

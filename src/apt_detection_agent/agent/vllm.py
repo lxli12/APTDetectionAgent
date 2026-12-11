@@ -110,6 +110,10 @@ class VLLMPolicy(APIClient):
             (tokenizer.convert_tokens_to_ids(GEMMA_TOOL_START), tokenizer.convert_tokens_to_ids(GEMMA_TOOL_END))
             if getattr(model_config, "model_type", None) in GEMMA_MODEL_TYPES else None
         )
+        if self.gemma_tool_tokens:
+            self.gemma_repeat_count = options.get("gemma_repeat_count", agent_defaults()["generation"]["gemma_repeat_count"])
+            self.argument_repeat_count = options.get("gemma_argument_repeat_count")
+            self.argument_repeat = tuple(tokenizer.encode("-0000", add_special_tokens=False)) * self.argument_repeat_count if self.argument_repeat_count else ()
         reference = local_policy_reference(Path(options["base_model_path"]).resolve(), options.get("adapter_path"))
         if options.get("policy_ref") and options["policy_ref"] != reference:
             raise ValueError("INVALID_ARGUMENT: inference model paths differ from the frozen policy.")
@@ -140,6 +144,7 @@ class VLLMPolicy(APIClient):
             "backend": "vllm",
             "backend_version": self.backend_version,
             "service": self.settings.model_dump(),
+            **({"gemma_repeat_count": self.gemma_repeat_count, "gemma_argument_repeat_count": self.argument_repeat_count} if self.gemma_tool_tokens else {}),
             "dtype": options["dtype"],
             "context_window": self.capacity,
             "chat_template_kwargs": self.template_kwargs,
@@ -234,6 +239,9 @@ class VLLMPolicy(APIClient):
                 record = next((row for row in records if row["id"] == self.wire_model), None)
                 if record is None or record.get("max_model_len", 0) < self.capacity:
                     raise ValueError("vLLM service model name or capacity differs from the frozen configuration")
+                if self.external and self.gemma_tool_tokens:
+                    with urllib.request.urlopen(self.base_url.rsplit("/v1", 1)[0] + "/version", timeout=1) as response:
+                        self.backend_version = self.policy_ref["backend_version"] = json.load(response)["version"]
                 logger.info("vLLM服务就绪；正在装配调查环境")
                 return
             except (URLError, TimeoutError):
@@ -267,6 +275,11 @@ class VLLMPolicy(APIClient):
         for attempt in range(self.retry_limit + 1):
             # 重试用确定性的递增种子；首次仍是实验种子，避免同一请求复现坏消息头。
             payload = vllm_payload(context, self.wire_model, self.temperature, self.max_tokens, self.template_kwargs, SEED + attempt, self.stop_token_ids, self.generation_options, self.non_thinking_generation_options)
+            argument_guard = None
+            if self.gemma_tool_tokens and payload.get("tools"):
+                payload["repetition_detection"] = {"min_pattern_size": 4, "max_pattern_size": 4, "min_count": self.gemma_repeat_count}
+                if self.argument_repeat:
+                    argument_guard = (*self.gemma_tool_tokens, self.argument_repeat)
             self.request_index += 1
             request = urllib.request.Request(
                 self.base_url + "/chat/completions",
@@ -278,7 +291,7 @@ class VLLMPolicy(APIClient):
             try:
                 with urllib.request.urlopen(request, timeout=self.request_timeout_seconds) as response:
                     tool_start_id = self.tool_parser.tool_call_start_token_id if self.tool_parser is not None else (self.gemma_tool_tokens or (None,))[0]
-                    body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=tool_start_id)
+                    body, timing = receive_vllm_stream(response, self.settings.progress_interval_seconds, request_started_at=request_started_at, tool_start_id=tool_start_id, argument_guard=argument_guard)
             except HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
                 failure = {"http_status": exc.code, "body_text": detail, "attempt": attempt + 1, "retry_after": exc.headers.get("retry-after")}
@@ -332,6 +345,10 @@ class VLLMPolicy(APIClient):
 
     def _gemma_tool_failure(self, choice, ids, output_tokens, limit, decision):
         """区分完整工具调用和在输出上限被服务提前解析的工具前缀。"""
+        if choice.get("stop_reason") == "argument_repetition":
+            return "argument_repetition"
+        if choice.get("finish_reason") == "repetition" or choice.get("stop_reason") == "repetition_detected":
+            return "generation_repetition"
         start, end = self.gemma_tool_tokens
         if choice.get("finish_reason") == "tool_calls" and max(len(ids), output_tokens or 0) >= limit:
             if start in ids and end not in ids and choice.get("stop_reason") not in (end, GEMMA_TOOL_END):

@@ -56,6 +56,30 @@ class GenerationMetrics:
         }
 
 
+class GemmaGenerationMetrics(GenerationMetrics):
+    """按 Gemma 的通道标记计数，支持工具前重新进入思考通道。"""
+
+    def __init__(self, thinking, tokenizer):
+        """当前模板只在启用思考时预开通道，工具内容一律归回答。"""
+        super().__init__(thinking, ())
+        self.open_id = tokenizer.convert_tokens_to_ids("<|channel>")
+        self.close_id = tokenizer.convert_tokens_to_ids("<channel|>")
+        self.tool_id = tokenizer.convert_tokens_to_ids(GEMMA_TOOL_START)
+        self.in_thought = thinking
+
+    def observe(self, token_ids):
+        """通道标记归入思考，工具起始标记归入回答。"""
+        self.output_tokens += len(token_ids)
+        for token in token_ids:
+            if token == self.tool_id:
+                self.in_thought = False
+            elif token == self.open_id:
+                self.in_thought = True
+            self.thinking_tokens += int(self.in_thought)
+            if token == self.close_id:
+                self.in_thought = False
+
+
 class HarmonyGenerationMetrics:
     """按harmony通道标头统计思考与回答，分析通道内容计入思考。"""
 
@@ -104,7 +128,7 @@ def generation_metrics(tokenizer, model_config, thinking):
         names = ("analysis", "<|end|>", "<|message|>")
         return HarmonyGenerationMetrics(*(tokenizer.convert_tokens_to_ids(name) for name in names))
     if getattr(model_config, "model_type", None) in GEMMA_MODEL_TYPES:
-        return GenerationMetrics(thinking, (tokenizer.convert_tokens_to_ids("<channel|>"),), (tokenizer.convert_tokens_to_ids(GEMMA_TOOL_START),))
+        return GemmaGenerationMetrics(thinking, tokenizer)
     return GenerationMetrics(thinking, tokenizer.encode("</think>", add_special_tokens=False), tokenizer.encode("<tool_call>", add_special_tokens=False))
 
 def tool_argument_messages(messages, *, serialized=False):

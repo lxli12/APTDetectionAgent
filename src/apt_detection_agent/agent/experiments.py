@@ -13,6 +13,9 @@ import yaml
 from apt_detection_agent.utils.configuration import SEED, TEST_PARTITIONS, TRAIN_PARTITIONS, agent_defaults, context_settings, load_yaml, merge, project_paths, agent_root, resolve_root_paths, MODELS_CONFIG, model_registry, context_budgets, ablation_settings
 from apt_detection_agent.utils.storage import digest, file_hash, path_component, local_policy_reference
 
+COMPARISON_MODELS = {"gemma-4-12b-it", "qwen3.5-9b", "qwen3.5-27b"}
+
+
 class Variant(BaseModel):
     """描述策略与消融组合及其固定资源。"""
 
@@ -81,9 +84,19 @@ def model_settings(config, model_name, models_config=None):
     settings["context"] = context_settings(settings.get("context"))
     # 通用生成默认值必须进入实际 policy 配置，而非只保留在准备阶段。
     local = settings["policy"]["kind"] == "local"
+    if local and model_name.lower() in COMPARISON_MODELS:
+        policy = settings["policy"]
+        policy["temperature"] = settings["generation"]["temperature"]
+        shared = settings["generation"]["comparison_sampling"]
+        policy.setdefault("generation_options", {}).update(shared)
+        overrides = policy.get("non_thinking_generation_options", {})
+        policy["non_thinking_generation_options"] = {k: v for k, v in overrides.items() if k not in shared and k != "temperature"}
     if not local:
         settings["policy"] = merge(settings["api"], settings["policy"])
     generation_fields = {"temperature": "temperature"}
+    if local and (settings["policy"].get("vllm") or {}).get("tool_call_parser") == "gemma4":
+        for key in ("gemma_repeat_count", "gemma_argument_repeat_count"):
+            generation_fields[key] = key
     for source, target in generation_fields.items():
         settings["policy"].setdefault(target, settings["generation"][source])
     settings["policy"]["max_tokens"] = context_budgets(settings["context"])["max_output_tokens"]
@@ -152,6 +165,10 @@ def apply_setting_overrides(settings, assignments):
         if parts[-1] not in target:
             raise ValueError("unknown configuration key: " + key)
         target[parts[-1]] = yaml.safe_load(value)
+        if parts[:2] == ["generation", "comparison_sampling"] and len(parts) == 3:
+            if settings.get("model_name", "").lower() not in COMPARISON_MODELS:
+                raise ValueError("comparison sampling does not apply to this model: " + key)
+            settings["policy"]["generation_options"][parts[-1]] = target[parts[-1]]
         if len(parts) == 2 and parts[0] == "generation":
             if parts[1] not in generation_fields:
                 raise ValueError("generation option does not apply to this policy: " + key)

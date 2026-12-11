@@ -2,7 +2,7 @@
 
 from .detector import anomaly_view
 from .graph import group_page, evidence_result
-from .interface import parse_page_token, result_page
+from .interface import detail_arguments, parse_page_token, result_page
 from .feedback import PublicValidationError, ContractError
 from apt_detection_agent.preprocessing.events import event_view
 from apt_detection_agent.agent.memory.records import evidence_view, material_member
@@ -17,6 +17,24 @@ def read_detail(env, call, call_id):
         return group_page(env, call, call_id, a["result_ref"], env._page_token(a))
     if "fragment_ref" in a:
         payload = env.memory_reader(a)
+        total = payload["fragment"]["total"]
+        start = a.get("offset", 0)
+        if payload["fragment"].pop("reused", False):
+            previous = env.last_result
+            last = ((previous.payload.get("fragment") or previous.page) if previous is not None else {})
+            same = last.get("fragment_ref") == a["fragment_ref"] and last.get("path", []) == a.get("path", []) and last.get("offset", 0) == start
+            page = {"reused": True, "unit": "fragment_characters", **a, "offset": start, "end_exclusive": total}
+            record = payload["fragment"].pop("record_id", None)
+            source = payload["fragment"].pop("source_page", {})
+            if record:
+                page["record_id"] = record
+                token = source.get("next_page_token")
+                if token and source.get("continuation_tool") == "read_detail":
+                    identity, offset = parse_page_token(token)
+                    descriptor = env.page_queries.get(identity, {})
+                    if descriptor.get("tool_name") == "read_detail" and offset in descriptor.get("issued_offsets", ()):
+                        page["next_read"] = {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": token})}
+            return ({"records": []} if same else payload), page, [], []
         return payload, {"next_page_token": None, "truncated": False}, [], []
     if "member" in a:
         card = env.evidence.get(a["record_ids"][0])
@@ -57,6 +75,11 @@ def read_detail(env, call, call_id):
             cards.extend(ev_payload["records"])
     token = env._page_token(a, offset + limit) if more else None
     page = {"next_page_token": token, "truncated": more}
+    if len(a["record_ids"]) == 1 and cards:
+        member_page = cards[0]["page"]
+        total = member_page["total"] if raw["kind"] == "anomaly" else len(raw["observation"].get(member_page["unit"], ()))
+        page.update(unit=member_page["unit"], start=offset + 1 if total > offset else 0,
+                    end=min(offset + limit, total), total=total)
     if token:
         page["next_read"] = {"tool_name": "read_detail", "arguments": {"ref": {"kind": "page", "id": token}}}
     return {"records": cards}, page, evidence, []

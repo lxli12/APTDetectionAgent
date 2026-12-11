@@ -111,7 +111,10 @@ def process_overview(env, call, call_id):
                 env.observed_nodes.update(row["node_uuid"] for row in entry["preview"])
         saved["overview"] = overview
     overview = saved["overview"]
-    payload, page, cards, anomalies = group_page(env, call, call_id, overview["flow_distribution"]["result_ref"])
+    ref = overview["flow_distribution"]["result_ref"]
+    if "overview:" + ref in env.presented_pages:
+        return {"records": []}, {"reused": True, "result_ref": ref, "overview_read": overview["flow_distribution"]["read"]}, [], []
+    payload, page, cards, anomalies = group_page(env, call, call_id, ref)
     return {**payload, "overview": overview}, page, cards, anomalies
 
 
@@ -153,6 +156,8 @@ def flow_peers(env, call, call_id):
         members = activity_members(env, env.adapter.batch_activity(env.query_visible, interval, seeds), peer_kind="subject") if seeds else []
         saved["peers"] = (freeze_group(env, call_id, "peers", next(iter(seeds)), interval, members, "flow_peers")
                           if seeds else {"nodes": 0, "events": 0})
+        if seeds and "node_uuid" not in args:
+            env.overview_groups[call_id + "/peers"]["source_subject"] = f"{args['dst_addr']}:{args['dst_port']}"
     return {"records": [], "peers": saved["peers"], "query_range": interval}, {"truncated": False, "next_page_token": None}, [], []
 
 
@@ -181,7 +186,7 @@ def query_event_page(env, call, call_id):
         displayed = env.presented_pages.get(identity)
         # 只复用覆盖完整的页；预算裁剪后的部分交付仍可按原查询读取。
         if displayed is not None and (saved["total"] == 0 or any(first <= offset + 1 and last >= end for first, last in displayed)):
-            page = {"reused": True, "query_id": identity, "truncated": end < saved["total"]}
+            page = {"reused": True, "query_id": identity, "unit": "events", "start": offset + 1 if end > offset else 0, "end": end, "total": saved["total"], "truncated": end < saved["total"]}
             if page["truncated"]:
                 token = env._page_token(a, end)
                 page["next_page_token"] = token
@@ -258,8 +263,9 @@ def group_page(env, call, call_id, ref, offset=0):
     env.query_visible = Visibility(source["visible_until"])
     env.query_sequence = source["sequence"]
     token = env._page_token(args, offset, "read_detail")
-    page = {"query_id": parse_page_token(token)[0], "unit": "source_members", "next_page_token": None, "total": len(members), "start": offset + 1 if shown else 0,
-            "end": end, "truncated": end < len(members), "result_ref": ref,
+    source["page_query_id"] = parse_page_token(token)[0]
+    page = {"query_id": source["page_query_id"], "unit": "source_members", "next_page_token": None, "total": len(members), "start": offset + 1 if shown else 0,
+            "end": end, "truncated": end < len(members), "result_ref": ref, "source_subject": source.get("source_subject", source["node_uuid"]),
             "reread": {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": token})}}
     if page["truncated"]:
         cursor = env._page_token(args, end, "read_detail")

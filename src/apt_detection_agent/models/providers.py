@@ -57,12 +57,13 @@ def vllm_payload(context, model, temperature, max_tokens, options, seed, stop_to
     }
 
 
-def receive_vllm_stream(response, progress_interval=None, *, request_started_at=None, tool_start_id=None):
+def receive_vllm_stream(response, progress_interval=None, *, request_started_at=None, tool_start_id=None, argument_guard=None):
     """合并SSE并按客户端到达时间分段，首token等待从发出HTTP请求前起算。"""
     content, reasoning, calls, token_ids = [], [], {}, []
     body = {"choices": [{"message": {"role": "assistant"}, "finish_reason": None}]}
     first = first_content = last_output = None
     completed = False
+    inside_tool = False
     started = last_report = time.perf_counter()
     request_started_at = started if request_started_at is None else request_started_at
     reported = False
@@ -114,6 +115,22 @@ def receive_vllm_stream(response, progress_interval=None, *, request_started_at=
                     body["choices"][0]["finish_reason"] = choice["finish_reason"]
                 if choice.get("stop_reason") is not None:
                     body["choices"][0]["stop_reason"] = choice["stop_reason"]
+                if argument_guard and fragment_ids:
+                    opening, closing, pattern = argument_guard
+                    begin = len(token_ids) - len(fragment_ids)
+                    for pos in range(begin, len(token_ids)):
+                        token = token_ids[pos]
+                        if token == opening or token == closing:
+                            inside_tool = token == opening
+                        elif inside_tool and token == pattern[-1] and tuple(token_ids[pos + 1 - len(pattern):pos + 1]) == pattern:
+                            body["choices"][0].update(finish_reason="repetition", stop_reason="argument_repetition")
+                            body.setdefault("usage", {})["completion_tokens"] = len(token_ids)
+                            completed = True
+                            break
+                if completed:
+                    break
+            if completed:
+                break
     except KeyboardInterrupt as exc:
         exc.partial_response = {"reasoning_content": "".join(reasoning), "content": "".join(content), "tool_calls": list(calls.values())}
         raise

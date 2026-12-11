@@ -84,7 +84,7 @@ def update_case(memory, case, operation, a, env):
         if a["outcome"] == "malicious":
             blockers = memory.ledger.blockers(env.visible_until, {cid})
             if blockers:
-                public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
+                public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "source_subject", "page_scope", "next_action", "raw_read") if key in row} for row in blockers]
                 raise PublicValidationError(
                     f'STATE_CONFLICT: case "{cid}" has open action obligations {public}; '
                     f'Execute the listed bounded actions before closing as "{a["outcome"]}", or close as "inconclusive" to defer them.'

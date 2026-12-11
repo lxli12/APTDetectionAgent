@@ -107,7 +107,7 @@ def format_tool_name(name, arguments, result=None, window=None, repeated=False):
     if arguments.get("page_token"):
         details.append("续页")
         if page.get("start") is not None and page.get("end") is not None:
-            details.append(f"{page['start']}–{page['end']}" + (f"/{page['total']}" if page.get("total") is not None else ""))
+            details.append(f"后台取出 {page['start']}–{page['end']}" + (f"/{page['total']}" if page.get("total") is not None else ""))
         else:
             details.append(str(arguments["page_token"]))
     else:

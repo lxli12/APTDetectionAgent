@@ -23,9 +23,9 @@ from apt_detection_agent.detectors.artifacts import iter_visible_rows, load_depl
 from apt_detection_agent.detectors.configuration import load_config
 from apt_detection_agent.detectors.service import FrozenDetectorRegistry, load_backends, load_public_registry
 from apt_detection_agent.environment.event_store import DetectorWindowStore
-from apt_detection_agent.environment.tools.feedback import ContractError, FeedbackText, PublicValidationError, is_contract_error, public_validation_error, action_feedback
+from apt_detection_agent.environment.tools.feedback import ContractError, FeedbackText, PublicValidationError, is_contract_error, public_validation_error, action_feedback, reused_fragment_feedback
 from apt_detection_agent.environment.tools.interface import PreparedToolCall, ToolCall, ToolResult, parse_page_token, resolve_detail
-from apt_detection_agent.environment.tools.registry import default_registry, restore_page_arguments
+from apt_detection_agent.environment.tools.registry import default_registry, invalid_cursor, restore_page_arguments
 from apt_detection_agent.environment.windows import EpisodeTask, SourceCalendar, Visibility, task_inputs, verify_timing_evidence
 from apt_detection_agent.preprocessing.dataset import DatasetAdapter, public_platform
 from apt_detection_agent.preprocessing.events import source_relations
@@ -804,7 +804,11 @@ class APTStreamEnv:
             self.invalid_streak += 1
         selection_feedback = (result.payload.get("selection") or {}).get("feedback") or {}
         success_feedback = FeedbackText("RESULT_REUSED", selection_feedback["message"]) if selection_feedback.get("code") == "RESULT_REUSED" else "OK: tool execution completed."
-        if result.page.get("reused"):
+        if result.page.get("reused") and result.page.get("overview_read"):
+            success_feedback = FeedbackText("RESULT_REUSED", "The same process overview and its first distribution page were already displayed. Use the original group's read_detail action for members, or change the query scope. Distribution reference: " + canonical(result.page["overview_read"]))
+        elif result.page.get("reused") and result.page.get("unit") == "fragment_characters":
+            success_feedback = reused_fragment_feedback(result.page)
+        elif result.page.get("reused"):
             next_read = result.page.get("next_read")
             message = "This frozen timeline page was already displayed. No new events were read. "
             message += (
@@ -1018,6 +1022,8 @@ class APTStreamEnv:
         if (name == "read_memory" and arguments.get("operation") != "evidence") or (name == "read_detail" and "fragment_ref" in arguments):
             return shown  # 记忆页由其控制器持有的冻结结果处理。
 
+        display_receipt = {}
+
         def project(env, call, call_id):
             """裁剪当前展示页并为剩余证据生成继续读取游标。"""
             if page.get("result_ref") in env.overview_groups:
@@ -1067,21 +1073,35 @@ class APTStreamEnv:
                         member_page["continuation_tool"] = "read_detail"
                     view.pop("coverage", None)
                     records[index] = view
-                    if len(records) == 1 and name != "read_detail" and page.get("start"):
-                        page["end"] = page["start"] + limit - 1
+                    if name == "read_detail" and arguments.get("record_ids") == [record["record_id"]] and page.get("start"):
+                        cursor = member_page.get("next_page_token")
+                        page.update(end=offset + limit, truncated=bool(cursor), next_page_token=cursor)
+                    elif len(records) == 1 and page.get("start") and page.get("unit") == member_page["unit"]:
+                        end = page["start"] + limit - 1
+                        cursor = env._page_token(arguments, end, name)
+                        if member_page["unit"] == "events" and name in {"query_entity_events", "read_audit_events"}:
+                            event = view["observation"]["events"][-1]
+                            display_receipt["event_cursor"] = (parse_page_token(cursor)[0], str(end), (event["event_ns"], event["event_id"]))
+                        page.update(end=end, next_page_token=cursor, truncated=True)
             return shown
 
         preview = copy.copy(self)
         preview.page_queries = ChainMap({}, self.page_queries)
         preview.page_keys = ChainMap({}, self.page_keys)
         result = preview.execute_query(ToolCall(**action), "context_projection", project)
-        result["_display_receipt"] = {"query_pages": preview.page_queries.maps[0], "page_keys": preview.page_keys.maps[0]}
+        result["_display_receipt"] = {**display_receipt, "query_pages": preview.page_queries.maps[0], "page_keys": preview.page_keys.maps[0]}
         return result
 
     def record_display(self, receipt):
         """提交续读位置并读取调查记忆的已交付覆盖。"""
         self.page_queries.update(receipt.get("query_pages", {}))
         self.page_keys.update(receipt.get("page_keys", {}))
+        if receipt.get("event_cursor"):
+            identity, end, boundary = receipt["event_cursor"]
+            self.page_queries[identity].setdefault("cursors", {})[end] = boundary
+        navigation = receipt.get("page_navigation")
+        if navigation and navigation[0] in self.page_queries:
+            self.page_queries[navigation[0]]["last_displayed_page"] = navigation[1]
         self.presented_pages = receipt.get("presented_pages", {})
 
     def _advance_window(self):
@@ -1126,6 +1146,7 @@ class APTStreamEnv:
         """使用短查询编号复用冻结参数，保留工具与已发放偏移约束。"""
         query = {k: v for k, v in args.items() if k != "page_token"}
         if args.get("page_token"):
+            descriptor = None
             try:
                 identity, position = parse_page_token(args["page_token"])
                 descriptor = self.page_queries[identity]
@@ -1136,7 +1157,7 @@ class APTStreamEnv:
                 ):
                     raise ValueError()
             except (ValueError, KeyError, TypeError, AttributeError):
-                raise ContractError("invalid_page_token") from None
+                raise invalid_cursor(descriptor) from None
             if offset is None:
                 return position
         elif offset is None:

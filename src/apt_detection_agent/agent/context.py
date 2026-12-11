@@ -12,7 +12,7 @@ from apt_detection_agent.agent.interface import Formatter
 from apt_detection_agent.agent.memory.records import model_view
 from apt_detection_agent.agent.memory.retrieval import Scheduler, current_task, fragment_read, fragment_text, freeze_fragment
 from apt_detection_agent.agent.reviewer_agent import ReviewerAgentConfig
-from apt_detection_agent.environment.tools.interface import detail_arguments, model_schema
+from apt_detection_agent.environment.tools.interface import fragment_coverage_key, detail_arguments, describe_page, model_schema, parse_page_token
 from apt_detection_agent.environment.tools.registry import MEMORY_TOOLS, model_tools
 from apt_detection_agent.models.messages import chat_messages, conversation_messages, load_prompt, tool_definitions
 from apt_detection_agent.utils.configuration import ablation_settings, agent_defaults, context_budgets, context_settings, summary_target_tokens
@@ -89,7 +89,7 @@ class JSONFormatter:
                     changes = {}
                     for key in dict.fromkeys([*current, *before]):
                         value, old = current.get(key), before.get(key)
-                        if value == old:
+                        if value == old and not (group == "scope" and key == "loop_control" and value):
                             continue
                         if group == "investigation" and key in STATE_RECORD_KEYS and isinstance(value, list) and isinstance(old, list):
                             patch = record_delta(value, old, STATE_RECORD_KEYS[key])
@@ -371,6 +371,8 @@ class ContextBuilder:
         }
         last = observation_view.get("last_result")
         if last:
+            if last.get("status") == "ok" and last.get("page"):
+                describe_page(last["page"], last.get("tool_name") or (latest_query or {}).get("tool"))
             for key in ("artifact_refs", "state_version_before", "state_version_after", "usage", "evidence_card_ids", "anomaly_card_ids"):
                 last.pop(key, None)
             if record_rows:
@@ -553,7 +555,7 @@ class ContextBuilder:
                     messages, delivery, actual = fitted_messages, fitted_delivery, fitted_tokens
         before_fragment_tokens = actual
         fragment_args = ((latest_query or {}).get("resolved_action") or {}).get("arguments", (latest_query or {}).get("arguments") or {})
-        reading = (latest_query or {}).get("tool") == "read_detail" and "fragment_ref" in fragment_args and (last or {}).get("status") == "ok"
+        reading = (latest_query or {}).get("tool") == "read_detail" and "fragment" in (last or {}).get("payload", {}) and (last or {}).get("status") == "ok"
         fragment_limit = self.token_budget if _prepared.get("accept_below_hard") else target
         if (last or {}).get("status") == "ok" and (record_rows or last.get("payload", {}).get("scores")):
             fragment_limit = min(fragment_limit, int(self.token_budget * self.compaction["trigger_ratio"]))
@@ -580,7 +582,7 @@ class ContextBuilder:
                     """展示半开区间，并实测包含续读参数的请求大小。"""
                     payload["fragment"] = {"fragment_ref": ref, "path": path, "start": start, "end_exclusive": end,
                                            "total": len(text), "json_text": text[start:end],
-                                           "next_read": fragment_read(ref, path, end) if end < len(text) else None}
+                                           **({"next_read": fragment_read(ref, path, end)} if end < len(text) else {"page_status": "last_page"})}
                     return measure()
 
                 actual = show(len(text))
@@ -596,6 +598,14 @@ class ContextBuilder:
                 for key, value in group.items():
                     if key in {"payload", "fragment", "citable_evidence"}:
                         continue
+                    if group is observed and key in {"page", "feedback", "status"}:
+                        if key == "page":
+                            for field in ("displayed_ranges", "undisplayed_ranges", "read_focus_records", "excluded_intervals"):
+                                if field in value:
+                                    slot(value, field)
+                        continue
+                    if group is public["scope"] and key == "loop_control":
+                        continue
                     if evidence_only and (group is not payload or key not in {"records", "scores"}):
                         continue
                     if key in {"current_task", "focus_case", "action"} and isinstance(value, dict):
@@ -606,6 +616,8 @@ class ContextBuilder:
             for size, parent, key in sorted(slots, key=lambda item: -item[0]):
                 if actual <= target:
                     break
+                if key not in parent:
+                    continue
                 evidence = parent is payload and key == "records"
                 value = model_view(record_rows) if evidence else parent[key]
                 # 比定位符还小的值保留原文。
@@ -618,16 +630,13 @@ class ContextBuilder:
                     parent[key]["latest"] = {k: value[-1][k] for k in ("decision_id", "tool", "status") if k in value[-1]}
                 if evidence:
                     payload.pop("citable_evidence", None)
-                    original_page = (last or {}).get("page", {})
-                    if original_page.get("query_id") and isinstance(observed.get("page"), dict):
-                        page = observed["page"]
-                        page.pop("read_focus_records", None)
-                        page.pop("newly_displayed_members", None)
-                        page.pop("displayed_ranges", None)
-                        page.pop("undisplayed_ranges", None)
-                        page["records_deferred"] = True
                     record_rows, cards = [], {}
-                if parent is payload and key in {"records", "scores"}:
+                if parent is payload and key in {"records", "scores", "distribution"}:
+                    page = observed.get("page")
+                    if page:
+                        for field in ("read_focus_records", "newly_displayed_members", "displayed_ranges", "undisplayed_ranges"):
+                            page.pop(field, None)
+                        page["records_deferred"] = True
                     pending_pages.pop((last or {}).get("page", {}).get("query_id"), None)
                 if parent is public["investigation"] and key in current_pages:
                     for entry in (current_pages[key] if isinstance(current_pages[key], list) else [current_pages[key]]):
@@ -653,7 +662,7 @@ class ContextBuilder:
                         high = end - 1
                 actual = show(best)
                 # 只有区间完整覆盖卡片后才登记其原始成员。
-                interval_key = "fragment:" + digest([ref, path])
+                interval_key = fragment_coverage_key(ref, path)
                 intervals = sorted([*memory.presented_pages.get(interval_key, []), [start, best]])
                 merged = []
                 for first, end in intervals:
@@ -716,6 +725,19 @@ class ContextBuilder:
         if preferred_output is not None and actual + preferred_output > self.context_capacity:
             context["max_output_tokens"] = self.context_capacity - actual
         delivered = json.loads(messages[-1]["content"])
+        observed_result = delivered.get("observation", {})
+        projected = observed_result.get("payload") or {}
+        overview = projected.get("overview") or {}
+        directory = overview.get("flow_distribution") or {}
+        if directory.get("result_ref") and isinstance(projected.get("distribution"), list) and len(projected["distribution"]) == min(directory["groups"], observation["tool_limits"]["read_detail"]["record_members_per_page"]):
+            pending_pages["overview:" + directory["result_ref"]] = [[1, 1]]
+        page = (last or {}).get("page", {})
+        nav = observed_result.get("page") or {}
+        if (last or {}).get("status") == "ok" and (nav.get("page_status") or nav.get("next_read")) and (not nav.get("reused") or "total" in page):
+            cursor = page.get("next_page_token") or ((latest_query or {}).get("resolved_action") or {}).get("arguments", {}).get("page_token")
+            identity = parse_page_token(cursor)[0] if cursor else page.get("query_id")
+            if identity:
+                environment_receipt["page_navigation"] = (identity, {k: nav[k] for k in ("start", "end", "total", "page_status", "next_read", "records_deferred") if k in nav})
         public_state = apply_public_state(memory.public_state, delivered)
         context["display_receipt"] = {
             "conversation": delivery,

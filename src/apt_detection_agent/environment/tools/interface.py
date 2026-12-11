@@ -7,6 +7,7 @@ from pydantic import Field
 from typing_extensions import TypedDict
 
 from apt_detection_agent.utils.configuration import Contract
+from apt_detection_agent.utils.storage import digest
 
 
 class ToolCall(Contract):
@@ -115,6 +116,19 @@ def result_page(env, arguments, total, offset, count, unit):
     return page
 
 
+def describe_page(page, tool):
+    """按最终展示范围说明末页，只从已发放的游标构造续读动作。"""
+    token = page.get("next_page_token")
+    if token:
+        owner = page.get("continuation_tool") or tool
+        args = {"page_token": token}
+        page["next_read"] = {"tool_name": owner, "arguments": detail_arguments(args) if owner == "read_detail" else args}
+    elif not page.get("truncated") and (("end" in page and page["end"] == page.get("total")) or page.get("unit") == "candidate_page"):
+        page["page_status"] = "last_page"
+        page["message"] = "Final page for this query. There is no next page. Do not increment its cursor. Continue with another investigation action."
+        page.pop("next_read", None)
+
+
 def parse_page_token(token):
     """拆分运行内短查询编号和偏移；查询约束仍由对应状态持有者验证。"""
     identity, offset = token.rsplit(":", 1)
@@ -150,3 +164,8 @@ def resolve_detail(arguments):
              "page": "page_token", "fragment": "fragment_ref"}[ref["kind"]]
     return {field: [ref["id"]] if field in {"record_ids", "event_ids"} else ref["id"],
             **{key: ref[key] for key in ("path", "offset") if key in ref}}
+
+
+def fragment_coverage_key(ref, path):
+    """用相同的冻结引用与 JSON 路径关联交付回执。"""
+    return "fragment:" + digest([ref, path])

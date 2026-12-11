@@ -16,6 +16,11 @@ disposition. Keep still-relevant obligations. Give `basis_sources` from
 displayed records or query receipts and explain `decision_relevance`.
 
 - `completion_kind="action"` requires one executable, bounded `next_action`.
+  State the question this one action answers. For a frozen member group or
+  page, copy its source entity into `source_subject` (node UUID or address:port)
+  and limit the obligation to that one backend page. A display split may
+  require continuation within that range. Do not require later pages.
+  If that source cannot answer the question, choose a different action.
   Prefer a supplied read action, a bounded inventory or a filtered timeline.
 - `completion_kind="judgment"` requires a specific inconsistency to assess
   and `next_action=null`.

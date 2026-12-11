@@ -431,18 +431,31 @@ def model_tools(registry):
     ]
 
 
+def invalid_cursor(descriptor=None):
+    """用最后一次实际展示的导航纠正无效游标，不建议猜测偏移。"""
+    page = (descriptor or {}).get("last_displayed_page", {})
+    bounds = f' (range {page["start"]}–{page["end"]} of {page["total"]})' if {"start", "end", "total"} <= page.keys() else ""
+    if page.get("page_status") == "last_page":
+        return PublicValidationError(f'INVALID_ARGUMENT: Final page reached{bounds}. There is no next page for this query. A cursor is only a navigation position. Never cite it as a record_id or query_ref. For evidence, use a displayed record or reopen the original evidence. Continue the investigation using another action.')
+    if page.get("next_read"):
+        return PublicValidationError(f"INVALID_ARGUMENT: Invalid page cursor{bounds}. To continue this query copy " + json.dumps(page["next_read"]) + ".")
+    return PublicValidationError("invalid_page_token")
+
+
 def restore_page_arguments(arguments, pages, tool_name):
     """从已保存分页状态恢复查询，避免在令牌中重复携带参数。"""
     if set(arguments) != {"page_token"}:
         return arguments
     try:
-        identity, _ = parse_page_token(arguments["page_token"])
+        identity, offset = parse_page_token(arguments["page_token"])
         page = pages[identity]
         query = page["arguments"]
         owner = page.get("tool_name", "read_memory" if "rows" in page else None)
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise PublicValidationError("invalid_page_token: use next_page_token from the previous result") from None
+        raise invalid_cursor() from None
     if owner != tool_name:
+        if page.get("last_displayed_page") or offset not in page.get("issued_offsets", ()):
+            raise invalid_cursor(page)
         raise PublicValidationError(
             f"INVALID_ARGUMENT: Cursor belongs to {json.dumps(owner)}; Continue with {json.dumps(owner)} using only {json.dumps(detail_arguments(arguments) if owner == 'read_detail' else arguments)}, or omit \"page_token\" to start a new query.",
             field="action.tool_name",

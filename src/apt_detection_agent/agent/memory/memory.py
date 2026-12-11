@@ -359,6 +359,9 @@ class MemoryController:
         """提交实际展示覆盖，扩大已读成员集合而不篡改原始记录。"""
         self.query_pages.update(receipt.get("query_pages", {}))
         self.page_keys.update(receipt.get("page_keys", {}))
+        navigation = receipt.get("environment", {}).get("page_navigation")
+        if navigation and navigation[0] in self.query_pages:
+            self.query_pages[navigation[0]]["last_displayed_page"] = navigation[1]
         delivered = receipt.get("conversation", [])
         if self.initial_message is None and delivered:
             self.initial_message = copy.deepcopy(delivered[0])

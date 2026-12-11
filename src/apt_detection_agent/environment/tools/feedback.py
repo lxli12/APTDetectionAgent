@@ -37,7 +37,7 @@ _REASONS = {
     'unknown_task': ('INVALID_REFERENCE', '"task_id" does not exist; Choose an existing task from memory.'),
     'invalid_visible_time_range': ('INVALID_ARGUMENT', '"time_range" is invalid; Require "start" < "end" within the released data prefix.'),
     'unobserved_evidence_or_anomaly': ('INVALID_REFERENCE', 'source record has not been observed; Retrieve its contents before citing it.'),
-    'invalid_page_token': ('INVALID_ARGUMENT', '"page_token" is invalid; Call the tool that returned the cursor with only "page_token" set to its "next_page_token".'),
+    'invalid_page_token': ('INVALID_ARGUMENT', 'Invalid page cursor. Copy a returned next_read action when one exists. Never construct a cursor or increment its offset.'),
     'invalid_memory_page_token': ('INVALID_ARGUMENT', 'memory "page_token" is invalid; Copy "next_page_token" from the previous memory result.'),
     'memory_reader_unavailable': ('UNAVAILABLE', 'memory reader is unavailable; Use existing record IDs and returned page tokens.'),
     'reference_must_exist_before_submission': ('INVALID_REFERENCE', 'referenced item does not exist before submission; Create it in an earlier decision before referencing it.'),
@@ -149,6 +149,8 @@ def generation_error(response):
         "final_json_limit": "LENGTH_LIMIT: generation reached the output allowance before completing JSON, shorten the response and complete the object.",
         "output_limit": "LENGTH_LIMIT: generation reached the output allowance without final JSON, shorten the response and return one complete object.",
         "no_tool_call": "FORMAT_ERROR: No tool call was received and no action was executed; Submit your next action as one tool call.",
+        "generation_repetition": "FORMAT_ERROR: generation stopped on a repeated token sequence. No tool ran; Submit one complete tool call.",
+        "argument_repetition": "FORMAT_ERROR: a tool argument repeatedly generated the same UUID fragment. No tool ran; Copy the observed identifier exactly and keep the request short.",
         "tool_call_limit": "LENGTH_LIMIT: generation reached the output allowance without a complete tool call, shorten thinking and arguments and issue one complete call.",
     }
     reason = response.get("invalid_generation_response")
@@ -159,6 +161,16 @@ def generation_error(response):
     if "invalid_finish_reason" in response:
         return "RUNTIME_ERROR: generation did not finish normally, inspect the service failure before retrying."
     return None
+
+
+def reused_fragment_feedback(page):
+    """区分已展示的 JSON 正文与其内部可继续读取的证据页。"""
+    text = "This JSON fragment is exhausted. Do not repeat this fragment reference."
+    if page.get("record_id"):
+        text += " The displayed evidence record is " + page["record_id"] + "."
+    if page.get("next_read"):
+        text += " If the question needs the next source page, call " + json.dumps(page["next_read"], separators=(",", ":")) + "."
+    return FeedbackText("RESULT_REUSED", text + " Otherwise use the delivered evidence or choose a different source.")
 
 
 def concise_feedback(message):

@@ -3,6 +3,7 @@
 import copy
 
 from apt_detection_agent.agent.memory.records import CLOSED_CASE_STATUSES, RecordChanges
+from apt_detection_agent.environment.tools.interface import fragment_coverage_key
 from apt_detection_agent.utils.storage import digest
 
 
@@ -86,14 +87,25 @@ class InvestigationLedger(dict):
             matches = action_key(obligation["expected_action"]) == action_key(action)
             continuing_source = bool(obligation.get("raw_source_ref") and selection.get("source_ref") == obligation["raw_source_ref"])
             continuing_page = bool(target and target.get("query_id") and target["query_id"] == raw_page.get("query_id"))
-            if not (matches or continuing_source or continuing_page or raw or selected):
+            expected_args = obligation["expected_action"]["arguments"]
+            same_fragment = bool(expected_args.get("fragment_ref") and expected_args.get("fragment_ref") == action["arguments"].get("fragment_ref") and expected_args.get("path", []) == action["arguments"].get("path", []))
+            if not (matches or continuing_source or continuing_page or raw or selected or same_fragment):
                 continue
             if selection.get("source_ref") and matches:
                 obligation["raw_source_ref"] = selection["source_ref"]
                 obligation["selected_ref"] = selection.get("selected_ref")
                 if selection.get("raw_read"):
                     obligation["raw_read"] = copy.deepcopy(selection["raw_read"])
-            deferred = bool(payload.get("fragment") or row["page"].get("records_deferred"))
+            fragment = payload.get("fragment") or {}
+            if target is None and matches and obligation.get("page_scope") and raw_page.get("query_id"):
+                scope = obligation["page_scope"]
+                target = obligation["delivery_target"] = {"query_id": raw_page["query_id"], "start": scope["start"], "end": scope["end"]}
+            deferred = bool(fragment or row["page"].get("records_deferred"))
+            if same_fragment and fragment.get("total") is not None:
+                key = fragment_coverage_key(expected_args["fragment_ref"], expected_args.get("path", []))
+                if not any(lo <= expected_args.get("offset", 0) and hi >= fragment["total"] for lo, hi in memory.presented_pages.get(key, ())):
+                    continue
+                deferred = False
             if deferred:
                 obligation["requires_raw_delivery"] = True
                 continue
@@ -118,6 +130,9 @@ class InvestigationLedger(dict):
             if target.get("start") and target.get("query_id"):
                 intervals = memory.presented_pages.get(target["query_id"], [])
                 if not any(first <= target["start"] and last >= target["end"] for first, last in intervals):
+                    page = row["page"]
+                    if obligation.get("page_scope") and page.get("next_read") and target["start"] <= page.get("end", 0) < target["end"] and any(first <= target["start"] and last >= page["end"] for first, last in intervals):
+                        obligation["next_action"] = copy.deepcopy(page["next_read"])
                     continue
             sources = ([{"query_ref": call_id}] if call_id in memory._query_receipts else [{"record_id": key} for key in row["record_ids"]])
             obligation.update(status="resolved", resolution_sources=sources, resolution_call_id=call_id, resolved_at=row["visible_until_exclusive"])

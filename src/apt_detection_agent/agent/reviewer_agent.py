@@ -11,7 +11,7 @@ import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, is_contract_error, public_validation_error
-from apt_detection_agent.environment.tools.interface import model_schema
+from apt_detection_agent.environment.tools.interface import fragment_coverage_key, model_schema, parse_page_token
 from apt_detection_agent.models.messages import chat_messages, load_prompt
 from apt_detection_agent.utils.configuration import ablation_settings, agent_defaults, context_budgets, context_settings
 from apt_detection_agent.utils.storage import canonical
@@ -63,7 +63,7 @@ class ReviewerAgent:
         case_ids = memory.ledger.candidates(memory, advancing, closing)
         blockers = memory.ledger.blockers(self.env.visible_until, None if advancing else closing) if advancing or closing else []
         if blockers:
-            public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "next_action", "raw_read") if key in row} for row in blockers]
+            public = [{key: row[key] for key in ("obligation_id", "case_id", "question", "source_subject", "page_scope", "next_action", "raw_read") if key in row} for row in blockers]
             raise PublicValidationError(
                 "STATE_CONFLICT: current released data has open action obligations "
                 + json.dumps(public, ensure_ascii=False)
@@ -199,6 +199,7 @@ class ReviewerAgent:
             "properties": {
                 "question": {"type": "string", "minLength": 1}, "decision_relevance": {"type": "string", "minLength": 1},
                 "basis_sources": {"type": "array", "items": {"anyOf": sources}, "minItems": 1},
+                "source_subject": {"type": "string", "description": "For a frozen member group/page, identify the source entity of the requested evidence."},
                 "completion_kind": {"enum": ["action", "judgment"]},
                 "next_action": {"anyOf": [{"$ref": "#/$defs/investigation_action"}, {"type": "null"}]},
             },
@@ -312,6 +313,29 @@ class ReviewerAgent:
                     and not act_args.get("peer_node_uuids")
                 ):
                     raise PublicValidationError('INVALID_REVIEW: action obligation cannot require paging an unfiltered timeline; Use a bounded inventory ("process_overview", "file_lineage", "flow_peers") or a filtered timeline with "relation_types" or "peer_node_uuids".')
+                if "fragment_ref" in act_args:
+                    key = fragment_coverage_key(act_args["fragment_ref"], act_args.get("path", []))
+                    intervals = memory.presented_pages.get(key, ())
+                    if intervals:
+                        end = memory.read_memory(act_args)["fragment"]["total"]
+                        if any(lo <= act_args.get("offset", 0) and hi >= end for lo, hi in intervals):
+                            raise PublicValidationError("INVALID_REVIEW: this fragment was fully displayed. Assess it or identify an unread source.")
+                if act_args.get("node_uuid"):
+                    if item.get("source_subject", act_args["node_uuid"]) != act_args["node_uuid"]:
+                        raise PublicValidationError("INVALID_REVIEW: source_subject differs from the requested node_uuid. Select the evidence source for this question.")
+                    item["source_subject"] = act_args["node_uuid"]
+                group = self.env.overview_groups.get(act_args["result_ref"]) if "result_ref" in act_args else None
+                if group is not None:
+                    subject = group.get("source_subject", group["node_uuid"])
+                    if item.get("source_subject") != subject:
+                        raise PublicValidationError(f'INVALID_REVIEW: the requested frozen group belongs to {subject}. Select evidence for the intended subject or explicitly ask about this source.')
+                    identity, offset = parse_page_token(act_args["page_token"]) if act_args.get("page_token") else (group.get("page_query_id"), 0)
+                    total = len(group["members"])
+                    first = offset + 1 if offset < total else 0
+                    last = min(total, offset + self.env.task.tool_limits["read_detail"]["record_members_per_page"])
+                    if not first or any(lo <= first and hi >= last for lo, hi in memory.presented_pages.get(identity, ())):
+                        raise PublicValidationError("INVALID_REVIEW: no unread members remain on this page. Assess delivered evidence or identify a distinct material gap.")
+                    item["page_scope"] = {"result_ref": act_args["result_ref"], "start": first, "end": last}
                 actions.append(prepared.action.model_dump())
             expected[row["case_id"]] = actions
         return expected
