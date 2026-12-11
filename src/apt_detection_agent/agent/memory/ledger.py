@@ -39,7 +39,9 @@ class InvestigationLedger(dict):
         call_id = query.get("call_id")
         if query.get("status") != "ok" or not call_id or (query.get("page") or {}).get("reused"):
             return
-        if query.get("tool") == "read_memory":
+        observed = receipt["observation"]
+        payload = observed.get("payload", {})
+        if query.get("tool") == "read_memory" and not payload.get("selection"):
             action = query.get("resolved_action") or {"tool_name": query["tool"], "arguments": query.get("arguments", {})}
             for obligation in self["obligations"].values():
                 if obligation["status"] != "open" or obligation["completion_kind"] != "action":
@@ -51,11 +53,9 @@ class InvestigationLedger(dict):
                     self.touch([obligation["case_id"]])
             return
         if query.get("tool") not in {
-            "query_entity_events", "read_audit_events", "query_detector", "search_observed_entities", "read_detail",
+            "query_entity_events", "read_audit_events", "query_detector", "search_observed_entities", "read_detail", "read_memory",
         }:
             return
-        observed = receipt["observation"]
-        payload = observed.get("payload", {})
         action = query.get("resolved_action") or {"tool_name": query["tool"], "arguments": query.get("arguments", {})}
         row = {
             "call_id": call_id, "case_id": query.get("case_id"), "action": copy.deepcopy(action),
@@ -83,19 +83,34 @@ class InvestigationLedger(dict):
             target = obligation.get("delivery_target")
             material = action["arguments"].get("result_ref")
             raw = bool(material and material == obligation.get("raw_source_ref"))
-            selected = bool(material and material == obligation.get("selected_ref"))
+            pending = obligation.get("pending_selection_pages", {})
+            selected = bool(material and (material == obligation.get("selected_ref") or material in pending))
+            selection_batch = bool(selection.get("source_ref") and "selection_complete" in selection
+                                   and not (material and material in (selection["source_ref"], selection.get("selected_ref"))))
+            resumed = bool(selection_batch and selection.get("reused_from") and selection["reused_from"] == obligation.get("raw_source_ref"))
             matches = action_key(obligation["expected_action"]) == action_key(action)
             continuing_source = bool(obligation.get("raw_source_ref") and selection.get("source_ref") == obligation["raw_source_ref"])
             continuing_page = bool(target and target.get("query_id") and target["query_id"] == raw_page.get("query_id"))
             expected_args = obligation["expected_action"]["arguments"]
             same_fragment = bool(expected_args.get("fragment_ref") and expected_args.get("fragment_ref") == action["arguments"].get("fragment_ref") and expected_args.get("path", []) == action["arguments"].get("path", []))
-            if not (matches or continuing_source or continuing_page or raw or selected or same_fragment):
+            if not (matches or resumed or continuing_source or continuing_page or raw or selected or same_fragment):
                 continue
-            if selection.get("source_ref") and matches:
+            reused = selection.get("feedback", {}).get("code") == "RESULT_REUSED"
+            if selection_batch and (matches or resumed) and not reused:
                 obligation["raw_source_ref"] = selection["source_ref"]
                 obligation["selected_ref"] = selection.get("selected_ref")
+                obligation["selection_complete"] = selection["selection_complete"]
+                if selection.get("resume_selection"):
+                    obligation["resume_selection"] = copy.deepcopy(selection["resume_selection"])
+                else:
+                    obligation.pop("resume_selection", None)
                 if selection.get("raw_read"):
                     obligation["raw_read"] = copy.deepcopy(selection["raw_read"])
+                if selection.get("delivery_complete") is False:
+                    pending[selection["selected_ref"]] = copy.deepcopy(row["page"]["next_read"])
+                    obligation["pending_selection_pages"] = pending
+                if pending or obligation.get("resume_selection"):
+                    obligation["next_action"] = copy.deepcopy(next(iter(pending.values())) if pending else obligation["resume_selection"])
             fragment = payload.get("fragment") or {}
             if target is None and matches and obligation.get("page_scope") and raw_page.get("query_id"):
                 scope = obligation["page_scope"]
@@ -115,13 +130,7 @@ class InvestigationLedger(dict):
                 # 这里只读原先请求对应的冻结候选页，不扩大到底层查询的所有后续页。
                 target = {"query_id": raw_page.get("query_id"), "start": 1 if raw_page.get("total") else 0, "end": raw_page.get("total", 0)}
             elif selection:
-                if selection.get("selection_complete") is False:
-                    continue
-                if selection.get("delivery_complete") is False:
-                    obligation["pending_selected_delivery"] = True
-                    continue
-                reused = selection.get("feedback", {}).get("code") == "RESULT_REUSED"
-                if obligation.get("pending_selected_delivery") or obligation.get("requires_raw_delivery") or (reused and not matches):
+                if reused or selection.get("selection_complete") is False or pending or obligation.get("requires_raw_delivery"):
                     continue
                 target = {key: raw_page[key] for key in ("query_id", "start", "end") if key in raw_page}
             else:
@@ -131,8 +140,17 @@ class InvestigationLedger(dict):
                 intervals = memory.presented_pages.get(target["query_id"], [])
                 if not any(first <= target["start"] and last >= target["end"] for first, last in intervals):
                     page = row["page"]
+                    if selected and material in pending and page.get("next_read"):
+                        pending[material] = copy.deepcopy(page["next_read"])
+                        obligation["next_action"] = copy.deepcopy(next(iter(pending.values())))
                     if obligation.get("page_scope") and page.get("next_read") and target["start"] <= page.get("end", 0) < target["end"] and any(first <= target["start"] and last >= page["end"] for first, last in intervals):
                         obligation["next_action"] = copy.deepcopy(page["next_read"])
+                    continue
+            if selected:
+                pending.pop(material, None)
+                if pending or obligation.get("selection_complete") is False:
+                    if pending or obligation.get("resume_selection"):
+                        obligation["next_action"] = copy.deepcopy(next(iter(pending.values())) if pending else obligation["resume_selection"])
                     continue
             sources = ([{"query_ref": call_id}] if call_id in memory._query_receipts else [{"record_id": key} for key in row["record_ids"]])
             obligation.update(status="resolved", resolution_sources=sources, resolution_call_id=call_id, resolved_at=row["visible_until_exclusive"])

@@ -247,8 +247,7 @@ class FilterAgent:
         start, feedback = self.select_batches(env, call, call_id, items, page, boundary, start, selected_indices, call.model_dump())
         complete = start == len(items)
         self.selection_progress[key] = {"indices": selected_indices, "processed": start, "source_ref": ref, "complete": complete}
-        continuing = cached and call.arguments.get("page_token") and cached["processed"] < len(items)
-        prior = len(cached["indices"]) if continuing else 0
+        prior = len(cached["indices"]) if cached else 0
         selected = []
         for position, index in enumerate(selected_indices):
             item = items[index]
@@ -459,7 +458,7 @@ class FilterAgent:
         offset = env._page_token(action["arguments"]) if action and action["arguments"].get("result_ref") else 0
         shown["payload"] = project(payload, items[:limit])
         shown["payload"]["selection"]["delivery_complete"] = False
-        shown["page"] = {"start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_detail"), "continuation_tool": "read_detail", "truncated": True}
+        shown["page"] = {"query_id": "raw:" + selected_ref, "start": offset + 1, "end": offset + limit, "total": selection.get("selected_count", shown.get("page", {}).get("total", len(items))), "unit": "selected_members", "next_page_token": env._page_token({"result_ref": selected_ref}, offset + limit, "read_detail"), "continuation_tool": "read_detail", "truncated": True}
         shown["page"]["next_read"] = {"tool_name": "read_detail", "arguments": detail_arguments({"page_token": shown["page"]["next_page_token"]})}
         return shown
 
