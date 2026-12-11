@@ -1079,3 +1079,8 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 官方依据：[Anthropic Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) 的 The anatomy of effective context／Compaction，要求简明职责、恰当抽象层次和高信息密度上下文，避免不断堆积特例；[Writing effective tools for agents](https://www.anthropic.com/research/writing-tools-for-agents) 的工具描述与有效返回机制；[OpenAI A practical guide to building agents](https://openai.com/business/guides-and-resources/a-practical-guide-to-building-ai-agents/) 的 Configuring instructions，强调明确动作、依据已有流程及处理缺失信息。本项目复用其指导结构，不引入框架或复制示例业务。
 
 以本轮开始时的工作区为基线，system 英文词数1966→883、history_compaction 901→543、case_disposition 759→477；词数不是实际模板token。现有工作区包含已进行的覆盖账本与 disposition 改动，全部保留并随本轮提交；本轮不将历史冻结版本的行为直接当作最新源码效果。
+
+
+### Gemma 4 结构化复核输出
+
+项目启动的 Gemma 服务启用 XGrammar 紧凑 JSON。复用单独启动的服务时，在该服务的 vLLM 启动命令中加入 `--structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}'`。客户端不能改变正在运行的引擎配置。该设置限制字段之间的空白；复核提示另要求每个独立证据缺口只列一次。

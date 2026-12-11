@@ -209,6 +209,8 @@ class VLLMPolicy(APIClient):
             "--enable-prefix-caching" if settings.enable_prefix_caching else "--no-enable-prefix-caching",
             "--enable-chunked-prefill" if settings.enable_chunked_prefill else "--no-enable-chunked-prefill",
         ]
+        if self.gemma_tool_tokens:
+            command.extend(["--structured-outputs-config", '{"backend":"xgrammar","disable_any_whitespace":true}'])
         if settings.speculative_config:
             command.extend(["--speculative-config", json.dumps(settings.speculative_config, separators=(",", ":"))])
         if settings.tool_call_parser == QWEN_TOOL_PARSER or settings.reasoning_parser == QWEN_REASONING_PARSER:

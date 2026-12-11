@@ -25,6 +25,8 @@ displayed records or query receipts and explain `decision_relevance`.
 - `completion_kind="judgment"` requires a specific inconsistency to assess
   and `next_action=null`.
 
+List each distinct evidence gap once. Do not repeat an obligation or its action. End the array after the last distinct gap.
+
 ## Output
 Return one schema-valid JSON object with each supplied `case_id` exactly once.
 `verdict="allow"` requires `obligations=[]` and no remaining open action

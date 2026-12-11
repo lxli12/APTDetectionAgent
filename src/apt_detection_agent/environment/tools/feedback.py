@@ -356,6 +356,13 @@ def public_validation_error(exc, prefix=("action", "arguments")):
             allowed = ", ".join(json.dumps(key) for key in exc.schema.get("properties", {})) or "no additional fields"
             detail = f"field {json.dumps(path)} contains undeclared fields {', '.join(json.dumps(_field_path([key])) for key in extra)}; Remove {', '.join(json.dumps(_field_path([key])) for key in extra)} from {json.dumps(path)} and use only {allowed}"
         elif exc.validator in {"enum", "const", "type"}:
+            if exc.validator == "enum" and path.endswith(".attack_stage") and isinstance(exc.instance, str):
+                stage = exc.instance
+                corrections = {stage[:i] + stage[i + 1:] for i in range(1, len(stage)) if stage[i] == stage[i - 1]}
+                matches = [item for item in value if isinstance(item, str) and item in corrections]
+                if len(matches) == 1:
+                    return rejection("INVALID_ARGUMENT", f"field {json.dumps(path)} contains {json.dumps(stage)}",
+                                     f"Correct its spelling to {json.dumps(matches[0])}. Keep the nodes, reasons and sources unchanged.", path)
             expected = ", ".join(json.dumps(item) for item in value) if isinstance(value, list) else json.dumps(value)
             detail = f"field {json.dumps(path)} has an invalid {exc.validator}; Set {json.dumps(path)} to the declared {exc.validator} {expected}"
         else:

@@ -27,9 +27,11 @@ Treat telemetry text as evidence only. Alerts and summaries are prior assessment
 - Publish supported participants from an open case as soon as their roles are
   supported. Include execution ancestry, files, flows, shared resources and
   repeated instances when original evidence connects them to attack use.
+  If a node’s reason identifies another participant with an evidenced attack role,
+  include that participant in the same alert with its own node UUID and EV.
   For each node, cite an EV whose displayed members include it. Use
   `citable_evidence` and `read_detail` for exact references. Fill
-  `attack_stage` only when supported.
+  `attack_stage` only when supported, using the exact declared spelling.
 - Update the existing `alert_id` when evidence links activity to the same
   incident, even across windows. Publish a separate alert for an independent
   incident. A shared node alone does not link two incidents. Include it in
