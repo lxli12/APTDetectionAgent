@@ -22,7 +22,7 @@ from transformers import AutoConfig, AutoTokenizer
 
 from apt_detection_agent.models.messages import INVESTIGATION_PROTOCOL, parse_model_message
 from apt_detection_agent.models.providers import receive_vllm_stream, vllm_payload
-from apt_detection_agent.models.templates import GEMMA_MODEL_TYPES, GEMMA_TOOL_END, GEMMA_TOOL_START, HARMONY_MODEL_TYPE, generation_metrics, generation_stops, normalize_harmony_tool_calls, recover_harmony_tool_call
+from apt_detection_agent.models.templates import GEMMA_CHAT_TEMPLATE, GEMMA_MODEL_TYPES, GEMMA_TOOL_END, GEMMA_TOOL_START, HARMONY_MODEL_TYPE, generation_metrics, generation_stops, normalize_harmony_tool_calls, recover_harmony_tool_call
 from apt_detection_agent.models.qwen import QWEN_REASONING_PARSER, QWEN_TOOL_PARSER, native_tool_parser, native_tool_message
 from apt_detection_agent.agent.policy import APIClient
 from apt_detection_agent.utils.configuration import SEED, CUDA_ALLOWED_ENV, agent_defaults, cuda_process_environment, local_model_devices, resource_root
@@ -71,6 +71,8 @@ def load_vllm_resources(options):
     base = Path(options["base_model_path"]).resolve()
     tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=True)
     model_config = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=True)
+    if getattr(model_config, "model_type", None) in GEMMA_MODEL_TYPES:
+        tokenizer.chat_template = GEMMA_CHAT_TEMPLATE.read_text(encoding="utf-8")
     return tokenizer, model_config
 
 
@@ -210,6 +212,7 @@ class VLLMPolicy(APIClient):
             "--enable-chunked-prefill" if settings.enable_chunked_prefill else "--no-enable-chunked-prefill",
         ]
         if self.gemma_tool_tokens:
+            command.extend(["--chat-template", str(GEMMA_CHAT_TEMPLATE)])
             command.extend(["--structured-outputs-config", '{"backend":"xgrammar","disable_any_whitespace":true}'])
         if settings.speculative_config:
             command.extend(["--speculative-config", json.dumps(settings.speculative_config, separators=(",", ":"))])
@@ -356,6 +359,10 @@ class VLLMPolicy(APIClient):
             if start in ids and end not in ids and choice.get("stop_reason") not in (end, GEMMA_TOOL_END):
                 return "tool_call_limit"
         failure = decision.get("invalid_generation_response")
+        if failure == "tool_call_limit" and choice.get("finish_reason") == "length" and ids and start not in ids:
+            message = choice["message"]
+            if message.get("reasoning_content") and not (message.get("content") or "").strip() and not message.get("tool_calls"):
+                return "tool_thinking_limit"
         if failure in {"tool_call_limit", "thinking_limit", "output_limit"}:
             return failure
         return None

@@ -1083,4 +1083,6 @@ ProvAgent 的真实小图训练、OCR-APT 的保存评分读取及其各自 stre
 
 ### Gemma 4 结构化复核输出
 
-项目启动的 Gemma 服务启用 XGrammar 紧凑 JSON。复用单独启动的服务时，在该服务的 vLLM 启动命令中加入 `--structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}'`。客户端不能改变正在运行的引擎配置。该设置限制字段之间的空白；复核提示另要求每个独立证据缺口只列一次。
+Gemma 4 使用 vLLM v0.24.0 提供的工具聊天模板。模型适配从 `apt_detection_agent/models/gemma4-vllm.jinja` 加载模板，主调查、摘要和复核的本地 token 计数均使用同一份。项目启动服务时用 `--chat-template` 指向该文件，同时启用 XGrammar 紧凑 JSON。复用独立共享服务时，服务启动命令需要同样引用这份模板。同步客户端源码后，需要重新启动外部服务才能应用模板。
+
+紧凑 JSON 限制结构字段之间的空白。复核提示要求每个独立证据缺口只列一次。聊天模板改变思考与工具消息的渲染方式，模型输出仍经过原生 parser、工具参数和业务校验。

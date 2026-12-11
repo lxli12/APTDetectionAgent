@@ -50,3 +50,8 @@ ProvFusion preserves the released implementation's edge-aware GATv2 encoder, int
 | [PIDSMaker](https://github.com/ubc-provenance/PIDSMaker) | Shared preprocessing utilities originated from revision [`3260273`](https://github.com/ubc-provenance/PIDSMaker/tree/32602734bc9f896be5fc0f03f0a185c967cd6624); current project modules are under [`apt_detection_agent/preprocessing/`](apt_detection_agent/preprocessing/). VELOX's separate source revision is listed above. | [Apache-2.0](licenses/PIDSMaker-Apache-2.0.txt), [NOTICE](NOTICE). |
 
 Agent-R1, Agent Lightning, Cyber-Zero and Cyber Defense Benchmark were engineering references, not copied implementations. Database dumps, audit logs, private labels, teacher outputs, weights and experimental results are not distributed as source code; their own acquisition and redistribution conditions still apply.
+
+
+## vLLM Gemma 4 聊天模板
+
+`apt_detection_agent/models/gemma4-vllm.jinja` 原样来自 [vLLM v0.24.0 的 Gemma 4 工具模板](https://github.com/vllm-project/vllm/blob/v0.24.0/examples/tool_chat_template_gemma4.jinja)，以 [Apache License 2.0](https://github.com/vllm-project/vllm/blob/v0.24.0/LICENSE) 发布。版权归原作者及贡献者所有。

@@ -151,6 +151,7 @@ def generation_error(response):
         "no_tool_call": "FORMAT_ERROR: No tool call was received and no action was executed; Submit your next action as one tool call.",
         "generation_repetition": "FORMAT_ERROR: generation stopped on a repeated token sequence. No tool ran; Submit one complete tool call.",
         "argument_repetition": "FORMAT_ERROR: a tool argument repeatedly generated the same UUID fragment. No tool ran; Copy the observed identifier exactly and keep the request short.",
+        "tool_thinking_limit": "LENGTH_LIMIT: thinking exhausted the output allowance before a tool call. No tool ran. Submit one complete tool call using the supplied schema.",
         "tool_call_limit": "LENGTH_LIMIT: generation reached the output allowance without a complete tool call, shorten thinking and arguments and issue one complete call.",
     }
     reason = response.get("invalid_generation_response")

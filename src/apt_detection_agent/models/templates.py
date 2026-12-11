@@ -5,6 +5,7 @@ import re
 from uuid import uuid4
 from collections import deque
 from copy import deepcopy
+from pathlib import Path
 
 from apt_detection_agent.models.messages import response_message
 
@@ -13,6 +14,8 @@ HARMONY_MODEL_TYPE = "gpt_oss"
 GEMMA_MODEL_TYPES = ("gemma4", "gemma4_unified")
 GEMMA_TOOL_START = "<|tool_call>"
 GEMMA_TOOL_END = "<tool_call|>"
+# 官方 vLLM v0.24.0 工具模板，来源和许可证见第三方声明。
+GEMMA_CHAT_TEMPLATE = Path(__file__).with_name("gemma4-vllm.jinja")
 
 
 class GenerationMetrics:
