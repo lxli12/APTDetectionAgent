@@ -197,7 +197,16 @@ class ActionValidator:
                         raise PublicValidationError("record_time_unavailable: provide explicit start/end")
                     start, end = card["event_time_min"], card["event_time_max"] + 1
                 else:
-                    start, end = utc_ns(spec["start"]), utc_ns(spec["end"])
+                    try:
+                        start = utc_ns(spec["start"])
+                    except PublicValidationError as exc:
+                        if spec["start"] == str(start) and spec["end"] == str(end):
+                            raise PublicValidationError(FeedbackText("INVALID_ARGUMENT", 'These two bounds exactly match the current window. Replace only the invalid "time" object with "time":"current" to retain the same scope.', "action.arguments.time")) from exc
+                        raise PublicValidationError(exc, field="action.arguments.time.start") from exc
+                    try:
+                        end = utc_ns(spec["end"])
+                    except PublicValidationError as exc:
+                        raise PublicValidationError(exc, field="action.arguments.time.end") from exc
             if not continuation:
                 args["time_range"] = {"start": start, "end": end}
             if name == "read_detail" and "event_ids" in args:

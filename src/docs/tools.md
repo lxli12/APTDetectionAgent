@@ -52,6 +52,14 @@ fragment.path 使用对象键或零基数组索引；offset 为序列化 JSON �
 
 `observation.payload.citable_evidence` 只列当前请求节点在本次实际交付的成员。每条 `read_detail` 动作的 `ref.id` 是可用于告警 `sources.record_id` 的原始 EV ID，`ref.member` 精确定位该成员。判断节点角色仍须查看证据内容。告警引用被拒绝时，反馈提供出错节点和来源，并优先给出提交来源或案件材料中已经展示的可引用 EV。缺少适用引用时，反馈给出按节点回读入口。
 
+## 告警提交与纠错
+
+每个独立攻击事件用 `manage_alert(operation="publish")` 发布一条告警。不同事件可以共享实体。同一事件使用原 `alert_id` 更新，通过 `upsert_nodes` 补充或修订，通过 `remove_nodes` 移除。每个节点列出 UUID、理由和包含该节点的已展示 EV。一个事件支持两端的攻击角色时，两端分别列入 `nodes`，可以共用理由和 EV。
+
+提交后，程序从告警引用的证据边中提取一端已入选、另一端尚未入选的 UUID。存在候选时，`cited_endpoints_outside_nodes` 按关系分组，`report_scope` 提示核对范围。展示上限沿用 `read_detail.record_members_per_page`，截断时回执注明范围不完整。批量提交通过 `alert_reports` 返回各告警回执。只有模型提交的节点进入预测集合。
+
+纠错字段使用从零开始的数组下标，例如 `action.arguments.upsert_nodes[0].sources`。按提示修正来源并保留已有的有效条目。`CALL-` 标识用于查询回执，`record_id` 使用实际记录 ID。复核动作校验失败时，反馈定位到对应案件及义务。预算允许时，重试携带上次可解析的复核结果和纠错提示，空间不足时仅追加提示。
+
 如果 `advance_time.updates` 携带无法解析的 JSON 文本，反馈会标明语法错误和字符位置。数组内项目不符合工具合同也会指出失败字段。两种情况均可逐条提交待执行的更新并核对回执，调查完成后用空参数调用 `advance_time`。
 
 案件、任务、材料、查询回执和全文检索继续由 read_memory 提供。检索命中是定位，需读取原始材料才能引用未展示内容。来源仍使用 record_id/query_ref；结构化 ref 仅表达读取动作。

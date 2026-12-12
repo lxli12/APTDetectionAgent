@@ -118,14 +118,17 @@ def update_investigation(memory, case, operation, a, env):
                     del retained[key]
     elif operation in {"note", "revise_note"}:
         seen = set()
-        for item in a["notes"]:
+        for index, item in enumerate(a["notes"]):
             nid = item["note_id"] if operation == "revise_note" else f"NOTE-{env.decisions:06}-{len(memory.notes):06}"
             if nid in seen:
                 raise PublicValidationError("duplicate_note_in_request")
             seen.add(nid)
             old = memory.notes.get(nid, {})
             if item.get("note_id") and (not old or old["case_id"] != cid):
-                raise PublicValidationError("note_not_in_case")
+                field = f"action.arguments.notes[{index}].note_id"
+                problem = "This note belongs to another case." if old else "This note does not exist. Rejected note calls do not create IDs."
+                read = canonical({"operation": "case", "case_id": cid})
+                raise PublicValidationError(FeedbackText("INVALID_REFERENCE", problem + f' Use a saved note_id from the state view or "read_memory" with {read}. To create a note, keep its content and use "operation":"note" without note_id.', field))
             note = {"status": "open", "judgment": "unknown", **old, **item, "note_id": nid, "case_id": cid}
             if "kind" not in note or not note.get("sources"):
                 raise PublicValidationError("new_note_requires_kind_and_sources")
@@ -293,10 +296,15 @@ def alert_source_error(memory, case, env, node, prior, field, error=None):
         ref for ref in chain(attempted, previous, case.get("source_refs", ()), case.get("retained_materials", {}), deliveries)
         if ref in memory.evidence and node_uuid in memory.presented_members.get(ref, {}).get("node_uuids", ())
     ), None)
-    reason = str(error.feedback).partition(": ")[2] if error is not None else "No submitted EV contains the node among its displayed members."
-    detail = f'Alert node "{node_uuid}" has invalid sources {canonical(attempted)}. {reason}'
+    detail = f'For {canonical(field)}, node "{node_uuid}" has no usable submitted source list.'
+    if error is not None:
+        reason = str(error.feedback).partition(": ")[2].partition(";")[0]
+        detail += f' Submitted record IDs: {canonical(attempted)}. {reason.rstrip(".")}.'
+    else:
+        detail += " None of the cited EVs contains this node among its displayed members."
+    detail += " Correct only this source list and keep supported nodes, reasons and other fields."
     if available:
-        detail += f' A displayed EV containing this node is {canonical({"record_id": available})}. Cite it only if its content supports the stated role.'
+        detail += f' A displayed EV containing this node is {canonical({"record_id": available})}. Use it if the displayed event supports the stated role.'
     elif not getattr(env, "ablations", {}).get("no_memory_retrieval"):
         read = {"tool_name": "read_memory", "arguments": {"operation": "evidence", "node_uuid": node_uuid}}
         detail += f' Read saved members and their citable EVs with {canonical(read)} before retrying.'
@@ -336,8 +344,18 @@ def source_refs(memory, sources, *, evidence=False):
     refs = [s["record_id"] for s in sources if "record_id" in s]
     if len(refs) != len(set(refs)):
         raise PublicValidationError("duplicate_source")
-    if not set(refs) <= memory.evidence.keys() | memory.anomalies.keys():
-        raise PublicValidationError("source_not_found")
+    unknown = set(refs) - (memory.evidence.keys() | memory.anomalies.keys())
+    if unknown:
+        wrong = [(i, source["record_id"]) for i, source in enumerate(sources) if source.get("record_id") in unknown]
+        retained = [source["record_id"] for source in sources if source.get("record_id") in memory.presented_records]
+        details = ", ".join(f"sources[{i}].record_id={canonical(ref)}" for i, ref in wrong)
+        hint = "Replace the indicated entries with displayed EV or ANOM record IDs. Preserve unrelated arguments."
+        if retained:
+            hint = f"Remove or replace only those entries. Keep these displayed records {canonical(retained)} and all unrelated arguments, including the original question."
+        if any(ref.startswith("CALL-") for _, ref in wrong):
+            hint += " CALL IDs identify tool executions and are not record_id values."
+        field = f"action.arguments.sources[{wrong[0][0]}].record_id"
+        raise PublicValidationError(FeedbackText("INVALID_REFERENCE", f"Unknown record IDs at {details}. {hint}", field))
     if not set(refs) <= memory.presented_records:
         raise PublicValidationError("source_not_loaded: read the source record before citing it")
     if evidence and not set(refs) & memory.evidence.keys():

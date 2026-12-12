@@ -113,16 +113,30 @@ def agent_jobs_main(argv=None):
 
 
 def print_call_messages(value):
-    """按角色展开真实输入，JSON 正文仅在阅读时派生缩进视图。"""
-    context = value["compaction" if value["kind"] == "context_compaction" else "input"]["context"]
-    for message in context["messages"]:
-        print(f"\n[{message['role']}]")
-        content = message["content"]
-        try:
-            content = readable_json(json.loads(content))
-        except (json.JSONDecodeError, TypeError):
-            pass
-        print(content)
+    """展开调用输入和同一步的处置复核，保留原生工具调用及其配对标识。"""
+    for field in ("input", "compaction", "case_disposition"):
+        if field not in value:
+            continue
+        context = value[field]["context"]
+        print(f"\n[{field}]")
+        if "serialized_token_count" in context:
+            print(f"input_tokens={context['serialized_token_count']}")
+        for message in context["messages"]:
+            print(f"\n[{message['role']}]")
+            extra = {k: v for k, v in message.items() if k not in {"role", "content"}}
+            if extra:
+                print(readable_json(extra))
+            content = message.get("content")
+            if isinstance(content, str):
+                try:
+                    content = readable_json(json.loads(content))
+                except json.JSONDecodeError:
+                    pass
+            if content is not None:
+                print(content)
+        if "tools" in context:
+            print("\n[tools]")
+            print(readable_json(context["tools"]))
 
 
 def agent_setup_main(argv=None):

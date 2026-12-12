@@ -272,7 +272,7 @@ class Environment(Protocol):
         """校验工具请求及其可见范围。"""
         ...
 
-    def step(self, action, *, memory_committed: bool = False) -> dict:
+    def step(self, action, *, memory_committed: bool = False, annotations: dict | None = None) -> dict:
         """执行一次已解析动作并记录实际反馈。"""
         ...
 

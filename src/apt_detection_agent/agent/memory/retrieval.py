@@ -188,7 +188,10 @@ def read_memory(self, arguments, size=None):
         if index is None:
             raise PublicValidationError("source_not_loaded: choose a displayed successful query")
         query = self.queries[index]
-        rows = [{"query_ref": query["call_id"], "action": query["resolved_action"], "messages": query["public_messages"]}]
+        requested = (query.get("requested_decision") or {}).get("action")
+        rows = [{"query_ref": query["call_id"], "messages": query["public_messages"]}]
+        if requested is not None:
+            rows[0]["action"] = requested
         result = {}
     elif arguments["operation"] == "detector_queries":
         rows = self.detector_queries()

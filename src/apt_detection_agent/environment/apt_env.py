@@ -702,7 +702,7 @@ class APTStreamEnv:
             "last_result": self.last_result.model_dump() if self.last_result else None,
         }
 
-    def step(self, call, *, memory_committed=False):
+    def step(self, call, *, memory_committed=False, annotations=None):
         """执行一次工具动作，提交结果与用量，失败时恢复事务状态。"""
         if self.done:
             raise ValueError("run has ended")
@@ -738,6 +738,8 @@ class APTStreamEnv:
             executed = True
             payload, page, new_evidence, new_anomalies = self.registry.execute(self, call, call_id)
             execution_phase = "result"
+            if annotations:
+                payload.update(annotations)
             self.registry.validate_result(name, payload)
             nodes = set(payload.get("node_uuids", []))
             edges = set(payload.get("edge_ids", []))
@@ -972,12 +974,23 @@ class APTStreamEnv:
             self._page_token(a, tool_name=call.tool_name)
         now = self.replay.visible.event_ns
         if "event_ids" in a and not set(a["event_ids"]) <= self.observed_edges:
+            record_id = a["event_ids"][0]
+            if call.tool_name == "read_detail" and requested_action is not None:
+                if record_id in self.evidence or record_id in self.anomalies:
+                    fix = canonical({"ref": {"kind": "record", "id": record_id}})
+                    raise PublicValidationError(FeedbackText("INVALID_REFERENCE", f'"ref.id" identifies a record; Call "read_detail" with {fix}.', "action.arguments.ref.kind"))
+                raise PublicValidationError(FeedbackText("INVALID_REFERENCE", '"ref.id" is not a displayed event; Use an event_id returned in original evidence with "ref.kind":"event".', "action.arguments.ref.id"))
             raise ContractError("event_not_observed")
         if "record_ids" in a and not set(a["record_ids"]) <= (self.evidence.keys() | self.anomalies.keys()):
-            raise PublicValidationError("INVALID_REFERENCE: \"record_ids\" must contain \"ANOM\" or \"EV\" record IDs; Use \"read_detail\" with an observed \"event\" reference, or copy the returned \"next_read\" for continuation.")
+            record_id = a["record_ids"][0]
+            ref = (requested_action or {}).get("arguments", {}).get("ref", {})
+            if ref.get("kind") == "record" and record_id in self.observed_edges:
+                fix = canonical({"ref": {"kind": "event", "id": record_id}})
+                raise PublicValidationError(FeedbackText("INVALID_REFERENCE", f'"ref.id" identifies an event; Call "read_detail" with {fix}.', "action.arguments.ref.kind"))
+            raise PublicValidationError(FeedbackText("INVALID_REFERENCE", '"ref.id" does not identify a retrieved ANOM or EV record; Copy a returned record ID or use the supplied "next_read" action.', "action.arguments.ref.id"))
         tr = a.get("time_range")
         if tr and (tr["start"] >= tr["end"] or tr["end"] > now or tr["start"] < self.replay.history_start):
-            raise ContractError("invalid_visible_time_range")
+            raise PublicValidationError(FeedbackText("INVALID_ARGUMENT", '"time" must have "start" before "end" within the released interval; Correct only the bounds, or use "time":"current" for the current window.', "action.arguments.time"))
         if "node_uuid" in a and a["node_uuid"] not in self.observed_nodes:
             raise ContractError("node_not_observed")
         if call.tool_name == "query_entity_events" and "node_uuid" in a:

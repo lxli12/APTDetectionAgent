@@ -358,7 +358,7 @@ def default_registry(limits=None, partition=None):
             {
                 "manage_case": "Manage a scoped evidence-backed question. Open with question and sources; omit case_id because it is generated. Specify entities, interval, unresolved interpretation and discriminating evidence. Other operations use an existing case or current focus. Update changes the question; reopen reactivates a case. Close requires outcome, supported conclusion and read sources after finishing or cancelling tasks; malicious closure also needs an active alert. Inconclusive is legitimate. Closure does not change alerts or advance time. Follow returned review obligations; prior labels are not evidence.",
                 "update_investigation": "Commit changed investigation state using a direct operation and its schema fields. Notes state observations, interval, interpretation, uncertainty and sources; revise_note updates an existing note_id as evidence changes. Avoid duplicate or stale conclusions. Use task to create an unresolved question about an entity, scope, competing interpretation and next observation. Reuse the existing task ID when its question is unchanged. Use revise_task to change or finish an existing task; omit task_id only to revise the current task. Ready means evidence is obtainable now; waiting needs reason and wake (future after time strictly beyond visible_until_exclusive, or an observed node_uuid). For completion set state=done and supply conclusion and sources. For cancellation set state=cancelled and give a reason. hypothesis_ids belongs only to task operations and selects existing notes. link relates existing cases without merging. retain_material/release_material use members containing record_id and exactly one event_id, node_uuid or neighbor_uuid; retain requires a reason and displayed member, release applies to the current task. Return values confirm committed changes; unchanged findings need no rewrite.",
-                "manage_alert": "Submit or revise evidence-supported attack participants. Publish requires summary and nodes with observed node_uuid, specific role/reason and sources; at least one cited EV must contain each node among displayed members. Use original behavioral and causal evidence, not scores, adjacency, ordinary names or a prior alert label alone. Submit every entity the observed attack used, including its execution ancestry and ordinary shared resources the records connect to that use; group nodes by evidenced attack role so one supported role may cover many nodes with a shared justification, and include repeated instances. Omit only entities the records do not connect to the attack's use. attack_stage is optional. Update requires alert_id and changed summary, upsert_nodes or remove_nodes; new nodes need reason and sources, existing nodes accept changed fields, and supplied sources replace that node source list. Omitted nodes and fields remain unchanged. Removal needs node_uuid and reason; removing every node leaves an active alert without predictions. Case defaults to current focus.",
+                "manage_alert": "Submit or revise evidence-supported attack participants. Publish requires summary and nodes with observed node_uuid, specific role/reason and sources; at least one cited EV must contain each node among displayed members. Include both endpoints of a cited event when it supports an attack role for both. Expand each supported UUID in a group and reuse the reason and EV when they apply to multiple entries. A source page can contain incidental endpoints. attack_stage is optional. Update requires alert_id and changed summary, upsert_nodes or remove_nodes; new nodes need reason and sources, existing nodes accept changed fields, and supplied sources replace that node source list. Omitted nodes and fields remain unchanged. Removal needs node_uuid and reason; removing every node leaves an active alert without predictions. Give the intended case_id when multiple cases are open; otherwise the current focus is used. Report the displayed EV supporting each attack step, including group claims in the summary.",
             }[name],
         )
     outputs = {
@@ -375,12 +375,18 @@ def default_registry(limits=None, partition=None):
             ("records",),
         ),
         "advance_time": object_schema(
-            {"advance_pending": {"type": "boolean"}, "window": {"type": ["object", "null"]}, "detector_processing": {"type": "object"}},
+            {"advance_pending": {"type": "boolean"}, "window": {"type": ["object", "null"]}, "detector_processing": {"type": "object"},
+             "alert_reports": {"type": "array", "items": {"type": "object"}}},
             ("advance_pending", "window", "detector_processing"),
         ),
     }
     for name in MEMORY_TOOLS:
         outputs[name] = object_schema({"operation": STRING, "case_id": STRING}, ("operation", "case_id"))
+    outputs["manage_alert"]["properties"].update(
+        alert_id=STRING,
+        cited_endpoints_outside_nodes={"type": "object", "additionalProperties": STRINGS},
+        report_scope=STRING,
+    )
 
     def initial_schema(schema):
         """从首次查询合同移除续页字段，避免重复提供两套查询参数。"""

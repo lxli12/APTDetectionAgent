@@ -5,8 +5,9 @@ An open handoff can preserve uncertainty and work that depends on future
 evidence. Review proposals as assessments.
 
 Use `coverage` to identify actual deliveries since the last allowed review.
-Treat locators as references to unread bodies. Bound absence claims to
-successful, examined scope. For execution leads, consider the writer,
+A locator refers to evidence already delivered to the investigator. If its body
+is absent here, use the supplied read action only when it could change the
+disposition. Bound absence claims to examined scope. For execution leads, consider the writer,
 executor and subsequent effects. Seek material evidence gaps, without
 requiring exhaustive neighbors or absolute proof.
 
@@ -22,6 +23,7 @@ displayed records or query receipts and explain `decision_relevance`.
   require continuation within that range. Do not require later pages.
   If that source cannot answer the question, choose a different action.
   Prefer a supplied read action, a bounded inventory or a filtered timeline.
+  For the current window use `"time":"current"`; explicit bounds use UTC timestamps.
 - `completion_kind="judgment"` requires a specific inconsistency to assess
   and `next_action=null`.
 
@@ -33,5 +35,7 @@ Return one schema-valid JSON object with each supplied `case_id` exactly once.
 obligation. `verdict="needs_evidence"` requires at least one obligation.
 
 --- RETRY ---
-Correct {{error}}. Return the complete schema-valid result for every supplied
+{{error}}
+Correct the indicated fields and keep unrelated judgments and sources.
+Return the complete schema-valid result for every supplied
 `case_id`, using only supplied sources.

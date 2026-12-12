@@ -518,7 +518,7 @@ class ContextBuilder:
         pending_pages = page_coverage(current_pages, persisted_memory.presented_pages)
         if last and last.get("page"):
             pending_pages.update(page_coverage(last["page"], persisted_memory.presented_pages))
-        delta = bool(memory.public_state) and memory.initial_message is not None and not self.ablations["no_action_history"]
+        delta = not _prepared.get("snapshot_only") and bool(memory.public_state) and memory.initial_message is not None and not self.ablations["no_action_history"]
         public = json.loads(self.formatter.format(body, system, previous_state=memory.public_state if delta else None)[-1]["content"])
         if memory.initial_message is None and latest_query and latest_query.get("tool") == "advance_time":
             public["observation"].update(model_view({"status": latest_query["status"], "feedback": latest_query["feedback"], "window_transition": {"status": "opened", "previous": {"visible_until_exclusive": latest_query["visible_until_exclusive"]}, "current": {"visible_until_exclusive": now}}}))
@@ -553,6 +553,11 @@ class ContextBuilder:
                 if fitted_tokens < actual:
                     previous = lean
                     messages, delivery, actual = fitted_messages, fitted_delivery, fitted_tokens
+        # 只在分页已缩至最小且输出受挤压时重新构造完整状态，保留最新调用与反馈。
+        if page_limit == 1 and actual > self.token_budget and previous["messages"] and not _prepared.get("snapshot_only"):
+            reduced = {**previous, "messages": [], "bytes": 0}
+            prepared = {**_prepared, "history": reduced, "snapshot_only": True}
+            return self._finish_candidate({**candidate, "prepared": prepared})
         before_fragment_tokens = actual
         fragment_args = ((latest_query or {}).get("resolved_action") or {}).get("arguments", (latest_query or {}).get("arguments") or {})
         reading = (latest_query or {}).get("tool") == "read_detail" and "fragment" in (last or {}).get("payload", {}) and (last or {}).get("status") == "ok"
@@ -679,6 +684,12 @@ class ContextBuilder:
                 if complete_records and merged == [[0, len(text)]]:
                     record_rows = complete_records
                     cards = {c["record_id"]: c for c in record_rows if "record_id" in c}
+        if actual > self.token_budget and page_limit == 1 and previous.get("history_summary"):
+            # 最后才把可回读的交接摘要移出当前请求。
+            reduced = {**previous, "history_summary": []}
+            compact_messages, compact_delivery, compact_count = render(messages[-1]["content"], reduced)
+            if compact_count < actual:
+                messages, delivery, actual = compact_messages, compact_delivery, compact_count
         if actual > self.hard_input_limit:
             sections = json.loads(messages[-1]["content"])
             counts = {k: self.count(canonical(v)) for k, v in sections.items()}
@@ -933,6 +944,9 @@ class ContextBuilder:
                 if card.get("event_time_min") is not None:
                     bounds.append(card)
             bounds.extend(row["scope"] for row in summaries if row["scope"].get("event_time_min") is not None)
+            coverage_end = covered + count
+            coverage_start = max(memory.window_start_index, coverage_end - self.compaction["keep_recent_decisions"])
+            coverage = memory.ledger.handoff_coverage(memory.queries[coverage_start:coverage_end])
             context = self.compaction_input(
                 {
                     "scope": {
@@ -944,7 +958,7 @@ class ContextBuilder:
                         "visible_until_exclusive": observation["visible_until_exclusive"],
                         "coverage_window": observation.get("window"),
                         "detector_discovery": ({} if self.ablations["no_detector"] else detector_discovery(memory, observation)),
-                        "query_coverage": compact_query_coverage(memory.ledger.handoff_coverage(memory.queries[memory.window_start_index : covered + count])),
+                        "query_coverage": compact_query_coverage(coverage),
                     },
                     "retained_memory": retained,
                     "relevant_summaries": [{"scope": row["scope"], "summary": row["text"]} for row in summaries],
@@ -1017,13 +1031,17 @@ class ContextBuilder:
         default_target = summary_target_tokens(self.compaction)
         target = default_target if target is None else min(target, default_target)
         system = system.replace("{{summary_target_words}}", str(int(target * 0.6))).replace("{{summary_target_tokens}}", str(target)).replace("{{summary_limit_tokens}}", str(self.compaction["max_summary_tokens"]))
-        visible = body
+        keep = self.compaction["keep_recent_decisions"]
+        scope = recent_scope(body["scope"], keep)
+        if "previous_summary" in body:
+            scope = {k: v for k, v in scope.items() if k not in ("query_coverage", "coverage_view")}
+        visible = {**body, "scope": scope}
         if body.get("relevant_summaries"):
-            scope = body["scope"]
             seen = {canonical({k: v for k, v in row.items() if k != "repeated_query_refs"}) for row in scope.get("query_coverage", [])}
             summaries = []
             for summary in body["relevant_summaries"]:
-                prior = summary["scope"]
+                prior = recent_scope(summary["scope"], keep)
+                summary = {**summary, "scope": prior}
                 if prior.get("coverage_window") == scope.get("coverage_window") and prior.get("query_coverage"):
                     coverage = []
                     for row in prior["query_coverage"]:
@@ -1033,7 +1051,7 @@ class ContextBuilder:
                             seen.add(key)
                     summary = {**summary, "scope": {**prior, "query_coverage": coverage}}
                 summaries.append(summary)
-            visible = {**body, "relevant_summaries": summaries}
+            visible = {**visible, "relevant_summaries": summaries}
         if body.get("actions") and not self.ablations["no_context_deduplication"]:
             visible = {**visible, "actions": compact_summary_actions(body["actions"])}
         messages = self.formatter.format(visible, system.strip())
@@ -1056,6 +1074,27 @@ class ContextBuilder:
             "max_output_tokens": min(self.compaction["max_output_tokens"], max(1, self.context_capacity - actual)),
         }
         return context
+
+
+def recent_scope(scope, keep):
+    """仅投影最近查询的最新页回执，原始交付范围仍由账本维护。"""
+    if not scope.get("query_coverage") or keep is None:
+        return scope
+    rows = scope["query_coverage"]
+    if not keep:
+        return {**scope, "query_coverage": []}
+    latest = {}
+    for index, row in enumerate(rows[-keep:]):
+        page = row.get("page") or {}
+        action = row.get("action") or {}
+        cursor = action.get("arguments", {}).get("page_token") or page.get("next_page_token")
+        # 没有分页游标的历史回执可能只含引用，不能凭引用合并不同交付范围。
+        key = (action.get("tool_name"), cursor.partition(":")[0], page.get("unit")) if isinstance(cursor, str) else index
+        latest.pop(key, None)
+        latest[key] = row
+    if len(latest) == len(rows) and "action" not in rows[0]:
+        return scope
+    return {**scope, "query_coverage": list(latest.values()), "coverage_view": "Recent page receipts only. Deferred records are not displayed evidence."}
 
 
 def compact_query_coverage(rows):
@@ -1219,7 +1258,7 @@ def history_view(memory, last, disabled, cache=None, *, keep_recent=None):
     result = {"history": rows, "messages": messages,
               "bytes": size + (len(canonical(tail["messages"]).encode("utf-8")) if tail else 0)}
     if summary:
-        result["history_summary"] = [{"scope": row["scope"], "summary": row["text"]} for row in summary["segments"]]
+        result["history_summary"] = [{"scope": recent_scope(row["scope"], keep_recent), "summary": row["text"]} for row in summary["segments"]]
     return result
 
 

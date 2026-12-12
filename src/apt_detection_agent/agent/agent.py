@@ -20,7 +20,7 @@ from apt_detection_agent.agent.runner import LoopControl
 from apt_detection_agent.agent.tool_route import route_specs
 from apt_detection_agent.agent.trace import detector_resources, durations, preparation_resources, tool_use_report, window_report, write_alert_versions
 from apt_detection_agent.environment.event_store import EventRecorder
-from apt_detection_agent.environment.tools.feedback import generation_error, is_contract_error, public_validation_error
+from apt_detection_agent.environment.tools.feedback import PublicValidationError, generation_error, is_contract_error, public_validation_error
 from apt_detection_agent.environment.tools.registry import ToolRegistry
 from apt_detection_agent.models.messages import CONTEXT_PROTOCOL, history_assistant
 from apt_detection_agent.utils.configuration import MethodPaths, ablation_settings
@@ -313,7 +313,12 @@ class APTDetectionAgent:
             stage = "memory"
             memory_changes = self._commit_memory(run, decision, context, parent)
             stage = "tool"
-            observation = env.step(decision._prepared_action, memory_committed=bool(decision.memory_ops))
+            if len(memory.alert_history) > alert_offset:
+                scopes = [self._alert_report_scope(alert) for alert in memory.alert_history[alert_offset:]]
+                annotations = scopes[-1] if decision.action.tool_name == "manage_alert" else {"alert_reports": scopes}
+                observation = env.step(decision._prepared_action, memory_committed=True, annotations=annotations)
+            else:
+                observation = env.step(decision._prepared_action, memory_committed=bool(decision.memory_ops))
             result = env.last_result
             run.loop_control.record_result(decision.action, result)
             if result.status == "tool_error":
@@ -326,6 +331,17 @@ class APTDetectionAgent:
             if stage == "validation" and is_contract_error(exc):
                 intended = response.get("action") if isinstance(response, dict) else None
                 error = public_validation_error(exc)
+                if isinstance(intended, dict) and intended.get("tool_name") == "manage_alert" and isinstance(intended.get("arguments"), dict):
+                    args = intended["arguments"]
+                    aid = args.get("alert_id")
+                    cid = args.get("case_id") or context.get("focus_case_id")
+                    if (args.get("operation") == "update" and isinstance(aid, str) and aid not in memory.alerts
+                            and isinstance(cid, str) and cid in memory.cases and (args.get("nodes") or args.get("upsert_nodes"))
+                            and not any(a["status"] == "active" and a["case_id"] == cid for a in memory.alerts.values())):
+                        error = public_validation_error(PublicValidationError(
+                            f'INVALID_REFERENCE: Alert {aid} does not exist, and {cid} has no active alert. '
+                            f'Resubmit using operation="publish" and case_id="{cid}"; omit alert_id and keep all proposed nodes, reasons, sources, and summary in the publish call.'
+                        ))
                 observation = env.reject(intended, error)
                 if isinstance(intended, dict) and isinstance(intended.get("tool_name"), str):
                     sig = digest([intended["tool_name"], canonical(intended.get("arguments")), getattr(error, "code", str(error))])
@@ -376,6 +392,34 @@ class APTDetectionAgent:
             run, decision, response, result, parent, policy_meta, started, context_seconds, policy_seconds,
             run.compaction_seconds - compaction_before, alert_versions, run.case_disposition_seconds - disposition_before,
         )
+
+    def _alert_report_scope(self, alert):
+        """从已提交告警的原始证据给出核对范围，保留模型对攻击角色的判断。"""
+        submitted = set(alert["predicted_malicious_nodes"])
+        relations = {}
+        for edge in alert["evidence_edges"]:
+            source, destination = edge["src_uuid"], edge["dst_uuid"]
+            if source in submitted and destination not in submitted:
+                relations.setdefault(edge["relation"], set()).add(destination)
+            elif destination in submitted and source not in submitted:
+                relations.setdefault(edge["relation"], set()).add(source)
+        receipt = {"alert_id": alert["alert_id"]}
+        if not relations:
+            return receipt
+        remaining = self.env.task.tool_limits["read_detail"]["record_members_per_page"]
+        visible = {}
+        for relation, nodes in sorted(relations.items()):
+            if remaining:
+                visible[relation] = sorted(nodes)[:remaining]
+                remaining -= len(visible[relation])
+        truncated = sum(map(len, relations.values())) > sum(map(len, visible.values()))
+        receipt.update(
+            cited_endpoints_outside_nodes=visible,
+            report_scope="Compare the reported attack steps with cited_endpoints_outside_nodes. The listed UUIDs are already in the cited events. If a reported step assigns the same role to a group, use one manage_alert update with this alert_id and upsert_nodes for every remaining UUID with that role. Keep existing nodes. Reuse a short reason and displayed EV for entries with the same evidence. Leave unrelated endpoints as evidence.",
+        )
+        if truncated:
+            receipt["report_scope"] += " This list is partial. Use the original cited EVs to examine further endpoints when needed."
+        return receipt
 
     def _record_compaction_effect(self, run, before_tokens, after_tokens):
         """复用已有输入计数，保存并展示历史压缩后的上下文实际变化。"""

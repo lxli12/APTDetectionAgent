@@ -77,6 +77,7 @@ class ReviewerAgent:
         cached = run.memory.ledger["reviews"].get(key)
         started = time.perf_counter()
         attempts, output, error = [], None, None
+        base_context = sent_context = context
         review, expected = (cached["review"], cached["expected_actions"]) if cached else (None, None)
         if not cached:
             for attempt in range(self.config["retry_limit"] + 1):
@@ -84,6 +85,7 @@ class ReviewerAgent:
                     error = "DISPOSITION_REVIEW_UNAVAILABLE: disposition review input exceeds the shared input budget; Explicitly close the case as inconclusive with sources or narrow pending case records before retrying."
                     break
                 try:
+                    sent_context, rejected = context, None
                     output = self.policy.act(context)
                     attempts.append({
                         "attempt": attempt + 1, "response": output.decision, "raw_response": output.raw_response,
@@ -93,6 +95,7 @@ class ReviewerAgent:
                     if failure:
                         raise PublicValidationError(str(failure))
                     normalized = self._normalize_continuations(output.decision, memory)
+                    rejected = normalized if isinstance(normalized, dict) and isinstance(normalized.get("cases"), list) else None
                     jsonschema.Draft202012Validator(context["decision_schema"]).validate(normalized)
                     expected = self._disposition_actions(normalized, case_ids, memory, contracts, run.observation)
                     review = normalized
@@ -102,7 +105,8 @@ class ReviewerAgent:
                     feedback = str(public_validation_error(exc)) if is_contract_error(exc) else type(exc).__name__ + ": " + str(exc)
                     attempts.append({"attempt": attempt + 1, "error": feedback})
                     error = "DISPOSITION_REVIEW_UNAVAILABLE: no valid independent disposition was produced; Retry after resolving the reported generation or service failure, or explicitly close as inconclusive. " + feedback
-                    context = self._case_disposition_retry(context, feedback)
+                    if attempt < self.config["retry_limit"]:
+                        context = self._case_disposition_retry(base_context, feedback, rejected)
         accepted = review is not None and all(row["verdict"] == "allow" for row in review["cases"])
         if review is not None:
             memory.ledger.apply_review(review, expected, key, self.env.visible_until)
@@ -126,7 +130,7 @@ class ReviewerAgent:
         elapsed = time.perf_counter() - started
         run.case_disposition_seconds += elapsed
         run.recorder.append("case_disposition", {
-            "context": context, "accepted": accepted, "reused_review": bool(cached),
+            "context": sent_context, "accepted": accepted, "reused_review": bool(cached),
             "response": review, "attempts": attempts, "policy_seconds": elapsed,
             "usage": output.usage if output else {}, "error": error,
         }, parent)
@@ -269,11 +273,16 @@ class ReviewerAgent:
             final_body, messages, count = build_candidate(kept, omitted)
         return final_body, messages, count
 
-    def _case_disposition_retry(self, context, feedback):
-        """只修正独立处置响应合同，不把失败生成当作证据裁决。"""
+    def _case_disposition_retry(self, context, feedback, rejected):
+        """让复核能局部修正上一份正文，并复用原有输入预算。"""
         retry = load_prompt("case_disposition").partition("--- RETRY ---")[2].replace("{{error}}", feedback)
-        messages = [*context["messages"], {"role": "user", "content": retry}]
-        return {**context, "messages": messages, "serialized_token_count": self._count_messages(messages)}
+        correction = {"role": "user", "content": retry}
+        messages = [*context["messages"], {"role": "assistant", "content": canonical(rejected)}, correction] if rejected else [*context["messages"], correction]
+        count = self._count_messages(messages)
+        if rejected and count > context["token_budget"]:
+            messages = [*context["messages"], correction]
+            count = self._count_messages(messages)
+        return {**context, "messages": messages, "serialized_token_count": count}
 
     def _disposition_actions(self, review, case_ids, memory, contracts, observation):
         """复用主调查合同解析复核动作，拒绝当前数据与工具无法执行的建议。"""
@@ -282,7 +291,7 @@ class ReviewerAgent:
             raise PublicValidationError('INVALID_REVIEW: cases are missing or repeated; Return every supplied "case_id" exactly once.')
         expected = {}
         schema = model_schema([{"name": name, "parameters": contract["parameters"]} for name, contract in contracts.items()])
-        for row in rows:
+        for case_index, row in enumerate(rows):
             if (row["verdict"] == "allow") != (not row["obligations"]):
                 raise PublicValidationError('INVALID_REVIEW: verdict conflicts with obligations; Use "allow" with no obligations or "needs_evidence" with specific supported obligations.')
             if row["verdict"] == "allow" and any(
@@ -291,19 +300,22 @@ class ReviewerAgent:
             ):
                 raise PublicValidationError('INVALID_REVIEW: open action obligations remain; Return "needs_evidence" with the still-required bounded action.')
             actions = []
-            for item in row["obligations"]:
+            for item_index, item in enumerate(row["obligations"]):
                 action = item["next_action"]
                 if (item["completion_kind"] == "action") != (action is not None):
                     raise PublicValidationError('INVALID_REVIEW: obligation kind conflicts with next_action; Supply an executable "next_action" for action obligations and null for judgment obligations.')
                 if action is None:
                     actions.append(None)
                     continue
-                resolved = self.validator.resolve(
-                    {"action": action},
-                    {"decision_schema": schema, "available_tool_names": list(contracts), "focus_case_id": row["case_id"], "window": observation["window"]},
-                    self.env, memory,
-                )
-                prepared = self.env.validate(resolved.action, action)
+                try:
+                    resolved = self.validator.resolve(
+                        {"action": action},
+                        {"decision_schema": schema, "available_tool_names": list(contracts), "focus_case_id": row["case_id"], "window": observation["window"]},
+                        self.env, memory,
+                    )
+                    prepared = self.env.validate(resolved.action, action)
+                except PublicValidationError as exc:
+                    raise PublicValidationError(exc, field=f"cases[{case_index}].obligations[{item_index}].next_action") from exc
                 act_args = prepared.action.arguments
                 if (
                     prepared.action.tool_name == "query_entity_events"

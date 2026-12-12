@@ -69,7 +69,7 @@ defaults:
   context:
     # 历史摘要使用独立输入与输出额度；最新工具结果仍保留在调查观察中。
     compaction:
-      # 普通运行保留最近交互的完整工具正文，更早正文改为可回读的覆盖目录。
+      # 控制近期工具正文和交接回执的决策范围。更早的交付记录保存在账本中。
       keep_recent_decisions: 5
       # 窗内生成摘要时保护的近期交互；跨窗交接仍保留推进回执。
       keep_recent_decisions_after_compact: 1

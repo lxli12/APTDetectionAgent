@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 # 稳定原因码显式映射类别，不通过提示文字猜测错误种类。
 _REASONS = {
-    "malicious_close_requires_alert": ("STATE_CONFLICT", 'case has no active evidence-supported alert; Publish an alert before closing it as "malicious".'),
+    "malicious_close_requires_alert": ("STATE_CONFLICT", 'This case has no active alert. Use the owning case_id if the alert already exists. If the original events establish an attack, publish it in this case. For an unresolved interpretation, use "outcome":"inconclusive" with its evidence and gap.'),
     "current_detector_query_required": ("UNAVAILABLE", 'current detector query is required first; Call "query_detector" with "time" equal to "current" before other investigation actions.'),
     'event_not_observed': ('INVALID_REFERENCE', '"event_ids" contains an unobserved event; Use IDs returned by detector leads or audit evidence.'),
     'event_outside_visible_query_range': ('INVALID_ARGUMENT', 'requested event is outside "time_range" or the visible prefix; Choose its released event-time interval.'),
@@ -67,7 +67,7 @@ _REASONS = {
     'exact_event_lookup': ('INVALID_ARGUMENT', 'exact event lookup contains incompatible filters; Use "event_ids" alone.'),
     'record_time_unavailable': ('INVALID_ARGUMENT', 'record has no usable event-time bounds; Supply explicit "start" and "end".'),
     'empty_case_update': ('INVALID_ARGUMENT', 'case update changes no question; Supply the changed "question" rather than rewriting unchanged state.'),
-    'invalid_utc_time': ('INVALID_ARGUMENT', 'UTC time is invalid; Use "YYYY-MM-DDTHH:MM:SS[.fraction][Z]" with a valid calendar date.'),
+    'invalid_utc_time': ('INVALID_ARGUMENT', 'UTC time is invalid; Use a calendar timestamp "YYYY-MM-DDTHH:MM:SS[.fraction]Z", or set "time":"current" if you intend the current window. Preserve other arguments.'),
 }
 
 
@@ -115,9 +115,12 @@ def argument_edits(path, arguments, schema, operation=None):
         edits.append("remove " + ", ".join(json.dumps(_field_path([key])) for key in extra))
     commands = ", ".join(edits[:-1]) + ", and " + edits[-1] if len(edits) > 2 else " and ".join(edits)
     instruction = f"In {json.dumps(path)}, {commands}."
-    if operation is not None and not required:
-        corrected = {"operation": operation, **{key: arguments[key] for key in declared if key in arguments and key != "operation"}}
-        instruction = f"Resubmit this call with {json.dumps(corrected, ensure_ascii=False, separators=(',', ':'))} as {json.dumps(path)}."
+    if "time_range" in extra and "time" in declared and "time" not in arguments:
+        instruction = f'In {json.dumps(path)}, move the original start and end values from "time_range" to the public "time" object. Keep the node, operation, and other filters.'
+    elif operation == "update" and "nodes" in extra and "upsert_nodes" in declared and "upsert_nodes" not in arguments:
+        instruction = f'In {json.dumps(path)}, move all entries from "nodes" to "upsert_nodes". Keep the alert ID, summary, node UUIDs, reasons, and sources unchanged.'
+    else:
+        instruction += " Preserve all unrelated fields and their values."
     return rejection("INVALID_ARGUMENT", f"field {json.dumps(path)}: " + " and ".join(problems), instruction, path)
 
 
@@ -214,7 +217,13 @@ class ContractError(PublicValidationError):
 
 def _field_path(parts):
     """限制字段路径字符及长度，不附带原始输入值。"""
-    return ".".join(re.sub(r"[^a-zA-Z0-9_\[\]-]", "?", str(p))[:80] for p in parts) or "arguments"
+    path = ""
+    for part in parts:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        else:
+            path += ("." if path else "") + re.sub(r"[^a-zA-Z0-9_-]", "?", str(part))[:80]
+    return path or "arguments"
 
 
 def validate_references(refs, available, *, field, addressable=()):
@@ -250,13 +259,10 @@ def public_validation_error(exc, prefix=("action", "arguments")):
             tag_value = exc.instance.get(tag)
             reference = discriminator.get("mapping", {}).get(tag_value) if isinstance(tag_value, str) else None
             path = _field_path([*prefix, *exc.absolute_path])
-            token = exc.instance.get("page_token")
             if "page_token" in exc.instance and len(exc.instance) > 1 and any(
                 b.get("required") == ["page_token"] and set(b.get("properties", {})) == {"page_token"} for b in branches
             ):
-                cursor = token if isinstance(token, str) and re.fullmatch(r"Q[0-9]{6,12}:[0-9]{1,16}", token) else "<returned cursor>"
-                example = f'{{"page_token":"{cursor}"}}'
-                return FeedbackText("INVALID_ARGUMENT", f"field {json.dumps(path)} mixes a continuation cursor with query fields; To continue, submit only {example} to the tool that returned the cursor, or omit \"page_token\" for a new query.", path)
+                return rejection("INVALID_ARGUMENT", f"field {json.dumps(path)} mixes a cursor with query fields", "Copy the actual next_read for continuation. For a new query, omit the cursor and preserve the original query scope.", path)
             names = [b.get("properties", {}).get("tool_name", {}).get("const") for b in branches]
             if names and all(isinstance(name, str) for name in names) and "tool_name" in exc.instance and exc.instance["tool_name"] not in names:
                 choices = " or ".join(map(json.dumps, names))
@@ -275,12 +281,20 @@ def public_validation_error(exc, prefix=("action", "arguments")):
                 if reference is not None and branch.get("$ref") == reference:
                     matches = [index]
                     break
-                for key in ("tool_name", "operation"):
+                for key in ("tool_name", "operation", "kind"):
                     rule = branch.get("properties", {}).get(key, {})
                     values = rule.get("enum", [])
                     if key in exc.instance and (("const" in rule and exc.instance[key] == rule["const"]) or exc.instance[key] in values):
                         matches.append(index)
                         break
+            if not matches and path.endswith(".ref") and branches and all("kind" in branch.get("properties", {}) for branch in branches):
+                kind = exc.instance.get("kind")
+                if kind in {"anomaly", "evidence"}:
+                    return rejection("INVALID_ARGUMENT", f'{path}.kind is {json.dumps(kind)}',
+                                     'Set ref.kind to "record" and keep ref.id unchanged for the same displayed EV or ANOM.', path + ".kind")
+                kinds = [value for branch in branches for value in (branch["properties"]["kind"].get("enum") or [branch["properties"]["kind"].get("const")])]
+                return rejection("INVALID_ARGUMENT", f'{path}.kind is missing or invalid',
+                                 f'Use the kind for this exact reference from {json.dumps(kinds)}. Preserve the reference ID.', path + ".kind")
             if len(matches) > 1:
                 # 同一操作的多种参数形式，只在已匹配操作中复用现有错误数量选分支。
                 matched_errors = {index: [] for index in matches}
@@ -340,6 +354,12 @@ def public_validation_error(exc, prefix=("action", "arguments")):
             best = min(branch_errors.values(), key=len)
             return public_validation_error(best[0], prefix=prefix)
         value = exc.validator_value
+        if exc.validator == "minItems" and list(exc.absolute_path)[-1:] == ["sources"]:
+            hint = "Supply a displayed source for this item. Preserve other fields. If needed, retrieve a source before retrying."
+            if "notes" in exc.absolute_path:
+                hint += ' No notes from this call were saved. Keep "operation":"note" when creating notes; "revise_note" requires an existing note_id.'
+            return rejection("INVALID_ARGUMENT", f"field {json.dumps(path)} has no sources",
+                             hint, path)
         if exc.validator == "minItems" and list(exc.absolute_path)[-1:] == ["nodes"] and exc.instance == []:
             retry = f"Supply at least one evidence-supported node in {json.dumps(path)} to publish"
             if "updates" in exc.absolute_path:
